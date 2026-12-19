@@ -20,7 +20,7 @@ The UI is a **small always-on-top widget** with live counters, attachment button
 | 2 | **Solo maintainer, AI-assisted development** | One backend language (.NET/C#), mature toolchains, no exotic dependencies |
 | 3 | **Corporate machine: 64 GB RAM, 8 GB VRAM** | Plenty of system memory; VRAM is the real constraint — manage model coexistence deliberately |
 | 4 | **Privacy before automation** | Heuristics (window titles) before VLM; screenshots only in RAM unless the user explicitly attaches one |
-| 5 | **German user, English Windows** | UI defaults to German (i18n-ready), STT/TTS in German, VLM prompts in English (screen content is English) |
+| 5 | **English by default, German optional** | UI defaults to English (i18n-ready, German as optional string set), STT/TTS default to English (German selectable), VLM prompts in English (screen content is English) |
 
 ---
 
@@ -97,7 +97,7 @@ The UI is a **small always-on-top widget** with live counters, attachment button
 | LLM (local) | **llama-server** (llama.cpp release binary) | VisionPsy2-850M Q4_K_M-imat + mmproj-q8 (~578 MB); optional local chat LLM |
 | LLM (cloud) | Azure OpenAI (optional) / M365 Copilot Graph API (direct) | Graph API is `/beta` → see Risks |
 | M365 auth | MSAL.NET (Microsoft.Identity.Client), delegated permissions | interactive browser flow + refresh token |
-| STT | **faster-whisper** large-v3-turbo (int8) | Python, in sidecar; `language="de"` fixed |
+| STT | **faster-whisper** large-v3-turbo (int8) | Python, in sidecar; `language="en"` default, `de` selectable |
 | TTS | **Libra-TTS** (Ekam, Apache 2.0) | Python, in sidecar; 8 voices, `de` supported; pin revision |
 | Voice wrapper | FastAPI + uvicorn | OpenAI audio form (`/v1/audio/speech`, `/v1/audio/transcriptions`) |
 | Audio capture (.NET) | NAudio (WASAPI) | manual start/stop, level indicator in UI |
@@ -153,7 +153,7 @@ Small, frameless, always-on-top window; draggable; tray icon when closed. Defaul
 | **✂ Partial** | Region-select overlay: transparent fullscreen window, drag a rectangle, `Esc` cancels. Captured region is cropped from a single screen grab, downscaled to ≤1024 px long edge, attached to the next prompt. DPI-aware (per-monitor). |
 | **🖥 Screen** | Immediate capture of the primary monitor (all-monitor option in settings), downscaled to ≤1024 px, attached. |
 | **📋 Text** | Reads clipboard text (Unicode/CF_TEXT) and attaches it. Optional setting: restore the previous clipboard after send (default: keep). |
-| **🎤 Talk** | STT + AI prompt: click → record (VAD auto-stop or second click, max 120 s) → faster-whisper (`de`) → transcript lands in the one-line input, editable before send. |
+| **🎤 Talk** | STT + AI prompt: click → record (VAD auto-stop or second click, max 120 s) → faster-whisper (default `en`, configurable) → transcript lands in the one-line input, editable before send. |
 
 Attachments live in RAM for the current turn only — except when the user explicitly uses the "Add this screenshot to my Todo List" template (§5.3), which persists the screenshot as a todo attachment.
 
@@ -163,7 +163,7 @@ Editable dropdown of prompt templates. Defaults (all user-editable; stored in SQ
 
 | # | Template | Context used | Behavior | Output |
 |---|---|---|---|---|
-| 1 | **Read aloud** | selected text / clipboard / last chat answer | TTS speaks the text (Libra-TTS, German voice) | audio output |
+| 1 | **Read aloud** | selected text / clipboard / last chat answer | TTS speaks the text (Libra-TTS, English voice by default) | audio output |
 | 2 | **Explain xxx in this context** | attached screenshot/text + prompt | LLM explains `{xxx}` grounded in the attachment and recent worklog context | Chat |
 | 3 | **Create a knowledge entry for LLM wiki** | attached context | LLM drafts a Markdown knowledge entry → preview → save to wiki repo (Git commit) + embedding for search | Wiki |
 | 4 | **Add a todo list entry** | prompt/attachment | LLM extracts the task → creates a todo with at least one suggested next action | TODO tab |
@@ -183,7 +183,7 @@ Editable dropdown of prompt templates. Defaults (all user-editable; stored in SQ
 - Idle detection (`GetLastInputInfo`) may suggest "take a break?" but the user's toggle is the authoritative signal.
 
 **Audio recording (🎙 Audio→TODO):**
-- ON → continuous microphone capture in rolling chunks (VAD-bounded, ~30 s) → STT (faster-whisper, `de`) → transcripts stored (searchable in SQLite) → TODO extraction: an LLM pass over recent transcripts proposes todo entries (title, notes, suggested next action), source = `voice`, shown in the TODO tab for one-click accept/edit/reject.
+- ON → continuous microphone capture in rolling chunks (VAD-bounded, ~30 s) → STT (faster-whisper, default `en`, configurable) → transcripts stored (searchable in SQLite) → TODO extraction: an LLM pass over recent transcripts proposes todo entries (title, notes, suggested next action), source = `voice`, shown in the TODO tab for one-click accept/edit/reject.
 - Visible recording indicator in widget + tray while active (mic-in-use is also shown by Windows).
 - Note: the original feature note said "converted with TTS"; implemented here as **STT** (speech-to-text), since TTS is text-to-speech — see Open Questions to confirm. "Read aloud" (template 1) is the TTS path.
 
@@ -252,7 +252,7 @@ Then: dedupe (same window context → no new entry, just extend the current span
   "task": "string | null",
   "activity": "coding | meeting | writing | email | browsing | design | other",
   "confidence": 0.0,
-  "summary_de": "short description in German"
+  "summary": "short description in English"
 }
 ```
 
@@ -298,11 +298,11 @@ Then: dedupe (same window context → no new entry, just extend the current span
 |---|---|---|
 | `GET /health` | JSON | liveness + loaded models |
 | `GET /v1/models` | JSON | available voices/capabilities |
-| `POST /v1/audio/transcriptions` | multipart: `file`, `language` (default `de`) | STT via faster-whisper turbo int8 → `{text, language, duration_s}` |
+| `POST /v1/audio/transcriptions` | multipart: `file`, `language` (default `en`) | STT via faster-whisper turbo int8 → `{text, language, duration_s}` |
 | `POST /v1/audio/speech` | JSON: `{input, voice, language, speed}` → audio stream | TTS via Libra-TTS, 24 kHz mono |
 
 - **Lifecycle:** .NET starts the sidecar exe on first voice use, stops it after ~5 min idle. The sidecar loads models lazily on first request (with 64 GB RAM it may also keep them resident — configurable).
-- **Voices/language:** Libra `de` + a matching voice (e.g., `omar`/`nina`); TTS text in German.
+- **Voices/language:** default English voice; German (`de`) selectable with a matching voice (e.g., `omar`/`nina`).
 - **TODO extraction:** core schedules an LLM pass over recent transcripts; proposals surface in the TODO tab (source `voice`).
 - **Replaceability:** the sidecar is stateless and speaks HTTP; a future .NET implementation can replace it without core changes.
 
@@ -511,12 +511,12 @@ Sidecar contract: see §6.5 (table). VLM JSON schema: see §6.1.
 
 | Area | Language | Note |
 |---|---|---|
-| UI | **German** (default), EN as second string set | i18n strings from day one (`de/en` resources) |
-| STT | `language="de"` fixed | auto-detect confuses Denglisch/dialect |
-| TTS | Libra `de` + German voice | system language (EN) is irrelevant |
+| UI | **English** (default), German as optional string set | i18n strings from day one (`en/de` resources) |
+| STT | `language="en"` default, `de` selectable | auto-detect confuses Denglisch/dialect; explicit setting avoids surprises |
+| TTS | English voice by default; German selectable | system language (EN) is irrelevant |
 | VLM prompts | **English** | screenshots show English UIs; prompt language follows image content |
-| Worklog text | **German** | user's language |
-| Chat (LLM/M365) | German (user's questions) | models are multilingual |
+| Worklog text | **English** (default), German optional | follows UI language setting |
+| Chat (LLM/M365) | English (default), German optional | models are multilingual |
 
 ---
 
@@ -594,7 +594,7 @@ Eva/
 | **1 — Skeleton** | WPF shell + widget chrome (counters with mock data, buttons present but inert), tray, DI, config, Serilog, SQLite schema, MockProvider | App starts, tray icon, widget renders, settings persist |
 | **2 — Widget core + Chat** | One-line prompt + send, template dropdown (8 defaults), attachment buttons (Screen, Text), Chat tab with history + search, streaming responses (local LLM or Azure/Mock) | End-to-end: prompt with attachment → streamed answer persisted and searchable |
 | **3 — Worklog** | Screen-recording toggle, stage 0/1 pipeline, rule engine, segments/breaks, Work Log tab, dedupe | 60 s tick stable over a workday; segments and breaks recorded; review/edit works |
-| **4 — Voice** | Sidecar (faster-whisper + Libra-TTS + wrapper), Talk button (STT→prompt), Audio→TODO toggle (transcripts + TODO extraction), Read-aloud TTS, TODO tab with AI action proposals | German speech command → transcript → prompt; voice TODO appears with suggestion; TTS reads text aloud |
+| **4 — Voice** | Sidecar (faster-whisper + Libra-TTS + wrapper), Talk button (STT→prompt), Audio→TODO toggle (transcripts + TODO extraction), Read-aloud TTS, TODO tab with AI action proposals | Speech command (EN default, DE optional) → transcript → prompt; voice TODO appears with suggestion; TTS reads text aloud |
 | **5 — Vision stage 2 + captures** | ModelManager, llama-server lifecycle, VLM classification in pipeline, Partial-screenshot overlay, "Extract text from screenshot" (OCR/VLM), screenshot→todo | Ambiguous cases classified by VLM; region capture works; VRAM policy holds |
 | **6 — M365** | MSAL + Graph: mail/Teams counters, M365GraphProvider chat, wiki entry creation (template 3) | Counters live; Copilot question answered with M365 context; wiki entry committed |
 | **7 — JIRA + Actions** | JIRA client (counters, issue create), action handlers ("ok, please do this"), Roadmap Ready counter | Todo suggestion executes end-to-end (e.g., JIRA issue created) |
@@ -635,6 +635,7 @@ Eva/
 | **SQLite + FTS5 (+ sqlite-vec)** | Embedded, no server; FTS5 included in Microsoft.Data.Sqlite |
 | **Inno Setup + runtime model download** | Slim installer, current models; offline variant available |
 | **Compact always-on-top widget + maximized 4-tab view** | User's explicit UI spec: counters, attachments, editable templates, one-line prompt, recording toggles, TODO/WorkLog/Chat/Wiki tabs |
+| **English by default, German optional** | English is the default for UI, STT/TTS, worklog and chat; German available as a setting (i18n resources from day one) |
 
 ---
 
