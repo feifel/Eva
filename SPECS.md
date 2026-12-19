@@ -1,0 +1,700 @@
+# SPECS.md — Eva (Windows)
+
+> **Date:** 2026-12-19 · **Status:** Draft, ready for implementation on Windows
+> **Purpose:** Self-contained specification and context document. Use it as the starting context for every AI-assisted development session.
+> **Project directory (on Windows):** `Eva/` — this document lives there as `SPECS.md`.
+
+---
+
+## 1. Overview
+
+**Eva** is a Windows desktop app (tray widget) for a single .NET developer on a corporate machine. Eva observes work automatically (window context, screenshots, speech), builds a structured **work log**, surfaces **M365 Copilot knowledge** via the Graph API, provides **voice input/output** (STT/TTS), and integrates **JIRA** plus a **Wiki/Todo** Markdown repo.
+
+The UI is a **small always-on-top widget** with live counters, attachment buttons, a template dropdown and a one-line AI prompt — plus a **maximized view** with four tabs (TODO List, Work Log, Chat, LLM Wiki).
+
+### Guiding principles
+
+| # | Principle | Consequence |
+|---|---|---|
+| 1 | **Windows-only** | WPF as UI technology; no cross-platform abstraction needed |
+| 2 | **Solo maintainer, AI-assisted development** | One backend language (.NET/C#), mature toolchains, no exotic dependencies |
+| 3 | **Corporate machine: 64 GB RAM, 8 GB VRAM** | Plenty of system memory; VRAM is the real constraint — manage model coexistence deliberately |
+| 4 | **Privacy before automation** | Heuristics (window titles) before VLM; screenshots only in RAM unless the user explicitly attaches one |
+| 5 | **German user, English Windows** | UI defaults to German (i18n-ready), STT/TTS in German, VLM prompts in English (screen content is English) |
+
+---
+
+## 2. Context & Constraints
+
+### User profile
+
+- .NET developer (C#, day job), solo, building with AI assistance
+- Writes/reads German; work system runs in English
+- Work machine: Windows, **64 GB RAM, 8 GB VRAM**
+- Corporate Microsoft 365 environment: M365 Copilot licensing and admin-consent processes apply; SmartScreen/antivirus; restricted admin rights possible
+
+### Research findings carried over from earlier discussions
+
+1. **M365 Copilot access:** An official path exists — the Microsoft Graph **Copilot Chat API** (`POST /beta/copilot/conversations/{id}/chat`, plus streaming via `chatOverStream`). **Decision: call Graph directly via MSAL**, no intermediary gateway.
+2. **VisionPsy2 (verified, Dec 2026):** Tether AI Research / QVAC, sub-1B VLM (490M/850M) on a Qwen3.5 base, **Apache 2.0** (marketing wording "for research and education" — see Risks), **official GGUF builds with mmproj** (Q4_K_M-imat + mmproj-q8 = **~578 MB**), runs on llama.cpp / Transformers / vLLM. Benchmarks: #1 below 4B parameters (69.30 avg over 26 tasks), on par with models 5.6× larger.
+3. **Libra-TTS (verified, Nov 2026):** 0.3B TTS distilled from Qwen3-TTS-12Hz-1.7B, **Apache 2.0**, 16 languages including **German**, 8 fixed voices, backends MLX/CUDA/**ONNX (CPU)**, ~1–1.5 GB weights, Python library + CLI (no official OpenAI-form server → we ship a ~50-line wrapper). Young project → pin the revision.
+4. **STT:** faster-whisper **large-v3-turbo (int8)** (~1–1.6 GB) — the de-facto standard, solid for German (`small` is disappointing; stay with Turbo).
+
+---
+
+## 3. Architecture
+
+### Process model
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Eva.exe — ONE WPF process (.NET 10, net10.0-windows)         │
+│                                                              │
+│  UI (Views/ViewModels, MVVM)                                 │
+│  ├── Widget (always-on-top) + Maximized view (4 tabs)        │
+│  ├── Worklog pipeline (stage 0/1/2, segments, breaks)        │
+│  ├── Capture (Windows.Graphics.Capture, window titles,       │
+│  │          region-select overlay, clipboard)                │
+│  ├── Counters service (M365 mail/Teams, JIRA, Roadmap)       │
+│  ├── LlmProvider (LocalLlama, AzureOpenAI, M365Graph, Mock)  │
+│  ├── VoiceCapture (NAudio/WASAPI) → HTTP → sidecar           │
+│  ├── ActionHandlers ("ok, please do this")                   │
+│  ├── Storage (SQLite + FTS5 [+ sqlite-vec])                  │
+│  ├── Scheduler (BackgroundService + PeriodicTimer)           │
+│  ├── JiraClient (REST) / WikiService (Git + Markdown)        │
+│  └── ModelManager (llama-server lifecycle, model downloads)  │
+└───────────────┬───────────────────────────┬──────────────────┘
+                │ HTTP (localhost)          │ HTTP (localhost)
+    ┌───────────▼───────────┐   ┌───────────▼──────────────────┐
+    │ llama-server.exe      │   │ Python voice sidecar         │
+    │ (llama.cpp binary)    │   │ (FastAPI, PyInstaller exe)   │
+    │ · VisionPsy2-850M Q4  │   │ · faster-whisper (STT)       │
+    │   + mmproj            │   │ · Libra-TTS (TTS)            │
+    │ · OpenAI-compatible   │   │ · OpenAI audio-form wrapper  │
+    │ · optional chat LLM   │   │ · stateless                  │
+    └───────────────────────┘   └──────────────────────────────┘
+```
+
+### Why this shape
+
+- **WPF + .NET core in one process:** UI and logic are one language, one solution, one binary. No IPC between UI and services (in-process DI). Windows integration (tray, notifications, frameless, autostart) is first-class in WPF.
+- **Single-binary local runtime:** `llama-server` (llama.cpp) exposes an OpenAI-compatible HTTP API for VisionPsy2 and optional local chat models. Eva spawns, binds to localhost, and controls its lifecycle.
+- **Python only for voice (MVP):** faster-whisper and libra-tts have their most mature/first-party paths here. The sidecar is **stateless** (pure STT/TTS server); microphone capture lives in the .NET core (NAudio/WASAPI is first-class on Windows). The HTTP contract keeps the door open to replace the sidecar later without core changes.
+- **Models are not shipped in the installer:** they are downloaded on first start (manifest + SHA256 check, cache under `%LOCALAPPDATA%\Eva\models`). An offline installer variant is available for air-gapped/firewalled machines.
+- **All components run as local processes.** The app is fully functional offline except for the configured cloud providers (M365 Graph, JIRA, optionally Azure OpenAI).
+
+---
+
+## 4. Technology Stack
+
+| Layer | Technology | Version/Note |
+|---|---|---|
+| UI | **WPF** (XAML, MVVM) | `net10.0-windows10.0.19041.0`; CommunityToolkit.Mvvm |
+| DI/Hosting | Microsoft.Extensions.DependencyInjection + Generic Host | inside the WPF process |
+| Language/Runtime | **.NET 10** (LTS) | C# 14 |
+| Capture | Windows.Graphics.Capture (WinRT) + P/Invoke (window titles) | Win10 1903+; `EnumWindows`/`GetWindowText`/`GetForegroundWindow`; region overlay window |
+| OCR | Windows.Media.Ocr (native, offline) | language pack `de-DE` must be installed |
+| LLM (local) | **llama-server** (llama.cpp release binary) | VisionPsy2-850M Q4_K_M-imat + mmproj-q8 (~578 MB); optional local chat LLM |
+| LLM (cloud) | Azure OpenAI (optional) / M365 Copilot Graph API (direct) | Graph API is `/beta` → see Risks |
+| M365 auth | MSAL.NET (Microsoft.Identity.Client), delegated permissions | interactive browser flow + refresh token |
+| STT | **faster-whisper** large-v3-turbo (int8) | Python, in sidecar; `language="de"` fixed |
+| TTS | **Libra-TTS** (Ekam, Apache 2.0) | Python, in sidecar; 8 voices, `de` supported; pin revision |
+| Voice wrapper | FastAPI + uvicorn | OpenAI audio form (`/v1/audio/speech`, `/v1/audio/transcriptions`) |
+| Audio capture (.NET) | NAudio (WASAPI) | manual start/stop, level indicator in UI |
+| DB | SQLite (`Microsoft.Data.Sqlite`) + **FTS5** + optional **sqlite-vec** | extension loading to be verified (fallback: BLOB + manual cosine similarity) |
+| Scheduler | BackgroundService + PeriodicTimer (60 s tick); Quartz.NET later if needed | no external cron infrastructure |
+| JIRA | Atlassian REST API v3 + PAT/API token | Cloud or Server → open questions |
+| Wiki/Todos | Markdown + YAML frontmatter in a Git repo | LibGit2Sharp or git CLI; YamlDotNet |
+| Logging | Serilog (file sink, rolling) | `%LOCALAPPDATA%\Eva\logs`, no telemetry |
+| Secrets | Windows Credential Manager / DPAPI (`ProtectedData`) | tokens/keys never in plaintext config |
+| Installer | Inno Setup (v1) | code signing recommended |
+| Python (dev/sidecar build only) | Python 3.11+ | PyInstaller for distribution |
+
+---
+
+## 5. User Interface
+
+### 5.1 Compact widget (always on top)
+
+Small, frameless, always-on-top window; draggable; tray icon when closed. Default size ≈ 380×260 px (resizable; layout reflows). Dark theme by default.
+
+```
+┌──────────────────────────────────────────────────┐
+│  ✉ 3    💬 7    🎫 2    🗺 4          ─   ✕     │ ← counters + minimize/close
+├──────────────────────────────────────────────────┤
+│  [✂ Partial]  [🖥 Screen]  [📋 Text]  [🎤 Talk] │ ← attachment buttons
+├──────────────────────────────────────────────────┤
+│  [ Template ▾ ]   (editable dropdown)            │
+│  ┌────────────────────────────────────────────┐  │
+│  │ Ask anything…                              │  │ ← one-line prompt
+│  └────────────────────────────────────────────┘  │ [Send]
+├──────────────────────────────────────────────────┤
+│  [⏺ Rec 60s]  [🎙 Audio→TODO]  [⛶ Maximized]   │ ← toggles + open tab view
+└──────────────────────────────────────────────────┘
+```
+
+**Counter strip (top):** four live tiles — see §5.6 for data sources and polling. Click a tile → navigate (deep link to the source app or the matching tab; configurable).
+
+**Attachment buttons:** see §5.2.
+
+**Template dropdown:** see §5.3. Selecting a template inserts its prompt into the one-line input with placeholders filled from the current context (attachment, clipboard, selected text). The dropdown is editable: add/edit/delete/reorder templates, or "New template…".
+
+**One-line prompt + Send:** free-form prompt; attachments ride along; response streams into the Chat tab (or a flyout if the maximized view is closed).
+
+**Toggle row:**
+- **⏺ Rec 60s** — screen recording toggle: one screenshot every 60 s through the worklog pipeline (§6.1). Active state: pulsing dot in widget + tray. Turning it off closes the current work segment and starts a break (§6.1).
+- **🎙 Audio→TODO** — audio recording toggle: microphone captured continuously, transcribed (STT), transcripts scanned for TODOs which are added to the TODO list (§6.5). Active state: mic icon + tray.
+- **⛶ Maximized** — shows/hides the maximized view with the four tabs (§5.5).
+
+### 5.2 Attachment buttons
+
+| Button | Behavior |
+|---|---|
+| **✂ Partial** | Region-select overlay: transparent fullscreen window, drag a rectangle, `Esc` cancels. Captured region is cropped from a single screen grab, downscaled to ≤1024 px long edge, attached to the next prompt. DPI-aware (per-monitor). |
+| **🖥 Screen** | Immediate capture of the primary monitor (all-monitor option in settings), downscaled to ≤1024 px, attached. |
+| **📋 Text** | Reads clipboard text (Unicode/CF_TEXT) and attaches it. Optional setting: restore the previous clipboard after send (default: keep). |
+| **🎤 Talk** | STT + AI prompt: click → record (VAD auto-stop or second click, max 120 s) → faster-whisper (`de`) → transcript lands in the one-line input, editable before send. |
+
+Attachments live in RAM for the current turn only — except when the user explicitly uses the "Add this screenshot to my Todo List" template (§5.3), which persists the screenshot as a todo attachment.
+
+### 5.3 Template system
+
+Editable dropdown of prompt templates. Defaults (all user-editable; stored in SQLite):
+
+| # | Template | Context used | Behavior | Output |
+|---|---|---|---|---|
+| 1 | **Read aloud** | selected text / clipboard / last chat answer | TTS speaks the text (Libra-TTS, German voice) | audio output |
+| 2 | **Explain xxx in this context** | attached screenshot/text + prompt | LLM explains `{xxx}` grounded in the attachment and recent worklog context | Chat |
+| 3 | **Create a knowledge entry for LLM wiki** | attached context | LLM drafts a Markdown knowledge entry → preview → save to wiki repo (Git commit) + embedding for search | Wiki |
+| 4 | **Add a todo list entry** | prompt/attachment | LLM extracts the task → creates a todo with at least one suggested next action | TODO tab |
+| 5 | **Translate this to German** | selected text / screenshot (OCR) | translates into German | Chat (copyable) |
+| 6 | **Extract the text from the Screenshot** | screenshot | Windows.Media.Ocr first, VisionPsy2 fallback → Markdown text | Chat (copyable) |
+| 7 | **Help me to fix this error** | error text/screenshot + clipboard/worklog context | LLM debugging assistance, copyable code blocks | Chat |
+| 8 | **Add this screenshot to my Todo List** | explicitly captured screenshot | persists the screenshot as a todo attachment + LLM generates a todo entry from it | TODO tab |
+
+**Template storage model:** `templates(id, name, body, context_requirements, target, sort_order, enabled)`. The body supports placeholders: `{text}`, `{screenshot}`, `{prompt}`, `{worklog}`, `{wiki_context}`. Editing happens in-widget (quick edit of the selected template) and on a Settings page (full CRUD).
+
+### 5.4 Recording toggles
+
+**Screen recording (⏺ Rec 60s):**
+- ON → worklog pipeline runs every 60 s (§6.1). Each classified entry carries date/time, project, task, activity, source stage, confidence.
+- Consecutive entries with the same task group into a **task span** (start = first entry, end = last).
+- OFF → **break marker**: the current task span closes and a break starts (timestamped). The next ON starts a new work segment.
+- Idle detection (`GetLastInputInfo`) may suggest "take a break?" but the user's toggle is the authoritative signal.
+
+**Audio recording (🎙 Audio→TODO):**
+- ON → continuous microphone capture in rolling chunks (VAD-bounded, ~30 s) → STT (faster-whisper, `de`) → transcripts stored (searchable in SQLite) → TODO extraction: an LLM pass over recent transcripts proposes todo entries (title, notes, suggested next action), source = `voice`, shown in the TODO tab for one-click accept/edit/reject.
+- Visible recording indicator in widget + tray while active (mic-in-use is also shown by Windows).
+- Note: the original feature note said "converted with TTS"; implemented here as **STT** (speech-to-text), since TTS is text-to-speech — see Open Questions to confirm. "Read aloud" (template 1) is the TTS path.
+
+### 5.5 Maximized view (tabs)
+
+Opened/closed via the **⛶ Maximized** button; remembers last tab; can be pinned as a normal window.
+
+**Tab 1 — TODO List**
+- Todos with title, status, due date, source (`manual | voice | worklog | screenshot | template`), and attachment (if any).
+- **Every todo shows at least one AI-proposed next action** (e.g., "Create Jira ticket EVT-123", "Draft an email to X", "Set a reminder for Friday", "Open file Y").
+- The user confirms with a click ("Do it") or by saying/typing **"ok, please do this"** in the chat — the proposal is bound to the conversation and executed via an **ActionHandler** (§6.8). Outcomes are logged back onto the todo.
+- Filters: open/done, by source, by project. Quick-add field.
+
+**Tab 2 — Work Log**
+- Timeline of work segments and breaks: task start time (from the first classified entry), task end, break start (= screen recording stopped), break end (= recording started again).
+- Per entry: date/time, project, task, activity, source stage (0/1/2), confidence, window title/process (reviewable, editable).
+- Day/week grouping, filters, export (Markdown/CSV), push entries to JIRA or Wiki on demand.
+
+**Tab 3 — Chat**
+- Sidebar: list of all previous conversations (title, date, provider icon); **search box** across full chat history (FTS5 over messages, including attachment metadata).
+- Thread view: streaming responses, attribution links (M365), attachment thumbnails, template picker identical to the widget, "ok, please do this" confirmations for action proposals.
+- Conversations persist in SQLite; new chats start from the widget input.
+
+**Tab 4 — LLM Wiki**
+- Knowledge entries created via template 3 (or manually): Markdown + YAML frontmatter (title, tags, created, source chat/todo/screenshot), stored in a configured Git repo (commit per save).
+- Search: FTS5 + embedding similarity (sqlite-vec or BLOB fallback).
+- Entries can be toggled as **chat context** (grounding) — used as `additionalContext` for M365 Copilot calls and as system context for local/cloud LLM calls.
+
+### 5.6 Status counters
+
+| Counter | Source | Polling (default, configurable) | Click → |
+|---|---|---|---|
+| ✉ **E-Mails to read** | Graph: `GET /me/mailFolders/Inbox/messages?$filter=isRead eq false&$count=true` (`Mail.Read`) | 2 min | deep link to Outlook/M365 mail (configurable) |
+| 💬 **Teams messages to answer** | Graph Teams API: messages in chats/channels where the user has not replied yet (exact semantics configurable — see Open Questions) | 5 min | deep link to Teams |
+| 🎫 **New Jira tickets** | JIRA REST search with configurable JQL (e.g., `assignee = currentUser() AND created >= -1d AND status != Done`) | 5 min | deep link to JIRA |
+| 🗺 **Roadmap Ready Tracker** | JIRA REST search with configurable JQL for "Ready" roadmap items (definition — see Open Questions) | 15 min | deep link to the JIRA board/roadmap |
+
+Counters are cached in SQLite, refreshed by the Scheduler, and rendered in the widget strip. All sources degrade gracefully: a failing source shows the last known value with a stale indicator.
+
+---
+
+## 6. Components
+
+### 6.1 Worklog pipeline
+
+Tick every 60 s (configurable), only while screen recording is ON and the user is not idle (`GetLastInputInfo`):
+
+```
+Stage 0 (~5 ms, free):    foreground window title + process name + window class
+                          → rule engine (config-based patterns, e.g. regex per project)
+                          → unambiguous? write entry. DONE.
+Stage 1 (~50 ms, free):   OCR of title bar/taskbar region (Windows.Media.Ocr, offline)
+                          → rule engine again → unambiguous? write entry.
+Stage 2 (1–4 s, GPU):     snapshot (WGC) → downscale to ~1024 px long edge
+                          → llama-server (VisionPsy2) with prompt + JSON schema
+                          → entry with confidence value
+Then: dedupe (same window context → no new entry, just extend the current span),
+      write to SQLite, show in Work Log tab, export to JIRA/Wiki on demand.
+```
+
+**VLM response schema (stage 2):**
+
+```json
+{
+  "project": "string | null",
+  "task": "string | null",
+  "activity": "coding | meeting | writing | email | browsing | design | other",
+  "confidence": 0.0,
+  "summary_de": "short description in German"
+}
+```
+
+**Privacy rules (binding for v1):**
+- Snapshots exist only in RAM for classification; they are **never persisted** unless the user explicitly attaches one via a template/button (§5.2, template 8).
+- Persisted: timestamp, window title, process name, classification result, confidence, optional OCR text.
+
+### 6.2 Capture
+
+- **Windows.Graphics.Capture** (WinRT) for snapshots: per-monitor DPI aware, faster than BitBlt, works with DWM composition.
+- **Region select:** transparent fullscreen overlay window (WPF), drag rectangle, capture and crop from a single grab.
+- **Window titles/process:** P/Invoke on `user32.dll` (`GetForegroundWindow`, `GetWindowText`, `GetWindowThreadProcessId`, `EnumWindows`) — no heavy dependencies.
+- **Clipboard:** `Clipboard.GetText` with format fallbacks; optional restore-after-send.
+- The `IScreenCaptureProvider` interface (§7) keeps alternatives open.
+
+### 6.3 LLM abstraction
+
+`ILlmProvider` (OpenAI form) with four implementations:
+
+| Provider | Base URL | Purpose |
+|---|---|---|
+| `LocalLlamaProvider` | `http://127.0.0.1:<port>/v1` | llama-server: VisionPsy2 (vision) + optional local chat LLM |
+| `AzureOpenAiProvider` | Azure endpoint | cloud chat, compliance-friendly (if key/endpoint available → open questions) |
+| `M365GraphProvider` | graph.microsoft.com (beta) | M365 Copilot knowledge (§6.4) — conversation semantics, not stateless OpenAI form |
+| `MockProvider` | — | canned responses for tests and UI development without models |
+
+### 6.4 M365 Copilot (direct via Graph)
+
+- **API:** `POST https://graph.microsoft.com/beta/copilot/conversations` (create) + `.../chat` (synchronous) or `chatOverStream` (SSE streaming).
+- **Auth:** MSAL PublicClientApplication, delegated permissions, interactive browser flow on first start, refresh token in Credential Manager (`offline_access`).
+- **Required Graph permissions (admin consent):** `Sites.Read.All`, `Mail.Read`, `People.Read.All`, `OnlineMeetingTranscript.Read.All`, `Chat.Read`, `ChannelMessage.Read.All`, `ExternalItem.Read.All` + `openid`, `profile`, `offline_access`.
+- **Constraints:** `/beta` (Microsoft: not supported for production), **no tool calling**, `max_tokens` ignored, model choice is Microsoft's, M365 Copilot license per user required.
+- **Mapping to Eva:** `conversationId` ↔ Eva conversation in SQLite; responses with `attributions` (sources) are rendered in the Chat tab.
+- **Extra context:** use `additionalContext` (e.g., worklog excerpts, wiki entries) and `contextualResources` (OneDrive/SharePoint files) to weave Eva context into Copilot answers.
+
+### 6.5 Voice
+
+**Capture (.NET):** NAudio/WASAPI microphone capture. Manual start/stop for the Talk button; rolling chunks for the Audio→TODO toggle. WAV sent to the sidecar via HTTP.
+
+**Sidecar (Python, stateless):**
+
+| Endpoint | Form | Purpose |
+|---|---|---|
+| `GET /health` | JSON | liveness + loaded models |
+| `GET /v1/models` | JSON | available voices/capabilities |
+| `POST /v1/audio/transcriptions` | multipart: `file`, `language` (default `de`) | STT via faster-whisper turbo int8 → `{text, language, duration_s}` |
+| `POST /v1/audio/speech` | JSON: `{input, voice, language, speed}` → audio stream | TTS via Libra-TTS, 24 kHz mono |
+
+- **Lifecycle:** .NET starts the sidecar exe on first voice use, stops it after ~5 min idle. The sidecar loads models lazily on first request (with 64 GB RAM it may also keep them resident — configurable).
+- **Voices/language:** Libra `de` + a matching voice (e.g., `omar`/`nina`); TTS text in German.
+- **TODO extraction:** core schedules an LLM pass over recent transcripts; proposals surface in the TODO tab (source `voice`).
+- **Replaceability:** the sidecar is stateless and speaks HTTP; a future .NET implementation can replace it without core changes.
+
+### 6.6 Model manager & llama-server lifecycle
+
+- **Model directory:** `%LOCALAPPDATA%\Eva\models\<model>\` with `manifest.json` (URL, SHA256, size). Download with progress in the UI; hash verification; resume on abort.
+- **llama-server start (spawned by .NET):**
+
+```powershell
+llama-server.exe `
+  -m  "$env:LOCALAPPDATA\Eva\models\VisionPsy2-850M\VisionPsy2-850M-q4_k_m-imat.gguf" `
+  --mmproj "$env:LOCALAPPDATA\Eva\models\VisionPsy2-850M\mmproj-VisionPsy2-850M-q8.gguf" `
+  --host 127.0.0.1 --port <dynamic-free> `
+  -c 8192 -ngl <auto> `
+  --api-key <random-local>
+```
+
+- **Lifecycle policy (adjusted for 8 GB VRAM):** VisionPsy2 stays **resident by default** (avoids the 2–5 s cold start on every 60 s tick; ~1.5–2 GB VRAM). An optional local chat LLM loads on demand and is evicted after idle when VRAM headroom is needed.
+- **Local security:** bind to 127.0.0.1 only, dynamic port, API-key header against foreign local processes.
+- **VisionPsy2-490M** (~360 MB) selectable as a speed option for stage 2.
+
+### 6.7 Storage (SQLite)
+
+Schema draft (v1):
+
+```sql
+CREATE TABLE worklog_entries (
+  id INTEGER PRIMARY KEY,
+  started_at TEXT NOT NULL, ended_at TEXT,
+  project TEXT, task TEXT, activity TEXT,
+  source TEXT NOT NULL,            -- stage0 | stage1 | stage2 | manual | voice
+  window_title TEXT, process_name TEXT,
+  confidence REAL, notes TEXT,
+  exported_jira_id TEXT, exported_wiki_path TEXT
+);
+CREATE VIRTUAL TABLE worklog_fts USING fts5(project, task, notes, content=worklog_entries);
+
+CREATE TABLE segments (            -- work segments and breaks
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,              -- work | break
+  started_at TEXT NOT NULL, ended_at TEXT,
+  trigger TEXT NOT NULL            -- toggle | idle-suggestion
+);
+
+CREATE TABLE conversations (
+  id INTEGER PRIMARY KEY, provider TEXT NOT NULL,   -- m365 | local | azure
+  external_conversation_id TEXT, title TEXT, created_at TEXT
+);
+CREATE TABLE messages (
+  id INTEGER PRIMARY KEY, conversation_id INTEGER REFERENCES conversations(id),
+  role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT,
+  attachment_json TEXT             -- screenshot refs, text quotes
+);
+CREATE VIRTUAL TABLE messages_fts USING fts5(content, content=messages);
+
+CREATE TABLE todos (
+  id INTEGER PRIMARY KEY, title TEXT, body TEXT,
+  status TEXT, due TEXT, created_at TEXT, updated_at TEXT,
+  source TEXT,                     -- manual | voice | worklog | screenshot | template
+  attachment_path TEXT,            -- only set for explicit screenshot todos
+  wiki_path TEXT
+);
+CREATE TABLE todo_actions (
+  id INTEGER PRIMARY KEY, todo_id INTEGER REFERENCES todos(id),
+  proposal TEXT NOT NULL, handler_id TEXT,
+  status TEXT NOT NULL,            -- proposed | accepted | done | rejected
+  outcome TEXT, created_at TEXT
+);
+
+CREATE TABLE templates (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL,
+  context_requirements TEXT, target TEXT,
+  sort_order INTEGER, enabled INTEGER DEFAULT 1
+);
+
+CREATE TABLE transcripts (         -- audio→TODO recordings
+  id INTEGER PRIMARY KEY, chunk_path TEXT, text TEXT,
+  language TEXT, created_at TEXT, todo_proposal_ids TEXT
+);
+
+CREATE TABLE wiki_entries (
+  id INTEGER PRIMARY KEY, title TEXT, path TEXT NOT NULL,
+  tags TEXT, created_at TEXT, updated_at TEXT,
+  embedding BLOB                   -- or sqlite-vec virtual table (verify)
+);
+
+CREATE TABLE counters (
+  id TEXT PRIMARY KEY, value INTEGER, fetched_at TEXT, stale INTEGER DEFAULT 0
+);
+
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+```
+
+### 6.8 Scheduler, JIRA, Wiki, Actions
+
+- **Scheduler:** `BackgroundService` + `PeriodicTimer` (60 s worklog tick, counter polling per §5.6, transcript TODO passes). Quartz.NET later if cron-like reminders are needed.
+- **JIRA:** REST v3, PAT token; features: create/transition/assign issues, sprint/issue context queries (worklog enrichment), counter JQLs.
+- **Wiki/Todos:** Markdown files with YAML frontmatter in a Git repo (path in settings); saving = commit (LibGit2Sharp or git CLI). Embeddings for search.
+- **ActionHandlers ("ok, please do this"):** a small registry of executable proposals. v1 handlers:
+
+| Handler id | Action |
+|---|---|
+| `jira.create_issue` | create a JIRA issue from the proposal (project/title/body configurable) |
+| `wiki.create_entry` | create a wiki entry from proposal text |
+| `todo.create` | add/extend a todo |
+| `todo.schedule_reminder` | set a reminder (scheduler) |
+| `mail.draft` | draft an email via Graph (drafts folder, never auto-send) |
+| `teams.draft` | draft a Teams channel/chat message via Graph |
+| `text.copy` | put result text on the clipboard |
+| `url.open` | open a URL/path (browser/explorer) |
+
+The registry is extensible; every proposal shows its handler and outcome on the todo.
+
+### 6.9 Config & secrets
+
+- Config: `%APPDATA%\Eva\config.json` (user) + `appsettings.json` defaults in the install directory.
+- Secrets (Graph tokens, JIRA token, Azure keys): Windows Credential Manager / DPAPI. Never plaintext.
+- Logging: Serilog, rolling files under `%LOCALAPPDATA%\Eva\logs`, level `Information` by default.
+
+---
+
+## 7. Interfaces (C#, v1 draft)
+
+```csharp
+public interface ILlmProvider
+{
+    Task<LlmResponse> CompleteAsync(LlmRequest request, CancellationToken ct = default);
+    IAsyncEnumerable<LlmChunk> StreamAsync(LlmRequest request, CancellationToken ct = default);
+    LlmProviderInfo Info { get; }              // name, models, capabilities
+}
+
+public interface IVisionProvider
+{
+    // Structured answer (JSON schema from §6.1); downscaling is the caller's job
+    Task<VisionResult> DescribeAsync(VisionRequest request, CancellationToken ct = default);
+    bool IsAvailable { get; }
+}
+
+public interface IVoiceProvider
+{
+    Task<TranscriptResult> TranscribeAsync(Stream wav, string language = "de", CancellationToken ct = default);
+    IAsyncEnumerable<AudioChunk> SpeakAsync(SpeakRequest request, CancellationToken ct = default);
+    IReadOnlyList<VoiceInfo> Voices { get; }
+    VoiceCapabilities Capabilities { get; }    // streaming, offline, de, …
+}
+
+public interface IScreenCaptureProvider
+{
+    // Snapshot, downscaled to maxLongEdge (default 1024). Image lives in RAM only.
+    Task<CaptureResult> CaptureForegroundAsync(int maxLongEdge = 1024, CancellationToken ct = default);
+    // Region capture via overlay (widget "Partial" button)
+    Task<CaptureResult> CaptureRegionAsync(Rectangle screenRegion, CancellationToken ct = default);
+    // Stage-0 info without snapshot: title, process, class, idle state
+    ForegroundInfo GetForegroundInfo(CancellationToken ct = default);
+}
+
+public interface ICounterProvider
+{
+    string Id { get; }                         // mail | teams | jira_new | roadmap_ready
+    Task<CounterValue> GetAsync(CancellationToken ct = default);  // value, fetchedAt, stale
+}
+
+public interface IActionHandler
+{
+    string Id { get; }                         // e.g. "jira.create_issue"
+    Task<ActionOutcome> ExecuteAsync(ActionProposal proposal, CancellationToken ct = default);
+}
+```
+
+Sidecar contract: see §6.5 (table). VLM JSON schema: see §6.1.
+
+---
+
+## 8. Performance Budget (64 GB RAM / 8 GB VRAM)
+
+| Component | System RAM | VRAM | Policy |
+|---|---|---|---|
+| Windows baseline | ~3–4 GB | — | |
+| Eva.exe (WPF + core) | ~300 MB | — | |
+| llama-server (VisionPsy2 Q4) | ~1 GB | **~1.5–2 GB** | **resident by default** (no cold start on the 60 s tick) |
+| Local chat LLM (optional, e.g. 7–8B Q4) | ~2 GB | ~5–6 GB | on demand; coexistence with VLM: prefer ≤4–5B class, or evict after idle |
+| faster-whisper turbo int8 | ~1.5 GB | optional (GPU speeds it up) | may stay resident given 64 GB; lazy also fine |
+| Libra-TTS | ~0.5 GB | — | lazy or resident |
+| Python voice sidecar | ~200 MB idle | — | |
+
+**VRAM is the constraint (8 GB), not system RAM (64 GB).** VisionPsy2 (~2 GB) leaves room for a 4–5B-class chat LLM (~3–4 GB) resident together, or an 7–8B model when the VLM is briefly idle. The ModelManager enforces a coexistence policy: when both want to load and VRAM is tight, the chat LLM yields.
+
+**Latency targets (stage 2):** capture < 200 ms, downscale < 100 ms, VLM inference 1–4 s, tick end < 6 s (p95). With the VLM resident, stage 2 has no startup overhead.
+
+---
+
+## 9. Security & Compliance
+
+- Bind to **127.0.0.1** only (llama-server, sidecar); dynamic ports; local API keys.
+- **No telemetry**, no external calls beyond the configured providers (M365 Graph, JIRA, optionally Azure OpenAI).
+- Snapshots never persisted unless the user explicitly attaches one (§6.1); window titles/processes are the privacy-friendlier primary source.
+- Audio→TODO recording is **off by default**, user-toggled, with a visible indicator in widget + tray; transcripts stay local. Corporate meeting-recording policy should be checked before enabling in meetings (open question).
+- Tokens/keys in Credential Manager (DPAPI); config without secrets.
+- Graph permissions kept minimal (only the 7 delegated + OIDC).
+- **Code signing** for installer, sidecar exe (PyInstaller false-positive risk) and llama-server acquisition (official releases + hash check).
+- Model downloads verified with SHA256.
+
+---
+
+## 10. Language & i18n
+
+| Area | Language | Note |
+|---|---|---|
+| UI | **German** (default), EN as second string set | i18n strings from day one (`de/en` resources) |
+| STT | `language="de"` fixed | auto-detect confuses Denglisch/dialect |
+| TTS | Libra `de` + German voice | system language (EN) is irrelevant |
+| VLM prompts | **English** | screenshots show English UIs; prompt language follows image content |
+| Worklog text | **German** | user's language |
+| Chat (LLM/M365) | German (user's questions) | models are multilingual |
+
+---
+
+## 11. Distribution
+
+- **Installer:** Inno Setup → `Eva-Setup.exe` (~150–250 MB: WPF app, sidecar exe, llama-server binary, no models).
+- **First start:** model downloads with progress (VisionPsy2 ~578 MB; Whisper turbo ~0.6–1.6 GB; Libra ~1–1.5 GB) into `%LOCALAPPDATA%\Eva\models`. **Offline installer** variant (~3.5 GB) for firewalls/air-gap.
+- **Updates:** v1 manual (new installer + optional version-check endpoint); MSIX/Squirrel as a later option.
+- **Signing:** OV/EV certificate when available (open question); until then colleagues use "More info → Run anyway".
+- **First-run setup:** hardware detection (GPU/VRAM) → `-ngl` recommendation; language pack check for `de-DE` OCR; provider sign-in (MSAL browser flow).
+
+---
+
+## 12. Repository Structure (to create on Windows)
+
+```
+Eva/
+├── SPECS.md                      ← this document
+├── README.md
+├── Eva.sln
+├── src/
+│   └── Eva.App/                  ← START: ONE project (split into Core/Ui when needed)
+│       ├── App.xaml / App.xaml.cs
+│       ├── Views/                (Widget, MaximizedView, Overlays/RegionSelect, Settings)
+│       ├── ViewModels/
+│       ├── Services/
+│       │   ├── Capture/          (WGC, P/Invoke, overlay, clipboard)
+│       │   ├── Llm/              (LocalLlama, AzureOpenAi, M365Graph, Mock)
+│       │   ├── Voice/            (NAudio capture, VoiceProvider client)
+│       │   ├── Counters/         (Mail, Teams, Jira, RoadmapReady)
+│       │   ├── Storage/          (SQLite, FTS5, repositories)
+│       │   ├── Worklog/          (pipeline stage 0/1/2, rule engine, segments)
+│       │   ├── Actions/          (ActionHandler registry)
+│       │   ├── Jira/  Wiki/  Scheduler/
+│       │   └── Models/           (ModelManager, llama-server lifecycle)
+│       ├── Resources/            (i18n de/en)
+│       └── Eva.App.csproj        (net10.0-windows10.0.19041.0)
+├── sidecar/
+│   └── voice/
+│       ├── app.py                (FastAPI: /health, /v1/models, /v1/audio/*)
+│       ├── stt.py                (faster-whisper, lazy load)
+│       ├── tts.py                (Libra-TTS wrapper)
+│       ├── requirements.txt      (pin revisions!)
+│       ├── build.ps1             (PyInstaller → voice-sidecar.exe)
+│       └── tests/
+├── models/
+│   └── download.ps1              (manifest + SHA256)
+├── tests/
+│   └── Eva.Tests/                (xUnit; MockProvider-based)
+├── docs/
+│   └── adr/                      (ADRs; §16 serves as seed)
+└── .gitignore                    (models/, logs/, sidecar/build/, …)
+```
+
+**Pragmatic start:** begin with **one** project (`Eva.App`) — split into `Eva.Core` (domain/interfaces) + `Eva.App` (UI/hosting) at ~10k lines or when needed.
+
+---
+
+## 13. Testing
+
+- **xUnit** for core logic: rule engine (stage 0), segment/break logic, dedupe, JSON schema parsers, repositories (in-memory SQLite), counter providers (mock HTTP), action handlers, template placeholder rendering.
+- **Golden-file tests:** 20+ real screenshots (English UIs, German content) with expected VLM classifications → accuracy measurement for VisionPsy2 on DE/EN screen content.
+- **Sidecar tests (pytest):** endpoint contract tests with tiny audio files; TTS roundtrip (text → WAV → non-empty).
+- **UI smoke tests:** widget layout at default size, overlay region select, tab switching (manual checklist in early phases; UI automation later if worth it).
+- **Manual spike** (Phase 0) before everything else — see §14.
+- **MockProvider throughout:** UI development and tests run without models loaded.
+
+---
+
+## 14. Roadmap / Milestones
+
+| Phase | Content | Definition of Done |
+|---|---|---|
+| **0 — Spike (1–2 days)** | Console/mini-app: WGC snapshot → downscale 1024 px → llama-server + VisionPsy2 → JSON → measure latency. On the **Windows work machine**. | Tick end < 6 s p95; JSON success > 90 % on 20 golden screenshots; VRAM usage documented |
+| **1 — Skeleton** | WPF shell + widget chrome (counters with mock data, buttons present but inert), tray, DI, config, Serilog, SQLite schema, MockProvider | App starts, tray icon, widget renders, settings persist |
+| **2 — Widget core + Chat** | One-line prompt + send, template dropdown (8 defaults), attachment buttons (Screen, Text), Chat tab with history + search, streaming responses (local LLM or Azure/Mock) | End-to-end: prompt with attachment → streamed answer persisted and searchable |
+| **3 — Worklog** | Screen-recording toggle, stage 0/1 pipeline, rule engine, segments/breaks, Work Log tab, dedupe | 60 s tick stable over a workday; segments and breaks recorded; review/edit works |
+| **4 — Voice** | Sidecar (faster-whisper + Libra-TTS + wrapper), Talk button (STT→prompt), Audio→TODO toggle (transcripts + TODO extraction), Read-aloud TTS, TODO tab with AI action proposals | German speech command → transcript → prompt; voice TODO appears with suggestion; TTS reads text aloud |
+| **5 — Vision stage 2 + captures** | ModelManager, llama-server lifecycle, VLM classification in pipeline, Partial-screenshot overlay, "Extract text from screenshot" (OCR/VLM), screenshot→todo | Ambiguous cases classified by VLM; region capture works; VRAM policy holds |
+| **6 — M365** | MSAL + Graph: mail/Teams counters, M365GraphProvider chat, wiki entry creation (template 3) | Counters live; Copilot question answered with M365 context; wiki entry committed |
+| **7 — JIRA + Actions** | JIRA client (counters, issue create), action handlers ("ok, please do this"), Roadmap Ready counter | Todo suggestion executes end-to-end (e.g., JIRA issue created) |
+| **8 — Polish** | Installer, signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
+
+---
+
+## 15. Risks & Verification Points
+
+| # | Risk | Mitigation / Verification |
+|---|---|---|
+| 1 | **VisionPsy2 license:** Apache 2.0, but marketing wording "for research and education" | Check the license text; clarify before corporate distribution. Fallback: any other llama.cpp-native VLM behind the same `IVisionProvider` |
+| 2 | **VisionPsy2 very new (12/2026):** llama.cpp support version, German quality | Pin the llama.cpp release; golden-file tests with real DE/EN screenshots (Phase 0) |
+| 3 | **Graph Copilot Chat API is `/beta`** (MS: not supported for production) | Label the feature experimental/optional; core features (worklog, todos) do not depend on it |
+| 4 | **Admin consent + Copilot license** on the corporate tenant | Clarify with IT early (Phase 6); until then Mock/other providers |
+| 5 | **Libra-TTS young** (vendor benchmarks only, German unverified) | Pin revision; own-ears test with German sentences; Piper as fallback engine in config |
+| 6 | **faster-whisper turbo on CPU** (if GPU path has issues) | Measure latency in Phase 4; int8; sidecar lifecycle tuned |
+| 7 | **sqlite-vec extension loading** in Microsoft.Data.Sqlite | Verify; fallback BLOB + manual cosine similarity (corpus is small) |
+| 8 | **Windows.Media.Ocr language pack `de-DE`** | Check/install at first run; fallback RapidOcrNet (NuGet) |
+| 9 | **VRAM coexistence (8 GB):** VLM + local chat LLM | ModelManager coexistence policy (§8); prefer smaller chat model or eviction |
+| 10 | **PyInstaller false positives** (antivirus) | Code-sign the sidecar exe; publish hashes |
+| 11 | **.NET 10 WPF single-file publish** | Test early (self-contained, `PublishSingleFile`); two-file publish as fallback |
+| 12 | **Continuous mic recording in corporate environment** | Off by default, visible indicator, transcripts local; check meeting-recording policy (open question) |
+
+---
+
+## 16. Decision Log (ADR summary, 2026-12-19)
+
+| Decision | Rationale |
+|---|---|
+| **Windows-only, WPF UI** | Focus; one language with the .NET core; best Windows integration; smallest footprint |
+| **One WPF process (.NET 10)** | UI and logic in one binary; in-process DI; no IPC overhead |
+| **llama-server as local runtime** | Single binary, OpenAI-compatible HTTP API, supports VisionPsy2 GGUF + mmproj; Eva controls lifecycle |
+| **VisionPsy2-850M Q4 + mmproj** | ~578 MB, Apache 2.0, official GGUF, #1-below-4B benchmarks, fits the 8 GB VRAM budget |
+| **Heuristic stages before VLM** | Accuracy, privacy ("reads window titles" ≠ "takes screenshots"), speed |
+| **Libra-TTS + faster-whisper behind a stateless HTTP sidecar** | Most mature paths for DE voice; HTTP contract keeps the sidecar replaceable later |
+| **M365 direct via Graph (MSAL)** | Official API, streaming available, no intermediary; conversation semantics mapped to Eva |
+| **SQLite + FTS5 (+ sqlite-vec)** | Embedded, no server; FTS5 included in Microsoft.Data.Sqlite |
+| **Inno Setup + runtime model download** | Slim installer, current models; offline variant available |
+| **Compact always-on-top widget + maximized 4-tab view** | User's explicit UI spec: counters, attachments, editable templates, one-line prompt, recording toggles, TODO/WorkLog/Chat/Wiki tabs |
+
+---
+
+## 17. First Steps on Windows
+
+1. **Prerequisites:** Windows 10 19041+/11; **.NET 10 SDK**; Git; Visual Studio 2026 (or Rider); for dev: Python 3.11+; optionally CUDA Toolkit (or use the CUDA build from llama.cpp releases).
+2. **Create repo:** `git init`, structure from §12, commit this document as `SPECS.md`.
+3. **Phase-0 spike first** (§14): download llama-server release + VisionPsy2 GGUF + mmproj (`models/download.ps1`), 50-line test: WGC snapshot → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. **Only build UI after the spike is green.**
+4. **Skeleton (Phase 1):** `dotnet new wpf`, TFM `net10.0-windows10.0.19041.0`, Generic Host + DI + Serilog + SQLite, MockProvider wired in, widget chrome rendered with mock counters.
+5. **Then** phases 2–8 in order (§14).
+
+**For AI-assisted development on Windows:** feed this document as context into every session. Open points are collected in §18 — resolve the ones that affect architecture first.
+
+---
+
+## 18. Open Questions
+
+1. **Feature list:** the "7 features" from earlier discussions are reconstructed here from context (worklog, voice, M365 chat, JIRA, Wiki/Todos, scheduler, widget UI) plus the new UI spec. Confirm/refine.
+2. **"Roadmap Ready Tracker":** exact JQL/label definition for the counter?
+3. **Teams "messages to answer":** exact semantics — unread? mentioned? unanswered threads? (Graph Teams API specifics to settle during implementation)
+4. **Audio→TODO:** confirm the STT interpretation (original note said "TTS"; TTS is text-to-speech, the recording→text path is STT).
+5. **Action handlers:** v1 scope for "ok, please do this" — is the §6.8 registry right, which handlers first?
+6. **Azure OpenAI:** available (key/endpoint)? Determines whether cloud chat is the default or local/M365 only.
+7. **M365 Copilot license + admin consent:** present/acquirable? (Phase-6 blocker)
+8. **JIRA:** Cloud or Server? Base URL, auth (PAT?), which projects/JQLs are relevant?
+9. **Wiki/Todo repo:** existing Git repo? Structure/conventions?
+10. **Code signing:** certificate available/can be requested?
+11. **Counter click behavior:** deep link to the source app vs. in-app view?
+12. **Continuous mic recording:** corporate policy on recording (meetings especially)?
+13. **Template editing UX:** in-widget quick edit enough, or full CRUD page in settings (spec assumes both)?
+
+---
+
+## Appendix A: Model Sources
+
+| Model | Source | Size |
+|---|---|---|
+| VisionPsy2-850M-GGUF | `huggingface.co/qvac/VisionPsy2-850M-GGUF` (`VisionPsy2-850M-q4_k_m-imat.gguf` + `mmproj-VisionPsy2-850M-q8.gguf`) | ~578 MB |
+| VisionPsy2-490M-GGUF (speed option) | `huggingface.co/qvac/VisionPsy2-490M-GGUF` | ~360 MB |
+| Whisper large-v3-turbo (faster-whisper) | via HuggingFace / `faster-whisper` download (int8) | ~0.6–1.6 GB |
+| Libra-TTS | `huggingface.co/Ekam/Libra-TTS` (+ `github.com/ekambrar100/Libra-TTS`, pin revision) | ~1–1.5 GB |
+| llama-server | `github.com/ggml-org/llama.cpp/releases` (win-x64, CPU or CUDA) | 10–300 MB |
+
+## Appendix B: llama-server Quickstart (Spike)
+
+```powershell
+# 1) Download models (adjust to your models/download.ps1)
+# 2) Start server:
+llama-server.exe -m .\models\VisionPsy2-850M\VisionPsy2-850M-q4_k_m-imat.gguf `
+  --mmproj .\models\VisionPsy2-850M\mmproj-VisionPsy2-850M-q8.gguf `
+  --host 127.0.0.1 --port 8123 -c 8192 -ngl auto
+
+# 3) Test request (image as base64 or path):
+curl http://127.0.0.1:8123/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{\"model\":\"visionpsy2\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"file:///C:/path/snapshot.png\"}},{\"type\":\"text\",\"text\":\"Describe what app and task is shown. Reply JSON only.\"}]}]}'
+```
+
+*(Verify image-passing formats for llama.cpp/VisionPsy2 during the spike — `file://` vs. base64 vs. multipart; the QVAC repo `tether-ai-research/qvac-visionpsy2` examples are authoritative.)*
+
+---
+
+*End of SPECS.md — when changing things: update the decision log (§16) so the document keeps its context function.*
