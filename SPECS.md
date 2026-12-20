@@ -1,7 +1,8 @@
 # SPECS.md — Eva (Windows)
 
-> **Date:** 2026-12-20 (rev. 2026-12-20 — WPF → Avalonia shell, thin-client widget) · **Status:** Draft, Windows-first, Linux-ready
+> **Date:** 2026-12-20 (rev. 2026-12-20 — WPF → Avalonia shell, thin-client widget; agent-team workflow) · **Status:** Draft, Windows-first, Linux-ready
 > **Purpose:** Self-contained specification and context document. Use it as the starting context for every AI-assisted development session.
+> **Team:** Implementation is executed by an AI agent team — workflow in [`AGENTS.md`](AGENTS.md), role definitions in `.opencode/agents/`, per-phase kickoff prompts in `prompts/`. Roles deliberately live outside this spec to keep it tool-agnostic.
 > **Project directory (on Windows):** `Eva/` — this document lives there as `SPECS.md`.
 
 ---
@@ -708,6 +709,7 @@ Eva/
 | **Inno Setup + runtime model download** | Slim installer, current models; offline variant available |
 | **Compact always-on-top widget + maximized 4-tab view** | User's explicit UI spec: counters, attachments, editable templates, one-line prompt, recording toggles, TODO/WorkLog/Chat/Wiki tabs |
 | **English by default, German optional** | English is the default for UI, STT/TTS, worklog and chat; German available as a setting (i18n resources from day one) |
+| **AI agent team for development** | Lead orchestrator + 7 subagents — read-only verifiers (`qa`, `ui-reviewer`, `code-reviewer`) and domain engineers (`platform-engineer`, `backend-engineer`, `ui-engineer`, `voice-engineer`). Workflow in `AGENTS.md`, roles in `.opencode/agents/`, phase prompts in `prompts/` — kept outside this spec so it stays tool-agnostic |
 
 ---
 

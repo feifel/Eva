@@ -1,0 +1,70 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Pin the project default to the local model server (strata provider from
+  // ~/.config/opencode/opencode.json → llama-server on 127.0.0.1:8080).
+  "model": "strata/qwen4",
+
+  // New sessions start with the build agent as lead orchestrator (see AGENTS.md).
+  "default_agent": "build",
+
+  // The local model serves 262144 context with image input (vision). Setting
+  // explicit limits prevents OpenCode from guessing smaller defaults, which
+  // would cause premature compaction during long agent sessions.
+  "providers": {
+    "strata": {
+      "models": {
+        "qwen4": {
+          "limit": { "context": 262144, "output": 8192 }
+        }
+      }
+    }
+  },
+
+  // Guardrails: destructive git operations require confirmation.
+  "permissions": [
+    { "action": "shell", "resource": "git push*", "effect": "ask" },
+    { "action": "shell", "resource": "git reset --hard*", "effect": "ask" },
+    { "action": "shell", "resource": "git clean*", "effect": "ask" }
+  ],
+
+  // QA/UI screenshots can be large; auto-resize before sending them to the model.
+  "media": {
+    "image": { "auto_resize": true, "max_width": 1600, "max_height": 1600 }
+  },
+
+  // The lead orchestrates phases with a todo list (round loop in AGENTS.md).
+  "experimental": {
+    "todo": true
+  },
+
+  // The lead may launch exactly the Eva team plus the built-in research agents.
+  "agents": {
+    "build": {
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "qa", "effect": "allow" },
+        { "action": "subagent", "resource": "ui-reviewer", "effect": "allow" },
+        { "action": "subagent", "resource": "code-reviewer", "effect": "allow" },
+        { "action": "subagent", "resource": "platform-engineer", "effect": "allow" },
+        { "action": "subagent", "resource": "backend-engineer", "effect": "allow" },
+        { "action": "subagent", "resource": "ui-engineer", "effect": "allow" },
+        { "action": "subagent", "resource": "voice-engineer", "effect": "allow" },
+        { "action": "subagent", "resource": "explore", "effect": "allow" },
+        { "action": "subagent", "resource": "general", "effect": "allow" }
+      ]
+    }
+
+    // Optional: run the read-only reviewers on a cloud model so they can work
+    // in parallel with local implementation agents (code goes to the cloud —
+    // your call). Uncomment to enable:
+    // "code-reviewer": { "model": "abacus-api/qwen3.6-plus" },
+    // "qa": { "model": "abacus-api/qwen3.6-plus" },
+    // "ui-reviewer": { "model": "abacus-api/qwen3.6-plus" }
+  }
+
+  // Optional: auto-load the full specification into every session's context.
+  // Off by default — AGENTS.md tells agents to read the relevant SPECS.md
+  // sections on demand (keeps subagent contexts light). Uncomment to enable:
+  // "instructions": ["SPECS.md"]
+}

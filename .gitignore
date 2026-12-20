@@ -1,0 +1,39 @@
+# --- Node / Playwright ---
+node_modules/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# --- .NET ---
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.vscode/
+.idea/
+*.DotSettings.user
+
+# --- Build artifacts / packages ---
+artifacts/
+*.nupkg
+publish/
+
+# --- Local settings & secrets ---
+appsettings.Local.json
+*.pfx
+*.key
+.env
+.env.*
+
+# --- Logs & temp files ---
+*.log
+tmp/
+temp/
+*.tmp
+
+# --- OS files ---
+.DS_Store
+Thumbs.db
+desktop.ini
