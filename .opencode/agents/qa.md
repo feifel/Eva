@@ -1,11 +1,16 @@
 ---
 description: QA tester. Runs the test suite (dotnet test, Playwright, later the qa/ harness), LOOKS at every screenshot it produced, and reports functional and visual defects with evidence. Use after every significant change and before declaring work done. Never edits code.
 mode: subagent
+color: "#E5484D"
+steps: 50
 permissions:
   - action: edit
     resource: "*"
     effect: deny
   - action: webfetch
+    resource: "*"
+    effect: deny
+  - action: websearch
     resource: "*"
     effect: deny
 ---

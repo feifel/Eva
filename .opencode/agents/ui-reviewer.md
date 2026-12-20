@@ -1,11 +1,16 @@
 ---
 description: UI quality reviewer. Judges the Avalonia widget and Blazor UI from real screenshots against a quality bar (layout, dark theme, DPI, alignment, polish) and returns ranked, concrete visual improvements. Never edits code.
 mode: subagent
+color: "#E85D9E"
+steps: 30
 permissions:
   - action: edit
     resource: "*"
     effect: deny
   - action: webfetch
+    resource: "*"
+    effect: deny
+  - action: websearch
     resource: "*"
     effect: deny
 ---

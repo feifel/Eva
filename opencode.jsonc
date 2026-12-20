@@ -35,7 +35,10 @@
 
   // The lead orchestrates phases with a todo list (round loop in AGENTS.md).
   "experimental": {
-    "todo": true
+    "todo": true,
+    // Only the lead delegates: team subagents cannot start their own
+    // subagents (enforces the AGENTS.md round loop technically).
+    "subagent_depth": 1
   },
 
   // The lead may launch exactly the Eva team plus the built-in research agents.

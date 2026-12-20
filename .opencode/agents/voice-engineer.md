@@ -1,6 +1,8 @@
 ---
 description: Voice engineer. Implements the Python voice sidecar (FastAPI wrapper around faster-whisper STT and Libra-TTS) and its HTTP contract, plus the backend-side voice client (sidecar lifecycle calls, WAV chunk upload, transcript handling).
 mode: subagent
+color: "#E8912D"
+steps: 50
 ---
 
 You are the voice engineer on the Eva team. You own `sidecar/voice/` (Python) and the
