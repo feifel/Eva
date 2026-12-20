@@ -1,6 +1,6 @@
 # SPECS.md — Eva (Windows)
 
-> **Date:** 2026-12-19 · **Status:** Draft, ready for implementation on Windows
+> **Date:** 2026-12-20 (rev. 2026-12-20 — WPF → Avalonia shell, thin-client widget) · **Status:** Draft, Windows-first, Linux-ready
 > **Purpose:** Self-contained specification and context document. Use it as the starting context for every AI-assisted development session.
 > **Project directory (on Windows):** `Eva/` — this document lives there as `SPECS.md`.
 
@@ -10,13 +10,15 @@
 
 **Eva** is a Windows desktop app (tray widget) for a single .NET developer on a corporate machine. Eva observes work automatically (window context, screenshots, speech), builds a structured **work log**, surfaces **M365 Copilot knowledge** via the Graph API, provides **voice input/output** (STT/TTS), and integrates **JIRA** plus a **Wiki/Todo** Markdown repo.
 
-The UI is a **small always-on-top widget** with live counters, attachment buttons, a template dropdown and a one-line AI prompt — plus a **maximized view** with four tabs (TODO List, Work Log, Chat, LLM Wiki).
+The UI is a **small always-on-top widget** (minimal Avalonia shell: tray icon + widget chrome only) with live counters, attachment buttons, a template dropdown and a one-line AI prompt — plus a **maximized view** with four tabs (TODO List, Work Log, Chat, LLM Wiki), implemented as a **Blazor browser UI** served by the .NET backend on localhost.
+
+All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-platform .NET 10 backend**. The Avalonia shell is deliberately minimal (always-on-top widget + tray icon) and is a **thin client**: the backend renders state (REST/SSE), the shell only displays it and sends commands. Because Avalonia is cross-platform, the **same widget codebase runs on Windows and Linux** — the Linux port only swaps the platform capture/audio implementations and the tray integration, not the shell.
 
 ### Guiding principles
 
 | # | Principle | Consequence |
 |---|---|---|
-| 1 | **Windows-only** | WPF as UI technology; no cross-platform abstraction needed |
+| 1 | **Windows-first, Linux-ready** | Windows is the target platform; all logic in a cross-platform .NET 10 backend; the Avalonia shell is cross-platform too (same widget code on Windows and Linux) |
 | 2 | **Solo maintainer, AI-assisted development** | One backend language (.NET/C#), mature toolchains, no exotic dependencies |
 | 3 | **Corporate machine: 64 GB RAM, 8 GB VRAM** | Plenty of system memory; VRAM is the real constraint — manage model coexistence deliberately |
 | 4 | **Privacy before automation** | Heuristics (window titles) before VLM; screenshots only in RAM unless the user explicitly attaches one |
@@ -48,36 +50,51 @@ The UI is a **small always-on-top widget** with live counters, attachment button
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ Eva.exe — ONE WPF process (.NET 10, net10.0-windows)         │
+│ Eva — ONE .NET 10 process                                    │
 │                                                              │
-│  UI (Views/ViewModels, MVVM)                                 │
-│  ├── Widget (always-on-top) + Maximized view (4 tabs)        │
+│  Avalonia shell (MINIMAL — thin client, cross-platform)      │
+│  ├── Tray icon + compact always-on-top widget                │
+│  │   (counters, attachment buttons, template dropdown,       │
+│  │    one-line prompt, recording toggles)                    │
+│  │   → renders backend state via REST/SSE, sends commands    │
+│  └── Opens the maximized view in the default browser         │
+│                                                              │
+│  Backend (CROSS-PLATFORM .NET 10 — all logic lives here)     │
+│  ├── ASP.NET Core host: serves the Blazor UI + REST/SSE API  │
+│  │   on 127.0.0.1:<port>                                     │
 │  ├── Worklog pipeline (stage 0/1/2, segments, breaks)        │
 │  ├── Capture (Windows.Graphics.Capture, window titles,       │
 │  │          region-select overlay, clipboard)                │
+│  ├── AudioCapture (NAudio/WASAPI mic + system-audio          │
+│  │          loopback) → HTTP → sidecar                       │
 │  ├── Counters service (M365 mail/Teams, JIRA, Roadmap)       │
-│  ├── LlmProvider (LocalLlama, AzureOpenAI, M365Graph, Mock)  │
-│  ├── VoiceCapture (NAudio/WASAPI) → HTTP → sidecar           │
+│  ├── LlmProvider (M365Graph, GitHubCopilot, OpenAiCompat,    │
+│  │          Mock)                                            │
 │  ├── ActionHandlers ("ok, please do this")                   │
 │  ├── Storage (SQLite + FTS5 [+ sqlite-vec])                  │
 │  ├── Scheduler (BackgroundService + PeriodicTimer)           │
 │  ├── JiraClient (REST) / WikiService (Git + Markdown)        │
 │  └── ModelManager (llama-server lifecycle, model downloads)  │
-└───────────────┬───────────────────────────┬──────────────────┘
-                │ HTTP (localhost)          │ HTTP (localhost)
-    ┌───────────▼───────────┐   ┌───────────▼──────────────────┐
-    │ llama-server.exe      │   │ Python voice sidecar         │
-    │ (llama.cpp binary)    │   │ (FastAPI, PyInstaller exe)   │
-    │ · VisionPsy2-850M Q4  │   │ · faster-whisper (STT)       │
-    │   + mmproj            │   │ · Libra-TTS (TTS)            │
-    │ · OpenAI-compatible   │   │ · OpenAI audio-form wrapper  │
-    │ · optional chat LLM   │   │ · stateless                  │
-    └───────────────────────┘   └──────────────────────────────┘
+└──────┬──────────────────┬──────────────────┬─────────────────┘
+       │ HTTP (localhost) │ HTTP (localhost) │ HTTP (localhost)
+┌──────▼───────┐ ┌────────▼────────┐ ┌───────▼─────────────────┐
+│ Browser tab  │ │ llama-server    │ │ Python voice sidecar    │
+│ (Blazor UI)  │ │ (llama.cpp)     │ │ (FastAPI, PyInstaller)  │
+│ · One .NET process, two UI surfaces:** the Avalonia shell (tray + always-on-top widget) and the Blazor browser UI (maximized view) run in the same process, sharing in-process DI — no IPC between UI and services. The Avalonia shell is deliberately minimal and is a **thin client**: the backend renders state (REST/SSE), the shell displays it and sends commands — exactly the same API the browser uses.
+- **Cross-platform backend, cross-platform shell:** all logic (capture, audio, worklog, LLM, storage, scheduler) is plain .NET 10 and runs unchanged on Linux. The Avalonia shell is cross-platform too (same widget code on Windows and Linux); only the platform capture/audio implementations and tray integration are OS-specific. A Linux port swaps those implementations behind their interfaces — the shell, backend, Blazor UI and sidecar stay unchanged.
+- **Blazor for the maximized view:** the four tabs are a Blazor app served by the backend on localhost — written once, reused unchanged on Linux
+│   view, 4    │ │   -850M Q4 +    │ │ · Libra-TTS (TTS)       │
+│   tabs       │ │   mmproj        │ │ · OpenAI audio-form     │
+│ · TODO /     │ │ · OpenAI-compat │ │   wrapper               │
+│   WorkLog /  │ │ · optional chat │ │ · stateless             │
+│   Chat / Wiki│ │   LLM           │ │                         │
+└──────────────┘ └─────────────────┘ └─────────────────────────┘
 ```
 
 ### Why this shape
 
-- **WPF + .NET core in one process:** UI and logic are one language, one solution, one binary. No IPC between UI and services (in-process DI). Windows integration (tray, notifications, frameless, autostart) is first-class in WPF.
+- **Avalonia + .NET core in one process:** UI and logic are one language, one solution, one binary. No IPC between UI and services (in-process DI). Avalonia renders everything itself via Skia (no native controls), so the widget looks identical on Windows and Linux, and frameless/always-on-top/transparent windows are first-class. Tray icon: native tray on Windows, StatusNotifierItem/AppIndicator on Linux (KDE honors always-on-top via `Topmost=true` or window rules).
+- **Server renders, shell displays:** the widget contains no business logic and no rendering of its own beyond layout — all state (counters, templates, recording status) comes from the backend REST/SSE API, all commands (capture, prompt, toggles) go back via REST. The same contract serves the Blazor browser UI, so widget and maximized view can never drift apart.
 - **Single-binary local runtime:** `llama-server` (llama.cpp) exposes an OpenAI-compatible HTTP API for VisionPsy2 and optional local chat models. Eva spawns, binds to localhost, and controls its lifecycle.
 - **Python only for voice (MVP):** faster-whisper and libra-tts have their most mature/first-party paths here. The sidecar is **stateless** (pure STT/TTS server); microphone capture lives in the .NET core (NAudio/WASAPI is first-class on Windows). The HTTP contract keeps the door open to replace the sidecar later without core changes.
 - **Models are not shipped in the installer:** they are downloaded on first start (manifest + SHA256 check, cache under `%LOCALAPPDATA%\Eva\models`). An offline installer variant is available for air-gapped/firewalled machines.
@@ -89,18 +106,19 @@ The UI is a **small always-on-top widget** with live counters, attachment button
 
 | Layer | Technology | Version/Note |
 |---|---|---|
-| UI | **WPF** (XAML, MVVM) | `net10.0-windows10.0.19041.0`; CommunityToolkit.Mvvm |
-| DI/Hosting | Microsoft.Extensions.DependencyInjection + Generic Host | inside the WPF process |
-| Language/Runtime | **.NET 10** (LTS) | C# 14 |
-| Capture | Windows.Graphics.Capture (WinRT) + P/Invoke (window titles) | Win10 1903+; `EnumWindows`/`GetWindowText`/`GetForegroundWindow`; region overlay window |
-| OCR | Windows.Media.Ocr (native, offline) | language pack `de-DE` must be installed |
+| UI (shell) | **Avalonia UI** (XAML, MVVM, Skia-rendered) — minimal: tray icon + always-on-top widget only; thin client over the backend REST/SSE API | Avalonia 11.x; CommunityToolkit.Mvvm; cross-platform (`net10.0`) — same widget code on Windows and Linux; tray via native tray (Windows) / StatusNotifierItem (Linux) |
+| UI (maximized view) | **Blazor** (browser UI, served by the backend) | tabs TODO/WorkLog/Chat/Wiki; runs in the default browser on localhost; reusable unchanged on Linux |
+| DI/Hosting | Microsoft.Extensions.DependencyInjection + Generic Host + ASP.NET Core (Kestrel) | inside the single .NET process; serves Blazor UI + REST/SSE API on 127.0.0.1 |
+| Language/Runtime | **.NET 10** (LTS) | C# 14; backend and Avalonia shell are both cross-platform (`net10.0`) |
+| Capture | Windows.Graphics.Capture (WinRT) + P/Invoke (window titles) | Win10 1903+; `EnumWindows`/`GetWindowText`/`GetForegroundWindow`; region overlay window; behind `IScreenCaptureProvider` (Linux: PipeWire/portal later) |
+| Text extraction | **VisionPsy2 only** (no Windows.Media.Ocr) | single OCR/VLM path on all platforms; simpler and portable |
 | LLM (local) | **llama-server** (llama.cpp release binary) | VisionPsy2-850M Q4_K_M-imat + mmproj-q8 (~578 MB); optional local chat LLM |
-| LLM (cloud) | Azure OpenAI (optional) / M365 Copilot Graph API (direct) | Graph API is `/beta` → see Risks |
-| M365 auth | MSAL.NET (Microsoft.Identity.Client), delegated permissions | interactive browser flow + refresh token |
+| LLM (cloud) | **M365 Copilot Graph API** (Windows only) · **GitHub Copilot API** · **any OpenAI-compatible endpoint** | Graph API is `/beta` → see Risks; M365 unavailable on Linux → GitHub Copilot / OpenAI-compatible fallback |
+| M365 auth | MSAL.NET (Microsoft.Identity.Client), delegated permissions | interactive browser flow + refresh token; Windows only |
 | STT | **faster-whisper** large-v3-turbo (int8) | Python, in sidecar; `language="en"` default, `de` selectable |
 | TTS | **Libra-TTS** (Ekam, Apache 2.0) | Python, in sidecar; 8 voices, `de` supported; pin revision |
 | Voice wrapper | FastAPI + uvicorn | OpenAI audio form (`/v1/audio/speech`, `/v1/audio/transcriptions`) |
-| Audio capture (.NET) | NAudio (WASAPI) | manual start/stop, level indicator in UI |
+| Audio capture (.NET) | NAudio (WASAPI): microphone + system-audio loopback | backend-side; manual start/stop, level indicator in UI; behind `IAudioCaptureProvider` (Linux: PipeWire monitor source later) |
 | DB | SQLite (`Microsoft.Data.Sqlite`) + **FTS5** + optional **sqlite-vec** | extension loading to be verified (fallback: BLOB + manual cosine similarity) |
 | Scheduler | BackgroundService + PeriodicTimer (60 s tick); Quartz.NET later if needed | no external cron infrastructure |
 | JIRA | Atlassian REST API v3 + PAT/API token | Cloud or Server → open questions |
@@ -117,6 +135,8 @@ The UI is a **small always-on-top widget** with live counters, attachment button
 ### 5.1 Compact widget (always on top)
 
 Small, frameless, always-on-top window; draggable; tray icon when closed. Default size ≈ 380×260 px (resizable; layout reflows). Dark theme by default.
+
+**Implementation:** minimal Avalonia shell — the widget contains no business logic. **The backend renders, the shell displays:** the widget renders state from the backend API (counters, templates, recording status) and sends commands (capture, prompt, toggles) via REST/SSE — the same API the Blazor UI uses. The **⛶ Maximized** button opens the Blazor UI in the default browser (`http://127.0.0.1:<port>`). The same Avalonia widget code runs on Windows and Linux; on Linux the tray uses StatusNotifierItem/AppIndicator and always-on-top is achieved via `Topmost=true` (KDE window rules as fallback).
 
 ```
 ┌──────────────────────────────────────────────────┐
@@ -148,10 +168,12 @@ Small, frameless, always-on-top window; draggable; tray icon when closed. Defaul
 
 ### 5.2 Attachment buttons
 
-| Button | Behavior |
-|---|---|
-| **✂ Partial** | Region-select overlay: transparent fullscreen window, drag a rectangle, `Esc` cancels. Captured region is cropped from a single screen grab, downscaled to ≤1024 px long edge, attached to the next prompt. DPI-aware (per-monitor). |
-| **🖥 Screen** | Immediate capture of the primary monitor (all-monitor option in settings), downscaled to ≤1024 px, attached. |
+| Button | Behavior | (Avalonia shell), drag a rectangle, `Esc` cancels. The rectangle is sent to the **backend**, which crops the region from a single screen grab, downscales to ≤1024 px long edge, and attaches it to the next prompt. DPI-aware (per-monitor). |
+| **🖥 Screen** | Immediate capture of the primary monitor (all-monitor option in settings) **in the backend**, downscaled to ≤1024 px, attached. |
+| **📋 Text** | Reads clipboard text (Unicode/CF_TEXT) and attaches it. Optional setting: restore the previous clipboard after send (default: keep). |
+| **🎤 Talk** | STT + AI prompt: click → backend records the microphone (VAD auto-stop or second click, max 120 s) → faster-whisper (default `en`, configurable) → transcript lands in the one-line input, editable before send. |
+
+All capture and audio recording happens **in the .NET backend**, not in the browser — the widget and the Blazor UI are thin clients that trigger and display results. This keeps the capture path identical on Windows and (after swapping the platform implementation) on Linux.
 | **📋 Text** | Reads clipboard text (Unicode/CF_TEXT) and attaches it. Optional setting: restore the previous clipboard after send (default: keep). |
 | **🎤 Talk** | STT + AI prompt: click → record (VAD auto-stop or second click, max 120 s) → faster-whisper (default `en`, configurable) → transcript lands in the one-line input, editable before send. |
 
@@ -168,7 +190,7 @@ Editable dropdown of prompt templates. Defaults (all user-editable; stored in SQ
 | 3 | **Create a knowledge entry for LLM wiki** | attached context | LLM drafts a Markdown knowledge entry → preview → save to wiki repo (Git commit) + embedding for search | Wiki |
 | 4 | **Add a todo list entry** | prompt/attachment | LLM extracts the task → creates a todo with at least one suggested next action | TODO tab |
 | 5 | **Translate this to German** | selected text / screenshot (OCR) | translates into German | Chat (copyable) |
-| 6 | **Extract the text from the Screenshot** | screenshot | Windows.Media.Ocr first, VisionPsy2 fallback → Markdown text | Chat (copyable) |
+| 6 | **Extract the text from the Screenshot** | screenshot | VisionPsy2 (VLM) → Markdown text | Chat (copyable) |
 | 7 | **Help me to fix this error** | error text/screenshot + clipboard/worklog context | LLM debugging assistance, copyable code blocks | Chat |
 | 8 | **Add this screenshot to my Todo List** | explicitly captured screenshot | persists the screenshot as a todo attachment + LLM generates a todo entry from it | TODO tab |
 
@@ -185,10 +207,11 @@ Editable dropdown of prompt templates. Defaults (all user-editable; stored in SQ
 **Audio recording (🎙 Audio→TODO):**
 - ON → continuous microphone capture in rolling chunks (VAD-bounded, ~30 s) → STT (faster-whisper, default `en`, configurable) → transcripts stored (searchable in SQLite) → TODO extraction: an LLM pass over recent transcripts proposes todo entries (title, notes, suggested next action), source = `voice`, shown in the TODO tab for one-click accept/edit/reject.
 - Visible recording indicator in widget + tray while active (mic-in-use is also shown by Windows).
+- **System audio (optional, Windows):** NAudio WASAPI loopback capture of the default render device — records meeting audio (e.g., Teams) alongside the microphone. Behind `IAudioCaptureProvider`; on Linux the PipeWire monitor source is the equivalent. Off by default; capturing other participants' audio requires checking corporate meeting-recording policy (Open Question 12).
 - Note: the original feature note said "converted with TTS"; implemented here as **STT** (speech-to-text), since TTS is text-to-speech — see Open Questions to confirm. "Read aloud" (template 1) is the TTS path.
+ — Blazor browser UI
 
-### 5.5 Maximized view (tabs)
-
+Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` in the default browser. Implemented as a **Blazor app served by the .NET backend** — the same UI runs unchanged on Linux. Remembers the last tab (localStorage); the browser tab can be pinned/bookmarked like a normal window. All data flows through the backend REST/SSE API (streaming chat responses via SSE); the backend pushes state changes (counters, recording status, new todos) to open browser tabs
 Opened/closed via the **⛶ Maximized** button; remembers last tab; can be pinned as a normal window.
 
 **Tab 1 — TODO List**
@@ -235,16 +258,16 @@ Tick every 60 s (configurable), only while screen recording is ON and the user i
 Stage 0 (~5 ms, free):    foreground window title + process name + window class
                           → rule engine (config-based patterns, e.g. regex per project)
                           → unambiguous? write entry. DONE.
-Stage 1 (~50 ms, free):   OCR of title bar/taskbar region (Windows.Media.Ocr, offline)
-                          → rule engine again → unambiguous? write entry.
-Stage 2 (1–4 s, GPU):     snapshot (WGC) → downscale to ~1024 px long edge
+Stage 1 (~1–4 s, GPU):    snapshot (WGC) → downscale to ~1024 px long edge
                           → llama-server (VisionPsy2) with prompt + JSON schema
                           → entry with confidence value
+                          (VisionPsy2 replaces the old OCR stage — one text-extraction
+                           path on all platforms, no Windows.Media.Ocr dependency)
 Then: dedupe (same window context → no new entry, just extend the current span),
       write to SQLite, show in Work Log tab, export to JIRA/Wiki on demand.
 ```
 
-**VLM response schema (stage 2):**
+**VLM response schema (stage 1):**
 
 ```json
 {
@@ -262,20 +285,25 @@ Then: dedupe (same window context → no new entry, just extend the current span
 
 ### 6.2 Capture
 
-- **Windows.Graphics.Capture** (WinRT) for snapshots: per-monitor DPI aware, faster than BitBlt, works with DWM composition.
-- **Region select:** transparent fullscreen overlay window (WPF), drag rectangle, capture and crop from a single grab.
-- **Window titles/process:** P/Invoke on `user32.dll` (`GetForegroundWindow`, `GetWindowText`, `GetWindowThreadProcessId`, `EnumWindows`) — no heavy dependencies.
+All capture runs **in the .NET backend** (not in the browser), behind platform interfaces so a Linux port only swaps implementations:
+
+- **Windows.Graphics.Capture** (WinRT) for snapshots: per-monitor DPI aware, faster than BitBlt, works with DWM composition. (`IScreenCaptureProvider` → Windows implementation; Linux: PipeWire/xdg-desktop-portal later.)
+- **Region select:** transparent fullscreen overlay window (Avalonia shell) for the drag rectangle; the backend performs the capture and crop from a single grab.
+- **Window titles/process:** P/Invoke on `user32.dll` (`GetForegroundWindow`, `GetWindowText`, `GetWindowThreadProcessId`, `EnumWindows`) — no heavy dependencies. (Linux/X11: X11 APIs; Wayland: blocked by design → stage 0 degrades to stage 1 there.)
 - **Clipboard:** `Clipboard.GetText` with format fallbacks; optional restore-after-send.
-- The `IScreenCaptureProvider` interface (§7) keeps alternatives open.
+- **Audio:** NAudio/WASAPI microphone capture **and** system-audio loopback capture (default render device), both in the backend; WAV chunks sent to the sidecar via HTTP. (`IAudioCaptureProvider`; Linux: PipeWire monitor source / `pw-record` later.)
 
-### 6.3 LLM abstraction
+### 6.3 LLM abswith four implementations, selected by configuration (and platform):
 
-`ILlmProvider` (OpenAI form) with four implementations:
+| Provider | Base URL | Purpose | Platform |
+|---|---|---|---|
+| `M365GraphProvider` | graph.microsoft.com (beta) | M365 Copilot knowledge (§6.4) — conversation semantics, not stateless OpenAI form | **Windows only** (MSAL + corporate tenant) |
+| `GitHubCopilotProvider` | GitHub Copilot API endpoint | cloud chat via the user's GitHub Copilot subscription | Windows + Linux |
+| `OpenAiCompatProvider` | any OpenAI-compatible `/v1` endpoint (e.g., `http://127.0.0.1:8080/v1`, llama-server, Azure OpenAI, OpenRouter) | generic cloud/local chat; also the vision path for VisionPsy2 via llama-server | Windows + Linux |
+| `MockProvider` | — | canned responses for tests and UI development without models | all |
 
-| Provider | Base URL | Purpose |
-|---|---|---|
-| `LocalLlamaProvider` | `http://127.0.0.1:<port>/v1` | llama-server: VisionPsy2 (vision) + optional local chat LLM |
-| `AzureOpenAiProvider` | Azure endpoint | cloud chat, compliance-friendly (if key/endpoint available → open questions) |
+- **Default selection:** Windows → M365 Copilot if signed in, else GitHub Copilot; Linux → GitHub Copilot or the configured OpenAI-compatible endpoint.
+- **Vision** (stage 1 classification, template 6) always goes through `OpenAiCompatProvider` pointed at the local llama-server (VisionPsy2) — identical on both platforms.dpoint available → open questions) |
 | `M365GraphProvider` | graph.microsoft.com (beta) | M365 Copilot knowledge (§6.4) — conversation semantics, not stateless OpenAI form |
 | `MockProvider` | — | canned responses for tests and UI development without models |
 
@@ -290,7 +318,7 @@ Then: dedupe (same window context → no new entry, just extend the current span
 
 ### 6.5 Voice
 
-**Capture (.NET):** NAudio/WASAPI microphone capture. Manual start/stop for the Talk button; rolling chunks for the Audio→TODO toggle. WAV sent to the sidecar via HTTP.
+**Capture (.NET backend):** NAudio/WASAPI microphone capture (plus optional system-audio loopback, §5.4). Manual start/stop for the Talk button; rolling chunks for the Audio→TODO toggle. WAV sent to the sidecar via HTTP. Behind `IAudioCaptureProvider` so the Linux port swaps in PipeWire capture without core changes.
 
 **Sidecar (Python, stateless):**
 
@@ -322,7 +350,7 @@ llama-server.exe `
 
 - **Lifecycle policy (adjusted for 8 GB VRAM):** VisionPsy2 stays **resident by default** (avoids the 2–5 s cold start on every 60 s tick; ~1.5–2 GB VRAM). An optional local chat LLM loads on demand and is evicted after idle when VRAM headroom is needed.
 - **Local security:** bind to 127.0.0.1 only, dynamic port, API-key header against foreign local processes.
-- **VisionPsy2-490M** (~360 MB) selectable as a speed option for stage 2.
+- **VisionPsy2-490M** (~360 MB) selectable as a speed option for stage 1.
 
 ### 6.7 Storage (SQLite)
 
@@ -333,7 +361,7 @@ CREATE TABLE worklog_entries (
   id INTEGER PRIMARY KEY,
   started_at TEXT NOT NULL, ended_at TEXT,
   project TEXT, task TEXT, activity TEXT,
-  source TEXT NOT NULL,            -- stage0 | stage1 | stage2 | manual | voice
+  source TEXT NOT NULL,            -- stage0 | stage1 | manual | voice
   window_title TEXT, process_name TEXT,
   confidence REAL, notes TEXT,
   exported_jira_id TEXT, exported_wiki_path TEXT
@@ -453,10 +481,19 @@ public interface IScreenCaptureProvider
 {
     // Snapshot, downscaled to maxLongEdge (default 1024). Image lives in RAM only.
     Task<CaptureResult> CaptureForegroundAsync(int maxLongEdge = 1024, CancellationToken ct = default);
-    // Region capture via overlay (widget "Partial" button)
+    // Region capture (overlay rectangle comes from the Avalonia shell; backend crops)
     Task<CaptureResult> CaptureRegionAsync(Rectangle screenRegion, CancellationToken ct = default);
     // Stage-0 info without snapshot: title, process, class, idle state
     ForegroundInfo GetForegroundInfo(CancellationToken ct = default);
+}
+
+public interface IAudioCaptureProvider
+{
+    // Microphone capture (Talk button, Audio→TODO toggle)
+    IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(CancellationToken ct = default);
+    // System-audio loopback (optional; meeting audio). Windows: WASAPI loopback,
+    // Linux: PipeWire monitor source.
+    IAsyncEnumerable<AudioChunk> CaptureSystemAudioAsync(CancellationToken ct = default);
 }
 
 public interface ICounterProvider
@@ -472,7 +509,8 @@ public interface IActionHandler
 }
 ```
 
-Sidecar contract: see §6.5 (table). VLM JSON schema: see §6.1.
+Sidecar contracshell + backend + Blazor host) | ~400 MB | — | |
+| Browser tab (Blazor UI) | ~300–5(table). VLM JSON schema: see §6.1.
 
 ---
 
@@ -481,7 +519,7 @@ Sidecar contract: see §6.5 (table). VLM JSON schema: see §6.1.
 | Component | System RAM | VRAM | Policy |
 |---|---|---|---|
 | Windows baseline | ~3–4 GB | — | |
-| Eva.exe (WPF + core) | ~300 MB | — | |
+| Eva (Avalonia shell + core) | ~300 MB | — | |
 | llama-server (VisionPsy2 Q4) | ~1 GB | **~1.5–2 GB** | **resident by default** (no cold start on the 60 s tick) |
 | Local chat LLM (optional, e.g. 7–8B Q4) | ~2 GB | ~5–6 GB | on demand; coexistence with VLM: prefer ≤4–5B class, or evict after idle |
 | faster-whisper turbo int8 | ~1.5 GB | optional (GPU speeds it up) | may stay resident given 64 GB; lazy also fine |
@@ -490,13 +528,14 @@ Sidecar contract: see §6.5 (table). VLM JSON schema: see §6.1.
 
 **VRAM is the constraint (8 GB), not system RAM (64 GB).** VisionPsy2 (~2 GB) leaves room for a 4–5B-class chat LLM (~3–4 GB) resident together, or an 7–8B model when the VLM is briefly idle. The ModelManager enforces a coexistence policy: when both want to load and VRAM is tight, the chat LLM yields.
 
-**Latency targets (stage 2):** capture < 200 ms, downscale < 100 ms, VLM inference 1–4 s, tick end < 6 s (p95). With the VLM resident, stage 2 has no startup overhead.
+**Latency targets (stage 1):** capture < 200 ms, downscale < 100 ms, VLM inference 1–4 s, tick end < 6 s (p95). With the VLM resident, stage 1 has no startup overhead.
 
 ---
 
 ## 9. Security & Compliance
 
-- Bind to **127.0.0.1** only (llama-server, sidecar); dynamic ports; local API keys.
+- Bind to **127.0.0.1** only (llama-server, sidecar, backend/Blazor host); dynamic ports; local API keys.
+- The backend serves the Blazor UI and the REST/SSE API on localhost — protect capture/upload endpoints against cross-origin requests (anti-forgery tokens / origin check) so a foreign local page cannot drive screen capture.
 - **No telemetry**, no external calls beyond the configured providers (M365 Graph, JIRA, optionally Azure OpenAI).
 - Snapshots never persisted unless the user explicitly attaches one (§6.1); window titles/processes are the privacy-friendlier primary source.
 - Audio→TODO recording is **off by default**, user-toggled, with a visible indicator in widget + tray; transcripts stay local. Corporate meeting-recording policy should be checked before enabling in meetings (open question).
@@ -521,8 +560,9 @@ Sidecar contract: see §6.5 (table). VLM JSON schema: see §6.1.
 ---
 
 ## 11. Distribution
-
-- **Installer:** Inno Setup → `Eva-Setup.exe` (~150–250 MB: WPF app, sidecar exe, llama-server binary, no models).
+.NET backend + Avalonia shell, sidecar exe, llama-server binary, no models). On first start the backend launches and opens the Blazor UI in the default browser.
+- **Linux port (future):** same backend + sidecar + llama-server (Linux builds) + the **same Avalonia shell** (cross-platform); only the capture/audio implementations (PipeWire) and tray integration (StatusNotifierItem) are swapped. Packaging: AppImage/deb/flatpak
+- **Installer:** Inno Setup → `Eva-Setup.exe` (~150–250 MB: Avalonia app, sidecar exe, llama-server binary, no models).
 - **First start:** model downloads with progress (VisionPsy2 ~578 MB; Whisper turbo ~0.6–1.6 GB; Libra ~1–1.5 GB) into `%LOCALAPPDATA%\Eva\models`. **Offline installer** variant (~3.5 GB) for firewalls/air-gap.
 - **Updates:** v1 manual (new installer + optional version-check endpoint); MSIX/Squirrel as a later option.
 - **Signing:** OV/EV certificate when available (open question); until then colleagues use "More info → Run anyway".
@@ -536,24 +576,30 @@ Sidecar contract: see §6.5 (table). VLM JSON schema: see §6.1.
 Eva/
 ├── SPECS.md                      ← this document
 ├── README.md
-├── Eva.sln
-├── src/
-│   └── Eva.App/                  ← START: ONE project (split into Core/Ui when needed)
-│       ├── App.xaml / App.xaml.cs
-│       ├── Views/                (Widget, MaximizedView, Overlays/RegionSelect, Settings)
+├── ├── Eva.Backend/              ← CROSS-PLATFORM .NET 10 (net10.0) — all logic
+│   │   ├── Program.cs            (Generic Host + Kestrel on 127.0.0.1)
+│   │   ├── Api/                  (REST + SSE endpoints for widget & Blazor UI)
+│   │   ├── Services/
+│   │   │   ├── Capture/          (IScreenCaptureProvider: WGC, P/Invoke, clipboard)
+│   │   │   ├── Audio/            (IAudioCaptureProvider: NAudio mic + loopback)
+│   │   │   ├── Llm/              (M365Graph, GitHubCopilot, OpenAiCompat, Mock)
+│   │   │   ├── Voice/            (sidecar client)
+│   │   │   ├── Counters/         (Mail, Teams, Jira, RoadmapReady)
+│   │   │   ├── Storage/          (SQLite, FTS5, repositories)
+│   │   │   ├── Worklog/          (pipeline stage 0/1, rule engine, segments)
+│   │   │   ├── Actions/          (ActionHandler registry)
+│   │   │   ├── Jira/  Wiki/  Scheduler/
+│   │   │   └── Models/           (ModelManager, llama-server lifecycle)
+│   │   └── Eva.Backend.csproj    (net10.0)
+│   ├── Eva.Web/                  ← Blazor UI (maximized view, 4 tabs)
+│   │   ├── Components/           (Todo, WorkLog, Chat, Wiki pages)
+│   │   └── Eva.Web.csproj        (net10.0, Razor Class Library / Blazor app)
+│   └── Eva.Shell/                ← MINIMAL Avalonia shell (cross-platform, thin client)
+│       ├── App.axaml / App.axaml.cs
+│       ├── Views/                (Widget, TrayIcon, Overlays/RegionSelect)
 │       ├── ViewModels/
-│       ├── Services/
-│       │   ├── Capture/          (WGC, P/Invoke, overlay, clipboard)
-│       │   ├── Llm/              (LocalLlama, AzureOpenAi, M365Graph, Mock)
-│       │   ├── Voice/            (NAudio capture, VoiceProvider client)
-│       │   ├── Counters/         (Mail, Teams, Jira, RoadmapReady)
-│       │   ├── Storage/          (SQLite, FTS5, repositories)
-│       │   ├── Worklog/          (pipeline stage 0/1/2, rule engine, segments)
-│       │   ├── Actions/          (ActionHandler registry)
-│       │   ├── Jira/  Wiki/  Scheduler/
-│       │   └── Models/           (ModelManager, llama-server lifecycle)
 │       ├── Resources/            (i18n de/en)
-│       └── Eva.App.csproj        (net10.0-windows10.0.19041.0)
+│       └── Eva.Shell.csproj      (net10.0, Avalonia 11.x)
 ├── sidecar/
 │   └── voice/
 │       ├── app.py                (FastAPI: /health, /v1/models, /v1/audio/*)
@@ -571,7 +617,7 @@ Eva/
 └── .gitignore                    (models/, logs/, sidecar/build/, …)
 ```
 
-**Pragmatic start:** begin with **one** project (`Eva.App`) — split into `Eva.Core` (domain/interfaces) + `Eva.App` (UI/hosting) at ~10k lines or when needed.
+**Pragmatic start:** three projects from day one (`Eva.Backend`, `Eva.Web`, `Eva.Shell`) — the split is the whole point of the Linux-port strategy, so don't merge them later.
 
 ---
 
@@ -580,7 +626,7 @@ Eva/
 - **xUnit** for core logic: rule engine (stage 0), segment/break logic, dedupe, JSON schema parsers, repositories (in-memory SQLite), counter providers (mock HTTP), action handlers, template placeholder rendering.
 - **Golden-file tests:** 20+ real screenshots (English UIs, German content) with expected VLM classifications → accuracy measurement for VisionPsy2 on DE/EN screen content.
 - **Sidecar tests (pytest):** endpoint contract tests with tiny audio files; TTS roundtrip (text → WAV → non-empty).
-- **UI smoke tests:** widget layout at default size, overlay region select, tab switching (manual checklist in early phases; UI automation later if worth it).
+- **UI smoke tests:** widget layout at default size, overlay region select, tab switching (manual checklist in early phases; UI automation later if worth it). The Blazor UI is testable with standard web tooling (bUnit for components, Playwright for end-to-end) — a bonus of the browser UI.
 - **Manual spike** (Phase 0) before everything else — see §14.
 - **MockProvider throughout:** UI development and tests run without models loaded.
 
@@ -591,14 +637,15 @@ Eva/
 | Phase | Content | Definition of Done |
 |---|---|---|
 | **0 — Spike (1–2 days)** | Console/mini-app: WGC snapshot → downscale 1024 px → llama-server + VisionPsy2 → JSON → measure latency. On the **Windows work machine**. | Tick end < 6 s p95; JSON success > 90 % on 20 golden screenshots; VRAM usage documented |
-| **1 — Skeleton** | WPF shell + widget chrome (counters with mock data, buttons present but inert), tray, DI, config, Serilog, SQLite schema, MockProvider | App starts, tray icon, widget renders, settings persist |
-| **2 — Widget core + Chat** | One-line prompt + send, template dropdown (8 defaults), attachment buttons (Screen, Text), Chat tab with history + search, streaming responses (local LLM or Azure/Mock) | End-to-end: prompt with attachment → streamed answer persisted and searchable |
-| **3 — Worklog** | Screen-recording toggle, stage 0/1 pipeline, rule engine, segments/breaks, Work Log tab, dedupe | 60 s tick stable over a workday; segments and breaks recorded; review/edit works |
-| **4 — Voice** | Sidecar (faster-whisper + Libra-TTS + wrapper), Talk button (STT→prompt), Audio→TODO toggle (transcripts + TODO extraction), Read-aloud TTS, TODO tab with AI action proposals | Speech command (EN default, DE optional) → transcript → prompt; voice TODO appears with suggestion; TTS reads text aloud |
-| **5 — Vision stage 2 + captures** | ModelManager, llama-server lifecycle, VLM classification in pipeline, Partial-screenshot overlay, "Extract text from screenshot" (OCR/VLM), screenshot→todo | Ambiguous cases classified by VLM; region capture works; VRAM policy holds |
-| **6 — M365** | MSAL + Graph: mail/Teams counters, M365GraphProvider chat, wiki entry creation (template 3) | Counters live; Copilot question answered with M365 context; wiki entry committed |
+| **1 — Skeleton** | Backend host (Kestrel on 127.0.0.1) + minimal Avalonia shell (tray icon, widget chrome with mock data, buttons present but inert), DI, config, Serilog, SQLite schema, MockProvider | App starts, tray icon, widget renders, settings persist |
+| **2 — Blazor UI + Chat** | Blazor app served by the backend: Chat tab with history + search, streaming responses (SSE); widget one-line prompt + send + template dropdown (8 defaults) + attachment buttons (Screen, Text) via backend API | End-to-end: prompt with attachment → streamed answer persisted and searchable in the browser UI |
+| **3 — Worklog** | Screen-recording toggle, stage 0/1 pipeline (VisionPsy2), rule engine, segments/breaks, Work Log tab, dedupe | 60 s tick stable over a workday; segments and breaks recorded; review/edit works |
+| **4 — Voice** | Sidecar (faster-whisper + Libra-TTS + wrapper), backend mic capture, Talk button (STT→prompt), Audio→TODO toggle (transcripts + TODO extraction), Read-aloud TTS, TODO tab with AI action proposals | Speech command (EN default, DE optional) → transcript → prompt; voice TODO appears with suggestion; TTS reads text aloud |
+| **5 — Vision + captures** | ModelManager, llama-server lifecycle, VLM classification in pipeline, Partial-screenshot overlay (shell) + backend crop, "Extract text from screenshot" (VisionPsy2), screenshot→todo | Ambiguous cases classified by VLM; region capture works; VRAM policy holds |
+| **6 — LLM providers** | M365GraphProvider (MSAL + Graph: mail/Teams counters, Copilot chat, wiki entry creation), GitHubCopilotProvider, OpenAiCompatProvider; provider selection by platform/config | Counters live; Copilot question answered with M365 context; wiki entry committed; GitHub Copilot chat works |
 | **7 — JIRA + Actions** | JIRA client (counters, issue create), action handlers ("ok, please do this"), Roadmap Ready counter | Todo suggestion executes end-to-end (e.g., JIRA issue created) |
 | **8 — Polish** | Installer, signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
+| **9 — Linux port (future)** | Same Avalonia shell (cross-platform); swap capture/audio implementations (PipeWire), tray via StatusNotifierItem, drop M365 provider, verify backend + Blazor UI unchanged | Eva runs on Linux with only the capture/audio implementations and tray integration swapped |
 
 ---
 
@@ -613,10 +660,10 @@ Eva/
 | 5 | **Libra-TTS young** (vendor benchmarks only, German unverified) | Pin revision; own-ears test with German sentences; Piper as fallback engine in config |
 | 6 | **faster-whisper turbo on CPU** (if GPU path has issues) | Measure latency in Phase 4; int8; sidecar lifecycle tuned |
 | 7 | **sqlite-vec extension loading** in Microsoft.Data.Sqlite | Verify; fallback BLOB + manual cosine similarity (corpus is small) |
-| 8 | **Windows.Media.Ocr language pack `de-DE`** | Check/install at first run; fallback RapidOcrNet (NuGet) |
+| 8 | **VisionPsy2 as the only text-extraction path** (no Windows.Media.Ocr fallback) | Golden-file tests (§13) measure extraction quality on DE/EN screenshots; if quality is insufficient, add an OCR engine behind the same interface later |
 | 9 | **VRAM coexistence (8 GB):** VLM + local chat LLM | ModelManager coexistence policy (§8); prefer smaller chat model or eviction |
 | 10 | **PyInstaller false positives** (antivirus) | Code-sign the sidecar exe; publish hashes |
-| 11 | **.NET 10 WPF single-file publish** | Test early (self-contained, `PublishSingleFile`); two-file publish as fallback |
+| 11 | **.NET 10 Avalonia single-file publish** | Test early (self-contained, `PublishSingleFile`); two-file publish as fallback; verify tray (StatusNotifierItem) and always-on-top on the target Linux compositor (KDE: window rules as fallback) |
 | 12 | **Continuous mic recording in corporate environment** | Off by default, visible indicator, transcripts local; check meeting-recording policy (open question) |
 
 ---
@@ -625,8 +672,13 @@ Eva/
 
 | Decision | Rationale |
 |---|---|
-| **Windows-only, WPF UI** | Focus; one language with the .NET core; best Windows integration; smallest footprint |
-| **One WPF process (.NET 10)** | UI and logic in one binary; in-process DI; no IPC overhead |
+| **Windows-first, Linux-ready** | Windows is the target; all logic in a cross-platform .NET 10 backend; the Avalonia shell is cross-platform too (same widget code on Windows and Linux) |
+| **Minimal Avalonia shell + Blazor browser UI** | Avalonia only for tray icon + always-on-top widget; the maximized view (4 tabs) is Blazor served by the backend — written once, reused unchanged on Linux |
+| **Server renders, shell displays (thin-client widget)** | The widget contains no business logic: the backend renders state via REST/SSE, the Avalonia shell displays it and sends commands — the same API the Blazor UI uses, so widget and maximized view can never drift apart |
+| **Avalonia instead of WPF for the shell** | Cross-platform (Windows + Linux from one codebase), Skia-rendered (identical look everywhere), frameless/always-on-top/transparent windows first-class, small footprint (~few MB, no Electron-style runtime); KDE honors always-on-top via `Topmost=true` or window rules |
+| **Capture & audio in the backend** | Browser capture (getDisplayMedia/getUserMedia) can't run the 60 s background pipeline reliably and is Windows-limited for system audio; backend capture (WGC/WASAPI) works headless and maps cleanly to Linux equivalents (PipeWire/portal) |
+| **VisionPsy2 as the only text-extraction path** | One VLM path on all platforms; drops the Windows.Media.Ocr dependency and its language-pack risk |
+| **LLM providers: M365 Graph + GitHub Copilot + OpenAI-compatible** | M365 Copilot is Windows-only (corporate tenant); GitHub Copilot and any OpenAI-compatible endpoint work on both platforms; provider selection by platform/config |
 | **llama-server as local runtime** | Single binary, OpenAI-compatible HTTP API, supports VisionPsy2 GGUF + mmproj; Eva controls lifecycle |
 | **VisionPsy2-850M Q4 + mmproj** | ~578 MB, Apache 2.0, official GGUF, #1-below-4B benchmarks, fits the 8 GB VRAM budget |
 | **Heuristic stages before VLM** | Accuracy, privacy ("reads window titles" ≠ "takes screenshots"), speed |
@@ -644,8 +696,8 @@ Eva/
 1. **Prerequisites:** Windows 10 19041+/11; **.NET 10 SDK**; Git; Visual Studio 2026 (or Rider); for dev: Python 3.11+; optionally CUDA Toolkit (or use the CUDA build from llama.cpp releases).
 2. **Create repo:** `git init`, structure from §12, commit this document as `SPECS.md`.
 3. **Phase-0 spike first** (§14): download llama-server release + VisionPsy2 GGUF + mmproj (`models/download.ps1`), 50-line test: WGC snapshot → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. **Only build UI after the spike is green.**
-4. **Skeleton (Phase 1):** `dotnet new wpf`, TFM `net10.0-windows10.0.19041.0`, Generic Host + DI + Serilog + SQLite, MockProvider wired in, widget chrome rendered with mock counters.
-5. **Then** phases 2–8 in order (§14).
+4. **Skeleton (Phase 1):** three projects — `Eva.Backend` (`net10.0`, Generic Host + Kestrel + DI + Serilog + SQLite, MockProvider wired in), `Eva.Web` (Blazor app served by the backend), `Eva.Shell` (`net10.0`, Avalonia 11.x: minimal thin-client shell — tray icon + widget chrome rendered with mock counters via the backend REST/SSE API).
+5. **Then** phases 2–8 in order (§14); phase 9 (Linux port) only when actually needed.
 
 **For AI-assisted development on Windows:** feed this document as context into every session. Open points are collected in §18 — resolve the ones that affect architecture first.
 
@@ -663,6 +715,9 @@ Eva/
 8. **JIRA:** Cloud or Server? Base URL, auth (PAT?), which projects/JQLs are relevant?
 9. **Wiki/Todo repo:** existing Git repo? Structure/conventions?
 10. **Code signing:** certificate available/can be requested?
+14. **GitHub Copilot API:** which endpoint/auth exactly (Copilot Chat API vs. Models API), and does the corporate account allow it? Determines whether it's the default Linux provider.
+15. **Blazor rendering mode:** interactive server-side rendering (SignalR) vs. WASM — spec assumes server-rendered Blazor served by the backend (simplest, no separate WASM hosting).
+16. **System-audio recording scope:** is recording meeting audio (Teams) a v1 feature or deferred? (Compliance: Open Question 12.)
 11. **Counter click behavior:** deep link to the source app vs. in-app view?
 12. **Continuous mic recording:** corporate policy on recording (meetings especially)?
 13. **Template editing UX:** in-widget quick edit enough, or full CRUD page in settings (spec assumes both)?
