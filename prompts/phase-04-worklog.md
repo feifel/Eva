@@ -15,9 +15,10 @@
 3. **Work Log tab** (§5.5 tab 2): timeline of segments/breaks, per-entry detail (date,
    project, task, activity, source stage, confidence, window title/process), review/edit,
    day/week grouping, filters, Markdown/CSV export.
-4. **Linux degradation per §6.2:** on Wayland without portal support stage 0 is
-   unavailable and stage 1 runs on manually attached screenshots; detect session type
-   (`XDG_SESSION_TYPE`) at startup; record degraded state visibly.
+4. **Linux degradation per §6.2:** detect session type (`XDG_SESSION_TYPE`) at startup
+   and record degraded state visibly. If the Wayland capture path has no portal support,
+   stage 0 is unavailable and automatic stage 1 capture is skipped; manually attached
+   screenshots still use the separate screenshot→VLM path from Phase 3.
 
 ## Definition of Done (SPECS.md §14)
 

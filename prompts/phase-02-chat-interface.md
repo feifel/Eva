@@ -5,9 +5,9 @@
 
 ## Mission
 
-1. Blazor Chat tab: conversation list, history persisted in SQLite, full-text search
-   (`messages_fts`), streaming responses via SSE, template picker identical to the
-   widget.
+1. Blazor Chat tab: conversation list, history persisted in the Git vault with the
+   SQLite index providing full-text search (`messages_fts`), streaming responses via
+   SSE, template picker identical to the widget.
 2. Widget: one-line prompt + send; attachment buttons **Text + Clipboard** (Screen comes
    in Phase 8); editable template dropdown with the 8 defaults (§5.3) incl. placeholder
    rendering (`{text}`, `{screenshot}`, `{prompt}`, `{worklog}`, `{wiki_context}`).
@@ -18,8 +18,8 @@
 
 ## Definition of Done (SPECS.md §14)
 
-- End-to-end: prompt with text attachment → streamed answer persisted and searchable in
-  the browser UI
+- End-to-end: prompt with text attachment → streamed answer persisted in the Git vault,
+  indexed in SQLite and searchable in the browser UI
 
 ## How to work
 

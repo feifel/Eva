@@ -119,6 +119,7 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 | Capture | Windows.Graphics.Capture (WinRT) + P/Invoke (window titles) | Win10 1903+; `EnumWindows`/`GetWindowText`/`GetForegroundWindow`; region overlay window; behind `IScreenCaptureProvider` — **two implementations, not one**: WGC on Windows, PipeWire ScreenCast portal on Linux (XFixes on X11); no shared pixel-capture path exists (Wayland blocks it by design) |
 | Text extraction | **VisionPsy2 only** (no Windows.Media.Ocr) | single OCR/VLM path on all platforms; simpler and portable |
 | LLM (local) | **llama-server** (llama.cpp release binary) | VisionPsy2-850M Q4_K_M-imat + mmproj-q8 (~578 MB); optional local chat LLM |
+| Embeddings (local) | **Nemotron-3-Embed-1B-Q4_K_M-GGUF** via a dedicated `llama-server` embedding process | text-only, 2048D L2-normalized vectors; fixed model/version for Wiki indexing and search |
 | LLM (cloud) | **M365 Copilot Graph API** (Windows only) · **GitHub Copilot API** · **any OpenAI-compatible endpoint** | Graph API is `/beta` → see Risks; M365 unavailable on Linux → GitHub Copilot / OpenAI-compatible fallback |
 | M365 auth | MSAL.NET (Microsoft.Identity.Client), delegated permissions | interactive browser flow + refresh token; Windows only |
 | STT | **faster-whisper** large-v3-turbo (int8) | Python, in sidecar; `language="en"` default, `de` selectable |
@@ -193,7 +194,7 @@ Editable dropdown of prompt templates. Defaults (all user-editable; stored in th
 |---|---|---|---|---|
 | 1 | **Read aloud** | selected text / clipboard / last chat answer | TTS speaks the text (Libra-TTS, English voice by default) | audio output |
 | 2 | **Explain xxx in this context** | attached screenshot/text + prompt | LLM explains `{xxx}` grounded in the attachment and recent worklog context | Chat |
-| 3 | **Create a knowledge entry for LLM wiki** | attached context | LLM drafts a Markdown knowledge entry → preview → save to wiki repo (Git commit) + embedding for search | Wiki |
+| 3 | **Create a knowledge entry for LLM wiki** | attached context | LLM drafts a Markdown knowledge entry → preview → save as a pending proposal in the Wiki inbox; review, edit and approve to commit it to the wiki repo + embedding for search | Wiki |
 | 4 | **Add a todo list entry** | prompt/attachment | LLM extracts the task → creates a todo with at least one suggested next action | TODO tab |
 | 5 | **Translate this to German** | selected text / screenshot (OCR) | translates into German | Chat (copyable) |
 | 6 | **Extract the text from the Screenshot** | screenshot | VisionPsy2 (VLM) → Markdown text | Chat (copyable) |
@@ -212,9 +213,8 @@ Editable dropdown of prompt templates. Defaults (all user-editable; stored in th
 
 **Audio recording (🎙 Audio→TODO):**
 - ON → continuous microphone capture in rolling chunks (VAD-bounded, ~30 s) → STT (faster-whisper, default `en`, configurable) → transcripts written to the Git vault (searchable through the SQLite index) → TODO extraction: an LLM pass over recent transcripts proposes todo entries (title, notes, suggested next action), source = `voice`, shown in the TODO tab for one-click accept/edit/reject.
+- **System audio (v1, explicit opt-in):** the Audio→TODO settings include **Include system audio**, off by default. When enabled, the backend captures the default render-device loopback alongside the microphone and sends both sources to the same rolling STT path. Windows uses NAudio/WASAPI; Linux uses the PipeWire monitor source. Capturing other participants' audio requires checking corporate meeting-recording policy and applicable consent requirements (Open Question 11).
 - Visible recording indicator in widget + tray while active (mic-in-use is also shown by Windows).
-- **System audio (optional, Windows):** NAudio WASAPI loopback capture of the default render device — records meeting audio (e.g., Teams) alongside the microphone. Behind `IAudioCaptureProvider`; on Linux the PipeWire monitor source is the equivalent. Off by default; capturing other participants' audio requires checking corporate meeting-recording policy (Open Question 12).
-- Note: the original feature note said "converted with TTS"; implemented here as **STT** (speech-to-text), since TTS is text-to-speech — see Open Questions to confirm. "Read aloud" (template 1) is the TTS path.
 
 ### 5.5 Maximized view — Blazor browser UI
 
@@ -237,7 +237,11 @@ Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` i
 - Conversations persist in the Git vault; the SQLite index provides history/search. New chats start from the widget input.
 
 **Tab 4 — LLM Wiki**
-- Knowledge entries created via template 3 (or manually): Markdown + YAML frontmatter (title, tags, created, source chat/todo/screenshot), stored in the configured Git data vault (commit per save).
+- Accepted knowledge entries are Markdown + YAML frontmatter (title, tags, created, source chat/todo/screenshot), stored in the configured Git data vault.
+- AI-generated entries created via template 3 or an action handler first appear in the **Inbox**. The user can approve, edit & approve, or discard a proposal.
+- Inbox proposals preserve their source context and creation time. They are not included in search, embeddings or chat context until approved.
+- Manual entries may be saved directly to the accepted Wiki; AI-generated entries must pass through the Inbox.
+- Approving a proposal moves it from `wiki/inbox/` to the accepted Wiki, commits the change, and adds it to the search/embedding index.
 - Search: FTS5 + embedding similarity (sqlite-vec or BLOB fallback).
 - Entries can be toggled as **chat context** (grounding) — used as `additionalContext` for M365 Copilot calls and as system context for local/cloud LLM calls.
 
@@ -245,10 +249,10 @@ Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` i
 
 | Counter | Source | Polling (default, configurable) | Click → |
 |---|---|---|---|
-| ✉ **E-Mails to read** | Graph: `GET /me/mailFolders/Inbox/messages?$filter=isRead eq false&$count=true` (`Mail.Read`) | 2 min | deep link to Outlook/M365 mail (configurable) |
-| 💬 **Teams messages to answer** | Graph Teams API: messages in chats/channels where the user has not replied yet (exact semantics configurable — see Open Questions) | 5 min | deep link to Teams |
-| 🎫 **New Jira tickets** | JIRA REST search with configurable JQL (e.g., `assignee = currentUser() AND created >= -1d AND status != Done`) | 5 min | deep link to JIRA |
-| 🗺 **Roadmap Ready Tracker** | JIRA REST search with configurable JQL for "Ready" roadmap items (definition — see Open Questions) | 15 min | deep link to the JIRA board/roadmap |
+| ✉ **E-Mails to read** | Graph: `GET /me/mailFolders/Inbox/messages?$filter=isRead eq false&$count=true` (`Mail.Read`) | 60 min | deep link to Outlook/M365 mail (configurable) |
+| 💬 **Teams messages to answer** | Graph Teams API: messages in chats/channels where the user has not replied yet (exact semantics configurable — see Open Questions) | 10 min | deep link to Teams |
+| 🎫 **New Jira tickets** | JIRA REST search with configurable JQL (e.g., `assignee = currentUser() AND created >= -1d AND status != Done`) | 24 h | deep link to JIRA |
+| 🗺 **Roadmap Ready Tracker** | JIRA REST search with configurable JQL for "Ready" roadmap items (definition — see Open Questions) | 24 h | deep link to the JIRA board/roadmap |
 
 Counters are cached in SQLite, refreshed by the Scheduler, and rendered in the widget strip. All sources degrade gracefully: a failing source shows the last known value with a stale indicator.
 
@@ -360,6 +364,7 @@ llama-server.exe `
 ```
 
 - **Lifecycle policy (adjusted for 8 GB VRAM):** VisionPsy2 stays **resident by default** (avoids the 2–5 s cold start on every 60 s tick; ~1.5–2 GB VRAM). An optional local chat LLM loads on demand and is evicted after idle when VRAM headroom is needed.
+- **Dedicated embedding runtime:** Nemotron-3-Embed-1B-Q4_K_M-GGUF runs in a separate `llama-server` process with a dynamic local port and API key. It is a text-only embedding model; it does not replace VisionPsy2 or any chat LLM. The embedding server defaults to CPU inference to preserve the 8 GB VRAM budget, may stay resident, and its model/version is fixed for the lifetime of the SQLite index. GPU offload remains optional and must be measured against the coexistence policy.
 - **Local security:** bind to 127.0.0.1 only, dynamic port, API-key header against foreign local processes.
 - **VisionPsy2-490M** (~360 MB) selectable as a speed option for stage 1.
 
@@ -372,13 +377,24 @@ The storage model has two layers:
 - **Git vault:** durable, portable, human-readable data. It is the source of truth for user and machine-generated records.
 - **SQLite:** local, rebuildable operational index/cache. It provides fast queries, relationships, FTS5 search and embedding lookup. SQLite is never the source of truth and is not committed to Git.
 
+The Wiki embedding contract is fixed:
+
+- **Model:** `Nemotron-3-Embed-1B-Q4_K_M-GGUF`, exact repository revision and GGUF SHA-256 stored in the model manifest. The selected GGUF file is `nemotron-3-embed-1b-q4_k_m.gguf`, SHA-256 `9a74166f51dbc280073748fa199bea49283bd21f7f9280f2dec2b4d975ddfd1d`.
+- **Output:** one 2048-dimensional, L2-normalized float vector per text input.
+- **Input prefixes:** `query: ` for search queries and `passage: ` for Wiki document text.
+- **Similarity:** cosine similarity or dot product (equivalent for normalized vectors).
+- **Index identity:** model ID, exact revision, GGUF SHA-256 and vector dimensions are stored in the SQLite index metadata. A model/revision change requires a complete embedding index rebuild; old and new vectors must never be mixed.
+- **Text preparation:** Wiki title, tags and Markdown body are normalized into a deterministic document string; chunking and truncation rules are implementation details to verify in Phase 6.
+
 The .NET backend is the normal writer. It owns Eva-generated records and writes them atomically. The vault may also be edited by the user or another tool; Eva must detect external changes and reconcile them instead of silently overwriting them.
 
 #### Vault layout
 
 ```text
 EvaData/
-├── wiki/                         # Markdown + YAML frontmatter
+├── wiki/
+│   ├── inbox/                    # pending AI-generated Markdown proposals
+│   └── *.md                      # accepted Markdown entries
 ├── todos/                        # Markdown + YAML frontmatter
 ├── conversations/                # one file per conversation
 ├── worklog/                      # append-oriented JSONL, one file per day
@@ -396,6 +412,8 @@ The vault's `.gitignore` excludes `.eva/`, temporary files and any locally gener
 #### Record formats
 
 - **Wiki and Todos:** Markdown with YAML frontmatter. One file per record keeps user edits and Git conflicts bounded.
+- **Wiki inbox:** AI-generated proposals are durable Markdown files under `wiki/inbox/` with frontmatter for status, source, source context, confidence and timestamps. They are reconciled into the SQLite cache but are excluded from accepted Wiki search and chat context.
+- **Wiki approval:** approving a proposal edits/normalizes it, moves it from `wiki/inbox/` to the accepted Wiki, and commits the move. Discarding deletes the proposal file and commits the deletion. Manual entries bypass the inbox and save directly to the accepted Wiki.
 - **Worklog and transcripts:** JSONL for append-oriented records. A daily worklog file is preferred. A derived Markdown view may be generated for human reading, but it is not the source of truth.
 - **Conversations:** one durable file per conversation, with YAML metadata and ordered message content. The exact representation may be Markdown or JSON, but it must preserve message order and attachment references.
 - **Settings:** JSON, separate from secrets. Secrets remain in the platform credential store.
@@ -477,7 +495,14 @@ CREATE TABLE transcripts (         -- audio→TODO recordings
 CREATE TABLE wiki_entries (
   id TEXT PRIMARY KEY, title TEXT, path TEXT NOT NULL,
   tags TEXT, created_at TEXT, updated_at TEXT,
-  embedding BLOB                   -- or sqlite-vec virtual table (verify)
+  embedding BLOB,                  -- 2048 normalized floats; or sqlite-vec (verify)
+  embedding_model TEXT NOT NULL,
+  embedding_dimensions INTEGER NOT NULL
+);
+CREATE TABLE wiki_inbox (
+  id TEXT PRIMARY KEY, title TEXT, path TEXT NOT NULL,
+  source TEXT, source_context TEXT, confidence REAL,
+  created_at TEXT, updated_at TEXT
 );
 
 CREATE TABLE counters (
@@ -493,13 +518,13 @@ The cache also stores a per-record source hash/revision where needed to detect s
 
 - **Scheduler:** `BackgroundService` + `PeriodicTimer` (60 s worklog tick, counter polling per §5.6, transcript TODO passes). Quartz.NET later if cron-like reminders are needed.
 - **JIRA:** REST v3, PAT token; features: create/transition/assign issues, sprint/issue context queries (worklog enrichment), counter JQLs.
-- **Wiki/Todos:** Markdown files with YAML frontmatter in the configured Git data vault (path in settings); saving = commit (LibGit2Sharp or git CLI). Embeddings are stored in the SQLite cache and rebuilt from the vault.
+- **Wiki/Todos:** Markdown files with YAML frontmatter in the configured Git data vault (path in settings); saving = commit (LibGit2Sharp or git CLI). AI-generated Wiki proposals are saved to `wiki/inbox/` and remain excluded from accepted Wiki search/context until approval. Approving moves the proposal to accepted Wiki and commits it; discarding commits deletion. Embeddings are stored in the SQLite cache and rebuilt from the vault.
 - **ActionHandlers ("ok, please do this"):** a small registry of executable proposals. v1 handlers:
 
 | Handler id | Action |
 |---|---|
 | `jira.create_issue` | create a JIRA issue from the proposal (project/title/body configurable) |
-| `wiki.create_entry` | create a wiki entry from proposal text |
+| `wiki.create_entry` | create a pending Wiki inbox proposal from proposal text |
 | `todo.create` | add/extend a todo |
 | `todo.schedule_reminder` | set a reminder (scheduler) |
 | `mail.draft` | draft an email via Graph (drafts folder, never auto-send) |
@@ -532,6 +557,15 @@ public interface IVisionProvider
     // Structured answer (JSON schema from §6.1); downscaling is the caller's job
     Task<VisionResult> DescribeAsync(VisionRequest request, CancellationToken ct = default);
     bool IsAvailable { get; }
+}
+
+public interface IEmbeddingProvider
+{
+    // EmbeddingRequest.Kind selects query: / passage: prefixing.
+    Task<EmbeddingResult> EmbedAsync(
+        EmbeddingRequest request,
+        CancellationToken ct = default);
+    EmbeddingProviderInfo Info { get; }     // fixed model ID, revision, dimensions
 }
 
 public interface IVoiceProvider
@@ -590,12 +624,15 @@ Sidecar contract: see §6.5. VLM JSON schema: see §6.1.
 | Windows baseline | ~3–4 GB | — | |
 | Eva (Avalonia shell + core) | ~300 MB | — | |
 | llama-server (VisionPsy2 Q4) | ~1 GB | **~1.5–2 GB** | **resident by default** (no cold start on the 60 s tick) |
+| Nemotron embedding server | ~1 GB | — (CPU default) | resident or lazy; optional GPU offload must be measured |
 | Local chat LLM (optional, e.g. 7–8B Q4) | ~2 GB | ~5–6 GB | on demand; coexistence with VLM: prefer ≤4–5B class, or evict after idle |
 | faster-whisper turbo int8 | ~1.5 GB | optional (GPU speeds it up) | may stay resident given 64 GB; lazy also fine |
-| Libra-TTS | ~0.5 GB | — | lazy or resident |
+| Libra-TTS (CPU/ONNX) | ~1–2 GB | — | lazy or resident; measure actual Windows/ONNX peak RAM |
 | Python voice sidecar | ~200 MB idle | — | |
 
 **VRAM is the constraint (8 GB), not system RAM (64 GB).** VisionPsy2 (~2 GB) leaves room for a 4–5B-class chat LLM (~3–4 GB) resident together, or an 7–8B model when the VLM is briefly idle. The ModelManager enforces a coexistence policy: when both want to load and VRAM is tight, the chat LLM yields.
+
+With VisionPsy2, Nemotron and Libra-TTS resident, the three model runtimes consume approximately **3–4 GB of system RAM** in total (VisionPsy2 ~1 GB + Nemotron ~1 GB + Libra-TTS ~1–2 GB). Nemotron and Libra-TTS remain CPU-based by default, so the 8 GB VRAM budget is primarily consumed by VisionPsy2. If Libra-TTS is later moved to CUDA, its measured GPU memory is expected to be approximately 2.4–3.6 GB and must be included in the coexistence policy.
 
 **Latency targets (stage 1):** capture < 200 ms, downscale < 100 ms, VLM inference 1–4 s, tick end < 6 s (p95). With the VLM resident, stage 1 has no startup overhead.
 
@@ -631,7 +668,7 @@ Sidecar contract: see §6.5. VLM JSON schema: see §6.1.
 ## 11. Distribution
 
 - **What ships:** installer contains .NET backend + Avalonia shell, sidecar exe, llama-server binary, no models. On first start the backend launches and opens the Blazor UI in the default browser.
-- **Linux port (future):** same backend + sidecar + llama-server (Linux builds) + the **same Avalonia shell** (cross-platform); only the capture/audio implementations are swapped — `IScreenCaptureProvider` gets a second implementation (PipeWire ScreenCast portal on Wayland, XFixes on X11; WGC stays Windows-only) and `IAudioCaptureProvider` gets a PipeWire implementation — plus tray integration (StatusNotifierItem). Packaging: AppImage/deb/flatpak
+- **Linux build (current):** same backend + sidecar + llama-server (Linux builds) + the **same Avalonia shell** (cross-platform); only the capture/audio implementations are platform-specific — `IScreenCaptureProvider` uses PipeWire ScreenCast portal on Wayland and XFixes on X11, while `IAudioCaptureProvider` uses PipeWire — plus tray integration (StatusNotifierItem). Packaging: AppImage/deb/flatpak
 - **Installer:** Inno Setup → `Eva-Setup.exe` (~150–250 MB: Avalonia app, sidecar exe, llama-server binary, no models).
 - **First start:** model downloads with progress (VisionPsy2 ~578 MB; Whisper turbo ~0.6–1.6 GB; Libra ~1–1.5 GB) into `%LOCALAPPDATA%\Eva\models`. **Offline installer** variant (~3.5 GB) for firewalls/air-gap.
 - **Updates:** v1 manual (new installer + optional version-check endpoint); MSIX/Squirrel as a later option.
@@ -715,10 +752,10 @@ Eva/
 | **3 — Vision & Voice sidecars** | ModelManager + llama-server lifecycle (VisionPsy2 resident, dynamic port, API key); Vision sidecar path: VLM classification, "Extract text from screenshot" (VisionPsy2), screenshot→todo (manual image attach on Linux); Voice sidecar (Python: faster-whisper + Libra-TTS + wrapper, HTTP contract per §6.5), Talk button (STT→prompt), Read-aloud TTS | VLM classifies and extracts text from attached screenshots; speech command (EN default, DE optional) → transcript → prompt; TTS reads text aloud |
 | **4 — Worklog generation** | Stage 0/1 pipeline (rule engine + VLM), segments/breaks, dedupe, Work Log tab, review/edit; on Linux: stage 0 degrades per §6.2 (no window enumeration on Wayland), stage 1 runs on manually attached screenshots; full 60 s automatic tick verified on Windows in Phase 8 | Pipeline produces entries with confidence values; segments and breaks recorded; review/edit works |
 | **5 — ToDo list maintenance** | TODO tab, AI action proposals, Audio→TODO toggle (transcripts + TODO extraction), action-handler registry ("ok, please do this") with platform-independent handlers (`todo.create`, `todo.schedule_reminder`, `wiki.create_entry`, `text.copy`, `url.open`) | Voice TODO appears with suggestion; todo suggestion executes end-to-end |
-| **6 — Wiki maintenance** | Markdown + YAML frontmatter in the configured Git data vault, saving = commit (LibGit2Sharp or git CLI), embeddings for search, Wiki tab | Wiki entry created from proposal/text and committed; cache/search works after rebuild |
+| **6 — Wiki maintenance** | Markdown + YAML frontmatter in the configured Git data vault, saving = commit (LibGit2Sharp or git CLI), AI-generated proposals reviewed in a Wiki inbox, Nemotron embedding search, Wiki tab | AI-generated proposal enters Inbox; edit/approve commits it; discard removes it; accepted cache/search works after rebuild; query/passage prefixes and 2048D vectors are verified |
 | **7 — Windows switch** | Move to the Windows work machine; verify backend + Avalonia shell + Blazor UI unchanged; platform-specific config paths (`%APPDATA%`, `%LOCALAPPDATA%`), Credential Manager secrets | Eva runs on Windows with the Linux implementation intact |
 | **8 — Windows capture & audio** | `IScreenCaptureProvider` WGC implementation, `IAudioCaptureProvider` (NAudio/WASAPI mic + system-audio loopback), screen-recording toggle, full 60 s automatic worklog tick (stage 0 window titles + stage 1 WGC snapshots), Screen attachment button, Partial-screenshot overlay (shell) + backend crop | 60 s tick stable over a workday; region capture works; VRAM policy holds |
-| **9 — Windows providers** | M365GraphProvider (MSAL + Graph: mail/Teams counters, Copilot chat, wiki entry creation), GitHubCopilotProvider; provider selection by platform/config; Graph-based action handlers (`mail.draft`, `teams.draft`) | Counters live; Copilot question answered with M365 context; wiki entry committed; GitHub Copilot chat works |
+| **9 — Windows providers** | M365GraphProvider (MSAL + Graph: mail/Teams counters, Copilot chat, wiki entry creation), GitHubCopilotProvider; provider selection by platform/config; Graph-based action handlers (`mail.draft`, `teams.draft`) | Counters live; Copilot question answered with M365 context; wiki proposal enters Inbox and an approved entry is committed; GitHub Copilot chat works |
 | **10 — JIRA integration** | JIRA client (REST v3, PAT: counters, issue create/transition/assign, sprint context), `jira.create_issue` handler, Roadmap Ready counter | Todo suggestion executes end-to-end (e.g., JIRA issue created) |
 | **11 — Polish & distribution** | Inno Setup installer, code signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
 
@@ -739,7 +776,8 @@ Eva/
 | 9 | **VRAM coexistence (8 GB):** VLM + local chat LLM | ModelManager coexistence policy (§8); prefer smaller chat model or eviction |
 | 10 | **PyInstaller false positives** (antivirus) | Code-sign the sidecar exe; publish hashes |
 | 11 | **.NET 10 Avalonia single-file publish** | Test early (self-contained, `PublishSingleFile`); two-file publish as fallback; verify tray (StatusNotifierItem) and always-on-top on the target Linux compositor (KDE: window rules as fallback) |
-| 12 | **Continuous mic recording in corporate environment** | Off by default, visible indicator, transcripts local; check meeting-recording policy (open question) |
+| 12 | **Continuous mic/system-audio recording in corporate environment** | Off by default, visible indicator, transcripts local; check meeting-recording policy (open question) |
+| 13 | **Nemotron embedding license and provenance** | The selected GGUF repository is an independent conversion under OpenMDW-1.1, not an official NVIDIA GGUF release; verify the license for Eva's deployment and retain the repository revision, SHA-256 and notices |
 
 ---
 
@@ -752,52 +790,63 @@ Eva/
 | **Server renders, shell displays (thin-client widget)** | The widget contains no business logic: the backend renders state via REST/SSE, the Avalonia shell displays it and sends commands — the same API the Blazor UI uses, so widget and maximized view can never drift apart |
 | **Avalonia instead of WPF for the shell** | Cross-platform (Windows + Linux from one codebase), Skia-rendered (identical look everywhere), frameless/always-on-top/transparent windows first-class, small footprint (~few MB, no Electron-style runtime); KDE honors always-on-top via `Topmost=true` or window rules |
 | **Capture & audio in the backend** | Browser capture (getDisplayMedia/getUserMedia) can't run the 60 s background pipeline reliably and is Windows-limited for system audio; backend capture (WGC/WASAPI) works headless and maps cleanly to Linux equivalents (PipeWire/portal) |
+| **Meeting audio: microphone + system audio, explicit opt-in** | Audio→TODO is a v1 capability for meeting audio. The backend captures microphone plus default render-device loopback when **Include system audio** is enabled; the setting is off by default because corporate recording policy and consent may apply |
 | **Screen capture: WGC + PipeWire ScreenCast, two implementations behind one interface** | No cross-platform pixel-capture path exists — Wayland blocks global framebuffer access by design (a transparent overlay only shows its own pixels). `IScreenCaptureProvider` is shared; the pixel source is WGC on Windows and the PipeWire ScreenCast portal on Linux (XFixes on X11). One consent per session on Wayland, then unlimited snapshots for the 60 s tick |
 | **VisionPsy2 as the only text-extraction path** | One VLM path on all platforms; drops the Windows.Media.Ocr dependency and its language-pack risk |
 | **LLM providers: M365 Graph + GitHub Copilot + OpenAI-compatible** | M365 Copilot is Windows-only (corporate tenant); GitHub Copilot and any OpenAI-compatible endpoint work on both platforms; provider selection by platform/config |
 | **llama-server as local runtime** | Single binary, OpenAI-compatible HTTP API, supports VisionPsy2 GGUF + mmproj; Eva controls lifecycle |
+| **Dedicated Nemotron embedding model** | Nemotron-3-Embed-1B-Q4_K_M-GGUF provides one 2048D normalized text vector per input; fixed model/revision, query/passage prefixes, full rebuild on model change |
 | **VisionPsy2-850M Q4 + mmproj** | ~578 MB, Apache 2.0, official GGUF, #1-below-4B benchmarks, fits the 8 GB VRAM budget |
 | **Heuristic stages before VLM** | Accuracy, privacy ("reads window titles" ≠ "takes screenshots"), speed |
 | **Libra-TTS + faster-whisper behind a stateless HTTP sidecar** | Most mature paths for DE voice; HTTP contract keeps the sidecar replaceable later |
 | **M365 direct via Graph (MSAL)** | Official API, streaming available, no intermediary; conversation semantics mapped to Eva |
 | **Git vault + SQLite/FTS5 cache (+ sqlite-vec)** | The Git data repository is the durable source of truth; SQLite is a rebuildable local index, FTS5 is included in Microsoft.Data.Sqlite |
+| **Wiki inbox for AI-generated entries** | AI output is proposal-grade and can hallucinate or be low quality; drafts remain isolated in `wiki/inbox/` until user approval, preventing unreviewed entries from entering search or chat grounding |
 | **Inno Setup + runtime model download** | Slim installer, current models; offline variant available |
 | **Compact always-on-top widget + maximized 4-tab view** | User's explicit UI spec: counters, attachments, editable templates, one-line prompt, recording toggles, TODO/WorkLog/Chat/Wiki tabs |
 | **English by default, German optional** | English is the default for UI, STT/TTS, worklog and chat; German available as a setting (i18n resources from day one) |
 | **AI agent team for development** | Lead orchestrator + 7 subagents — read-only verifiers (`qa`, `ui-reviewer`, `code-reviewer`) and domain engineers (`platform-engineer`, `backend-engineer`, `ui-engineer`, `voice-engineer`). Workflow in `AGENTS.md`, roles in `.opencode/agents/`, phase prompts in `prompts/` — kept outside this spec so it stays tool-agnostic |
+| **Feature scope: worklog, voice, M365 chat, JIRA, Wiki, Todos, scheduler, widget UI** | Confirmed v1 feature list; Wiki and Todos are separate areas |
+| **Roadmap Ready Tracker: MP sprint tickets with Epic + active OnRoadmap Initiative** | Project `MP`; current sprint via `openSprints()` on the configured board; ticket must have an Epic Link, and the Epic's Parent must be an Initiative labeled `OnRoadmap`; the Initiative must be active by its start/end dates. Board ID and date fields remain to be checked on Windows |
+| **Teams counter: unread messages** | The `Messages to answer` counter counts unread Teams messages |
+| **Action-handler registry: all v1 handlers in scope** | `jira.create_issue`, `wiki.create_entry`, `todo.create`, `todo.schedule_reminder`, `mail.draft`, `teams.draft`, `text.copy` and `url.open` are all v1 candidates; implementation order remains phase-dependent |
+| **Provider priority: GitHub Copilot + M365 Copilot; Azure OpenAI is not primary** | Windows primarily uses GitHub Copilot and M365 Copilot; Azure OpenAI is not assumed to be available |
+| **M365 Copilot license present, admin consent pending** | The Copilot license exists; admin consent will be requested only when the project is proven useful |
+| **JIRA: project MP at https://jira.bottomline.tech** | Project `MP`; JIRA Cloud vs. Server/Data Center, auth mode, board ID and initiative date fields remain to be checked on Windows |
+| **Git data vault: new Eva-Data repository** | Initialize a new repository named `Eva-Data`; use the directory structure and conventions from §6.7 |
+| **Counter click: filtered Todo List** | Clicking a counter switches to the Todo List and filters it by the counter category; every counter increment creates a Todo entry assigned to that category |
+| **Continuous recording: consent-based opt-in** | Recording is allowed with explicit consent; the setting remains off by default and the UI shows recording status |
+| **Templates: settings.json only** | The template list is configured only in `settings.json`; v1 does not add template CRUD or quick-edit UI |
+| **GitHub Copilot: browser OAuth like OpenCode** | Use the browser/GitHub-Copilot login flow like OpenCode for the corporate GitHub account. SDK vs. direct API vs. LiteLLM proxy remains an implementation decision |
+| **Blazor: interactive server-side rendering via SignalR** | The maximized view is served by the same local backend process; server-side rendering avoids separate WASM hosting and keeps the REST/SSE contract shared |
 
 ---
 
-## 17. First Steps on Windows
+## 17. First Steps on Linux
 
-1. **Prerequisites:** Windows 10 19041+/11; **.NET 10 SDK**; Git; Visual Studio 2026 (or Rider); for dev: Python 3.11+; optionally CUDA Toolkit (or use the CUDA build from llama.cpp releases).
+1. **Prerequisites:** Linux; **.NET 10 SDK**; Git; a .NET-capable IDE such as VS Code or Rider; for dev: Python 3.11+; optionally CUDA Toolkit or the CUDA build from llama.cpp releases.
 2. **Create repo:** `git init`, structure from §12, commit this document as `SPECS.md`.
-3. **Phase-0 spike first** (§14): download llama-server release + VisionPsy2 GGUF + mmproj (`models/download.ps1`), 50-line test: screenshot file → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. **Only build UI after the spike is green.** (The spike runs on Linux with a screenshot file as input; the WGC snapshot path arrives with Phase 8.)
+3. **Phase-0 spike first** (§14): download the Linux llama-server release + VisionPsy2 GGUF + mmproj, then run a small test: screenshot file → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. **Only build UI after the spike is green.**
 4. **Skeleton (Phase 1):** three projects — `Eva.Backend` (`net10.0`, Generic Host + Kestrel + DI + Serilog + Git vault repositories + SQLite cache, MockProvider wired in), `Eva.Web` (Blazor app served by the backend), `Eva.Shell` (`net10.0`, Avalonia 11.x: minimal thin-client shell — tray icon + widget chrome rendered with mock counters via the backend REST/SSE API).
-5. **Then** phases 2–6 on Linux in order (§14); phase 7 switches to the Windows work machine, phases 8–11 implement the Windows-only features there.
+5. **Continue on Linux:** implement phases 2–6 in order (§14), using the Linux capture/audio fallbacks and manually attached screenshots where required.
+6. **Windows switch (Phase 7):** move to the Windows work machine, install Windows 10 19041+/11 + .NET 10 SDK + Git + Visual Studio 2026 (or Rider), verify the backend, Avalonia shell and Blazor UI unchanged, and validate Windows-specific paths and Credential Manager secrets. Only then implement phases 8–11.
 
-**For AI-assisted development on Windows:** feed this document as context into every session. Open points are collected in §18 — resolve the ones that affect architecture first.
+**For AI-assisted development:** feed this document as context into every session. Open points are collected in §18 — resolve the ones that affect architecture first.
 
 ---
 
 ## 18. Open Questions
 
-1. **Feature list:** the "7 features" from earlier discussions are reconstructed here from context (worklog, voice, M365 chat, JIRA, Wiki/Todos, scheduler, widget UI) plus the new UI spec. Confirm/refine.
-2. **"Roadmap Ready Tracker":** exact JQL/label definition for the counter?
-3. **Teams "messages to answer":** exact semantics — unread? mentioned? unanswered threads? (Graph Teams API specifics to settle during implementation)
-4. **Audio→TODO:** confirm the STT interpretation (original note said "TTS"; TTS is text-to-speech, the recording→text path is STT).
-5. **Action handlers:** v1 scope for "ok, please do this" — is the §6.8 registry right, which handlers first?
-6. **Azure OpenAI:** available (key/endpoint)? Determines whether cloud chat is the default or local/M365 only.
-7. **M365 Copilot license + admin consent:** present/acquirable? (Phase-9 blocker)
-8. **JIRA:** Cloud or Server? Base URL, auth (PAT?), which projects/JQLs are relevant?
-9. **Git data vault:** existing repository or initialize a new one? Structure/conventions?
-10. **Code signing:** certificate available/can be requested?
-11. **Counter click behavior:** deep link to the source app vs. in-app view?
-12. **Continuous mic recording:** corporate policy on recording (meetings especially)?
-13. **Template editing UX:** in-widget quick edit enough, or full CRUD page in settings (spec assumes both)?
-14. **GitHub Copilot API:** which endpoint/auth exactly (Copilot Chat API vs. Models API), and does the corporate account allow it? Determines whether it's the default Linux provider.
-15. **Blazor rendering mode:** interactive server-side rendering (SignalR) vs. WASM — spec assumes server-rendered Blazor served by the backend (simplest, no separate WASM hosting).
-16. **System-audio recording scope:** is recording meeting audio (Teams) a v1 feature or deferred? (Compliance: Open Question 12.)
+The decisions from the 2026-12-20 clarification session are recorded in the Decision Log. Remaining items:
+
+1. **Roadmap Ready Tracker:** verify the JIRA board ID and the Initiative start/end date fields on Windows.
+2. **JIRA:** verify Cloud vs. Server/Data Center and auth mode (PAT/API token/OAuth) on Windows.
+3. **GitHub Copilot API:** verify the exact endpoint/API version and choose SDK vs. direct API vs. LiteLLM proxy for the browser OAuth flow.
+4. **M365 Copilot admin consent:** request it only after the project is proven useful (Phase-9 blocker).
+
+Resolved/removed from the open-question list:
+
+- Feature list; Teams unread semantics; action-handler scope; Azure OpenAI priority; JIRA project/base URL; Git vault; code signing (removed); counter click behavior; recording policy; template editing UX; and Blazor rendering mode.
 
 ---
 
@@ -807,6 +856,7 @@ Eva/
 |---|---|---|
 | VisionPsy2-850M-GGUF | `huggingface.co/qvac/VisionPsy2-850M-GGUF` (`VisionPsy2-850M-q4_k_m-imat.gguf` + `mmproj-VisionPsy2-850M-q8.gguf`) | ~578 MB |
 | VisionPsy2-490M-GGUF (speed option) | `huggingface.co/qvac/VisionPsy2-490M-GGUF` | ~360 MB |
+| Nemotron-3-Embed-1B-Q4_K_M-GGUF | `huggingface.co/zenmagnets/Nemotron-3-Embed-1B-Q4_K_M-GGUF` (`nemotron-3-embed-1b-q4_k_m.gguf`) | ~715 MiB; OpenMDW-1.1; independent conversion, not official NVIDIA GGUF |
 | Whisper large-v3-turbo (faster-whisper) | via HuggingFace / `faster-whisper` download (int8) | ~0.6–1.6 GB |
 | Libra-TTS | `huggingface.co/Ekam/Libra-TTS` (+ `github.com/ekambrar100/Libra-TTS`, pin revision) | ~1–1.5 GB |
 | llama-server | `github.com/ggml-org/llama.cpp/releases` (win-x64, CPU or CUDA) | 10–300 MB |

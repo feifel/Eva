@@ -14,6 +14,8 @@
    (`todo_actions`).
 3. **Action-handler registry** (§6.8) with the platform-independent handlers:
    `todo.create`, `todo.schedule_reminder`, `wiki.create_entry`, `text.copy`, `url.open`.
+   The `wiki.create_entry` handler creates a pending Wiki Inbox proposal, not an
+   accepted Wiki entry.
 4. **Audio→TODO toggle** (§5.4): rolling VAD-bounded mic chunks → STT → transcripts
    stored (searchable) → LLM pass over recent transcripts proposes todo entries (source
    `voice`), shown for one-click accept/edit/reject. Visible recording indicator in

@@ -22,6 +22,7 @@
 ## Definition of Done (SPECS.md §14)
 
 - VLM classifies and extracts text from attached screenshots
+- Screenshot→TODO works with a manually attached image on Linux
 - Speech command (EN default, DE optional) → transcript → prompt
 - TTS reads text aloud
 
