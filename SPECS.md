@@ -74,7 +74,7 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 │  ├── LlmProvider (M365Graph, GitHubCopilot, OpenAiCompat,    │
 │  │          Mock)                                            │
 │  ├── ActionHandlers ("ok, please do this")                   │
-│  ├── Storage (SQLite + FTS5 [+ sqlite-vec])                  │
+│  ├── Storage (Git vault + SQLite/FTS5 cache [+ sqlite-vec])  │
 │  ├── Scheduler (BackgroundService + PeriodicTimer)           │
 │  ├── JiraClient (REST) / WikiService (Git + Markdown)        │
 │  └── ModelManager (llama-server lifecycle, model downloads)  │
@@ -125,10 +125,10 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 | TTS | **Libra-TTS** (Ekam, Apache 2.0) | Python, in sidecar; 8 voices, `de` supported; pin revision |
 | Voice wrapper | FastAPI + uvicorn | OpenAI audio form (`/v1/audio/speech`, `/v1/audio/transcriptions`) |
 | Audio capture (.NET) | NAudio (WASAPI): microphone + system-audio loopback | backend-side; manual start/stop, level indicator in UI; behind `IAudioCaptureProvider` (Linux: PipeWire monitor source later) |
-| DB | SQLite (`Microsoft.Data.Sqlite`) + **FTS5** + optional **sqlite-vec** | extension loading to be verified (fallback: BLOB + manual cosine similarity) |
+| Local index/cache | SQLite (`Microsoft.Data.Sqlite`) + **FTS5** + optional **sqlite-vec** | rebuildable from the Git vault; extension loading to be verified (fallback: BLOB + manual cosine similarity) |
 | Scheduler | BackgroundService + PeriodicTimer (60 s tick); Quartz.NET later if needed | no external cron infrastructure |
 | JIRA | Atlassian REST API v3 + PAT/API token | Cloud or Server → open questions |
-| Wiki/Todos | Markdown + YAML frontmatter in a Git repo | LibGit2Sharp or git CLI; YamlDotNet |
+| Durable data | Markdown/JSON/JSONL in a separate Git data repo | Markdown + YAML frontmatter for Wiki/Todos; JSONL for append-oriented worklog/transcripts |
 | Logging | Serilog (file sink, rolling) | `%LOCALAPPDATA%\Eva\logs`, no telemetry |
 | Secrets | Windows Credential Manager / DPAPI (`ProtectedData`) | tokens/keys never in plaintext config |
 | Installer | Inno Setup (v1) | code signing recommended |
@@ -187,7 +187,7 @@ Attachments live in RAM for the current turn only — except when the user expli
 
 ### 5.3 Template system
 
-Editable dropdown of prompt templates. Defaults (all user-editable; stored in SQLite):
+Editable dropdown of prompt templates. Defaults (all user-editable; stored in the Git vault):
 
 | # | Template | Context used | Behavior | Output |
 |---|---|---|---|---|
@@ -211,7 +211,7 @@ Editable dropdown of prompt templates. Defaults (all user-editable; stored in SQ
 - Idle detection (`GetLastInputInfo`) may suggest "take a break?" but the user's toggle is the authoritative signal.
 
 **Audio recording (🎙 Audio→TODO):**
-- ON → continuous microphone capture in rolling chunks (VAD-bounded, ~30 s) → STT (faster-whisper, default `en`, configurable) → transcripts stored (searchable in SQLite) → TODO extraction: an LLM pass over recent transcripts proposes todo entries (title, notes, suggested next action), source = `voice`, shown in the TODO tab for one-click accept/edit/reject.
+- ON → continuous microphone capture in rolling chunks (VAD-bounded, ~30 s) → STT (faster-whisper, default `en`, configurable) → transcripts written to the Git vault (searchable through the SQLite index) → TODO extraction: an LLM pass over recent transcripts proposes todo entries (title, notes, suggested next action), source = `voice`, shown in the TODO tab for one-click accept/edit/reject.
 - Visible recording indicator in widget + tray while active (mic-in-use is also shown by Windows).
 - **System audio (optional, Windows):** NAudio WASAPI loopback capture of the default render device — records meeting audio (e.g., Teams) alongside the microphone. Behind `IAudioCaptureProvider`; on Linux the PipeWire monitor source is the equivalent. Off by default; capturing other participants' audio requires checking corporate meeting-recording policy (Open Question 12).
 - Note: the original feature note said "converted with TTS"; implemented here as **STT** (speech-to-text), since TTS is text-to-speech — see Open Questions to confirm. "Read aloud" (template 1) is the TTS path.
@@ -234,10 +234,10 @@ Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` i
 **Tab 3 — Chat**
 - Sidebar: list of all previous conversations (title, date, provider icon); **search box** across full chat history (FTS5 over messages, including attachment metadata).
 - Thread view: streaming responses, attribution links (M365), attachment thumbnails, template picker identical to the widget, "ok, please do this" confirmations for action proposals.
-- Conversations persist in SQLite; new chats start from the widget input.
+- Conversations persist in the Git vault; the SQLite index provides history/search. New chats start from the widget input.
 
 **Tab 4 — LLM Wiki**
-- Knowledge entries created via template 3 (or manually): Markdown + YAML frontmatter (title, tags, created, source chat/todo/screenshot), stored in a configured Git repo (commit per save).
+- Knowledge entries created via template 3 (or manually): Markdown + YAML frontmatter (title, tags, created, source chat/todo/screenshot), stored in the configured Git data vault (commit per save).
 - Search: FTS5 + embedding similarity (sqlite-vec or BLOB fallback).
 - Entries can be toggled as **chat context** (grounding) — used as `additionalContext` for M365 Copilot calls and as system context for local/cloud LLM calls.
 
@@ -270,7 +270,8 @@ Stage 1 (~1–4 s, GPU):    snapshot (WGC) → downscale to ~1024 px long edge
                           (VisionPsy2 replaces the old OCR stage — one text-extraction
                            path on all platforms, no Windows.Media.Ocr dependency)
 Then: dedupe (same window context → no new entry, just extend the current span),
-      write to SQLite, show in Work Log tab, export to JIRA/Wiki on demand.
+      write to the Git vault, update the SQLite index, show in Work Log tab,
+      export to JIRA/Wiki on demand.
 ```
 
 **VLM response schema (stage 1):**
@@ -323,7 +324,7 @@ Four implementations, selected by configuration (and platform):
 - **Auth:** MSAL PublicClientApplication, delegated permissions, interactive browser flow on first start, refresh token in Credential Manager (`offline_access`).
 - **Required Graph permissions (admin consent):** `Sites.Read.All`, `Mail.Read`, `People.Read.All`, `OnlineMeetingTranscript.Read.All`, `Chat.Read`, `ChannelMessage.Read.All`, `ExternalItem.Read.All` + `openid`, `profile`, `offline_access`.
 - **Constraints:** `/beta` (Microsoft: not supported for production), **no tool calling**, `max_tokens` ignored, model choice is Microsoft's, M365 Copilot license per user required.
-- **Mapping to Eva:** `conversationId` ↔ Eva conversation in SQLite; responses with `attributions` (sources) are rendered in the Chat tab.
+- **Mapping to Eva:** `conversationId` ↔ Eva conversation in the Git vault; responses with `attributions` (sources) are rendered in the Chat tab.
 - **Extra context:** use `additionalContext` (e.g., worklog excerpts, wiki entries) and `contextualResources` (OneDrive/SharePoint files) to weave Eva context into Copilot answers.
 
 ### 6.5 Voice
@@ -362,13 +363,65 @@ llama-server.exe `
 - **Local security:** bind to 127.0.0.1 only, dynamic port, API-key header against foreign local processes.
 - **VisionPsy2-490M** (~360 MB) selectable as a speed option for stage 1.
 
-### 6.7 Storage (SQLite)
+### 6.7 Storage (Git vault + SQLite index)
 
-Schema draft (v1):
+Eva uses a **separate Git data repository** as the durable source of truth. It is not the Eva source-code repository. The repository path is configurable in settings and can be existing or newly initialized by Eva.
+
+The storage model has two layers:
+
+- **Git vault:** durable, portable, human-readable data. It is the source of truth for user and machine-generated records.
+- **SQLite:** local, rebuildable operational index/cache. It provides fast queries, relationships, FTS5 search and embedding lookup. SQLite is never the source of truth and is not committed to Git.
+
+The .NET backend is the normal writer. It owns Eva-generated records and writes them atomically. The vault may also be edited by the user or another tool; Eva must detect external changes and reconcile them instead of silently overwriting them.
+
+#### Vault layout
+
+```text
+EvaData/
+├── wiki/                         # Markdown + YAML frontmatter
+├── todos/                        # Markdown + YAML frontmatter
+├── conversations/                # one file per conversation
+├── worklog/                      # append-oriented JSONL, one file per day
+├── transcripts/                 # append-oriented JSONL
+├── settings/
+│   └── settings.json
+├── attachments/                  # only explicit user-attached files
+└── .eva/
+    ├── index.sqlite              # local cache/index; never committed
+    └── lock                      # backend write coordination; never committed
+```
+
+The vault's `.gitignore` excludes `.eva/`, temporary files and any locally generated artifacts. The `.eva/index.sqlite` cache can be deleted and rebuilt from the vault.
+
+#### Record formats
+
+- **Wiki and Todos:** Markdown with YAML frontmatter. One file per record keeps user edits and Git conflicts bounded.
+- **Worklog and transcripts:** JSONL for append-oriented records. A daily worklog file is preferred. A derived Markdown view may be generated for human reading, but it is not the source of truth.
+- **Conversations:** one durable file per conversation, with YAML metadata and ordered message content. The exact representation may be Markdown or JSON, but it must preserve message order and attachment references.
+- **Settings:** JSON, separate from secrets. Secrets remain in the platform credential store.
+- **Attachments:** persisted only when the user explicitly attaches a screenshot or another file. Their paths and metadata are recorded in the owning record.
+
+#### Writing, reconciliation and Git
+
+- Eva writes vault files with a temporary file followed by an atomic rename.
+- Eva coordinates its own writes through one backend writer/lock. A lock file is coordination only; it is not a substitute for checking the file's current content.
+- User-editable files are partitioned into user-owned fields and Eva-owned fields. Eva preserves user-owned fields and never silently overwrites them. A conflicting edit is surfaced for resolution.
+- A `FileSystemWatcher` or equivalent detects external changes. The backend re-reads changed files and updates the SQLite index.
+- After a vault write, SQLite is updated from the durable file. SQLite update failure does not invalidate the vault; the cache is rebuilt on the next startup or reconciliation.
+- Git commits are batched, not created for every 60 s tick:
+  - worklog: once per day or on explicit synchronization;
+  - conversations/transcripts: at conversation close or in bounded batches;
+  - Todos/Wiki: on save;
+  - cache/index files: never committed.
+- Startup reconciles the vault, rebuilds missing/stale SQLite data and commits any previously uncommitted durable changes.
+
+#### SQLite cache schema draft (v1)
+
+The following tables are cache/index structures. Their IDs must map to durable vault record IDs. The cache may be regenerated from the vault and therefore must not contain the only copy of a record.
 
 ```sql
 CREATE TABLE worklog_entries (
-  id INTEGER PRIMARY KEY,
+  id TEXT PRIMARY KEY,              -- durable vault record id
   started_at TEXT NOT NULL, ended_at TEXT,
   project TEXT, task TEXT, activity TEXT,
   source TEXT NOT NULL,            -- stage0 | stage1 | manual | voice
@@ -379,50 +432,50 @@ CREATE TABLE worklog_entries (
 CREATE VIRTUAL TABLE worklog_fts USING fts5(project, task, notes, content=worklog_entries);
 
 CREATE TABLE segments (            -- work segments and breaks
-  id INTEGER PRIMARY KEY,
+  id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,              -- work | break
   started_at TEXT NOT NULL, ended_at TEXT,
   trigger TEXT NOT NULL            -- toggle | idle-suggestion
 );
 
 CREATE TABLE conversations (
-  id INTEGER PRIMARY KEY, provider TEXT NOT NULL,   -- m365 | local | azure
+  id TEXT PRIMARY KEY, provider TEXT NOT NULL,   -- m365 | local | azure
   external_conversation_id TEXT, title TEXT, created_at TEXT
 );
 CREATE TABLE messages (
-  id INTEGER PRIMARY KEY, conversation_id INTEGER REFERENCES conversations(id),
+  id TEXT PRIMARY KEY, conversation_id TEXT REFERENCES conversations(id),
   role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT,
   attachment_json TEXT             -- screenshot refs, text quotes
 );
 CREATE VIRTUAL TABLE messages_fts USING fts5(content, content=messages);
 
 CREATE TABLE todos (
-  id INTEGER PRIMARY KEY, title TEXT, body TEXT,
+  id TEXT PRIMARY KEY, title TEXT, body TEXT,
   status TEXT, due TEXT, created_at TEXT, updated_at TEXT,
   source TEXT,                     -- manual | voice | worklog | screenshot | template
   attachment_path TEXT,            -- only set for explicit screenshot todos
   wiki_path TEXT
 );
 CREATE TABLE todo_actions (
-  id INTEGER PRIMARY KEY, todo_id INTEGER REFERENCES todos(id),
+  id TEXT PRIMARY KEY, todo_id TEXT REFERENCES todos(id),
   proposal TEXT NOT NULL, handler_id TEXT,
   status TEXT NOT NULL,            -- proposed | accepted | done | rejected
   outcome TEXT, created_at TEXT
 );
 
 CREATE TABLE templates (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL,
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL,
   context_requirements TEXT, target TEXT,
   sort_order INTEGER, enabled INTEGER DEFAULT 1
 );
 
 CREATE TABLE transcripts (         -- audio→TODO recordings
-  id INTEGER PRIMARY KEY, chunk_path TEXT, text TEXT,
+  id TEXT PRIMARY KEY, chunk_path TEXT, text TEXT,
   language TEXT, created_at TEXT, todo_proposal_ids TEXT
 );
 
 CREATE TABLE wiki_entries (
-  id INTEGER PRIMARY KEY, title TEXT, path TEXT NOT NULL,
+  id TEXT PRIMARY KEY, title TEXT, path TEXT NOT NULL,
   tags TEXT, created_at TEXT, updated_at TEXT,
   embedding BLOB                   -- or sqlite-vec virtual table (verify)
 );
@@ -434,11 +487,13 @@ CREATE TABLE counters (
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
 ```
 
+The cache also stores a per-record source hash/revision where needed to detect stale or externally changed records. FTS5 tables and embedding indexes are cache artifacts and are rebuilt with the rest of the index.
+
 ### 6.8 Scheduler, JIRA, Wiki, Actions
 
 - **Scheduler:** `BackgroundService` + `PeriodicTimer` (60 s worklog tick, counter polling per §5.6, transcript TODO passes). Quartz.NET later if cron-like reminders are needed.
 - **JIRA:** REST v3, PAT token; features: create/transition/assign issues, sprint/issue context queries (worklog enrichment), counter JQLs.
-- **Wiki/Todos:** Markdown files with YAML frontmatter in a Git repo (path in settings); saving = commit (LibGit2Sharp or git CLI). Embeddings for search.
+- **Wiki/Todos:** Markdown files with YAML frontmatter in the configured Git data vault (path in settings); saving = commit (LibGit2Sharp or git CLI). Embeddings are stored in the SQLite cache and rebuilt from the vault.
 - **ActionHandlers ("ok, please do this"):** a small registry of executable proposals. v1 handlers:
 
 | Handler id | Action |
@@ -601,7 +656,7 @@ Eva/
 │   │   │   ├── Llm/              (M365Graph, GitHubCopilot, OpenAiCompat, Mock)
 │   │   │   ├── Voice/            (sidecar client)
 │   │   │   ├── Counters/         (Mail, Teams, Jira, RoadmapReady)
-│   │   │   ├── Storage/          (SQLite, FTS5, repositories)
+│   │   │   ├── Storage/          (Git vault repositories, SQLite/FTS5 cache)
 │   │   │   ├── Worklog/          (pipeline stage 0/1, rule engine, segments)
 │   │   │   ├── Actions/          (ActionHandler registry)
 │   │   │   ├── Jira/  Wiki/  Scheduler/
@@ -639,7 +694,7 @@ Eva/
 
 ## 13. Testing
 
-- **xUnit** for core logic: rule engine (stage 0), segment/break logic, dedupe, JSON schema parsers, repositories (in-memory SQLite), counter providers (mock HTTP), action handlers, template placeholder rendering.
+- **xUnit** for core logic: rule engine (stage 0), segment/break logic, dedupe, JSON schema parsers, vault repositories (temporary Git/data directories), cache repositories (in-memory SQLite), reconciliation/conflict handling, counter providers (mock HTTP), action handlers, template placeholder rendering.
 - **Golden-file tests:** 20+ real screenshots (English UIs, German content) with expected VLM classifications → accuracy measurement for VisionPsy2 on DE/EN screen content.
 - **Sidecar tests (pytest):** endpoint contract tests with tiny audio files; TTS roundtrip (text → WAV → non-empty).
 - **UI smoke tests:** widget layout at default size, overlay region select, tab switching (manual checklist in early phases; UI automation later if worth it). The Blazor UI is testable with standard web tooling (bUnit for components, Playwright for end-to-end) — a bonus of the browser UI.
@@ -655,12 +710,12 @@ Eva/
 | Phase | Content | Definition of Done |
 |---|---|---|
 | **0 — Spike (1–2 days)** | Console/mini-app: llama-server + VisionPsy2 → JSON → measure latency. On Linux, using a screenshot file as input (the WGC snapshot path is Windows-only and comes with Phase 8). | Tick end < 6 s p95; JSON success > 90 % on 20 golden screenshots; VRAM usage documented |
-| **1 — Skeleton** | Backend host (Kestrel on 127.0.0.1) + minimal Avalonia shell (tray icon, widget chrome with mock data, buttons present but inert), DI, config, Serilog, SQLite schema, MockProvider | App starts, tray icon, widget renders, settings persist |
-| **2 — Chat interface** | Blazor app served by the backend: Chat tab with history + search, streaming responses (SSE); widget one-line prompt + send + template dropdown (8 defaults) + attachment buttons (Text, Clipboard; Screen attachment activates with Phase 8) via backend API; OpenAiCompatProvider (llama-server / Azure OpenAI / OpenRouter) | End-to-end: prompt with text attachment → streamed answer persisted and searchable in the browser UI |
+| **1 — Skeleton** | Backend host (Kestrel on 127.0.0.1) + minimal Avalonia shell (tray icon, widget chrome with mock data, buttons present but inert), DI, config, Serilog, separate Git data-vault foundation, SQLite cache schema, MockProvider | App starts, tray icon, widget renders, settings persist; vault write/reconciliation and cache rebuild are verified |
+| **2 — Chat interface** | Blazor app served by the backend: Chat tab with history + search, streaming responses (SSE); widget one-line prompt + send + template dropdown (8 defaults) + attachment buttons (Text, Clipboard; Screen attachment activates with Phase 8) via backend API; OpenAiCompatProvider (llama-server / Azure OpenAI / OpenRouter) | End-to-end: prompt with text attachment → conversation persisted in the vault, indexed in SQLite and searchable in the browser UI |
 | **3 — Vision & Voice sidecars** | ModelManager + llama-server lifecycle (VisionPsy2 resident, dynamic port, API key); Vision sidecar path: VLM classification, "Extract text from screenshot" (VisionPsy2), screenshot→todo (manual image attach on Linux); Voice sidecar (Python: faster-whisper + Libra-TTS + wrapper, HTTP contract per §6.5), Talk button (STT→prompt), Read-aloud TTS | VLM classifies and extracts text from attached screenshots; speech command (EN default, DE optional) → transcript → prompt; TTS reads text aloud |
 | **4 — Worklog generation** | Stage 0/1 pipeline (rule engine + VLM), segments/breaks, dedupe, Work Log tab, review/edit; on Linux: stage 0 degrades per §6.2 (no window enumeration on Wayland), stage 1 runs on manually attached screenshots; full 60 s automatic tick verified on Windows in Phase 8 | Pipeline produces entries with confidence values; segments and breaks recorded; review/edit works |
 | **5 — ToDo list maintenance** | TODO tab, AI action proposals, Audio→TODO toggle (transcripts + TODO extraction), action-handler registry ("ok, please do this") with platform-independent handlers (`todo.create`, `todo.schedule_reminder`, `wiki.create_entry`, `text.copy`, `url.open`) | Voice TODO appears with suggestion; todo suggestion executes end-to-end |
-| **6 — Wiki maintenance** | Markdown + YAML frontmatter wiki repo (path in settings), saving = commit (LibGit2Sharp or git CLI), embeddings for search, Wiki tab | Wiki entry created from proposal/text and committed; search works |
+| **6 — Wiki maintenance** | Markdown + YAML frontmatter in the configured Git data vault, saving = commit (LibGit2Sharp or git CLI), embeddings for search, Wiki tab | Wiki entry created from proposal/text and committed; cache/search works after rebuild |
 | **7 — Windows switch** | Move to the Windows work machine; verify backend + Avalonia shell + Blazor UI unchanged; platform-specific config paths (`%APPDATA%`, `%LOCALAPPDATA%`), Credential Manager secrets | Eva runs on Windows with the Linux implementation intact |
 | **8 — Windows capture & audio** | `IScreenCaptureProvider` WGC implementation, `IAudioCaptureProvider` (NAudio/WASAPI mic + system-audio loopback), screen-recording toggle, full 60 s automatic worklog tick (stage 0 window titles + stage 1 WGC snapshots), Screen attachment button, Partial-screenshot overlay (shell) + backend crop | 60 s tick stable over a workday; region capture works; VRAM policy holds |
 | **9 — Windows providers** | M365GraphProvider (MSAL + Graph: mail/Teams counters, Copilot chat, wiki entry creation), GitHubCopilotProvider; provider selection by platform/config; Graph-based action handlers (`mail.draft`, `teams.draft`) | Counters live; Copilot question answered with M365 context; wiki entry committed; GitHub Copilot chat works |
@@ -705,7 +760,7 @@ Eva/
 | **Heuristic stages before VLM** | Accuracy, privacy ("reads window titles" ≠ "takes screenshots"), speed |
 | **Libra-TTS + faster-whisper behind a stateless HTTP sidecar** | Most mature paths for DE voice; HTTP contract keeps the sidecar replaceable later |
 | **M365 direct via Graph (MSAL)** | Official API, streaming available, no intermediary; conversation semantics mapped to Eva |
-| **SQLite + FTS5 (+ sqlite-vec)** | Embedded, no server; FTS5 included in Microsoft.Data.Sqlite |
+| **Git vault + SQLite/FTS5 cache (+ sqlite-vec)** | The Git data repository is the durable source of truth; SQLite is a rebuildable local index, FTS5 is included in Microsoft.Data.Sqlite |
 | **Inno Setup + runtime model download** | Slim installer, current models; offline variant available |
 | **Compact always-on-top widget + maximized 4-tab view** | User's explicit UI spec: counters, attachments, editable templates, one-line prompt, recording toggles, TODO/WorkLog/Chat/Wiki tabs |
 | **English by default, German optional** | English is the default for UI, STT/TTS, worklog and chat; German available as a setting (i18n resources from day one) |
@@ -718,7 +773,7 @@ Eva/
 1. **Prerequisites:** Windows 10 19041+/11; **.NET 10 SDK**; Git; Visual Studio 2026 (or Rider); for dev: Python 3.11+; optionally CUDA Toolkit (or use the CUDA build from llama.cpp releases).
 2. **Create repo:** `git init`, structure from §12, commit this document as `SPECS.md`.
 3. **Phase-0 spike first** (§14): download llama-server release + VisionPsy2 GGUF + mmproj (`models/download.ps1`), 50-line test: screenshot file → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. **Only build UI after the spike is green.** (The spike runs on Linux with a screenshot file as input; the WGC snapshot path arrives with Phase 8.)
-4. **Skeleton (Phase 1):** three projects — `Eva.Backend` (`net10.0`, Generic Host + Kestrel + DI + Serilog + SQLite, MockProvider wired in), `Eva.Web` (Blazor app served by the backend), `Eva.Shell` (`net10.0`, Avalonia 11.x: minimal thin-client shell — tray icon + widget chrome rendered with mock counters via the backend REST/SSE API).
+4. **Skeleton (Phase 1):** three projects — `Eva.Backend` (`net10.0`, Generic Host + Kestrel + DI + Serilog + Git vault repositories + SQLite cache, MockProvider wired in), `Eva.Web` (Blazor app served by the backend), `Eva.Shell` (`net10.0`, Avalonia 11.x: minimal thin-client shell — tray icon + widget chrome rendered with mock counters via the backend REST/SSE API).
 5. **Then** phases 2–6 on Linux in order (§14); phase 7 switches to the Windows work machine, phases 8–11 implement the Windows-only features there.
 
 **For AI-assisted development on Windows:** feed this document as context into every session. Open points are collected in §18 — resolve the ones that affect architecture first.
@@ -735,7 +790,7 @@ Eva/
 6. **Azure OpenAI:** available (key/endpoint)? Determines whether cloud chat is the default or local/M365 only.
 7. **M365 Copilot license + admin consent:** present/acquirable? (Phase-9 blocker)
 8. **JIRA:** Cloud or Server? Base URL, auth (PAT?), which projects/JQLs are relevant?
-9. **Wiki/Todo repo:** existing Git repo? Structure/conventions?
+9. **Git data vault:** existing repository or initialize a new one? Structure/conventions?
 10. **Code signing:** certificate available/can be requested?
 11. **Counter click behavior:** deep link to the source app vs. in-app view?
 12. **Continuous mic recording:** corporate policy on recording (meetings especially)?
