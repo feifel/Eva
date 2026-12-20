@@ -40,7 +40,7 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 1. **M365 Copilot access:** An official path exists — the Microsoft Graph **Copilot Chat API** (`POST /beta/copilot/conversations/{id}/chat`, plus streaming via `chatOverStream`). **Decision: call Graph directly via MSAL**, no intermediary gateway.
 2. **VisionPsy2 (verified, Dec 2026):** Tether AI Research / QVAC, sub-1B VLM (490M/850M) on a Qwen3.5 base, **Apache 2.0** (marketing wording "for research and education" — see Risks), **official GGUF builds with mmproj** (Q4_K_M-imat + mmproj-q8 = **~578 MB**), runs on llama.cpp / Transformers / vLLM. Benchmarks: #1 below 4B parameters (69.30 avg over 26 tasks), on par with models 5.6× larger.
 3. **Libra-TTS (verified, Nov 2026):** 0.3B TTS distilled from Qwen3-TTS-12Hz-1.7B, **Apache 2.0**, 16 languages including **German**, 8 fixed voices, backends MLX/CUDA/**ONNX (CPU)**, ~1–1.5 GB weights, Python library + CLI (no official OpenAI-form server → we ship a ~50-line wrapper). Young project → pin the revision.
-4. **STT:** faster-whisper **large-v3-turbo (int8)** (~1–1.6 GB) — the de-facto standard, solid for German (`small` is disappointing; stay with Turbo).
+4. **STT:** faster-whisper **large-v3-turbo (int8)** (~0.6–1.6 GB) — the de-facto standard, solid for German (`small` is disappointing; stay with Turbo).
 
 ---
 
@@ -62,8 +62,8 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 │  Backend (CROSS-PLATFORM .NET 10 — all logic lives here)     │
 │  ├── ASP.NET Core host: serves the Blazor UI + REST/SSE API  │
 │  │   on 127.0.0.1:<port>                                     │
-│  ├── Worklog pipeline (stage 0/1/2, segments, breaks)        │
-│  ├── Capture (IScreenCaptureProvider: WGC on Windows,       │
+│  ├── Worklog pipeline (stage 0/1, segments, breaks)          │
+│  ├── Capture (IScreenCaptureProvider: WGC on Windows,        │
 │  │          PipeWire ScreenCast/XFixes on Linux — two        │
 │  │          implementations, one interface; window titles,   │
 │  │          region-select overlay, clipboard)                │
@@ -82,16 +82,19 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 ┌──────▼───────┐ ┌────────▼────────┐ ┌───────▼─────────────────┐
 │ Browser tab  │ │ llama-server    │ │ Python voice sidecar    │
 │ (Blazor UI)  │ │ (llama.cpp)     │ │ (FastAPI, PyInstaller)  │
-│ · One .NET process, two UI surfaces:** the Avalonia shell (tray + always-on-top widget) and the Blazor browser UI (maximized view) run in the same process, sharing in-process DI — no IPC between UI and services. The Avalonia shell is deliberately minimal and is a **thin client**: the backend renders state (REST/SSE), the shell displays it and sends commands — exactly the same API the browser uses.
-- **Cross-platform backend, cross-platform shell:** all logic (capture, audio, worklog, LLM, storage, scheduler) is plain .NET 10 and runs unchanged on Linux. The Avalonia shell is cross-platform too (same widget code on Windows and Linux); only the platform capture/audio implementations and tray integration are OS-specific. A Linux port swaps those implementations behind their interfaces — the shell, backend, Blazor UI and sidecar stay unchanged.
-- **Blazor for the maximized view:** the four tabs are a Blazor app served by the backend on localhost — written once, reused unchanged on Linux
-│   view, 4    │ │   -850M Q4 +    │ │ · Libra-TTS (TTS)       │
-│   tabs       │ │   mmproj        │ │ · OpenAI audio-form     │
-│ · TODO /     │ │ · OpenAI-compat │ │   wrapper               │
-│   WorkLog /  │ │ · optional chat │ │ · stateless             │
-│   Chat / Wiki│ │   LLM           │ │                         │
+│ · TODO /     │ │ · VisionPsy2    │ │ · faster-whisper (STT)  │
+│   WorkLog /  │ │   -850M Q4 +    │ │ · Libra-TTS (TTS)       │
+│   Chat / Wiki│ │   mmproj        │ │ · OpenAI audio-form     │
+│              │ │ · OpenAI-compat │ │   wrapper               │
+│              │ │ · optional chat │ │ · stateless             │
+│              │ │   LLM           │ │                         │
 └──────────────┘ └─────────────────┘ └─────────────────────────┘
 ```
+
+**One .NET process, two UI surfaces:** the Avalonia shell (tray + always-on-top widget) and the Blazor browser UI (maximized view) run in the same process, sharing in-process DI — no IPC between UI and services. The Avalonia shell is deliberately minimal and is a **thin client**: the backend renders state (REST/SSE), the shell displays it and sends commands — exactly the same API the browser uses.
+
+- **Cross-platform backend, cross-platform shell:** all logic (capture, audio, worklog, LLM, storage, scheduler) is plain .NET 10 and runs unchanged on Linux. The Avalonia shell is cross-platform too (same widget code on Windows and Linux); only the platform capture/audio implementations and tray integration are OS-specific. A Linux port swaps those implementations behind their interfaces — the shell, backend, Blazor UI and sidecar stay unchanged.
+- **Blazor for the maximized view:** the four tabs are a Blazor app served by the backend on localhost — written once, reused unchanged on Linux.
 
 ### Why this shape
 
@@ -170,14 +173,14 @@ Small, frameless, always-on-top window; draggable; tray icon when closed. Defaul
 
 ### 5.2 Attachment buttons
 
-| Button | Behavior | (Avalonia shell), drag a rectangle, `Esc` cancels. The rectangle is sent to the **backend**, which crops the region from a single screen grab, downscales to ≤1024 px long edge, and attaches it to the next prompt. DPI-aware (per-monitor). |
+| Button | Behavior |
+|---|---|
+| **✂ Partial** | Region capture: click → a transparent fullscreen overlay (Avalonia shell), drag a rectangle, `Esc` cancels. The rectangle is sent to the **backend**, which crops the region from a single screen grab, downscales to ≤1024 px long edge, and attaches it to the next prompt. DPI-aware (per-monitor). |
 | **🖥 Screen** | Immediate capture of the primary monitor (all-monitor option in settings) **in the backend**, downscaled to ≤1024 px, attached. |
 | **📋 Text** | Reads clipboard text (Unicode/CF_TEXT) and attaches it. Optional setting: restore the previous clipboard after send (default: keep). |
 | **🎤 Talk** | STT + AI prompt: click → backend records the microphone (VAD auto-stop or second click, max 120 s) → faster-whisper (default `en`, configurable) → transcript lands in the one-line input, editable before send. |
 
 All capture and audio recording happens **in the .NET backend**, not in the browser — the widget and the Blazor UI are thin clients that trigger and display results. This keeps the capture path identical on Windows and (after swapping the platform implementation) on Linux.
-| **📋 Text** | Reads clipboard text (Unicode/CF_TEXT) and attaches it. Optional setting: restore the previous clipboard after send (default: keep). |
-| **🎤 Talk** | STT + AI prompt: click → record (VAD auto-stop or second click, max 120 s) → faster-whisper (default `en`, configurable) → transcript lands in the one-line input, editable before send. |
 
 Attachments live in RAM for the current turn only — except when the user explicitly uses the "Add this screenshot to my Todo List" template (§5.3), which persists the screenshot as a todo attachment.
 
@@ -211,10 +214,10 @@ Editable dropdown of prompt templates. Defaults (all user-editable; stored in SQ
 - Visible recording indicator in widget + tray while active (mic-in-use is also shown by Windows).
 - **System audio (optional, Windows):** NAudio WASAPI loopback capture of the default render device — records meeting audio (e.g., Teams) alongside the microphone. Behind `IAudioCaptureProvider`; on Linux the PipeWire monitor source is the equivalent. Off by default; capturing other participants' audio requires checking corporate meeting-recording policy (Open Question 12).
 - Note: the original feature note said "converted with TTS"; implemented here as **STT** (speech-to-text), since TTS is text-to-speech — see Open Questions to confirm. "Read aloud" (template 1) is the TTS path.
- — Blazor browser UI
 
-Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` in the default browser. Implemented as a **Blazor app served by the .NET backend** — the same UI runs unchanged on Linux. Remembers the last tab (localStorage); the browser tab can be pinned/bookmarked like a normal window. All data flows through the backend REST/SSE API (streaming chat responses via SSE); the backend pushes state changes (counters, recording status, new todos) to open browser tabs
-Opened/closed via the **⛶ Maximized** button; remembers last tab; can be pinned as a normal window.
+### 5.5 Maximized view — Blazor browser UI
+
+Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` in the default browser. Implemented as a **Blazor app served by the .NET backend** — the same UI runs unchanged on Linux. Remembers the last tab (localStorage); the browser tab can be pinned/bookmarked like a normal window. All data flows through the backend REST/SSE API (streaming chat responses via SSE); the backend pushes state changes (counters, recording status, new todos) to open browser tabs.
 
 **Tab 1 — TODO List**
 - Todos with title, status, due date, source (`manual | voice | worklog | screenshot | template`), and attachment (if any).
@@ -224,7 +227,7 @@ Opened/closed via the **⛶ Maximized** button; remembers last tab; can be pinne
 
 **Tab 2 — Work Log**
 - Timeline of work segments and breaks: task start time (from the first classified entry), task end, break start (= screen recording stopped), break end (= recording started again).
-- Per entry: date/time, project, task, activity, source stage (0/1/2), confidence, window title/process (reviewable, editable).
+- Per entry: date/time, project, task, activity, source stage (0/1), confidence, window title/process (reviewable, editable).
 - Day/week grouping, filters, export (Markdown/CSV), push entries to JIRA or Wiki on demand.
 
 **Tab 3 — Chat**
@@ -299,7 +302,9 @@ All capture runs **in the .NET backend** (not in the browser), behind platform i
 - **Clipboard:** `Clipboard.GetText` with format fallbacks; optional restore-after-send.
 - **Audio:** NAudio/WASAPI microphone capture **and** system-audio loopback capture (default render device), both in the backend; WAV chunks sent to the sidecar via HTTP. (`IAudioCaptureProvider`; Linux: PipeWire monitor source / `pw-record` later.)
 
-### 6.3 LLM abswith four implementations, selected by configuration (and platform):
+### 6.3 LLM providers
+
+Four implementations, selected by configuration (and platform):
 
 | Provider | Base URL | Purpose | Platform |
 |---|---|---|---|
@@ -309,9 +314,7 @@ All capture runs **in the .NET backend** (not in the browser), behind platform i
 | `MockProvider` | — | canned responses for tests and UI development without models | all |
 
 - **Default selection:** Windows → M365 Copilot if signed in, else GitHub Copilot; Linux → GitHub Copilot or the configured OpenAI-compatible endpoint.
-- **Vision** (stage 1 classification, template 6) always goes through `OpenAiCompatProvider` pointed at the local llama-server (VisionPsy2) — identical on both platforms.dpoint available → open questions) |
-| `M365GraphProvider` | graph.microsoft.com (beta) | M365 Copilot knowledge (§6.4) — conversation semantics, not stateless OpenAI form |
-| `MockProvider` | — | canned responses for tests and UI development without models |
+- **Vision** (stage 1 classification, template 6) always goes through `OpenAiCompatProvider` pointed at the local llama-server (VisionPsy2) — identical on both platforms.
 
 ### 6.4 M365 Copilot (direct via Graph)
 
@@ -477,7 +480,7 @@ public interface IVisionProvider
 
 public interface IVoiceProvider
 {
-    Task<TranscriptResult> TranscribeAsync(Stream wav, string language = "de", CancellationToken ct = default);
+    Task<TranscriptResult> TranscribeAsync(Stream wav, string language = "en", CancellationToken ct = default);
     IAsyncEnumerable<AudioChunk> SpeakAsync(SpeakRequest request, CancellationToken ct = default);
     IReadOnlyList<VoiceInfo> Voices { get; }
     VoiceCapabilities Capabilities { get; }    // streaming, offline, de, …
@@ -520,8 +523,7 @@ public interface IActionHandler
 }
 ```
 
-Sidecar contracshell + backend + Blazor host) | ~400 MB | — | |
-| Browser tab (Blazor UI) | ~300–5(table). VLM JSON schema: see §6.1.
+Sidecar contract: see §6.5. VLM JSON schema: see §6.1.
 
 ---
 
@@ -571,13 +573,14 @@ Sidecar contracshell + backend + Blazor host) | ~400 MB | — | |
 ---
 
 ## 11. Distribution
-.NET backend + Avalonia shell, sidecar exe, llama-server binary, no models). On first start the backend launches and opens the Blazor UI in the default browser.
+
+- **What ships:** installer contains .NET backend + Avalonia shell, sidecar exe, llama-server binary, no models. On first start the backend launches and opens the Blazor UI in the default browser.
 - **Linux port (future):** same backend + sidecar + llama-server (Linux builds) + the **same Avalonia shell** (cross-platform); only the capture/audio implementations are swapped — `IScreenCaptureProvider` gets a second implementation (PipeWire ScreenCast portal on Wayland, XFixes on X11; WGC stays Windows-only) and `IAudioCaptureProvider` gets a PipeWire implementation — plus tray integration (StatusNotifierItem). Packaging: AppImage/deb/flatpak
 - **Installer:** Inno Setup → `Eva-Setup.exe` (~150–250 MB: Avalonia app, sidecar exe, llama-server binary, no models).
 - **First start:** model downloads with progress (VisionPsy2 ~578 MB; Whisper turbo ~0.6–1.6 GB; Libra ~1–1.5 GB) into `%LOCALAPPDATA%\Eva\models`. **Offline installer** variant (~3.5 GB) for firewalls/air-gap.
 - **Updates:** v1 manual (new installer + optional version-check endpoint); MSIX/Squirrel as a later option.
 - **Signing:** OV/EV certificate when available (open question); until then colleagues use "More info → Run anyway".
-- **First-run setup:** hardware detection (GPU/VRAM) → `-ngl` recommendation; language pack check for `de-DE` OCR; provider sign-in (MSAL browser flow).
+- **First-run setup:** hardware detection (GPU/VRAM) → `-ngl` recommendation; provider sign-in (MSAL browser flow).
 
 ---
 
@@ -587,7 +590,8 @@ Sidecar contracshell + backend + Blazor host) | ~400 MB | — | |
 Eva/
 ├── SPECS.md                      ← this document
 ├── README.md
-├── ├── Eva.Backend/              ← CROSS-PLATFORM .NET 10 (net10.0) — all logic
+├── src/
+│   ├── Eva.Backend/              ← CROSS-PLATFORM .NET 10 (net10.0) — all logic
 │   │   ├── Program.cs            (Generic Host + Kestrel on 127.0.0.1)
 │   │   ├── Api/                  (REST + SSE endpoints for widget & Blazor UI)
 │   │   ├── Services/
@@ -727,12 +731,12 @@ Eva/
 8. **JIRA:** Cloud or Server? Base URL, auth (PAT?), which projects/JQLs are relevant?
 9. **Wiki/Todo repo:** existing Git repo? Structure/conventions?
 10. **Code signing:** certificate available/can be requested?
-14. **GitHub Copilot API:** which endpoint/auth exactly (Copilot Chat API vs. Models API), and does the corporate account allow it? Determines whether it's the default Linux provider.
-15. **Blazor rendering mode:** interactive server-side rendering (SignalR) vs. WASM — spec assumes server-rendered Blazor served by the backend (simplest, no separate WASM hosting).
-16. **System-audio recording scope:** is recording meeting audio (Teams) a v1 feature or deferred? (Compliance: Open Question 12.)
 11. **Counter click behavior:** deep link to the source app vs. in-app view?
 12. **Continuous mic recording:** corporate policy on recording (meetings especially)?
 13. **Template editing UX:** in-widget quick edit enough, or full CRUD page in settings (spec assumes both)?
+14. **GitHub Copilot API:** which endpoint/auth exactly (Copilot Chat API vs. Models API), and does the corporate account allow it? Determines whether it's the default Linux provider.
+15. **Blazor rendering mode:** interactive server-side rendering (SignalR) vs. WASM — spec assumes server-rendered Blazor served by the backend (simplest, no separate WASM hosting).
+16. **System-audio recording scope:** is recording meeting audio (Teams) a v1 feature or deferred? (Compliance: Open Question 12.)
 
 ---
 
