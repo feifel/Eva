@@ -69,6 +69,21 @@ yourself.
   reconfigure it. Later (Phase 3+) the app's own ModelManager controls its own instance.
 - You may start the Eva app for verification (`dotnet run ...`) but **always stop it
   afterwards** — never leave orphaned servers or processes behind.
+- **Linux dev-box quirks (X11/KDE, NVIDIA)** — learned in Phase 0, see `spike/REPORT.md`:
+  - XGetImage/xwd are broken, `xdotool`/`scrot` absent. Window capture = Xlib
+    focus + `spectacle -a` (active-window grab); working loop: `spike/tools/capture-all.sh`.
+    PIL `ImageGrab` bbox only works when the window is topmost.
+  - python-Xlib lives in `/tmp/opencode/venv` (system pip is PEP-668-locked).
+  - snap chromium cannot do TLS here — render web fixtures headless with
+    Playwright (`spike/tools/shoot.js`), not the system browser.
+  - `pkill -f <pattern>` self-matches the calling shell when the pattern occurs in
+    its own command line — kill launched apps by PID instead.
+  - konsole rewrites `--title` (window title = `<cwd basename> : <command> — Konsole`);
+    match own windows by `_NET_WM_PID`. Dolphin is single-instance: `dolphin <path>`
+    opens a tab in the user's existing window — use `--new-window` + a unique folder
+    for isolated fixtures.
+  - The GPU (~90 % VRAM) belongs to Strata: Eva's own model runtimes are CPU-only
+    on Linux (`-ngl 0`, SPECS.md §8); never share or restart the Strata server.
 
 ## Binding rules (from SPECS.md)
 
@@ -87,7 +102,9 @@ yourself.
 
 ## Current state
 
-- Repository is greenfield: `SPECS.md` + agent-team configuration exist; product code
-  starts with Phase 0 (`prompts/phase-00-spike.md`).
+- **Phase 0 done** (commit `1373f87`, 2026-12-20): vision spike proven end-to-end
+  (llama.cpp b13558 + VisionPsy2-850M, CPU-only) — 20 golden fixtures, schema
+  100 %, activity 90 %, report + repro tooling in `spike/`. Next: **Phase 1**
+  (`prompts/phase-01-skeleton.md`).
 - `tests/smoke.spec.ts` + `playwright.config.ts` are a placeholder seed for the QA
   harness (it grows in Phases 1–3; see the `qa` agent's contract).
