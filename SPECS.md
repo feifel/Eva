@@ -649,18 +649,22 @@ Eva/
 
 ## 14. Roadmap / Milestones
 
+**Development order (binding):** development starts on **Linux** — everything cross-platform is implemented and verified there first. Windows-only features (screen/audio capture, M365 provider, installer/signing) are implemented **at the end**, after switching to the Windows work machine.
+
 | Phase | Content | Definition of Done |
 |---|---|---|
-| **0 — Spike (1–2 days)** | Console/mini-app: WGC snapshot → downscale 1024 px → llama-server + VisionPsy2 → JSON → measure latency. On the **Windows work machine**. | Tick end < 6 s p95; JSON success > 90 % on 20 golden screenshots; VRAM usage documented |
+| **0 — Spike (1–2 days)** | Console/mini-app: llama-server + VisionPsy2 → JSON → measure latency. On Linux, using a screenshot file as input (the WGC snapshot path is Windows-only and comes with Phase 8). | Tick end < 6 s p95; JSON success > 90 % on 20 golden screenshots; VRAM usage documented |
 | **1 — Skeleton** | Backend host (Kestrel on 127.0.0.1) + minimal Avalonia shell (tray icon, widget chrome with mock data, buttons present but inert), DI, config, Serilog, SQLite schema, MockProvider | App starts, tray icon, widget renders, settings persist |
-| **2 — Blazor UI + Chat** | Blazor app served by the backend: Chat tab with history + search, streaming responses (SSE); widget one-line prompt + send + template dropdown (8 defaults) + attachment buttons (Screen, Text) via backend API | End-to-end: prompt with attachment → streamed answer persisted and searchable in the browser UI |
-| **3 — Worklog** | Screen-recording toggle, stage 0/1 pipeline (VisionPsy2), rule engine, segments/breaks, Work Log tab, dedupe | 60 s tick stable over a workday; segments and breaks recorded; review/edit works |
-| **4 — Voice** | Sidecar (faster-whisper + Libra-TTS + wrapper), backend mic capture, Talk button (STT→prompt), Audio→TODO toggle (transcripts + TODO extraction), Read-aloud TTS, TODO tab with AI action proposals | Speech command (EN default, DE optional) → transcript → prompt; voice TODO appears with suggestion; TTS reads text aloud |
-| **5 — Vision + captures** | ModelManager, llama-server lifecycle, VLM classification in pipeline, Partial-screenshot overlay (shell) + backend crop, "Extract text from screenshot" (VisionPsy2), screenshot→todo | Ambiguous cases classified by VLM; region capture works; VRAM policy holds |
-| **6 — LLM providers** | M365GraphProvider (MSAL + Graph: mail/Teams counters, Copilot chat, wiki entry creation), GitHubCopilotProvider, OpenAiCompatProvider; provider selection by platform/config | Counters live; Copilot question answered with M365 context; wiki entry committed; GitHub Copilot chat works |
-| **7 — JIRA + Actions** | JIRA client (counters, issue create), action handlers ("ok, please do this"), Roadmap Ready counter | Todo suggestion executes end-to-end (e.g., JIRA issue created) |
-| **8 — Polish** | Installer, signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
-| **9 — Linux port (future)** | Same Avalonia shell (cross-platform); implement `IScreenCaptureProvider` for Linux (PipeWire ScreenCast portal on Wayland, XFixes on X11 — second implementation, same interface) and `IAudioCaptureProvider` (PipeWire), tray via StatusNotifierItem, drop M365 provider, verify backend + Blazor UI unchanged | Eva runs on Linux with only the capture/audio implementations and tray integration swapped |
+| **2 — Chat interface** | Blazor app served by the backend: Chat tab with history + search, streaming responses (SSE); widget one-line prompt + send + template dropdown (8 defaults) + attachment buttons (Text, Clipboard; Screen attachment activates with Phase 8) via backend API; OpenAiCompatProvider (llama-server / Azure OpenAI / OpenRouter) | End-to-end: prompt with text attachment → streamed answer persisted and searchable in the browser UI |
+| **3 — Vision & Voice sidecars** | ModelManager + llama-server lifecycle (VisionPsy2 resident, dynamic port, API key); Vision sidecar path: VLM classification, "Extract text from screenshot" (VisionPsy2), screenshot→todo (manual image attach on Linux); Voice sidecar (Python: faster-whisper + Libra-TTS + wrapper, HTTP contract per §6.5), Talk button (STT→prompt), Read-aloud TTS | VLM classifies and extracts text from attached screenshots; speech command (EN default, DE optional) → transcript → prompt; TTS reads text aloud |
+| **4 — Worklog generation** | Stage 0/1 pipeline (rule engine + VLM), segments/breaks, dedupe, Work Log tab, review/edit; on Linux: stage 0 degrades per §6.2 (no window enumeration on Wayland), stage 1 runs on manually attached screenshots; full 60 s automatic tick verified on Windows in Phase 8 | Pipeline produces entries with confidence values; segments and breaks recorded; review/edit works |
+| **5 — ToDo list maintenance** | TODO tab, AI action proposals, Audio→TODO toggle (transcripts + TODO extraction), action-handler registry ("ok, please do this") with platform-independent handlers (`todo.create`, `todo.schedule_reminder`, `wiki.create_entry`, `text.copy`, `url.open`) | Voice TODO appears with suggestion; todo suggestion executes end-to-end |
+| **6 — Wiki maintenance** | Markdown + YAML frontmatter wiki repo (path in settings), saving = commit (LibGit2Sharp or git CLI), embeddings for search, Wiki tab | Wiki entry created from proposal/text and committed; search works |
+| **7 — Windows switch** | Move to the Windows work machine; verify backend + Avalonia shell + Blazor UI unchanged; platform-specific config paths (`%APPDATA%`, `%LOCALAPPDATA%`), Credential Manager secrets | Eva runs on Windows with the Linux implementation intact |
+| **8 — Windows capture & audio** | `IScreenCaptureProvider` WGC implementation, `IAudioCaptureProvider` (NAudio/WASAPI mic + system-audio loopback), screen-recording toggle, full 60 s automatic worklog tick (stage 0 window titles + stage 1 WGC snapshots), Screen attachment button, Partial-screenshot overlay (shell) + backend crop | 60 s tick stable over a workday; region capture works; VRAM policy holds |
+| **9 — Windows providers** | M365GraphProvider (MSAL + Graph: mail/Teams counters, Copilot chat, wiki entry creation), GitHubCopilotProvider; provider selection by platform/config; Graph-based action handlers (`mail.draft`, `teams.draft`) | Counters live; Copilot question answered with M365 context; wiki entry committed; GitHub Copilot chat works |
+| **10 — JIRA integration** | JIRA client (REST v3, PAT: counters, issue create/transition/assign, sprint context), `jira.create_issue` handler, Roadmap Ready counter | Todo suggestion executes end-to-end (e.g., JIRA issue created) |
+| **11 — Polish & distribution** | Inno Setup installer, code signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
 
 ---
 
@@ -671,9 +675,9 @@ Eva/
 | 1 | **VisionPsy2 license:** Apache 2.0, but marketing wording "for research and education" | Check the license text; clarify before corporate distribution. Fallback: any other llama.cpp-native VLM behind the same `IVisionProvider` |
 | 2 | **VisionPsy2 very new (12/2026):** llama.cpp support version, German quality | Pin the llama.cpp release; golden-file tests with real DE/EN screenshots (Phase 0) |
 | 3 | **Graph Copilot Chat API is `/beta`** (MS: not supported for production) | Label the feature experimental/optional; core features (worklog, todos) do not depend on it |
-| 4 | **Admin consent + Copilot license** on the corporate tenant | Clarify with IT early (Phase 6); until then Mock/other providers |
+| 4 | **Admin consent + Copilot license** on the corporate tenant | Clarify with IT early (Phase 9); until then Mock/other providers |
 | 5 | **Libra-TTS young** (vendor benchmarks only, German unverified) | Pin revision; own-ears test with German sentences; Piper as fallback engine in config |
-| 6 | **faster-whisper turbo on CPU** (if GPU path has issues) | Measure latency in Phase 4; int8; sidecar lifecycle tuned |
+| 6 | **faster-whisper turbo on CPU** (if GPU path has issues) | Measure latency in Phase 3; int8; sidecar lifecycle tuned |
 | 7 | **sqlite-vec extension loading** in Microsoft.Data.Sqlite | Verify; fallback BLOB + manual cosine similarity (corpus is small) |
 | 8 | **VisionPsy2 as the only text-extraction path** (no Windows.Media.Ocr fallback) | Golden-file tests (§13) measure extraction quality on DE/EN screenshots; if quality is insufficient, add an OCR engine behind the same interface later |
 | 9 | **VRAM coexistence (8 GB):** VLM + local chat LLM | ModelManager coexistence policy (§8); prefer smaller chat model or eviction |
@@ -711,9 +715,9 @@ Eva/
 
 1. **Prerequisites:** Windows 10 19041+/11; **.NET 10 SDK**; Git; Visual Studio 2026 (or Rider); for dev: Python 3.11+; optionally CUDA Toolkit (or use the CUDA build from llama.cpp releases).
 2. **Create repo:** `git init`, structure from §12, commit this document as `SPECS.md`.
-3. **Phase-0 spike first** (§14): download llama-server release + VisionPsy2 GGUF + mmproj (`models/download.ps1`), 50-line test: WGC snapshot → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. **Only build UI after the spike is green.**
+3. **Phase-0 spike first** (§14): download llama-server release + VisionPsy2 GGUF + mmproj (`models/download.ps1`), 50-line test: screenshot file → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. **Only build UI after the spike is green.** (The spike runs on Linux with a screenshot file as input; the WGC snapshot path arrives with Phase 8.)
 4. **Skeleton (Phase 1):** three projects — `Eva.Backend` (`net10.0`, Generic Host + Kestrel + DI + Serilog + SQLite, MockProvider wired in), `Eva.Web` (Blazor app served by the backend), `Eva.Shell` (`net10.0`, Avalonia 11.x: minimal thin-client shell — tray icon + widget chrome rendered with mock counters via the backend REST/SSE API).
-5. **Then** phases 2–8 in order (§14); phase 9 (Linux port) only when actually needed.
+5. **Then** phases 2–6 on Linux in order (§14); phase 7 switches to the Windows work machine, phases 8–11 implement the Windows-only features there.
 
 **For AI-assisted development on Windows:** feed this document as context into every session. Open points are collected in §18 — resolve the ones that affect architecture first.
 
@@ -727,7 +731,7 @@ Eva/
 4. **Audio→TODO:** confirm the STT interpretation (original note said "TTS"; TTS is text-to-speech, the recording→text path is STT).
 5. **Action handlers:** v1 scope for "ok, please do this" — is the §6.8 registry right, which handlers first?
 6. **Azure OpenAI:** available (key/endpoint)? Determines whether cloud chat is the default or local/M365 only.
-7. **M365 Copilot license + admin consent:** present/acquirable? (Phase-6 blocker)
+7. **M365 Copilot license + admin consent:** present/acquirable? (Phase-9 blocker)
 8. **JIRA:** Cloud or Server? Base URL, auth (PAT?), which projects/JQLs are relevant?
 9. **Wiki/Todo repo:** existing Git repo? Structure/conventions?
 10. **Code signing:** certificate available/can be requested?
