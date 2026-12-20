@@ -63,7 +63,9 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 │  ├── ASP.NET Core host: serves the Blazor UI + REST/SSE API  │
 │  │   on 127.0.0.1:<port>                                     │
 │  ├── Worklog pipeline (stage 0/1/2, segments, breaks)        │
-│  ├── Capture (Windows.Graphics.Capture, window titles,       │
+│  ├── Capture (IScreenCaptureProvider: WGC on Windows,       │
+│  │          PipeWire ScreenCast/XFixes on Linux — two        │
+│  │          implementations, one interface; window titles,   │
 │  │          region-select overlay, clipboard)                │
 │  ├── AudioCapture (NAudio/WASAPI mic + system-audio          │
 │  │          loopback) → HTTP → sidecar                       │
@@ -110,7 +112,7 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 | UI (maximized view) | **Blazor** (browser UI, served by the backend) | tabs TODO/WorkLog/Chat/Wiki; runs in the default browser on localhost; reusable unchanged on Linux |
 | DI/Hosting | Microsoft.Extensions.DependencyInjection + Generic Host + ASP.NET Core (Kestrel) | inside the single .NET process; serves Blazor UI + REST/SSE API on 127.0.0.1 |
 | Language/Runtime | **.NET 10** (LTS) | C# 14; backend and Avalonia shell are both cross-platform (`net10.0`) |
-| Capture | Windows.Graphics.Capture (WinRT) + P/Invoke (window titles) | Win10 1903+; `EnumWindows`/`GetWindowText`/`GetForegroundWindow`; region overlay window; behind `IScreenCaptureProvider` (Linux: PipeWire/portal later) |
+| Capture | Windows.Graphics.Capture (WinRT) + P/Invoke (window titles) | Win10 1903+; `EnumWindows`/`GetWindowText`/`GetForegroundWindow`; region overlay window; behind `IScreenCaptureProvider` — **two implementations, not one**: WGC on Windows, PipeWire ScreenCast portal on Linux (XFixes on X11); no shared pixel-capture path exists (Wayland blocks it by design) |
 | Text extraction | **VisionPsy2 only** (no Windows.Media.Ocr) | single OCR/VLM path on all platforms; simpler and portable |
 | LLM (local) | **llama-server** (llama.cpp release binary) | VisionPsy2-850M Q4_K_M-imat + mmproj-q8 (~578 MB); optional local chat LLM |
 | LLM (cloud) | **M365 Copilot Graph API** (Windows only) · **GitHub Copilot API** · **any OpenAI-compatible endpoint** | Graph API is `/beta` → see Risks; M365 unavailable on Linux → GitHub Copilot / OpenAI-compatible fallback |
@@ -285,10 +287,14 @@ Then: dedupe (same window context → no new entry, just extend the current span
 
 ### 6.2 Capture
 
-All capture runs **in the .NET backend** (not in the browser), behind platform interfaces so a Linux port only swaps implementations:
+All capture runs **in the .NET backend** (not in the browser), behind platform interfaces so a Linux port only swaps implementations.
 
-- **Windows.Graphics.Capture** (WinRT) for snapshots: per-monitor DPI aware, faster than BitBlt, works with DWM composition. (`IScreenCaptureProvider` → Windows implementation; Linux: PipeWire/xdg-desktop-portal later.)
-- **Region select:** transparent fullscreen overlay window (Avalonia shell) for the drag rectangle; the backend performs the capture and crop from a single grab.
+**Decision (binding): screen capture uses Windows.Graphics.Capture (WGC) on Windows and the PipeWire ScreenCast portal on Linux — two separate implementations behind the same `IScreenCaptureProvider` interface, not one shared implementation.** There is no cross-platform pixel-capture path: Wayland blocks global framebuffer access by design (a transparent overlay can only ever show its own pixels), so the capture layer is inherently per-platform. The interface, the region-select overlay, the downscale step and all consumers are shared; only the pixel source differs.
+
+- **Windows implementation — Windows.Graphics.Capture** (WinRT): per-monitor DPI aware, faster than BitBlt, works with DWM composition; per-window/per-monitor/region targeting without admin rights.
+- **Linux implementation — PipeWire ScreenCast portal** (xdg-desktop-portal): continuous-capture stream, one user consent per session, then unlimited snapshots — the only Wayland-safe path for the automatic 60 s tick (the interactive `org.freedesktop.portal.Screenshot` portal requires a consent dialog per grab and is unusable for background capture). On X11 sessions the same interface is served by a direct XFixes/`XGetImage` implementation (no consent needed). Session type is detected at startup (`XDG_SESSION_TYPE`).
+- **Degraded mode (Wayland without portal support):** stage 0 window info is unavailable (Wayland blocks global window enumeration by design) and stage 1 is skipped; the worklog records nothing until capture becomes available. KDE's KWin D-Bus APIs are a possible KDE-only shortcut, not a supported path.
+- **Region select:** transparent fullscreen overlay window (Avalonia shell) for the drag rectangle — shared code on all platforms; the backend performs the capture and crop from a single grab.
 - **Window titles/process:** P/Invoke on `user32.dll` (`GetForegroundWindow`, `GetWindowText`, `GetWindowThreadProcessId`, `EnumWindows`) — no heavy dependencies. (Linux/X11: X11 APIs; Wayland: blocked by design → stage 0 degrades to stage 1 there.)
 - **Clipboard:** `Clipboard.GetText` with format fallbacks; optional restore-after-send.
 - **Audio:** NAudio/WASAPI microphone capture **and** system-audio loopback capture (default render device), both in the backend; WAV chunks sent to the sidecar via HTTP. (`IAudioCaptureProvider`; Linux: PipeWire monitor source / `pw-record` later.)
@@ -480,6 +486,11 @@ public interface IVoiceProvider
 public interface IScreenCaptureProvider
 {
     // Snapshot, downscaled to maxLongEdge (default 1024). Image lives in RAM only.
+    // Two implementations behind this interface, not one:
+    //   Windows: Windows.Graphics.Capture (WGC)
+    //   Linux:   PipeWire ScreenCast portal (Wayland) / XFixes (X11)
+    // There is no cross-platform pixel-capture path — Wayland blocks global
+    // framebuffer access by design, so the pixel source is always per-platform.
     Task<CaptureResult> CaptureForegroundAsync(int maxLongEdge = 1024, CancellationToken ct = default);
     // Region capture (overlay rectangle comes from the Avalonia shell; backend crops)
     Task<CaptureResult> CaptureRegionAsync(Rectangle screenRegion, CancellationToken ct = default);
@@ -561,7 +572,7 @@ Sidecar contracshell + backend + Blazor host) | ~400 MB | — | |
 
 ## 11. Distribution
 .NET backend + Avalonia shell, sidecar exe, llama-server binary, no models). On first start the backend launches and opens the Blazor UI in the default browser.
-- **Linux port (future):** same backend + sidecar + llama-server (Linux builds) + the **same Avalonia shell** (cross-platform); only the capture/audio implementations (PipeWire) and tray integration (StatusNotifierItem) are swapped. Packaging: AppImage/deb/flatpak
+- **Linux port (future):** same backend + sidecar + llama-server (Linux builds) + the **same Avalonia shell** (cross-platform); only the capture/audio implementations are swapped — `IScreenCaptureProvider` gets a second implementation (PipeWire ScreenCast portal on Wayland, XFixes on X11; WGC stays Windows-only) and `IAudioCaptureProvider` gets a PipeWire implementation — plus tray integration (StatusNotifierItem). Packaging: AppImage/deb/flatpak
 - **Installer:** Inno Setup → `Eva-Setup.exe` (~150–250 MB: Avalonia app, sidecar exe, llama-server binary, no models).
 - **First start:** model downloads with progress (VisionPsy2 ~578 MB; Whisper turbo ~0.6–1.6 GB; Libra ~1–1.5 GB) into `%LOCALAPPDATA%\Eva\models`. **Offline installer** variant (~3.5 GB) for firewalls/air-gap.
 - **Updates:** v1 manual (new installer + optional version-check endpoint); MSIX/Squirrel as a later option.
@@ -645,7 +656,7 @@ Eva/
 | **6 — LLM providers** | M365GraphProvider (MSAL + Graph: mail/Teams counters, Copilot chat, wiki entry creation), GitHubCopilotProvider, OpenAiCompatProvider; provider selection by platform/config | Counters live; Copilot question answered with M365 context; wiki entry committed; GitHub Copilot chat works |
 | **7 — JIRA + Actions** | JIRA client (counters, issue create), action handlers ("ok, please do this"), Roadmap Ready counter | Todo suggestion executes end-to-end (e.g., JIRA issue created) |
 | **8 — Polish** | Installer, signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
-| **9 — Linux port (future)** | Same Avalonia shell (cross-platform); swap capture/audio implementations (PipeWire), tray via StatusNotifierItem, drop M365 provider, verify backend + Blazor UI unchanged | Eva runs on Linux with only the capture/audio implementations and tray integration swapped |
+| **9 — Linux port (future)** | Same Avalonia shell (cross-platform); implement `IScreenCaptureProvider` for Linux (PipeWire ScreenCast portal on Wayland, XFixes on X11 — second implementation, same interface) and `IAudioCaptureProvider` (PipeWire), tray via StatusNotifierItem, drop M365 provider, verify backend + Blazor UI unchanged | Eva runs on Linux with only the capture/audio implementations and tray integration swapped |
 
 ---
 
@@ -677,6 +688,7 @@ Eva/
 | **Server renders, shell displays (thin-client widget)** | The widget contains no business logic: the backend renders state via REST/SSE, the Avalonia shell displays it and sends commands — the same API the Blazor UI uses, so widget and maximized view can never drift apart |
 | **Avalonia instead of WPF for the shell** | Cross-platform (Windows + Linux from one codebase), Skia-rendered (identical look everywhere), frameless/always-on-top/transparent windows first-class, small footprint (~few MB, no Electron-style runtime); KDE honors always-on-top via `Topmost=true` or window rules |
 | **Capture & audio in the backend** | Browser capture (getDisplayMedia/getUserMedia) can't run the 60 s background pipeline reliably and is Windows-limited for system audio; backend capture (WGC/WASAPI) works headless and maps cleanly to Linux equivalents (PipeWire/portal) |
+| **Screen capture: WGC + PipeWire ScreenCast, two implementations behind one interface** | No cross-platform pixel-capture path exists — Wayland blocks global framebuffer access by design (a transparent overlay only shows its own pixels). `IScreenCaptureProvider` is shared; the pixel source is WGC on Windows and the PipeWire ScreenCast portal on Linux (XFixes on X11). One consent per session on Wayland, then unlimited snapshots for the 60 s tick |
 | **VisionPsy2 as the only text-extraction path** | One VLM path on all platforms; drops the Windows.Media.Ocr dependency and its language-pack risk |
 | **LLM providers: M365 Graph + GitHub Copilot + OpenAI-compatible** | M365 Copilot is Windows-only (corporate tenant); GitHub Copilot and any OpenAI-compatible endpoint work on both platforms; provider selection by platform/config |
 | **llama-server as local runtime** | Single binary, OpenAI-compatible HTTP API, supports VisionPsy2 GGUF + mmproj; Eva controls lifecycle |
