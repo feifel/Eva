@@ -38,6 +38,14 @@ appsettings.Local.json
 tmp/
 temp/
 *.tmp
+Logs/
+
+# --- Eva runtime artifacts (local data, never committed) ---
+qa/out/
+Models/
+*.db
+*.db-wal
+*.db-shm
 
 # --- OS files ---
 .DS_Store

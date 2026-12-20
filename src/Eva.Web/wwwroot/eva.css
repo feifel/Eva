@@ -1,0 +1,88 @@
+:root {
+    --eva-bg: #16181d;
+    --eva-panel: #1f232b;
+    --eva-border: #2e3440;
+    --eva-text: #e8eaf0;
+    --eva-muted: #9aa3b2;
+    --eva-accent: #6ea8fe;
+}
+
+body {
+    margin: 0;
+    background: var(--eva-bg);
+    color: var(--eva-text);
+    font-family: "Segoe UI", "Inter", system-ui, sans-serif;
+}
+
+.eva-shell {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+}
+
+.eva-header {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    padding: 0.9rem 1.4rem;
+    background: var(--eva-panel);
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.eva-logo {
+    font-weight: 700;
+    font-size: 1.2rem;
+    color: var(--eva-accent);
+}
+
+.eva-subtitle {
+    color: var(--eva-muted);
+}
+
+.eva-spacer {
+    flex: 1;
+}
+
+.eva-version {
+    color: var(--eva-muted);
+    font-size: 0.8rem;
+}
+
+.eva-main {
+    flex: 1;
+    padding: 1.4rem;
+    max-width: 1100px;
+    margin: 0 auto;
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.eva-intro {
+    color: var(--eva-muted);
+    max-width: 60ch;
+}
+
+.eva-tabs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 1rem;
+    margin-top: 1.5rem;
+}
+
+.eva-tab {
+    background: var(--eva-panel);
+    border: 1px solid var(--eva-border);
+    border-radius: 10px;
+    padding: 1rem 1.1rem;
+}
+
+.eva-tab h2 {
+    margin: 0 0 0.5rem;
+    font-size: 1.05rem;
+}
+
+.eva-tab p {
+    margin: 0;
+    color: var(--eva-muted);
+    font-size: 0.9rem;
+}

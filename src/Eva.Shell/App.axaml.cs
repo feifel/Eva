@@ -1,0 +1,103 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Markup.Xaml;
+using Avalonia.Platform;
+using Eva.Shell.Services;
+using Eva.Shell.ViewModels;
+using Eva.Shell.Views;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Eva.Shell;
+
+public partial class App : Application
+{
+    private readonly IServiceProvider _services;
+
+    public App(IServiceProvider services) => _services = services;
+
+    public override void Initialize() => AvaloniaXamlLoader.Load(this);
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            // Close (✕) hides the window into the tray — only the tray's Quit ends
+            // the process (ShutdownMode.OnExplicitShutdown).
+            desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
+            var config = _services.GetRequiredService<ShellConfig>();
+            Strings.Load(config.Language);
+
+            var tray = _services.GetRequiredService<TrayController>();
+
+            // -- Tray (programmatic; see App.axaml comment for why) ----------------------
+            CreateTrayIcon(tray);
+
+            // -- Widget -------------------------------------------------------------------
+            var viewModel = _services.GetRequiredService<WidgetViewModel>();
+            var window = new WidgetView { DataContext = viewModel };
+            tray.AttachWindow(window);
+            desktop.MainWindow = window;
+            window.Show();
+
+            // -- State polling (GET /api/state, ~5 s; offline-safe) ----------------------
+            _services.GetRequiredService<StatePollingService>().Start();
+        }
+
+        base.OnFrameworkInitializationCompleted();
+    }
+
+    /// <summary>
+    /// Builds the Avalonia TrayIcon (Windows: native tray, Linux: StatusNotifierItem —
+    /// KDE honors it) with the Phase 1 menu: Show Widget / Open Maximized View / Quit.
+    /// Any failure (no tray host on this DE) is logged, never fatal.
+    /// </summary>
+    private void CreateTrayIcon(TrayController tray)
+    {
+        try
+        {
+            // Static AssetLoader helper (Avalonia.Platform) — avoids the AvaloniaLocator
+            // name-resolution pitfall when 'using Avalonia.Platform' is in scope.
+            Stream? iconStream = null;
+            try
+            {
+                iconStream = Avalonia.Platform.AssetLoader.Open(
+                    new Uri("avares://Eva.Shell/Assets/eva-tray.png"));
+            }
+            catch (Exception assetEx)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Eva.Shell] tray icon asset missing: {assetEx.Message}");
+            }
+
+            var trayIcon = new TrayIcon
+            {
+                Icon = iconStream is null ? null : new WindowIcon(iconStream),
+                ToolTipText = Strings.Get("tray.tooltip"),
+                // Click on the icon itself (Windows + some Linux DEs) restores the widget.
+                Command = tray.ShowWidgetCommand,
+                Menu = new NativeMenu(),
+            };
+
+            trayIcon.Menu.Items.Add(new NativeMenuItem(Strings.Get("tray.showWidget"))
+            {
+                Command = tray.ShowWidgetCommand,
+            });
+            trayIcon.Menu.Items.Add(new NativeMenuItem(Strings.Get("tray.openMaximized"))
+            {
+                Command = tray.OpenMaximizedViewCommand,
+            });
+            trayIcon.Menu.Items.Add(new NativeMenuItemSeparator());
+            trayIcon.Menu.Items.Add(new NativeMenuItem(Strings.Get("tray.quit"))
+            {
+                Command = tray.QuitCommand,
+            });
+
+            TrayIcon.SetIcons(this, new TrayIcons { trayIcon });
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Eva.Shell] tray icon unavailable: {ex.Message}");
+        }
+    }
+}

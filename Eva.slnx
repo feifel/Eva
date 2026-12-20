@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="src/Eva.Backend/Eva.Backend.csproj" />
+  <Project Path="src/Eva.Web/Eva.Web.csproj" />
+  <Project Path="src/Eva.Shell/Eva.Shell.csproj" />
+  <Project Path="tests/Eva.Tests/Eva.Tests.csproj" />
+</Solution>

@@ -402,13 +402,14 @@ EvaData/
 ├── transcripts/                 # append-oriented JSONL
 ├── settings/
 │   └── settings.json
+├── templates/                    # durable template records (CRUD per §5.3)
 ├── attachments/                  # only explicit user-attached files
 └── .eva/
     ├── index.sqlite              # local cache/index; never committed
     └── lock                      # backend write coordination; never committed
 ```
 
-The vault's `.gitignore` excludes `.eva/`, temporary files and any locally generated artifacts. The `.eva/index.sqlite` cache can be deleted and rebuilt from the vault.
+The vault's `.gitignore` excludes `.eva/`, temporary files and any locally generated artifacts. The `.eva/index.sqlite` cache can be deleted and rebuilt from the vault. **Implementation note (Phase 1):** the cache lives outside the vault at `LocalApplicationData/Eva/eva-cache.db` and write coordination uses an in-process semaphore instead of the `.eva/lock` file — see §16.
 
 #### Record formats
 
@@ -819,7 +820,10 @@ Eva/
 | **Git data vault: new Eva-Data repository** | Initialize a new repository named `Eva-Data`; use the directory structure and conventions from §6.7 |
 | **Counter click: filtered Todo List** | Clicking a counter switches to the Todo List and filters it by the counter category; every counter increment creates a Todo entry assigned to that category |
 | **Continuous recording: consent-based opt-in** | Recording is allowed with explicit consent; the setting remains off by default and the UI shows recording status |
-| **Templates: settings.json only** | The template list is configured only in `settings.json`; v1 does not add template CRUD or quick-edit UI |
+| **Templates: full CRUD per §5.3 (supersedes earlier "settings.json only")** | §5.3 defines an editable dropdown (add/edit/delete/reorder + "New template…"); the 8 defaults are seeded from code, user templates are stored durably in the Git vault (`templates/`) and mirrored in the rebuildable SQLite cache. The earlier "settings.json only, no CRUD" decision is withdrawn — it contradicted §5.3 and the Phase 1/2 missions |
+| **SQLite cache lives outside the vault** | Cache DB at `LocalApplicationData/Eva/eva-cache.db` (per-platform data dir), not `vault/.eva/index.sqlite` as sketched in §6.7; keeps the durable vault clean and the cache trivially deletable/rebuildable |
+| **No `.eva/lock` file lock (Phase 1)** | Single-process app: writes are coordinated by an in-process per-vault semaphore + atomic tmp+rename; the `.eva/lock` file from the §6.7 sketch is deferred until a second writer exists |
+| **`EvaRectangle` instead of `System.Drawing.Rectangle` (§7)** | Cross-platform net10.0 without Windows-only drawing assemblies; same semantics (x, y, width, height) |
 | **GitHub Copilot: browser OAuth like OpenCode** | Use the browser/GitHub-Copilot login flow like OpenCode for the corporate GitHub account. SDK vs. direct API vs. LiteLLM proxy remains an implementation decision |
 | **Blazor: interactive server-side rendering via SignalR** | The maximized view is served by the same local backend process; server-side rendering avoids separate WASM hosting and keeps the REST/SSE contract shared |
 | **Linux dev (Phases 0–6): Eva model runtimes CPU-only** | The dev GPU is occupied by the user-managed Strata server (the OpenCode team's model, ~14.6 of 16 GB VRAM; ~128 GB RAM). Eva starts its own llama-server instances (VisionPsy2, local chat LLM) with `-ngl 0`; Nemotron/faster-whisper/Libra-TTS are CPU-based by default anyway. Phase 0 records CPU latencies; the GPU-based targets (§8) are re-validated on the Windows target from Phase 7/8 |

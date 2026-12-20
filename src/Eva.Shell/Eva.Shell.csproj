@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Eva.Shell</RootNamespace>
+    <AssemblyName>Eva.Shell</AssemblyName>
+    <Version>0.1.0</Version>
+    <!-- Compiled bindings: fail fast on typos in {Binding} paths (thin-client contract). -->
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <!-- No Windows-only APIs in Phase 0-6 (binding rule, SPECS.md §14) — the same
+         Avalonia code runs on Windows (Phase 7) and Linux unchanged. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.24" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.24" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.24" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.24" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.16" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Tray + window icon assets. -->
+    <AvaloniaResource Include="Assets/**" />
+    <!-- i18n string sets (§10) — en default, de optional. Dash naming keeps them as
+         NEUTRAL resources embedded in the main assembly; a ".en."/.de." dot pattern
+         would make the SDK compile them into per-culture satellite DLLs instead. -->
+    <EmbeddedResource Include="Resources/Strings-*.json" />
+  </ItemGroup>
+
+</Project>

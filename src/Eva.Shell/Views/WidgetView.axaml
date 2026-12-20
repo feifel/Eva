@@ -1,0 +1,297 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:Eva.Shell.ViewModels"
+        x:Class="Eva.Shell.Views.WidgetView"
+        x:DataType="vm:WidgetViewModel"
+        Title="{Binding AppTitle}"
+        Width="380" Height="260"
+        MinWidth="330" MinHeight="230"
+        Topmost="True"
+        CanResize="True"
+        SystemDecorations="None"
+        Background="Transparent"
+        TransparencyLevelHint="Transparent"
+        Icon="/Assets/eva.png"
+        FontFamily="Inter"
+        FontSize="12">
+
+  <!-- §5.1 layout: counter strip + window controls / attachment buttons /
+       template dropdown / one-line prompt + Send / recording toggles + ⛶ Maximized.
+       Frameless, always-on-top, dark; drag anywhere that is not an interactive control. -->
+  <!-- Version lives in the root tooltip (spec has no version display) -->
+  <Border Classes="widget-root" CornerRadius="10"
+          ToolTip.Tip="{Binding VersionText}"
+          Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
+    <Grid RowDefinitions="Auto,Auto,Auto,*,Auto" Margin="12,10,12,10">
+
+      <!-- Row 0 — counter strip (§5.6) + minimize/close. Tiles are inert in Phase 1. -->
+      <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+        <ItemsControl ItemsSource="{Binding Counters}" VerticalAlignment="Center">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <StackPanel Orientation="Horizontal" Spacing="6"/>
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate DataType="vm:CounterTileViewModel">
+              <Button Classes="counter-tile"
+                      ToolTip.Tip="{Binding Label}"
+                      Opacity="{Binding TileOpacity}"
+                      Padding="8,4" CornerRadius="6">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <TextBlock Text="{Binding Glyph}" FontSize="13"/>
+                  <TextBlock Text="{Binding Value}" FontSize="13" FontWeight="SemiBold"/>
+                </StackPanel>
+              </Button>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+          <Button Classes="window-btn"
+                  Command="{Binding MinimizeCommand}"
+                  ToolTip.Tip="{Binding TooltipMinimize}"
+                  Content="─"/>
+          <Button Classes="window-btn window-btn-close"
+                  Command="{Binding CloseToTrayCommand}"
+                  ToolTip.Tip="{Binding TooltipClose}"
+                  Content="✕"/>
+        </StackPanel>
+      </Grid>
+
+      <!-- Row 1 — attachment buttons (§5.2), present but inert (Phase 2+).
+           Chip content is a SPLIT layout (glyph TextBlock + label TextBlock, same
+           pattern as the counter tiles): a single mixed "emoji + latin" string made
+           Avalonia's shaper under-measure the run and hard-clip the tail ("✂ Pari").
+           Horizontal gaps come from the WrapPanel Spacing, not chip margins (A5). -->
+      <StackPanel Grid.Row="1" Margin="0,10,0,0" Spacing="10">
+        <Separator Classes="hsep"/>
+        <WrapPanel Orientation="Horizontal">
+          <Button Classes="chip" Command="{Binding AttachPartialCommand}"
+                  ToolTip.Tip="{Binding TooltipInert}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <TextBlock Text="✂" FontSize="13" VerticalAlignment="Center"/>
+              <TextBlock Text="{Binding AttachPartialLabel}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Button Classes="chip" Command="{Binding AttachScreenCommand}"
+                  ToolTip.Tip="{Binding TooltipInert}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <TextBlock Text="🖥" FontSize="13" VerticalAlignment="Center"/>
+              <TextBlock Text="{Binding AttachScreenLabel}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Button Classes="chip" Command="{Binding AttachTextCommand}"
+                  ToolTip.Tip="{Binding TooltipInert}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <TextBlock Text="📋" FontSize="13" VerticalAlignment="Center"/>
+              <TextBlock Text="{Binding AttachTextLabel}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Button Classes="chip" Command="{Binding AttachTalkCommand}"
+                  ToolTip.Tip="{Binding TooltipInert}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <TextBlock Text="🎤" FontSize="13" VerticalAlignment="Center"/>
+              <TextBlock Text="{Binding AttachTalkLabel}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+        </WrapPanel>
+      </StackPanel>
+
+      <!-- Row 2 — template dropdown (§5.3); selecting fills the prompt (raw body, Phase 1).
+           Avalonia 11.3 has no ComboBox watermark → placeholder is an overlay TextBlock
+           shown while nothing is selected (IsHitTestVisible=False keeps clicks on the combo). -->
+      <Grid Grid.Row="2" Margin="0,10,0,0">
+        <ComboBox Classes="widget-combo"
+                  ItemsSource="{Binding Templates}"
+                  SelectedItem="{Binding SelectedTemplate, Mode=TwoWay}"
+                  HorizontalAlignment="Stretch">
+          <ComboBox.ItemTemplate>
+            <DataTemplate DataType="vm:TemplateOption">
+              <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/>
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+        <TextBlock Classes="combo-placeholder"
+                   Text="{Binding TemplatePlaceholder}"
+                   Margin="11,0,0,0" VerticalAlignment="Center"
+                   IsHitTestVisible="False"
+                   IsVisible="{Binding !HasTemplate}"/>
+      </Grid>
+
+      <!-- Row 3 — one-line prompt + Send (Send inert until Phase 2). -->
+      <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="0,10,0,0"
+            VerticalAlignment="Stretch">
+        <TextBox Classes="widget-prompt"
+                 Text="{Binding PromptText, Mode=TwoWay}"
+                 Watermark="{Binding PromptPlaceholder}"
+                 VerticalAlignment="Stretch"
+                 MinHeight="30"
+                 MaxHeight="120"
+                 TextWrapping="NoWrap"
+                 AcceptsReturn="False"/>
+        <Button Grid.Column="1" Classes="send"
+                Command="{Binding SendCommand}"
+                ToolTip.Tip="{Binding TooltipSend}"
+                Content="{Binding SendLabel}"
+                VerticalAlignment="Stretch"
+                MinHeight="30"/>
+      </Grid>
+
+      <!-- Row 4 — recording toggles (§5.4, inert) + Maximized (active) + offline hint.
+           Rec dot and maximize corners are VECTOR icons (PathGeometry/Ellipse): U+23FA
+           rendered as an orange square and U+26F6 had no glyph coverage (tofu box) on
+           this box. Chip glyphs stay split glyph+label (see row 1); emoji 🖥🎤 remain. -->
+      <StackPanel Grid.Row="4" Margin="0,10,0,0" Spacing="10">
+        <Separator Classes="hsep"/>
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+          <WrapPanel Orientation="Horizontal">
+            <Button Classes="chip" Command="{Binding ToggleScreenRecordingCommand}"
+                    ToolTip.Tip="{Binding TooltipInert}">
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <Ellipse Width="9" Height="9" Fill="#E5484D" VerticalAlignment="Center"/>
+                <TextBlock Text="{Binding ToggleRecLabel}" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button Classes="chip" Command="{Binding ToggleAudioRecordingCommand}"
+                    ToolTip.Tip="{Binding TooltipInert}">
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <TextBlock Text="🎙" FontSize="13" VerticalAlignment="Center"/>
+                <TextBlock Text="{Binding ToggleAudioLabel}" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button Classes="chip chip-accent" Command="{Binding OpenMaximizedCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <Path Width="11" Height="11" Stretch="Uniform"
+                      Data="M1,5 V1 H5 M9,1 H13 V5 M13,9 V13 H9 M5,13 H1 V9"
+                      Stroke="#FFFFFF" StrokeThickness="1.6"/>
+                <TextBlock Text="{Binding ToggleMaximizedLabel}" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+          </WrapPanel>
+          <TextBlock Grid.Column="1" Text="{Binding StatusText}"
+                     Classes="status-offline" VerticalAlignment="Center"
+                     IsVisible="{Binding !IsConnected}"/>
+        </Grid>
+      </StackPanel>
+
+    </Grid>
+  </Border>
+
+  <Window.Styles>
+    <!-- Dark widget theme (§5.1) — palette kept here so the view owns its look. -->
+    <Style Selector="Button.counter-tile">
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#E8EAF2"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.counter-tile:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#2E3347"/>
+    </Style>
+
+    <Style Selector="Button.window-btn">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#9AA0B4"/>
+      <Setter Property="Width" Value="26"/>
+      <Setter Property="Height" Value="22"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.window-btn:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#2E3347"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <Style Selector="Button.window-btn-close:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#B3454E"/>
+    </Style>
+
+    <Style Selector="Button.chip">
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="8,4"/>
+      <!-- A5: NO vertical margin on chips (it produced 18–19 px gaps instead of the
+           uniform 10 px row rhythm). Horizontal gap lives in the right margin only,
+           vertical gaps come from the row margins (WrapPanel has no Spacing in 11.3). -->
+      <Setter Property="Margin" Value="0,0,6,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.chip:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <Style Selector="Button.chip-accent">
+      <Setter Property="Background" Value="#6C5CE7"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style Selector="Button.chip-accent:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#7D6EF0"/>
+    </Style>
+
+    <!-- NOTE: class is deliberately NOT "accent" — the Fluent theme ships its own
+         Button.accent (AccentButton) style whose accent-brush background wins over
+         this window style, which painted Send system-blue instead of brand purple. -->
+    <Style Selector="Button.send">
+      <Setter Property="Background" Value="#6C5CE7"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="14,4"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.send:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#7D6EF0"/>
+    </Style>
+
+    <!-- Template combo (A2): dark palette instead of the Fluent light default -->
+    <Style Selector="ComboBox.widget-combo">
+      <Setter Property="Background" Value="#1E2029"/>
+      <Setter Property="BorderBrush" Value="#343A4F"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="MinHeight" Value="30"/>
+    </Style>
+    <Style Selector="ComboBox.widget-combo /template/ Path">
+      <Setter Property="Fill" Value="#9AA0B4"/>
+      <Setter Property="Stroke" Value="#9AA0B4"/>
+    </Style>
+    <Style Selector="TextBlock.combo-placeholder">
+      <Setter Property="Foreground" Value="#8A8FA3"/>
+      <Setter Property="FontSize" Value="12"/>
+    </Style>
+
+    <!-- One-line prompt (A4): same dark treatment as the combo -->
+    <Style Selector="TextBox.widget-prompt">
+      <Setter Property="Background" Value="#121319"/>
+      <Setter Property="BorderBrush" Value="#343A4F"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="CaretBrush" Value="#8A8FA3"/>
+      <Setter Property="Padding" Value="9,4"/>
+    </Style>
+
+    <Style Selector="Separator.hsep">
+      <Setter Property="Background" Value="#2A2E40"/>
+      <Setter Property="Height" Value="1"/>
+      <Setter Property="Margin" Value="0"/>
+    </Style>
+
+    <Style Selector="TextBlock.status-offline">
+      <Setter Property="Foreground" Value="#C9A45C"/>
+      <Setter Property="FontSize" Value="10"/>
+    </Style>
+  </Window.Styles>
+</Window>

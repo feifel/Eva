@@ -104,7 +104,19 @@ yourself.
 
 - **Phase 0 done** (commit `1373f87`, 2026-12-20): vision spike proven end-to-end
   (llama.cpp b13558 + VisionPsy2-850M, CPU-only) — 20 golden fixtures, schema
-  100 %, activity 90 %, report + repro tooling in `spike/`. Next: **Phase 1**
-  (`prompts/phase-01-skeleton.md`).
+  100 %, activity 90 %, report + repro tooling in `spike/`.
+- **Phase 1 done** (2026-12-21): three-project skeleton — `Eva.Backend` (Generic Host +
+  Kestrel on 127.0.0.1:5080, DI, config layering, Serilog, SQLite §6.7 cache + FTS5,
+  Git-vault store with reconciliation, counter scheduler, MockProviders, REST/SSE API),
+  `Eva.Web` (Blazor RCL, 4 tab placeholders), `Eva.Shell` (Avalonia 11.3 widget:
+  counter strip, template combo, prompt, toggles, tray, ⛶ Maximized → browser).
+  68/68 xUnit tests; `qa/run.sh` harness (12 checks + screenshots); QA PASS,
+  ui-review 6/10 baseline → fixes applied. Next: **Phase 2** (chat interface,
+  `prompts/phase-02-*.md`).
+- Known Phase-1 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
+  registration verified, Windows path intact for Phase 7/8); X11 software rendering
+  forced (NVIDIA GLX segfault); emoji icon set until Phase 2 icon decision; widget
+  buttons inert except ⛶ Maximized; Blazor tabs are placeholders (Phase 2+).
 - `tests/smoke.spec.ts` + `playwright.config.ts` are a placeholder seed for the QA
-  harness (it grows in Phases 1–3; see the `qa` agent's contract).
+  harness (it grows in Phases 1–3; see the `qa` agent's contract). The substantive
+  E2E verification is `bash qa/run.sh <label>` → `qa/out/<label>/report.json`.

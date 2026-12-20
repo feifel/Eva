@@ -1,0 +1,418 @@
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Eva.Backend.Services.Storage.Vault;
+
+/// <summary>
+/// Rebuilds the SQLite cache entirely from the durable Git vault (§6.7: "The cache may be
+/// regenerated from the vault"). Wipes cache tables, re-imports worklog JSONL, todo/wiki
+/// Markdown (YAML frontmatter), conversation JSON and settings JSON, then records the
+/// per-file hashes used for external-change detection.
+/// </summary>
+public sealed class VaultCacheBuilder
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    private readonly EvaCache _cache;
+    private readonly VaultStore _vault;
+    private readonly ILogger<VaultCacheBuilder> _logger;
+
+    public VaultCacheBuilder(EvaCache cache, VaultStore vault, ILogger<VaultCacheBuilder>? logger = null)
+    {
+        _cache = cache;
+        _vault = vault;
+        _logger = logger ?? NullLogger<VaultCacheBuilder>.Instance;
+    }
+
+    public async Task<RebuildResult> RebuildFromVaultAsync(CancellationToken ct = default)
+    {
+        await _cache.InitializeAsync(ct);
+
+        var worklogEntries = 0;
+        var todos = 0;
+        var conversations = 0;
+        var messages = 0;
+        var wikiEntries = 0;
+        var wikiInbox = 0;
+        var settingsCount = 0;
+        var recordsHashed = 0;
+
+        await using var conn = _cache.CreateConnection();
+        await using var tx = conn.BeginTransaction();
+
+        // Hash writes go through the SAME connection/transaction as the record imports —
+        // a second connection would deadlock on the write lock ("database is locked").
+        async Task SetHashAsync(string relativePath, string content)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO record_hashes(path, hash, updated_at) VALUES ($path, $hash, $now)
+                ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at;
+                """;
+            cmd.Parameters.AddWithValue("$path", relativePath);
+            cmd.Parameters.AddWithValue("$hash", RecordHashing.Compute(content));
+            cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        // Wipe rebuildable tables (settings are refreshed, not wiped — settings.json is
+        // the durable source and is re-imported below).
+        foreach (var table in new[]
+                 {
+                     "worklog_entries", "segments", "messages", "conversations",
+                     "todos", "todo_actions", "transcripts", "wiki_entries", "wiki_inbox",
+                     "templates", "record_hashes",
+                 })
+        {
+            await using var wipe = conn.CreateCommand();
+            wipe.Transaction = tx;
+            wipe.CommandText = $"DELETE FROM {table};";
+            await wipe.ExecuteNonQueryAsync(ct);
+        }
+
+        // -- worklog/*.jsonl ------------------------------------------------------
+        foreach (var file in EnumerateVaultFiles("worklog", "*.jsonl", SearchOption.AllDirectories))
+        {
+            var relative = ToVaultRelative(file);
+            foreach (var line in await File.ReadAllLinesAsync(file, ct))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+                JsonElement entry;
+                try { entry = JsonDocument.Parse(line).RootElement; }
+                catch (JsonException) { continue; }
+
+                var id = GetString(entry, "id");
+                var started = GetString(entry, "started_at", "startedAt");
+                if (id is null || started is null)
+                    continue;
+
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT OR REPLACE INTO worklog_entries(id, started_at, ended_at, project, task, activity,
+                        source, window_title, process_name, confidence, notes)
+                    VALUES ($id, $started, $ended, $project, $task, $activity, $source, $window, $process, $conf, $notes);
+                    """;
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.Parameters.AddWithValue("$started", started);
+                AddParam(cmd, "$ended", GetString(entry, "ended_at", "endedAt"));
+                AddParam(cmd, "$project", GetString(entry, "project"));
+                AddParam(cmd, "$task", GetString(entry, "task"));
+                AddParam(cmd, "$activity", GetString(entry, "activity"));
+                AddParam(cmd, "$source", GetString(entry, "source") ?? "manual");
+                AddParam(cmd, "$window", GetString(entry, "window_title", "windowTitle"));
+                AddParam(cmd, "$process", GetString(entry, "process_name", "processName"));
+                if (TryGetDouble(entry, "confidence", out var conf))
+                    cmd.Parameters.AddWithValue("$conf", conf);
+                else
+                    cmd.Parameters.AddWithValue("$conf", DBNull.Value);
+                AddParam(cmd, "$notes", GetString(entry, "notes"));
+                await cmd.ExecuteNonQueryAsync(ct);
+                worklogEntries++;
+            }
+            await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
+            recordsHashed++;
+        }
+
+        // -- todos/*.md -----------------------------------------------------------
+        foreach (var file in EnumerateVaultFiles("todos", "*.md", SearchOption.AllDirectories))
+        {
+            var (fields, body) = Frontmatter.Parse(await File.ReadAllTextAsync(file, ct));
+            var id = Frontmatter.Get(fields, "id") ?? Path.GetFileNameWithoutExtension(file);
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT OR REPLACE INTO todos(id, title, body, status, due, created_at, updated_at, source,
+                    attachment_path, wiki_path)
+                VALUES ($id, $title, $body, $status, $due, $created, $updated, $source, $attach, $wiki);
+                """;
+            cmd.Parameters.AddWithValue("$id", id);
+            AddParam(cmd, "$title", Frontmatter.Get(fields, "title"));
+            AddParam(cmd, "$body", body);
+            AddParam(cmd, "$status", Frontmatter.Get(fields, "status"));
+            AddParam(cmd, "$due", Frontmatter.Get(fields, "due"));
+            AddParam(cmd, "$created", Frontmatter.Get(fields, "created_at", "created"));
+            AddParam(cmd, "$updated", Frontmatter.Get(fields, "updated_at", "updated"));
+            AddParam(cmd, "$source", Frontmatter.Get(fields, "source"));
+            AddParam(cmd, "$attach", Frontmatter.Get(fields, "attachment_path", "attachment"));
+            AddParam(cmd, "$wiki", Frontmatter.Get(fields, "wiki_path", "wiki"));
+            await cmd.ExecuteNonQueryAsync(ct);
+            todos++;
+
+            var relative = ToVaultRelative(file);
+            await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
+            recordsHashed++;
+        }
+
+        // -- conversations/*.json --------------------------------------------------
+        foreach (var file in EnumerateVaultFiles("conversations", "*.json", SearchOption.AllDirectories))
+        {
+            ConversationFile? doc;
+            try { doc = JsonSerializer.Deserialize<ConversationFile>(await File.ReadAllTextAsync(file, ct), JsonOptions); }
+            catch (JsonException) { continue; }
+            if (doc?.Id is null)
+                continue;
+
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT OR REPLACE INTO conversations(id, provider, external_conversation_id, title, created_at)
+                    VALUES ($id, $provider, $external, $title, $created);
+                    """;
+                cmd.Parameters.AddWithValue("$id", doc.Id);
+                cmd.Parameters.AddWithValue("$provider", doc.Provider ?? "local");
+                AddParam(cmd, "$external", doc.ExternalConversationId);
+                AddParam(cmd, "$title", doc.Title);
+                AddParam(cmd, "$created", doc.CreatedAt);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+            conversations++;
+
+            foreach (var m in doc.Messages ?? [])
+            {
+                if (m.Id is null || m.Content is null)
+                    continue;
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT OR REPLACE INTO messages(id, conversation_id, role, content, created_at, attachment_json)
+                    VALUES ($id, $conv, $role, $content, $created, $attach);
+                    """;
+                cmd.Parameters.AddWithValue("$id", m.Id);
+                cmd.Parameters.AddWithValue("$conv", doc.Id);
+                cmd.Parameters.AddWithValue("$role", m.Role ?? "user");
+                cmd.Parameters.AddWithValue("$content", m.Content);
+                AddParam(cmd, "$created", m.CreatedAt);
+                AddParam(cmd, "$attach", m.AttachmentJson);
+                await cmd.ExecuteNonQueryAsync(ct);
+                messages++;
+            }
+
+            var relative = ToVaultRelative(file);
+            await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
+            recordsHashed++;
+        }
+
+        // -- wiki/*.md + wiki/inbox/*.md -------------------------------------------
+        foreach (var file in EnumerateVaultFiles("wiki", "*.md", SearchOption.TopDirectoryOnly))
+        {
+            var (fields, _) = Frontmatter.Parse(await File.ReadAllTextAsync(file, ct));
+            var id = Frontmatter.Get(fields, "id") ?? Path.GetFileNameWithoutExtension(file);
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT OR REPLACE INTO wiki_entries(id, title, path, tags, created_at, updated_at,
+                    embedding, embedding_model, embedding_dimensions)
+                VALUES ($id, $title, $path, $tags, $created, $updated, NULL, 'none', 0);
+                """;
+            cmd.Parameters.AddWithValue("$id", id);
+            AddParam(cmd, "$title", Frontmatter.Get(fields, "title"));
+            cmd.Parameters.AddWithValue("$path", ToVaultRelative(file));
+            AddParam(cmd, "$tags", Frontmatter.Get(fields, "tags"));
+            AddParam(cmd, "$created", Frontmatter.Get(fields, "created_at", "created"));
+            AddParam(cmd, "$updated", Frontmatter.Get(fields, "updated_at", "updated"));
+            await cmd.ExecuteNonQueryAsync(ct);
+            wikiEntries++;
+
+            var relative = ToVaultRelative(file);
+            await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
+            recordsHashed++;
+        }
+
+        foreach (var file in EnumerateVaultFiles("wiki/inbox", "*.md", SearchOption.AllDirectories))
+        {
+            var (fields, _) = Frontmatter.Parse(await File.ReadAllTextAsync(file, ct));
+            var id = Frontmatter.Get(fields, "id") ?? Path.GetFileNameWithoutExtension(file);
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT OR REPLACE INTO wiki_inbox(id, title, path, source, source_context, confidence,
+                    created_at, updated_at)
+                VALUES ($id, $title, $path, $source, $context, $conf, $created, $updated);
+                """;
+            cmd.Parameters.AddWithValue("$id", id);
+            AddParam(cmd, "$title", Frontmatter.Get(fields, "title"));
+            cmd.Parameters.AddWithValue("$path", ToVaultRelative(file));
+            AddParam(cmd, "$source", Frontmatter.Get(fields, "source"));
+            AddParam(cmd, "$context", Frontmatter.Get(fields, "source_context"));
+            if (TryGetDouble(fields, "confidence", out var conf))
+                cmd.Parameters.AddWithValue("$conf", conf);
+            else
+                cmd.Parameters.AddWithValue("$conf", DBNull.Value);
+            AddParam(cmd, "$created", Frontmatter.Get(fields, "created_at", "created"));
+            AddParam(cmd, "$updated", Frontmatter.Get(fields, "updated_at", "updated"));
+            await cmd.ExecuteNonQueryAsync(ct);
+            wikiInbox++;
+
+            var relative = ToVaultRelative(file);
+            await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
+            recordsHashed++;
+        }
+
+        // -- templates/*.json (durable source per TemplateStore layout) ----------------
+        var templateDir = Path.Combine(_vault.RootPath, "templates");
+        if (Directory.Exists(templateDir))
+        {
+            foreach (var file in Directory.EnumerateFiles(templateDir, "*.json", SearchOption.AllDirectories))
+            {
+                Template? template;
+                try
+                {
+                    template = JsonSerializer.Deserialize<Template>(
+                        await File.ReadAllTextAsync(file, ct),
+                        new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                }
+                catch (JsonException)
+                {
+                    continue;
+                }
+                if (template is null)
+                    continue;
+
+                await using (var cmd = conn.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = """
+                        INSERT OR REPLACE INTO templates(id, name, body, context_requirements, target, sort_order, enabled)
+                        VALUES ($id, $name, $body, $ctx, $target, $sort, $enabled);
+                        """;
+                    cmd.Parameters.AddWithValue("$id", template.Id);
+                    cmd.Parameters.AddWithValue("$name", template.Name);
+                    cmd.Parameters.AddWithValue("$body", template.Body);
+                    AddParam(cmd, "$ctx", template.ContextRequirements);
+                    AddParam(cmd, "$target", template.Target);
+                    cmd.Parameters.AddWithValue("$sort", template.SortOrder);
+                    cmd.Parameters.AddWithValue("$enabled", template.Enabled ? 1 : 0);
+                    await cmd.ExecuteNonQueryAsync(ct);
+                }
+
+                await SetHashAsync(ToVaultRelative(file), await File.ReadAllTextAsync(file, ct));
+                recordsHashed++;
+            }
+        }
+
+        // -- settings/settings.json -------------------------------------------------
+        var settingsPath = Path.Combine(_vault.RootPath, "settings", "settings.json");
+        if (File.Exists(settingsPath))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(settingsPath, ct));
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        await using var cmd = conn.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = """
+                            INSERT INTO settings(key, value) VALUES ($key, $value)
+                            ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+                            """;
+                        cmd.Parameters.AddWithValue("$key", prop.Name);
+                        cmd.Parameters.AddWithValue("$value", prop.Value.ToString());
+                        await cmd.ExecuteNonQueryAsync(ct);
+                        settingsCount++;
+                    }
+                }
+            }
+            catch (JsonException ex)
+            {
+                _logger.LogWarning(ex, "settings.json is not valid JSON — skipped");
+            }
+
+            await SetHashAsync("settings/settings.json", await File.ReadAllTextAsync(settingsPath, ct));
+            recordsHashed++;
+        }
+
+        await tx.CommitAsync(ct);
+        _logger.LogInformation(
+            "Vault rebuild complete: {Worklog} worklog entries, {Todos} todos, {Conversations} conversations, " +
+            "{Messages} messages, {Wiki} wiki entries, {Inbox} inbox, {Settings} settings",
+            worklogEntries, todos, conversations, messages, wikiEntries, wikiInbox, settingsCount);
+
+        return new RebuildResult(worklogEntries, todos, conversations, messages, wikiEntries, wikiInbox,
+            settingsCount, recordsHashed);
+    }
+
+    /// <summary>
+    /// Enumerates a vault subdirectory, yielding NOTHING when the directory is missing
+    /// (a vault may legitimately lack e.g. worklog/ or wiki/inbox/ — that is not an error).
+    /// </summary>
+    private IEnumerable<string> EnumerateVaultFiles(string relative, string pattern, SearchOption option)
+    {
+        var dir = Path.Combine(_vault.RootPath, relative);
+        return Directory.Exists(dir)
+            ? Directory.EnumerateFiles(dir, pattern, option)
+            : Array.Empty<string>();
+    }
+
+    private string ToVaultRelative(string fullPath) =>
+        Path.GetRelativePath(_vault.RootPath, fullPath).Replace(Path.DirectorySeparatorChar, '/');
+
+    private static void AddParam(Microsoft.Data.Sqlite.SqliteCommand cmd, string name, string? value) =>
+        cmd.Parameters.AddWithValue(name, (object?)value ?? DBNull.Value);
+
+    private static string? GetString(JsonElement element, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            if (element.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String)
+                return prop.GetString();
+        }
+        return null;
+    }
+
+    private static bool TryGetDouble(JsonElement element, string key, out double value)
+    {
+        value = 0;
+        if (element.TryGetProperty(key, out var prop))
+        {
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetDouble(out var d))
+            {
+                value = d;
+                return true;
+            }
+            if (prop.ValueKind == JsonValueKind.String &&
+                double.TryParse(prop.GetString(), System.Globalization.CultureInfo.InvariantCulture, out var sd))
+            {
+                value = sd;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryGetDouble(IReadOnlyDictionary<string, string> fields, string key, out double value)
+    {
+        value = 0;
+        if (fields.TryGetValue(key, out var raw) &&
+            double.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+        {
+            value = parsed;
+            return true;
+        }
+        return false;
+    }
+
+    private sealed record ConversationFile(
+        string? Id,
+        string? Provider,
+        string? ExternalConversationId,
+        string? Title,
+        string? CreatedAt,
+        List<ConversationMessageFile>? Messages);
+
+    private sealed record ConversationMessageFile(
+        string? Id,
+        string? Role,
+        string? Content,
+        string? CreatedAt,
+        string? AttachmentJson);
+}

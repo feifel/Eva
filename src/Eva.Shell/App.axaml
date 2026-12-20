@@ -1,0 +1,16 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Eva.Shell.App"
+             RequestedThemeVariant="Dark">
+  <Application.Styles>
+    <FluentTheme/>
+  </Application.Styles>
+
+  <!-- Tray icon (§5.1 / Phase 1 DoD) is created PROGRAMMATICALLY in App.axaml.cs
+       (Avalonia 11.3 TrayIcon: native tray on Windows, StatusNotifierItem KDE/GNOME
+       on Linux). Programmatic creation keeps it resilient: a desktop without a
+       StatusNotifierWatcher must not take the widget down, and the menu is localized
+       via Strings. The icon is created once and never toggled IsVisible — KDE's
+       StatusNotifierItem implementation crashes (AvaloniaUI/Avalonia#19332) on
+       repeated show/hide cycles, so window close only hides the WINDOW. -->
+</Application>

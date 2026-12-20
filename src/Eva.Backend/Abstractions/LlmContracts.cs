@@ -1,0 +1,35 @@
+namespace Eva.Backend.Abstractions;
+
+/// <summary>One chat message sent to an LLM provider.</summary>
+public sealed record LlmMessage(string Role, string Content);
+
+/// <summary>An attachment riding along with a prompt (RAM-only unless explicitly persisted, §6.1/§9).</summary>
+public sealed record LlmAttachment(string Kind, string? Text = null, byte[]? ImageBytes = null, string? MimeType = null);
+
+/// <summary>Request for <see cref="ILlmProvider.CompleteAsync"/>.</summary>
+public sealed record LlmRequest(
+    IReadOnlyList<LlmMessage> Messages,
+    IReadOnlyList<LlmAttachment>? Attachments = null,
+    string? TemplateId = null,
+    int? MaxTokens = null,
+    double? Temperature = null);
+
+/// <summary>Non-streaming LLM answer.</summary>
+public sealed record LlmResponse(
+    string Text,
+    string ProviderId,
+    string ModelId,
+    string FinishReason,
+    DateTimeOffset CreatedAt);
+
+/// <summary>One streamed piece of an LLM answer.</summary>
+public sealed record LlmChunk(string? Text, bool IsFinal, string? FinishReason = null);
+
+/// <summary>Provider metadata (name, models, capabilities).</summary>
+public sealed record LlmProviderInfo(
+    string Id,
+    string DisplayName,
+    IReadOnlyList<string> Models,
+    bool SupportsStreaming,
+    bool SupportsVision,
+    bool IsLocal);

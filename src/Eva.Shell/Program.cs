@@ -1,0 +1,56 @@
+using Avalonia;
+using Eva.Shell.Services;
+using Eva.Shell.ViewModels;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Eva.Shell;
+
+/// <summary>
+/// Entry point. DI: a plain Microsoft.Extensions.DependencyInjection container is
+/// built here and handed to the Avalonia <see cref="App"/> via the Configure factory —
+/// the shell stays a thin client (all state via REST, all commands via REST).
+/// </summary>
+public static class Program
+{
+    [STAThread]
+    public static void Main(string[] args)
+    {
+        var config = ShellConfig.Resolve();
+
+        var services = new ServiceCollection();
+        services.AddSingleton(config);
+        services.AddHttpClient<IStateApiClient, StateApiClient>(client =>
+        {
+            client.BaseAddress = config.BaseUrl;
+            client.Timeout = TimeSpan.FromSeconds(4);
+        });
+        services.AddSingleton<IBrowserLauncher, BrowserLauncher>();
+        services.AddSingleton<TrayController>();
+        // TrayController implements IWindowActions — expose the SAME singleton under
+        // both identities so WidgetViewModel and App share one window controller.
+        services.AddSingleton<IWindowActions>(sp => sp.GetRequiredService<TrayController>());
+        services.AddSingleton<WidgetViewModel>();
+        services.AddSingleton<StatePollingService>();
+
+        var provider = services.BuildServiceProvider();
+
+        BuildAvaloniaApp(provider).StartWithClassicDesktopLifetime(args);
+    }
+
+    public static AppBuilder BuildAvaloniaApp(IServiceProvider services) =>
+        AppBuilder
+            .Configure(() => new App(services))
+            .UsePlatformDetect()
+            .With(new X11PlatformOptions
+            {
+                // Linux/X11 only (ignored on Windows/macOS by UsePlatformDetect):
+                // force CPU software rendering. On this NVIDIA/KWin dev-box the GLX
+                // backend initialises but then segfaults inside libSkiaSharp when it
+                // actually draws (the default [Glx, Software] fallback never kicks in
+                // because Glx "succeeds" at init). Software rendering is plenty for a
+                // 380×260 widget and is the stable path. Revisit with Glx-first + a
+                // GlxRendererBlacklist entry once the GPU renderer string is known.
+                RenderingMode = new[] { X11RenderingMode.Software },
+            })
+            .LogToTrace();
+}

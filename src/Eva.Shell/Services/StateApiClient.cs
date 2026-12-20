@@ -1,0 +1,21 @@
+using System.Net.Http.Json;
+using System.Text.Json;
+
+namespace Eva.Shell.Services;
+
+/// <summary>Typed REST client over Microsoft.Extensions.Http (Polly-free Phase 1; the
+/// polling service tolerates failures and shows the last known state + offline hint).</summary>
+public sealed class StateApiClient : IStateApiClient
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private readonly HttpClient _http;
+
+    public StateApiClient(HttpClient http) => _http = http;
+
+    public async Task<StateSnapshotDto> GetStateAsync(CancellationToken ct = default)
+    {
+        var snapshot = await _http.GetFromJsonAsync<StateSnapshotDto>("/api/state", Json, ct);
+        return snapshot ?? throw new HttpRequestException("GET /api/state returned an empty body");
+    }
+}

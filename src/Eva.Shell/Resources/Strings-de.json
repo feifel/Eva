@@ -1,0 +1,22 @@
+{
+  "app.title": "Eva",
+  "tray.tooltip": "Eva — dein Arbeitsbegleiter",
+  "tray.showWidget": "Widget anzeigen",
+  "tray.openMaximized": "Maximierte Ansicht öffnen",
+  "tray.quit": "Beenden",
+  "prompt.placeholder": "Frag etwas…",
+  "button.send": "Senden",
+  "template.placeholder": "Template…",
+  "attach.partial": "Ausschnitt",
+  "attach.screen": "Bildschirm",
+  "attach.text": "Text",
+  "attach.talk": "Sprechen",
+  "toggle.rec": "Aufnahme 60s",
+  "toggle.audio": "Audio→TODO",
+  "toggle.maximized": "Maxiniert",
+  "status.offline": "offline — letzter bekannter Stand",
+  "tooltip.minimize": "Minimieren",
+  "tooltip.close": "In Tray ausblenden",
+  "tooltip.send": "Prompt senden (Phase 2)",
+  "tooltip.inert": "Verfügbar ab Phase 2+"
+}
