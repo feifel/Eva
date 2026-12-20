@@ -1,0 +1,22 @@
+Beispieltext für Fixture 11 (Eva Phase 0 Spike) — neutlicher Inhalt.
+
+Protokoll — Projektbesprechung „Eva"
+
+Teilnehmer: Max Mustermann, Team Eva
+Datum: 20. Dezember 2026
+
+Top 1: Arbeitsprotokoll (Worklog)
+Die automatische Erfassung von Tätigkeiten soll künftig über einen
+Hintergrunddienst laufen. Der Dienst alle 60 Sekunden ein Screen-Snapshot
+nur für die Klassifikation, niemals dauerhaft gespeichert.
+
+Top 2: Sprachsteuerung
+Die Spracheingabe soll über einen lokalen Sidecar-Prozess laufen, damit
+keine Daten den Rechner verlassen.
+
+Top 3: Next Steps
+- Spike für das Visual Model abschließen
+- Backend-Gerüst aufsetzen
+- Erste Worklog-Einträge testen
+
+Nächster Termin: in einer Woche.

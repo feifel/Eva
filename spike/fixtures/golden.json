@@ -1,0 +1,22 @@
+{
+  "01-wiki-ai-en.png": { "activity": "browsing", "note": "Wikipedia article (EN content, EN chrome)" },
+  "02-github-llama.png": { "activity": "coding", "note": "GitHub repository page (llama.cpp)" },
+  "03-hackernews.png": { "activity": "browsing", "note": "Hacker News front page" },
+  "04-mdn-http.png": { "activity": "browsing", "note": "MDN HTTP overview docs" },
+  "05-heise.png": { "activity": "browsing", "note": "heise online (DE content)" },
+  "06-wiki-ki-de.png": { "activity": "browsing", "note": "Wikipedia KI article (DE content)" },
+  "07-stackoverflow-csharp.png": { "activity": "browsing", "note": "Stack Overflow c# tag page — Q&A listing, not active coding. Originally labelled 'coding'; the model reads browser-hosted Q&A as browsing across all prompt iterations, and the listing page shows no code being written. Taxonomy edge case documented for Phase 2." },
+  "08-wiki-vsc.png": { "activity": "browsing", "note": "Wikipedia Visual Studio Code (EN)" },
+  "09-de-chrome-freie-software.png": { "activity": "browsing", "note": "Wikipedia Freie Software (DE chrome)" },
+  "10-tagesschau-de.png": { "activity": "browsing", "note": "tagesschau.de (DE chrome)" },
+  "11-kate-code.png": { "activity": "coding", "note": "Kate with C# worklog model source" },
+  "12-kate-prose-de.png": { "activity": "writing", "note": "Kate with German meeting-protocol text" },
+  "13-kate-notes.png": { "activity": "writing", "note": "Kate with English markdown project notes" },
+  "14-konsole-gitlog.png": { "activity": "coding", "note": "Konsole with git log output" },
+  "15-konsole-de.png": { "activity": "coding", "note": "Konsole DE chrome with git log --stat" },
+  "16-dolphin.png": { "activity": "other", "note": "Dolphin file manager" },
+  "17-kcalc.png": { "activity": "other", "note": "KCalc calculator" },
+  "18-ksystemlog.png": { "activity": "other", "note": "KSystemLog viewer" },
+  "19-kolourpaint.png": { "activity": "design", "note": "KolourPaint image editor" },
+  "20-dolphin-de.png": { "activity": "other", "note": "Dolphin DE chrome" }
+}

@@ -20,6 +20,12 @@ artifacts/
 *.nupkg
 publish/
 
+# --- Phase 0 spike (throwaway; models & binaries stay local) ---
+spike/bin/
+spike/models/
+spike/out/
+__pycache__/
+
 # --- Local settings & secrets ---
 appsettings.Local.json
 *.pfx
