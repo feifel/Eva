@@ -7,7 +7,9 @@
 
 1. **ModelManager + llama-server lifecycle** (§6.6): manifest downloads with SHA256 +
    resume, dynamic free port, API-key header, VisionPsy2 resident by default,
-   127.0.0.1-only.
+   127.0.0.1-only. On Linux the ModelManager spawns llama-server **CPU-only**
+   (`-ngl 0`): the dev GPU is occupied by the user-managed Strata server
+   (SPECS.md §8 Linux-dev note); "resident" means resident in RAM.
 2. **Vision path:** VLM classification via `IVisionProvider` → OpenAiCompat on the local
    llama-server; template 6 "Extract the text from the Screenshot"; screenshot→todo
    (manual image attach on Linux — WGC capture comes in Phase 8).

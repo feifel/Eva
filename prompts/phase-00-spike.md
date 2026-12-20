@@ -9,7 +9,8 @@ Prove the vision path **before any product code** — a throwaway console/mini-a
 
 1. Connect to a llama-server running VisionPsy2-850M Q4_K_M-imat + mmproj-q8 (download
    per Appendix A if not already running; the dev model server on :8080 is separate —
-   do not touch it).
+   do not touch it). Start it **CPU-only** (`-ngl 0`): the dev GPU is occupied by the
+   user-managed Strata server (SPECS.md §8 Linux-dev note).
 2. Screenshot file → downscale to ≤1024 px long edge → `POST /v1/chat/completions` with
    image → request the §6.1 worklog JSON schema → parse.
 3. Measure end-to-end latency per call; iterate the prompt until output is reliable.
@@ -23,9 +24,10 @@ Phase 1.
 
 ## Definition of Done (SPECS.md §14)
 
-- Tick end < 6 s p95
+- Tick end < 6 s p95 — GPU target (SPECS.md §8); on this CPU-only dev machine record the
+  measured CPU latency and treat the gate as the Windows-target value
 - JSON success > 90 % on 20 golden screenshots
-- VRAM usage documented
+- Memory usage documented (CPU/RAM here; VRAM from Phase 7/8 on the Windows target)
 
 ## How to work
 
@@ -36,6 +38,7 @@ Phase 1.
 
 ## Report
 
-End with: latency table (p50/p95), success rate on the 20 golden screenshots, VRAM
-footprint, the prompt that worked, remaining risks (e.g. German quality — §15 risk 2).
+End with: latency table (p50/p95, CPU-only on this machine), success rate on the 20
+golden screenshots, memory footprint (CPU/RAM), the prompt that worked, remaining risks
+(e.g. German quality — §15 risk 2).
 Commit: `Phase 0: vision spike`.

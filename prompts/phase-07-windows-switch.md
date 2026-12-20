@@ -16,7 +16,9 @@ carries over unchanged:
 4. Secrets via Windows Credential Manager (DPAPI) — replace/augment whatever dev secret
    storage was used on Linux; nothing in plaintext (§9).
 5. Run the full app: tray, widget, Blazor UI, voice sidecar, llama-server lifecycle —
-   verify nothing broke.
+   verify nothing broke. The ModelManager now runs on GPU here (`-ngl <auto>` instead of
+   the Linux dev CPU-only mode, SPECS.md §8): verify GPU offload works and measure
+   VisionPsy2 latency against the §8 targets (VLM 1–4 s, tick end < 6 s p95).
 6. Early publish check (§15 risk 11): self-contained single-file publish of the Avalonia
    shell; two-file publish as fallback.
 

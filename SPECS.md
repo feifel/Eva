@@ -363,6 +363,7 @@ llama-server.exe `
   --api-key <random-local>
 ```
 
+- **GPU policy per platform:** on the Windows target, `-ngl <auto>` offloads as far as the 8 GB VRAM budget allows; on the Linux dev machine the GPU is occupied by the user-managed Strata server, so Eva starts its runtimes **CPU-only** (`-ngl 0`) — see the §8 Linux-dev-machine note.
 - **Lifecycle policy (adjusted for 8 GB VRAM):** VisionPsy2 stays **resident by default** (avoids the 2–5 s cold start on every 60 s tick; ~1.5–2 GB VRAM). An optional local chat LLM loads on demand and is evicted after idle when VRAM headroom is needed.
 - **Dedicated embedding runtime:** Nemotron-3-Embed-1B-Q4_K_M-GGUF runs in a separate `llama-server` process with a dynamic local port and API key. It is a text-only embedding model; it does not replace VisionPsy2 or any chat LLM. The embedding server defaults to CPU inference to preserve the 8 GB VRAM budget, may stay resident, and its model/version is fixed for the lifetime of the SQLite index. GPU offload remains optional and must be measured against the coexistence policy.
 - **Local security:** bind to 127.0.0.1 only, dynamic port, API-key header against foreign local processes.
@@ -636,6 +637,8 @@ With VisionPsy2, Nemotron and Libra-TTS resident, the three model runtimes consu
 
 **Latency targets (stage 1):** capture < 200 ms, downscale < 100 ms, VLM inference 1–4 s, tick end < 6 s (p95). With the VLM resident, stage 1 has no startup overhead.
 
+**Linux dev machine (Phases 0–6): Eva's model runtimes use CPU inference.** The dev box's GPU is already occupied by the user-managed Strata server (the OpenCode team's model; ~14.6 of 16 GB VRAM, ~128 GB RAM available). Eva's own llama-server instances therefore start **CPU-only** (`-ngl 0`) during Linux development: VisionPsy2 and any local chat LLM; Nemotron, faster-whisper and Libra-TTS are CPU-based by default anyway (§6.6). RAM is not the constraint on the dev box — 850M-class models need only ~1–2 GB each. The GPU-based numbers above and the Phase-0 latency gates assume the Windows target: Phase 0 records the measured **CPU** latencies, and the GPU targets are re-validated from Phase 7/8 on the Windows machine.
+
 ---
 
 ## 9. Security & Compliance
@@ -819,6 +822,7 @@ Eva/
 | **Templates: settings.json only** | The template list is configured only in `settings.json`; v1 does not add template CRUD or quick-edit UI |
 | **GitHub Copilot: browser OAuth like OpenCode** | Use the browser/GitHub-Copilot login flow like OpenCode for the corporate GitHub account. SDK vs. direct API vs. LiteLLM proxy remains an implementation decision |
 | **Blazor: interactive server-side rendering via SignalR** | The maximized view is served by the same local backend process; server-side rendering avoids separate WASM hosting and keeps the REST/SSE contract shared |
+| **Linux dev (Phases 0–6): Eva model runtimes CPU-only** | The dev GPU is occupied by the user-managed Strata server (the OpenCode team's model, ~14.6 of 16 GB VRAM; ~128 GB RAM). Eva starts its own llama-server instances (VisionPsy2, local chat LLM) with `-ngl 0`; Nemotron/faster-whisper/Libra-TTS are CPU-based by default anyway. Phase 0 records CPU latencies; the GPU-based targets (§8) are re-validated on the Windows target from Phase 7/8 |
 
 ---
 
@@ -826,7 +830,7 @@ Eva/
 
 1. **Prerequisites:** Linux; **.NET 10 SDK**; Git; a .NET-capable IDE such as VS Code or Rider; for dev: Python 3.11+; optionally CUDA Toolkit or the CUDA build from llama.cpp releases.
 2. **Create repo:** `git init`, structure from §12, commit this document as `SPECS.md`.
-3. **Phase-0 spike first** (§14): download the Linux llama-server release + VisionPsy2 GGUF + mmproj, then run a small test: screenshot file → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. **Only build UI after the spike is green.**
+3. **Phase-0 spike first** (§14): download the Linux llama-server release + VisionPsy2 GGUF + mmproj, then run a small test: screenshot file → downscale → `POST /v1/chat/completions` with image → parse JSON → measure time. Start the spike's llama-server **CPU-only** (`-ngl 0`) — the dev GPU is occupied by the user-managed Strata server (§8 Linux-dev-machine note) — and record the CPU latencies in the spike report. **Only build UI after the spike is green.**
 4. **Skeleton (Phase 1):** three projects — `Eva.Backend` (`net10.0`, Generic Host + Kestrel + DI + Serilog + Git vault repositories + SQLite cache, MockProvider wired in), `Eva.Web` (Blazor app served by the backend), `Eva.Shell` (`net10.0`, Avalonia 11.x: minimal thin-client shell — tray icon + widget chrome rendered with mock counters via the backend REST/SSE API).
 5. **Continue on Linux:** implement phases 2–6 in order (§14), using the Linux capture/audio fallbacks and manually attached screenshots where required.
 6. **Windows switch (Phase 7):** move to the Windows work machine, install Windows 10 19041+/11 + .NET 10 SDK + Git + Visual Studio 2026 (or Rider), verify the backend, Avalonia shell and Blazor UI unchanged, and validate Windows-specific paths and Credential Manager secrets. Only then implement phases 8–11.

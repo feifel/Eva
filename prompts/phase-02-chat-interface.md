@@ -11,8 +11,10 @@
 2. Widget: one-line prompt + send; attachment buttons **Text + Clipboard** (Screen comes
    in Phase 8); editable template dropdown with the 8 defaults (§5.3) incl. placeholder
    rendering (`{text}`, `{screenshot}`, `{prompt}`, `{worklog}`, `{wiki_context}`).
-3. `OpenAiCompatProvider` (§6.3) pointed at any OpenAI-compatible endpoint (llama-server
-   for dev, Azure OpenAI, OpenRouter); provider selection via config.
+3. `OpenAiCompatProvider` (§6.3) pointed at any OpenAI-compatible endpoint (llama-server,
+   Azure OpenAI, OpenRouter); provider selection via config. On the Linux dev machine the
+   GPU is occupied by the user-managed Strata server (SPECS.md §8 Linux-dev note) — dev
+   and E2E runs use MockProvider (§13); no second local model server on this box.
 4. Widget responses stream into the Chat tab (or a flyout when the maximized view is
    closed); conversations start from the widget input.
 
