@@ -125,7 +125,7 @@ yourself.
   (stream/persist/search/cancel + RAM-only vault proof), browser interactivity assertion
   and console-error capture. QA PASS (22/22 incl. widget flyout, verified on an unlocked
   session), ui-review 7/10 → polish applied.
-- **Phase 3 done** (2026-12-21): vision & voice sidecars —
+- **Phase 3 done** (commit `87febf8`, 2026-12-21): vision & voice sidecars —
   **Platform:** `ModelManager` (manifest download w/ SHA256 + Range-resume + `.verified`
   markers, seed-dir import for dev) spawning CPU-only llama-server (`-ngl 0`, dynamic
   port, per-run API key via `--api-key-file` 0600 — never argv), generic
