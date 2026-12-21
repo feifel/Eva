@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Eva.Backend/Eva.Backend.csproj" />
+    <ProjectReference Include="../../src/Eva.Shell/Eva.Shell.csproj" />
   </ItemGroup>
 
   <ItemGroup>

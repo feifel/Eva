@@ -15,12 +15,14 @@ public sealed partial class TrayController : IWindowActions
 {
     private readonly IBrowserLauncher _browser;
     private readonly ShellConfig _config;
+    private readonly IChatFlyout _flyout;
     private Avalonia.Controls.Window? _window;
 
-    public TrayController(IBrowserLauncher browser, ShellConfig config)
+    public TrayController(IBrowserLauncher browser, ShellConfig config, IChatFlyout flyout)
     {
         _browser = browser;
         _config = config;
+        _flyout = flyout;
     }
 
     /// <summary>Wired by App once the main window exists.</summary>
@@ -41,6 +43,9 @@ public sealed partial class TrayController : IWindowActions
     {
         if (_window is { IsVisible: true })
             _window.Hide();
+
+        // the response flyout belongs to the widget — hide it together
+        _flyout.Hide();
     });
 
     public void ShowFromTray() => Dispatcher.UIThread.Post(() =>

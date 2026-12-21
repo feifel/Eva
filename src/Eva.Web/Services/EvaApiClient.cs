@@ -1,0 +1,216 @@
+using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+
+namespace Eva.Web.Services;
+
+/// <summary>
+/// Thin-client REST/SSE access to the backend API (§3 "server renders, shell displays").
+/// The Blazor view owns NO business state — everything it renders comes from here, the
+/// same contract the Avalonia widget consumes.
+///
+/// The base address is the page's OWN origin (NavigationManager.BaseUri): the maximized
+/// view is served by the backend itself, so REST/SSE calls are always same-origin and
+/// pass the §9 LocalOriginMiddleware guard without any CORS setup. One instance per
+/// Blazor circuit component; dispose it with the component.
+/// </summary>
+public sealed class EvaApiClient : IDisposable
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private readonly HttpClient _rest;
+    private readonly HttpClient _stream;
+
+    public EvaApiClient(Uri baseAddress)
+    {
+        _rest = new HttpClient { BaseAddress = baseAddress, Timeout = TimeSpan.FromSeconds(15) };
+        // Chat turns can run long (real providers); the event stream lives for the whole
+        // circuit — both rely on their CancellationToken, not on HttpClient.Timeout.
+        _stream = new HttpClient { BaseAddress = baseAddress, Timeout = Timeout.InfiniteTimeSpan };
+    }
+
+    // -- Conversations (§5.5 tab 3) ----------------------------------------------------
+
+    /// <summary>GET /api/conversations — newest first.</summary>
+    public async Task<IReadOnlyList<ConversationDto>> GetConversationsAsync(CancellationToken ct = default)
+    {
+        var result = await _rest.GetFromJsonAsync<List<ConversationDto>>("/api/conversations", Json, ct);
+        return result ?? [];
+    }
+
+    /// <summary>GET /api/conversations/{id} — null when the conversation is unknown (404).</summary>
+    public async Task<ConversationDetailDto?> GetConversationAsync(string id, CancellationToken ct = default)
+    {
+        using var response = await _rest.GetAsync($"/api/conversations/{Uri.EscapeDataString(id)}", ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<ConversationDetailDto>(Json, ct);
+    }
+
+    /// <summary>GET /api/search/messages?q=… — FTS5 full-text search over all messages.</summary>
+    public async Task<IReadOnlyList<MessageSearchDto>> SearchMessagesAsync(
+        string query,
+        int limit = 50,
+        CancellationToken ct = default)
+    {
+        var url = $"/api/search/messages?q={Uri.EscapeDataString(query)}&limit={limit}";
+        var result = await _rest.GetFromJsonAsync<List<MessageSearchDto>>(url, Json, ct);
+        return result ?? [];
+    }
+
+    // -- Templates (§5.3 CRUD + placeholder preview) ------------------------------------
+
+    /// <summary>GET /api/templates — all templates in sort order.</summary>
+    public async Task<IReadOnlyList<TemplateDto>> GetTemplatesAsync(CancellationToken ct = default)
+    {
+        var result = await _rest.GetFromJsonAsync<List<TemplateDto>>("/api/templates", Json, ct);
+        return result ?? [];
+    }
+
+    /// <summary>POST /api/templates — null when rejected (400).</summary>
+    public async Task<TemplateDto?> CreateTemplateAsync(TemplateUpsertDto dto, CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync("/api/templates", JsonContent.Create(dto, options: Json), ct);
+        if (!response.IsSuccessStatusCode)
+            return null;
+
+        return await response.Content.ReadFromJsonAsync<TemplateDto>(Json, ct);
+    }
+
+    /// <summary>PUT /api/templates/{id} — null when rejected (400/404).</summary>
+    public async Task<TemplateDto?> UpdateTemplateAsync(string id, TemplateUpsertDto dto, CancellationToken ct = default)
+    {
+        using var response = await _rest.PutAsync($"/api/templates/{Uri.EscapeDataString(id)}", JsonContent.Create(dto, options: Json), ct);
+        if (!response.IsSuccessStatusCode)
+            return null;
+
+        return await response.Content.ReadFromJsonAsync<TemplateDto>(Json, ct);
+    }
+
+    /// <summary>DELETE /api/templates/{id} — false when rejected (404).</summary>
+    public async Task<bool> DeleteTemplateAsync(string id, CancellationToken ct = default)
+    {
+        using var response = await _rest.DeleteAsync($"/api/templates/{Uri.EscapeDataString(id)}", ct);
+        return response.IsSuccessStatusCode;
+    }
+
+    /// <summary>
+    /// POST /api/templates/{id}/render — placeholder preview. Rendering lives in the
+    /// BACKEND (§5.3 decision); this client never re-implements substitution.
+    /// </summary>
+    public async Task<TemplateRenderResultDto?> RenderTemplateAsync(
+        string id,
+        TemplateRenderRequestDto request,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/templates/{Uri.EscapeDataString(id)}/render",
+            JsonContent.Create(request, options: Json),
+            ct);
+        if (!response.IsSuccessStatusCode)
+            return null;
+
+        return await response.Content.ReadFromJsonAsync<TemplateRenderResultDto>(Json, ct);
+    }
+
+    // -- Chat streaming (SSE) ------------------------------------------------------------
+
+    /// <summary>
+    /// POST /api/chat/stream — one turn as SSE frames:
+    /// chat-conversation (always first) → chat-token* → chat-done | chat-error.
+    /// Cancelling <paramref name="ct"/> ends the connection; the backend then persists
+    /// nothing for the incomplete turn.
+    /// </summary>
+    public async IAsyncEnumerable<ServerFrame> StreamChatAsync(
+        ChatRequestDto request,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/api/chat/stream")
+        {
+            Content = JsonContent.Create(request, options: Json),
+        };
+        using var response = await _stream.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct);
+        await EnsureStreamSuccessAsync(response, ct);
+
+        await foreach (var frame in ReadFramesAsync(response.Content, ct))
+            yield return frame;
+    }
+
+    /// <summary>
+    /// Pre-stream error gate: the backend answers malformed requests with clean REST
+    /// errors BEFORE the SSE stream starts (400 bad base64/empty text, 404 unknown
+    /// conversation/template, 413 image > 10 MB — Phase 2 contract), each carrying the
+    /// reason as <c>{"error": "…"}</c>. Surface that text so the chat error banner shows
+    /// something actionable instead of a bare status line.
+    /// </summary>
+    private static async Task EnsureStreamSuccessAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        if (response.IsSuccessStatusCode)
+            return;
+
+        string? detail = null;
+        try
+        {
+            var json = await response.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("error", out var error) &&
+                error.ValueKind == JsonValueKind.String)
+            {
+                detail = error.GetString();
+            }
+        }
+        catch (Exception)
+        {
+            // no body / not JSON — fall back to the status line
+        }
+
+        throw new HttpRequestException(
+            string.IsNullOrWhiteSpace(detail)
+                ? $"HTTP {(int)response.StatusCode}: {response.ReasonPhrase}"
+                : detail);
+    }
+
+    /// <summary>
+    /// GET /api/events — the shared SSE event stream (connected / heartbeat /
+    /// state-changed / conversation-updated). Runs until <paramref name="ct"/> fires.
+    /// </summary>
+    public async IAsyncEnumerable<ServerFrame> OpenEventStreamAsync(
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        using var response = await _stream.GetAsync("/api/events", HttpCompletionOption.ResponseHeadersRead, ct);
+        response.EnsureSuccessStatusCode();
+
+        await foreach (var frame in ReadFramesAsync(response.Content, ct))
+            yield return frame;
+    }
+
+    private static async IAsyncEnumerable<ServerFrame> ReadFramesAsync(
+        HttpContent content,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        await foreach (var json in SseReader.ReadFramesAsync(content, ct))
+        {
+            ServerFrame? frame;
+            try
+            {
+                frame = JsonSerializer.Deserialize<ServerFrame>(json, Json);
+            }
+            catch (JsonException)
+            {
+                continue; // unparseable frame — skip, never tear down the stream
+            }
+
+            if (frame is not null && !string.IsNullOrEmpty(frame.Type))
+                yield return frame;
+        }
+    }
+
+    public void Dispose()
+    {
+        _rest.Dispose();
+        _stream.Dispose();
+    }
+}

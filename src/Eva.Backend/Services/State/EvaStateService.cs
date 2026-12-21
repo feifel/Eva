@@ -16,6 +16,9 @@ public sealed record ServerEvent(string Type, object Payload, DateTimeOffset At)
 /// </summary>
 public sealed class EvaEventHub
 {
+    private static readonly System.Text.Json.JsonSerializerOptions JsonOptions =
+        new(System.Text.Json.JsonSerializerDefaults.Web); // camelCase frames — matches REST
+
     private readonly List<Channel<string>> _subscribers = new();
     private readonly Lock _gate = new();
 
@@ -35,7 +38,7 @@ public sealed class EvaEventHub
 
     public void Publish(ServerEvent evt)
     {
-        var json = System.Text.Json.JsonSerializer.Serialize(evt);
+        var json = System.Text.Json.JsonSerializer.Serialize(evt, JsonOptions);
         lock (_gate)
         {
             foreach (var channel in _subscribers.ToArray())

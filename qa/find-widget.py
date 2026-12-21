@@ -7,9 +7,10 @@ Uses Xlib directly (system pip is PEP-668-locked; this runs from the venv at
 Strategy: walk the X11 window tree, match _NET_WM_PID against the shell PID, and
 pick the largest IsViewable window (the frameless widget). Prints either
 
-    <hex-wid> <width> <height> <map-state>
+    <hex-wid> <x> <y> <width> <height> <map-state>
 
-for the best match, or exits 1 with no output when nothing matches. A title
+(x/y root-absolute — XTEST fake input clicks need them) for the best match, or
+exits 1 with no output when nothing matches. A title
 fallback ("Eva") is used when no window carries the PID (defensive: some WMs /
 Avalonia builds may not stamp _NET_WM_PID).
 """
@@ -97,4 +98,24 @@ try:
     state = "IsViewable" if ms == X.IsViewable else ("Unmapped" if ms == X.IsUnmapped else f"state-{ms}")
 except Exception:
     state = "unknown"
-print(f"0x{chosen.id:08x} {g.width} {g.height} {state}")
+
+# Root-absolute position by summing geometries up the parent chain. XTranslateCoords
+# (python-Xlib translate_coords) returns garbage on this box — the summed chain is
+# authoritative (cross-checked against xwininfo's "Absolute upper-left").
+x = y = 0
+cur = chosen
+while cur is not None:
+    try:
+        cg = cur.get_geometry()
+    except Exception:
+        break
+    x += cg.x
+    y += cg.y
+    try:
+        parent = cur.query_tree().parent
+    except Exception:
+        break
+    if parent.id == root.id:
+        break
+    cur = parent
+print(f"0x{chosen.id:08x} {x} {y} {g.width} {g.height} {state}")

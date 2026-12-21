@@ -1,9 +1,11 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
+using Eva.Backend.Services.Templates;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Eva.Backend.Api;
@@ -15,7 +17,13 @@ namespace Eva.Backend.Api;
 /// </summary>
 public static class ApiEndpoints
 {
-    public const string Version = "0.1.0-phase1";
+    public const string Version = "0.2.0-phase2";
+
+    /// <summary>
+    /// Decoded size cap for image attachments (10 MB). Over the cap → 413 Payload Too
+    /// Large; malformed base64 → 400 Bad Request (both BEFORE the SSE stream starts).
+    /// </summary>
+    public const int MaxImageAttachmentBytes = 10 * 1024 * 1024;
 
     private static readonly IReadOnlyList<(string Id, string Label)> CounterLabels =
     [
@@ -134,6 +142,112 @@ public static class ApiEndpoints
             return Results.NoContent();
         });
 
+        // -- chat: SSE streaming turn (§5.5 tab 3) ------------------------------------
+        api.MapPost("/chat/stream", async (
+            HttpContext context,
+            [FromBody] ChatRequestDto dto,
+            ChatService chat,
+            ConversationStore conversations,
+            TemplateStore templates,
+            CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(dto.Text))
+                return Results.BadRequest(new { error = "text is required" });
+
+            // Preflight — clean REST errors BEFORE the SSE stream starts.
+            if (dto.ConversationId is not null && await conversations.GetAsync(dto.ConversationId, ct) is null)
+                return Results.NotFound(new { error = $"conversation '{dto.ConversationId}' not found" });
+            if (dto.TemplateId is not null && await templates.GetAsync(dto.TemplateId, ct) is null)
+                return Results.NotFound(new { error = $"template '{dto.TemplateId}' not found" });
+
+            var attachments = new List<ChatAttachment>();
+            foreach (var a in dto.Attachments ?? [])
+            {
+                byte[]? imageBytes = null;
+                if (a.ImageBase64 is { Length: > 0 } b64)
+                {
+                    try
+                    {
+                        imageBytes = Convert.FromBase64String(b64);
+                    }
+                    catch (FormatException)
+                    {
+                        return Results.BadRequest(new { error = $"attachment '{a.Kind}': image data is not valid base64" });
+                    }
+                    if (imageBytes.Length > MaxImageAttachmentBytes)
+                        return Results.Json(new { error =
+                                $"attachment image exceeds the {MaxImageAttachmentBytes / (1024 * 1024)} MB limit" },
+                            statusCode: StatusCodes.Status413PayloadTooLarge);
+                }
+                attachments.Add(new ChatAttachment(a.Kind, a.Text, imageBytes, a.MimeType));
+            }
+
+            return await StreamChatAsync(context, new ChatTurn(
+                dto.Text, dto.ConversationId, dto.TemplateId, attachments, dto.Title), chat, ct);
+        });
+
+        api.MapGet("/conversations", async (ConversationStore conversations, CancellationToken ct) =>
+            Results.Json((await conversations.ListAsync(ct)).Select(ToDto).ToList()));
+
+        api.MapGet("/conversations/{id}", async (
+            string id,
+            ConversationStore conversations,
+            CancellationToken ct) =>
+        {
+            var conversation = await conversations.GetAsync(id, ct);
+            if (conversation is null)
+                return Results.NotFound(new { error = $"conversation '{id}' not found" });
+
+            var messages = await conversations.GetMessagesAsync(id, ct);
+            return Results.Json(new ConversationDetailDto(
+                ToDto(conversation),
+                messages.Select(m => new ChatMessageDto(
+                    m.Id, m.ConversationId, m.Role, m.Content, m.CreatedAt, m.AttachmentJson)).ToList()));
+        });
+
+        // Full-text search over message content (messages_fts, §6.7) — §5.5 tab 3 sidebar.
+        api.MapGet("/search/messages", async (
+            string? q,
+            int? limit,
+            ConversationStore conversations,
+            CancellationToken ct) =>
+        {
+            var query = SanitizeFtsQuery(q);
+            if (query is null)
+                return Results.Json(new List<MessageSearchDto>());
+
+            var rows = await conversations.SearchMessagesWithTitlesAsync(query, Math.Clamp(limit ?? 50, 1, 200), ct);
+            var results = new List<MessageSearchDto>(rows.Count);
+            foreach (var row in rows)
+            {
+                // Title comes from the search JOIN itself — no per-hit conversation lookup.
+                results.Add(new MessageSearchDto(
+                    row.Id, row.ConversationId, row.Role, row.Content, row.CreatedAt, row.ConversationTitle));
+            }
+            return Results.Json(results);
+        });
+
+        // Template placeholder preview (§5.3) — rendering lives in Eva.Backend so every
+        // client shares one implementation; clients only POST the context values.
+        api.MapPost("/templates/{id}/render", async (
+            string id,
+            [FromBody] TemplateRenderRequestDto dto,
+            TemplateStore templates,
+            CancellationToken ct) =>
+        {
+            var template = await templates.GetAsync(id, ct);
+            if (template is null)
+                return Results.NotFound(new { error = $"template '{id}' not found" });
+
+            var body = TemplateRenderer.Render(template.Body, new TemplateContext(
+                Text: dto.Text,
+                Screenshot: dto.Screenshot,
+                Prompt: dto.Prompt,
+                Worklog: dto.Worklog,
+                WikiContext: dto.WikiContext));
+            return Results.Json(new TemplateRenderResultDto(body, TemplateRenderer.KnownPlaceholders));
+        });
+
         // -- SSE stream: heartbeats + state-changed events (Phase 1 scope) ----------
         api.MapGet("/events", async (HttpContext context, EvaEventHub hub, CancellationToken ct) =>
         {
@@ -205,9 +319,77 @@ public static class ApiEndpoints
     private static TemplateDto ToDto(Template t) =>
         new(t.Id, t.Name, t.Body, t.ContextRequirements, t.Target, t.SortOrder, t.Enabled);
 
+    private static ConversationDto ToDto(ConversationRecord c) =>
+        new(c.Id, c.Provider, c.ExternalConversationId, c.Title, c.CreatedAt);
+
+    /// <summary>
+    /// Streams one chat turn as SSE frames. Lifecycle mirrors /api/events: headers set,
+    /// RequestAborted cancels the turn (ChatService then persists nothing), and the
+    /// response simply ends — no background subscription exists to clean up here.
+    /// </summary>
+    private static async Task<IResult> StreamChatAsync(
+        HttpContext context, ChatTurn turn, ChatService chat, CancellationToken ct)
+    {
+        context.Response.Headers.ContentType = "text/event-stream";
+        context.Response.Headers.CacheControl = "no-cache";
+        context.Response.Headers.Connection = "keep-alive";
+
+        try
+        {
+            await foreach (var evt in chat.StreamTurnAsync(turn, ct))
+            {
+                var frame = new ServerEvent($"chat-{evt.Kind}", new
+                {
+                    conversationId = evt.ConversationId,
+                    messageId = evt.MessageId,
+                    text = evt.Text,
+                    error = evt.Error,
+                }, DateTimeOffset.UtcNow);
+                await WriteSseAsync(context.Response, frame, ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // client disconnect — normal; the incomplete turn is not persisted.
+        }
+
+        return Results.Empty;
+    }
+
+    /// <summary>
+    /// Makes free-form user input safe for FTS5 MATCH: keeps word characters only and
+    /// joins them (FTS5's default AND semantics). Null when nothing usable remains —
+    /// callers then answer with an empty result set instead of a syntax error.
+    /// </summary>
+    public static string? SanitizeFtsQuery(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return null;
+
+        var words = new List<string>();
+        var current = new System.Text.StringBuilder();
+        foreach (var ch in query)
+        {
+            if (char.IsLetterOrDigit(ch) || ch == '_')
+                current.Append(ch);
+            else if (current.Length > 0)
+            {
+                words.Add(current.ToString());
+                current.Clear();
+            }
+        }
+        if (current.Length > 0)
+            words.Add(current.ToString());
+
+        return words.Count == 0 ? null : string.Join(' ', words);
+    }
+
+    private static readonly JsonSerializerOptions SseJson = new(JsonSerializerDefaults.Web);
+
     private static async Task WriteSseAsync(HttpResponse response, ServerEvent evt, CancellationToken ct)
     {
-        var json = JsonSerializer.Serialize(evt);
+        // camelCase — consistent with every other JSON this API emits (ASP.NET defaults).
+        var json = JsonSerializer.Serialize(evt, SseJson);
         await WriteRawAsync(response, json, ct);
     }
 

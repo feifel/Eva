@@ -7,17 +7,15 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace Eva.Tests;
 
-/// <summary>API smoke through the real host via WebApplicationFactory.
-/// All EVA_* paths point at temporary directories so tests never touch the real
-/// user config/data/vault (hermetic, no side effects outside temp).
-/// Note: EvaPaths.Resolve() reads real environment variables at startup, so the
-/// factory sets them in its constructor and clears them on dispose.</summary>
-public sealed class ApiSmokeTests : IClassFixture<ApiSmokeTests.EvaFactory>
+/// <summary>API smoke through the real host via the shared <see cref="EvaApiFactory"/>
+/// (collection "eva-api" — one hermetic host, see the factory for why).</summary>
+[Collection("eva-api")]
+public sealed class ApiSmokeTests
 {
     private readonly HttpClient _client;
-    private readonly EvaFactory _factory;
+    private readonly EvaApiFactory _factory;
 
-    public ApiSmokeTests(EvaFactory factory)
+    public ApiSmokeTests(EvaApiFactory factory)
     {
         _factory = factory;
         _client = factory.CreateClient();
@@ -177,28 +175,5 @@ public sealed class ApiSmokeTests : IClassFixture<ApiSmokeTests.EvaFactory>
             using var response = await _client.GetAsync("/api/events", cts.Token);
             await response.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>(cancellationToken: cts.Token);
         });
-    }
-
-    public sealed class EvaFactory : WebApplicationFactory<Program>
-    {
-        public string Root { get; } =
-            Path.Combine(Path.GetTempPath(), $"eva-api-test-{Guid.NewGuid():N}");
-
-        public EvaFactory()
-        {
-            Directory.CreateDirectory(Root);
-            Environment.SetEnvironmentVariable("EVA_CONFIG_DIR", Path.Combine(Root, "config"));
-            Environment.SetEnvironmentVariable("EVA_DATA_DIR", Path.Combine(Root, "data"));
-            Environment.SetEnvironmentVariable("EVA_VAULT_DIR", Path.Combine(Root, "vault"));
-            Environment.SetEnvironmentVariable("EVA_PORT", "5080");
-        }
-
-        public override ValueTask DisposeAsync()
-        {
-            foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT" })
-                Environment.SetEnvironmentVariable(key, null);
-            try { Directory.Delete(Root, true); } catch (IOException) { }
-            return base.DisposeAsync();
-        }
     }
 }

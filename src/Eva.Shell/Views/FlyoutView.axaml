@@ -1,0 +1,119 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:Eva.Shell.ViewModels"
+        x:Class="Eva.Shell.Views.FlyoutView"
+        x:DataType="vm:ChatFlyoutViewModel"
+        Title="{Binding TitleText}"
+        Width="380" Height="280"
+        MinWidth="280" MinHeight="160"
+        Topmost="True"
+        CanResize="True"
+        ShowInTaskbar="False"
+        SystemDecorations="None"
+        Background="Transparent"
+        TransparencyLevelHint="Transparent"
+        Icon="/Assets/eva.png"
+        FontFamily="Inter"
+        FontSize="12">
+
+  <!-- §5.1 response flyout — streams the assistant answer while the widget stays the
+       single input. Same dark palette/chrome as WidgetView; drag anywhere that is not
+       an interactive control (see code-behind). -->
+  <Border Classes="widget-root" CornerRadius="10"
+          Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
+    <Grid RowDefinitions="Auto,*,Auto" Margin="12,10,12,10">
+
+      <!-- Header: title + close -->
+      <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+        <TextBlock Text="{Binding TitleText}" FontWeight="SemiBold" FontSize="13"
+                   Foreground="#E8EAF2" VerticalAlignment="Center"/>
+        <Button Grid.Column="1" Classes="window-btn"
+                Command="{Binding CloseCommand}"
+                ToolTip.Tip="{Binding CloseTooltip}"
+                Content="✕"/>
+      </Grid>
+
+      <!-- Streaming answer (read-only but selectable/copyable) -->
+      <TextBox Grid.Row="1" Classes="flyout-stream"
+               Text="{Binding StreamText, Mode=OneWay}"
+               IsReadOnly="True"
+               TextWrapping="Wrap"
+               AcceptsReturn="True"
+               Margin="0,10,0,0"/>
+
+      <!-- Footer: status + Stop (while streaming) + Open in Chat (once the conversation id is known) -->
+      <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" Margin="0,10,0,0">
+        <TextBlock Grid.Column="0" Text="{Binding StatusText}"
+                   Classes="status-text" VerticalAlignment="Center"
+                   TextTrimming="CharacterEllipsis"/>
+        <Button Grid.Column="1" Classes="chip"
+                Command="{Binding StopCommand}"
+                IsVisible="{Binding IsStreaming}"
+                Content="{Binding StopLabel}"/>
+        <Button Grid.Column="2" Classes="chip chip-accent"
+                Command="{Binding OpenInChatCommand}"
+                IsVisible="{Binding CanOpenInChat}"
+                ToolTip.Tip="{Binding OpenInChatTooltip}"
+                Content="{Binding OpenInChatLabel}"/>
+      </Grid>
+
+    </Grid>
+  </Border>
+
+  <Window.Styles>
+    <!-- Palette mirrors WidgetView so flyout and widget read as one product. -->
+    <Style Selector="Button.window-btn">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#9AA0B4"/>
+      <Setter Property="Width" Value="26"/>
+      <Setter Property="Height" Value="22"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.window-btn:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#2E3347"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.chip">
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="8,4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.chip:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <Style Selector="Button.chip-accent">
+      <Setter Property="Background" Value="#6C5CE7"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+    <Style Selector="Button.chip-accent:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#7D6EF0"/>
+    </Style>
+
+    <Style Selector="TextBox.flyout-stream">
+      <Setter Property="Background" Value="#121319"/>
+      <Setter Property="BorderBrush" Value="#343A4F"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="Padding" Value="9,6"/>
+      <Setter Property="FontSize" Value="12"/>
+    </Style>
+
+    <Style Selector="TextBlock.status-text">
+      <Setter Property="Foreground" Value="#9AA0B4"/>
+      <Setter Property="FontSize" Value="10"/>
+    </Style>
+  </Window.Styles>
+</Window>

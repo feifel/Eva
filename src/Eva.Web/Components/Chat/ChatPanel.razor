@@ -1,0 +1,672 @@
+@implements IAsyncDisposable
+@inject NavigationManager NavigationManager
+@inject IJSRuntime JS
+
+@* §5.5 tab 3 — Chat: conversation sidebar (newest first) + FTS5 search, thread view
+   with live SSE streaming, template picker identical to the widget's.
+   THIN CLIENT: every value rendered comes from the backend API; the only local state is
+   UI state (selection, draft, streaming buffer). *@
+
+<div class="chat-panel">
+
+    <aside class="chat-sidebar">
+        <div class="chat-sidebar-head">
+            <button type="button" class="chat-new" title="@Strings.Get("chat.newConversation")"
+                    @onclick="NewConversationAsync">＋ @Strings.Get("chat.newConversation")</button>
+        </div>
+
+        <div class="chat-search-wrap">
+            <input class="chat-search" type="search"
+                   placeholder="@Strings.Get("chat.searchPlaceholder")"
+                   value="@_searchQuery"
+                   @oninput="OnSearchInputAsync" />
+        </div>
+
+        <div class="chat-sidebar-list">
+            @if (_searchResults is not null)
+            {
+                @if (_searchResults.Count == 0)
+                {
+                    <p class="chat-sidebar-empty">@Strings.Get("chat.searchEmpty")</p>
+                }
+                @foreach (var hit in _searchResults)
+                {
+                    <button type="button"
+                            class="chat-hit @(hit.ConversationId == _selectedId ? "active" : "")"
+                            @onclick="() => OpenSearchHitAsync(hit)">
+                        <span class="chat-hit-title">@(hit.ConversationTitle ?? hit.ConversationId)</span>
+                        <span class="chat-hit-snippet">@Snippet(hit.Content)</span>
+                        <span class="chat-hit-meta">@RoleLabel(hit.Role) · @FormatTime(hit.CreatedAt)</span>
+                    </button>
+                }
+            }
+            else
+            {
+                <div class="chat-sidebar-caption">@Strings.Get("chat.conversations")</div>
+                @if (_conversations.Count == 0)
+                {
+                    <p class="chat-sidebar-empty">@Strings.Get("chat.noConversations")</p>
+                }
+                @foreach (var conversation in _conversations)
+                {
+                    <button type="button"
+                            class="chat-conversation @(conversation.Id == _selectedId ? "active" : "")"
+                            @onclick="() => SelectConversationAsync(conversation.Id)">
+                        <span class="chat-conversation-title">@ProviderGlyph(conversation.Provider) @(conversation.Title ?? conversation.Id)</span>
+                        <span class="chat-conversation-meta">@FormatTime(conversation.CreatedAt)</span>
+                    </button>
+                }
+            }
+        </div>
+
+        @if (_isOffline)
+        {
+            <div class="chat-offline">⚠ @Strings.Get("chat.offline")</div>
+        }
+    </aside>
+
+    <section class="chat-main">
+        <div class="chat-messages" @ref="_messagesRef">
+            @if (_loadFailed)
+            {
+                <div class="chat-error-block">
+                    <p>@Strings.Get("chat.offline")</p>
+                    <button type="button" @onclick="ReloadAsync">@Strings.Get("chat.reload")</button>
+                </div>
+            }
+            else if (_messages.Count == 0 && !_isStreaming)
+            {
+                <p class="chat-empty-thread">@Strings.Get("chat.emptyThread")</p>
+            }
+
+            @foreach (var message in _messages)
+            {
+                <div class="chat-bubble @(message.Role == "user" ? "user" : "assistant")">
+                    <div class="chat-bubble-head">
+                        <span class="chat-bubble-role">@RoleLabel(message.Role)</span>
+                        <span class="chat-bubble-time">@FormatTime(message.CreatedAt)</span>
+                    </div>
+                    <div class="chat-bubble-content">@message.Content</div>
+                    @foreach (var attachment in MessageAttachment.Parse(message.AttachmentJson))
+                    {
+                        <div class="chat-attachment">
+                            @if (attachment.Kind == "text")
+                            {
+                                <span class="chat-attachment-label">📎 @Strings.Get("chat.attachmentText")</span>
+                                <span class="chat-attachment-text">@Snippet(attachment.Text ?? "", 300)</span>
+                            }
+                            else
+                            {
+                                <span class="chat-attachment-label">🖼 @Strings.Get("chat.attachmentImage") @(attachment.MimeType ?? "")@RenderSize(attachment.SizeBytes)</span>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+
+            @if (_isStreaming || _liveAnswerText.Length > 0)
+            {
+                <div class="chat-bubble assistant streaming">
+                    <div class="chat-bubble-head">
+                        <span class="chat-bubble-role">@Strings.Get("chat.eva")</span>
+                        @if (_isStreaming)
+                        {
+                            <span class="chat-bubble-time pulse">●</span>
+                        }
+                    </div>
+                    <div class="chat-bubble-content">@_liveAnswerText</div>
+                </div>
+            }
+
+            @if (_sendError is not null)
+            {
+                <div class="chat-error-block"><strong>@Strings.Get("chat.error"):</strong> @_sendError</div>
+            }
+            <div @ref="_scrollEndRef"></div>
+        </div>
+
+        <div class="chat-composer">
+            <TemplatePicker @ref="_templatePicker" Api="_api" OnTemplatePicked="OnTemplatePickedAsync" />
+            <textarea class="chat-draft" rows="2"
+                      placeholder="@Strings.Get("chat.placeholder")"
+                      value="@_draftText"
+                      @oninput="OnDraftInput"
+                      @onkeydown="OnDraftKeyDownAsync"></textarea>
+            @if (_isStreaming)
+            {
+                <button type="button" class="chat-stop" @onclick="StopStreaming">@Strings.Get("chat.stop")</button>
+            }
+            else
+            {
+                <button type="button" class="chat-send"
+                        disabled="@(string.IsNullOrWhiteSpace(_draftText) || _loadFailed)"
+                        @onclick="SendAsync">@Strings.Get("chat.send")</button>
+            }
+        </div>
+    </section>
+</div>
+
+@code
+{
+    private const int SearchDebounceMs = 250;
+    private const int EventReconnectMs = 2000;
+    private const int RenderFlushMs = 50;
+
+    /// <summary>Deep link (?chat=&lt;id&gt;) — conversation to open on first load.</summary>
+    [Parameter] public string? InitialConversationId { get; set; }
+
+    private EvaApiClient? _api;
+    private TemplatePicker? _templatePicker;
+    private ElementReference _messagesRef;
+    private ElementReference _scrollEndRef;
+
+    private readonly List<ConversationDto> _conversations = [];
+    private List<ChatMessageDto> _messages = [];
+    private IReadOnlyList<MessageSearchDto>? _searchResults;
+
+    private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _sendCts;
+    private CancellationTokenSource? _searchCts;
+    private Task? _renderLoop;
+    private volatile bool _renderDirty;
+
+    private string _selectedId = "";
+    private string _draftText = "";
+    private string _searchQuery = "";
+    private string _liveAnswerText = "";
+    private string? _sendError;
+    private bool _isStreaming;
+    private bool _isOffline;
+    private bool _loadFailed;
+    private bool _enterSendPending;
+    private static bool _stringsLoaded;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!_stringsLoaded)
+        {
+            Strings.Load(Strings.ResolveLanguage());
+            _stringsLoaded = true;
+        }
+
+        _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
+        StartRenderLoop();
+
+        await ReloadAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            // Shared SSE event stream (§5.5): conversation-updated refreshes the open
+            // conversation + list, state-changed refreshes the template picker. No
+            // polling anywhere. Reconnects transparently if the stream drops.
+            _ = Task.Run(EventLoopAsync);
+        }
+    }
+
+    // -- initial load / retry -------------------------------------------------------------
+
+    private async Task ReloadAsync()
+    {
+        _loadFailed = false;
+        try
+        {
+            await ReloadConversationsAsync();
+
+            if (!string.IsNullOrEmpty(InitialConversationId))
+            {
+                await SelectConversationAsync(InitialConversationId!);
+            }
+            else if (_conversations.Count > 0)
+            {
+                await SelectConversationAsync(_conversations[0].Id);
+            }
+        }
+        catch (Exception)
+        {
+            _loadFailed = true;
+        }
+
+        StateHasChanged();
+    }
+
+    private async Task ReloadConversationsAsync()
+    {
+        try
+        {
+            var list = await _api!.GetConversationsAsync(_disposeCts.Token);
+            _conversations.Clear();
+            _conversations.AddRange(list);
+        }
+        catch (Exception)
+        {
+            // keep the last known list — the offline banner already tells the user
+        }
+    }
+
+    // -- conversation selection ------------------------------------------------------------
+
+    private async Task SelectConversationAsync(string id)
+    {
+        _selectedId = id;
+        _liveAnswerText = "";
+        _sendError = null;
+        await LoadMessagesAsync(id);
+        StateHasChanged();
+        await ScrollToEndAsync();
+    }
+
+    private async Task OpenSearchHitAsync(MessageSearchDto hit)
+    {
+        await SelectConversationAsync(hit.ConversationId);
+    }
+
+    private void NewConversationAsync()
+    {
+        _selectedId = "";
+        _messages = [];
+        _liveAnswerText = "";
+        _sendError = null; // the render guard is `is not null` — "" would show an empty banner
+        _draftText = "";
+        StateHasChanged();
+    }
+
+    private async Task LoadMessagesAsync(string conversationId)
+    {
+        try
+        {
+            var detail = await _api!.GetConversationAsync(conversationId, _disposeCts.Token);
+            if (detail is null)
+            {
+                _messages = [];
+                return;
+            }
+
+            _messages = detail.Messages.ToList();
+
+            // keep the sidebar in sync (the first turn may have set the title)
+            var index = _conversations.FindIndex(c => c.Id == conversationId);
+            if (index >= 0)
+                _conversations[index] = detail.Conversation;
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            // keep the currently displayed messages
+        }
+    }
+
+    // -- search (§5.5 tab 3: FTS5 over all messages) ----------------------------------------
+
+    private async Task OnSearchInputAsync(ChangeEventArgs args)
+    {
+        _searchQuery = args.Value?.ToString() ?? "";
+
+        // Supersede any in-flight debounced search: cancel it, then release its CTS
+        // (the superseded call's OperationCanceledException path swallows everything,
+        // so behaviour is identical — only the undisposed-CTS leak goes away).
+        var superseded = _searchCts;
+        _searchCts = null;
+        superseded?.Cancel();
+        superseded?.Dispose();
+
+        if (string.IsNullOrWhiteSpace(_searchQuery))
+        {
+            _searchResults = null;
+            StateHasChanged();
+            return;
+        }
+
+        var cts = _searchCts = new CancellationTokenSource();
+        try
+        {
+            await Task.Delay(SearchDebounceMs, cts.Token);
+            var results = await _api!.SearchMessagesAsync(_searchQuery, 50, cts.Token);
+            if (cts.IsCancellationRequested)
+                return;
+
+            _searchResults = results;
+            StateHasChanged();
+        }
+        catch (OperationCanceledException)
+        {
+            // superseded by a newer keystroke
+        }
+        catch (Exception)
+        {
+            // keep the previous results
+        }
+    }
+
+    // -- template picker (identical to the widget's: rendered fill, backend-side render) ----
+
+    private async Task OnTemplatePickedAsync(TemplateDto template)
+    {
+        // §5.1/§5.5: selecting a template fills the input with its body, placeholders
+        // resolved by the BACKEND render endpoint — the client never re-implements
+        // substitution. Send then submits the edited text as a plain prompt.
+        try
+        {
+            var rendered = await _api!.RenderTemplateAsync(
+                template.Id, new TemplateRenderRequestDto(Prompt: _draftText), _disposeCts.Token);
+            _draftText = rendered?.Body ?? template.Body;
+        }
+        catch (Exception)
+        {
+            _draftText = template.Body;
+        }
+
+        StateHasChanged();
+    }
+
+    // -- send / stream (§5.5 tab 3: SSE chat-token frames render live) ----------------------
+
+    private void OnDraftInput(ChangeEventArgs args)
+    {
+        var value = args.Value?.ToString() ?? "";
+
+        if (_enterSendPending)
+        {
+            _enterSendPending = false;
+
+            // The browser inserted "\n" after our Enter handler (SendAsync already
+            // cleared the draft). Swallow exactly that newline; any other content is
+            // real user input and stays.
+            if (value.Length == _draftText.Length + 1 &&
+                value.EndsWith('\n') &&
+                value[..^1] == _draftText)
+            {
+                value = _draftText;
+            }
+        }
+
+        _draftText = value;
+        StateHasChanged();
+    }
+
+    private async Task OnDraftKeyDownAsync(KeyboardEventArgs args)
+    {
+        if (args.Key != "Enter" || args.ShiftKey)
+            return;
+
+        // KeyboardEventArgs in net10 exposes no PreventDefault() — the textarea would
+        // insert a newline right after this handler. Remember that a send is pending so
+        // OnDraftInput can swallow the browser-inserted "\n" instead of treating it as
+        // user input (SendAsync clears the draft before the default action runs).
+        _enterSendPending = true;
+        await SendAsync();
+    }
+
+    private void StopStreaming() => _sendCts?.Cancel();
+
+    private async Task SendAsync()
+    {
+        var text = _draftText.Trim();
+        if (text.Length == 0 || _isStreaming || _api is null)
+            return;
+
+        _isStreaming = true;
+        _sendError = null;
+        _liveAnswerText = "";
+        _draftText = "";
+        _sendCts = new CancellationTokenSource();
+        var ct = _sendCts.Token;
+
+        try
+        {
+            var request = new ChatRequestDto(
+                Text: text,
+                ConversationId: _selectedId.Length > 0 ? _selectedId : null);
+
+            await foreach (var frame in _api.StreamChatAsync(request, ct))
+            {
+                switch (frame.Type)
+                {
+                    case "chat-conversation":
+                        var conversationId = frame.GetString("conversationId");
+                        if (!string.IsNullOrEmpty(conversationId) && conversationId != _selectedId)
+                        {
+                            _selectedId = conversationId;
+                            await EnsureConversationInListAsync(conversationId);
+                        }
+
+                        break;
+
+                    case "chat-token":
+                        _liveAnswerText += frame.GetString("text") ?? "";
+                        _renderDirty = true; // coalesced by the render loop
+                        break;
+
+                    case "chat-done":
+                        // the answer is persisted — replace the live buffer with the
+                        // authoritative thread (avoids duplicate bubbles)
+                        _liveAnswerText = "";
+                        await ReloadConversationsAsync();
+                        if (_selectedId.Length > 0)
+                            await LoadMessagesAsync(_selectedId);
+                        break;
+
+                    case "chat-error":
+                        _sendError = frame.GetString("error") ?? Strings.Get("chat.errorGeneric");
+                        break;
+                }
+
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // user pressed Stop — the incomplete turn is not persisted (§ ChatService)
+            _sendError = Strings.Get("chat.stopped");
+        }
+        catch (Exception ex)
+        {
+            _sendError = ex.Message;
+        }
+        finally
+        {
+            _isStreaming = false;
+            _sendCts?.Dispose();
+            _sendCts = null;
+            StateHasChanged();
+            await ScrollToEndAsync();
+        }
+    }
+
+    private async Task EnsureConversationInListAsync(string id)
+    {
+        await ReloadConversationsAsync();
+        if (_conversations.Any(c => c.Id == id))
+            return;
+
+        try
+        {
+            var detail = await _api!.GetConversationAsync(id, _disposeCts.Token);
+            if (detail is not null)
+                _conversations.Insert(0, detail.Conversation);
+        }
+        catch (Exception)
+        {
+            // sidebar stays without the new entry until the next refresh
+        }
+    }
+
+    // -- shared SSE event stream (§5.5: no polling) ------------------------------------------
+
+    private async Task EventLoopAsync()
+    {
+        var ct = _disposeCts.Token;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await foreach (var frame in _api!.OpenEventStreamAsync(ct))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await InvokeAsync(async () => await HandleEventAsync(frame));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                // stream dropped — fall through to the reconnect delay
+            }
+
+            if (ct.IsCancellationRequested)
+                break;
+
+            await InvokeAsync(() =>
+            {
+                _isOffline = true;
+                StateHasChanged();
+            });
+
+            try
+            {
+                await Task.Delay(EventReconnectMs, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            await InvokeAsync(() =>
+            {
+                _isOffline = false;
+                StateHasChanged();
+            });
+        }
+    }
+
+    private async Task HandleEventAsync(ServerFrame frame)
+    {
+        switch (frame.Type)
+        {
+            case "connected":
+                _isOffline = false;
+                break;
+
+            case "conversation-updated":
+                // a turn completed (from the Chat tab, the widget, or elsewhere)
+                var conversationId = frame.GetString("conversationId");
+                await ReloadConversationsAsync();
+                if (conversationId is not null && conversationId == _selectedId && !_isStreaming)
+                    await LoadMessagesAsync(conversationId);
+                break;
+
+            case "state-changed":
+                // template CRUD happened somewhere — refresh the picker
+                if (_templatePicker is not null)
+                    await _templatePicker.ReloadAsync();
+                break;
+        }
+
+        StateHasChanged();
+    }
+
+    // -- render coalescing + scrolling ---------------------------------------------------------
+
+    private void StartRenderLoop()
+    {
+        _renderLoop = Task.Run(async () =>
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(RenderFlushMs));
+            var ct = _disposeCts.Token;
+            try
+            {
+                while (await timer.WaitForNextTickAsync(ct))
+                {
+                    if (!_renderDirty)
+                        continue;
+
+                    _renderDirty = false;
+                    await InvokeAsync(async () =>
+                    {
+                        StateHasChanged();
+                        await ScrollToEndAsync();
+                    });
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // circuit shutting down
+            }
+        });
+    }
+
+    private async Task ScrollToEndAsync()
+    {
+        try
+        {
+            await JS.InvokeAsync<object>("evaScrollBottom", _scrollEndRef);
+        }
+        catch (Exception)
+        {
+            // JS interop not ready / circuit gone — cosmetic only
+        }
+    }
+
+    // -- formatting helpers ----------------------------------------------------------------------
+
+    private static string FormatTime(string? iso)
+    {
+        if (string.IsNullOrEmpty(iso))
+            return "";
+
+        return DateTimeOffset.TryParse(iso, out var date)
+            ? date.ToString("MMM d, HH:mm")
+            : iso;
+    }
+
+    private static string Snippet(string text, int max = 120)
+    {
+        var trimmed = text.Trim();
+        return trimmed.Length <= max ? trimmed : string.Concat(trimmed.AsSpan(0, max), "…");
+    }
+
+    private static string RenderSize(long? sizeBytes) =>
+        sizeBytes is > 0 ? $" ({sizeBytes} B)" : "";
+
+    /// <summary>
+    /// Sidebar provider glyph (§5.5: the conversation list shows a provider icon).
+    /// 🤖 = mock provider, 🌐 = OpenAI-compatible/remote provider. Glyph only — no
+    /// icon library, no new i18n string.
+    /// </summary>
+    private static string ProviderGlyph(string provider) =>
+        provider == "mock" ? "🤖" : "🌐";
+
+    private static string RoleLabel(string role) =>
+        role == "user" ? Strings.Get("chat.you") : Strings.Get("chat.eva");
+
+    // -- disposal ---------------------------------------------------------------------------------
+
+    public async ValueTask DisposeAsync()
+    {
+        _disposeCts.Cancel();
+        _sendCts?.Cancel();
+        _searchCts?.Cancel();
+
+        try
+        {
+            if (_renderLoop is not null)
+                await _renderLoop;
+        }
+        catch (Exception)
+        {
+            // shutting down
+        }
+
+        _disposeCts.Dispose();
+        _sendCts?.Dispose();
+        _searchCts?.Dispose();
+        _api?.Dispose();
+    }
+}

@@ -16,9 +16,12 @@ bash qa/run.sh <label>          # z. B. bash qa/run.sh shell-check
 - Artefakte landen unter `qa/out/<label>/`:
   - `report.json` — `{ label, timestamp, checks: [{name, pass, detail}], screenshots: [...] }`
   - `screenshot.png` — Playwright-Screenshot von `http://127.0.0.1:<port>/` (Blazor)
+  - `chat-screenshot.png` — Chat-Tab mit aktiver Konversation (`/?chat=<id>`-Deep-Link)
   - `widget-screenshot.png` — Screenshot des Avalonia-Widgets (X11/spectacle)
+  - `flyout-screenshot.png` — Screenshot des Antwort-Flyouts (§5.1, XTEST-getriggert)
+  - `e2e.json` — Ergebnis der Chat-API-Checks aus `qa/run.mjs` (`{checks, shots, conversationId}`)
   - `runtime/` — isolierte EVA_*-Verzeichnisse (config/data/vault), `app.log`,
-    `shell.log`, `build.log`, `backend.pid`, `shell.pid`, `find-widget`-Ausgabe
+    `shell.log`, `build.log`, `e2e.log`, `backend.pid`, `shell.pid`, `find-widget`-Ausgabe
 - Exit-Code: **0** wenn alle Checks pass, **1** sonst.
 
 ## Checks
@@ -34,9 +37,16 @@ bash qa/run.sh <label>          # z. B. bash qa/run.sh shell-check
 | sse-events | `GET /api/events` liefert initialen `connected`-Frame |
 | cross-origin-guard | `Origin: http://evil.example` → 403 (§9) |
 | shell-process-up | Eva.Shell-Prozess lebt nach dem Start |
+| chat-stream | `POST /api/chat/stream`: `chat-conversation` zuerst, ≥1 `chat-token`, `chat-done` zuletzt, kein `chat-error` |
+| chat-persist | Konversation in `/api/conversations` (+ provider `mock`), Thread user+assistant, Attachments-Metadaten kind/mimeType/sizeBytes, **keine** Base64-Bildbytes im Vault-File (§6.1) |
+| chat-search | `/api/search/messages?q=<token>` findet den Turn mit `conversationTitle`; leeres `q` → `[]` |
+| chat-cancel | Client-Abbruch mitten im Stream persistiert KEINE Assistant-Nachricht (Message-Count unverändert) |
 | blazor-screenshot | Blazor-Page rendert "Eva — Maximized View" + 4 Tab-Platzhalter |
+| chat-screenshot | Chat-Tab mit aktiver Konversation gerendert (Bubbles + Sidebar-Eintrag) |
 | widget-window-visible | Widget-Fenster per `_NET_WM_PID` gefunden, `IsViewable`, Geometrie > 0 |
 | widget-screenshot | `spectacle`-Aktivfenster-Grab des Widgets erfolgreich (nicht-leere Datei) |
+| widget-flyout | XTEST-Klick in den Widget-Prompt + Send öffnet das Antwort-Flyout als zweites Fenster (§5.1). Schlägt fehl, wenn der Session-Lock aktiv ist (Greeter frisst XTEST-Input) — dann Display entsperren und erneut ausführen |
+| flyout-screenshot | `spectacle`-Grab des Flyouts erfolgreich |
 
 ## Build-Scope
 

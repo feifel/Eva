@@ -24,11 +24,28 @@ public static class Program
             client.BaseAddress = config.BaseUrl;
             client.Timeout = TimeSpan.FromSeconds(4);
         });
+        // Chat streaming: long-lived SSE turns (real providers can stream for minutes).
+        services.AddHttpClient<IChatApiClient, ChatApiClient>(client =>
+        {
+            client.BaseAddress = config.BaseUrl;
+            client.Timeout = TimeSpan.FromMinutes(10);
+        });
+        // Template CRUD + placeholder preview (§5.3) — quick REST calls.
+        services.AddHttpClient<ITemplateApiClient, TemplateApiClient>(client =>
+        {
+            client.BaseAddress = config.BaseUrl;
+            client.Timeout = TimeSpan.FromSeconds(15);
+        });
         services.AddSingleton<IBrowserLauncher, BrowserLauncher>();
+        services.AddSingleton<IClipboardService, ClipboardService>();
         services.AddSingleton<TrayController>();
         // TrayController implements IWindowActions — expose the SAME singleton under
         // both identities so WidgetViewModel and App share one window controller.
         services.AddSingleton<IWindowActions>(sp => sp.GetRequiredService<TrayController>());
+        // Response flyout (§5.1) — one controller owns the window; the widget and the
+        // tray talk to it through the Avalonia-free IChatFlyout interface.
+        services.AddSingleton<FlyoutController>();
+        services.AddSingleton<IChatFlyout>(sp => sp.GetRequiredService<FlyoutController>());
         services.AddSingleton<WidgetViewModel>();
         services.AddSingleton<StatePollingService>();
 

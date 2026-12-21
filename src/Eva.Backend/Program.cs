@@ -1,5 +1,6 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Api;
+using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.State;
@@ -76,9 +77,16 @@ try
     builder.Services.AddSingleton(sp => new VaultStore(paths.VaultDir, hashes: sp.GetRequiredService<IRecordHashStore>()));
     builder.Services.AddSingleton<VaultCacheBuilder>();
     builder.Services.AddSingleton<TemplateStore>();
+    builder.Services.AddSingleton<ConversationStore>();
 
-    // Mock providers — Phase 1 runs without models or cloud services (binding rule).
-    builder.Services.AddSingleton<ILlmProvider, MockLlmProvider>();
+    // LLM provider — selected by config (`llm:provider`; default mock, §13). Dev/E2E on
+    // the Linux box never starts a second model server: MockProvider stays the default.
+    builder.Services.AddSingleton<ILlmProvider>(sp =>
+        LlmProviderFactory.Create(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Llm")));
+
+    // Chat pipeline (§5.5 tab 3): stream → assemble → persist to vault + FTS index.
+    builder.Services.AddSingleton<ChatService>();
+
     builder.Services.AddSingleton<ICounterProvider, MockMailCounterProvider>();
     builder.Services.AddSingleton<ICounterProvider, MockTeamsCounterProvider>();
     builder.Services.AddSingleton<ICounterProvider, MockJiraNewCounterProvider>();
@@ -150,6 +158,13 @@ try
             if (reconciled.Count > 0)
                 Log.Information("Vault reconciliation: {Count} externally changed record(s) re-hashed and committed",
                     reconciled.Count);
+
+            // §6.7: startup "commits any previously uncommitted durable changes" — e.g.
+            // a conversation file written by a batched (uncommitted) turn that crashed
+            // before its commit boundary.
+            var flushed = await vault.CommitPendingAsync("startup: commit pending durable changes");
+            if (flushed is not null)
+                Log.Information("Vault startup flush committed pending changes ({Commit})", flushed);
 
             var builderCache = app.Services.GetRequiredService<VaultCacheBuilder>();
             var result = await builderCache.RebuildFromVaultAsync();

@@ -4,7 +4,12 @@
     --eva-border: #2e3440;
     --eva-text: #e8eaf0;
     --eva-muted: #9aa3b2;
-    --eva-accent: #6ea8fe;
+    /* Single brand accent across surfaces (lead decision): the same violet as the
+       widget / flyout / template-manager primaries, white on-primary text. */
+    --eva-accent: #6C5CE7;
+    /* Lighter violet tint for small accent-coloured text on dark surfaces
+       (pure #6C5CE7 as 0.72rem text on panel would fail WCAG AA). */
+    --eva-accent-soft: #a99df5;
 }
 
 body {
@@ -43,18 +48,15 @@ body {
     flex: 1;
 }
 
-.eva-version {
-    color: var(--eva-muted);
-    font-size: 0.8rem;
-}
-
 .eva-main {
     flex: 1;
-    padding: 1.4rem;
-    max-width: 1100px;
-    margin: 0 auto;
+    padding: 0;
+    max-width: none;
+    margin: 0;
     width: 100%;
     box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
 }
 
 .eva-intro {
@@ -85,4 +87,660 @@ body {
     margin: 0;
     color: var(--eva-muted);
     font-size: 0.9rem;
+}
+
+/* ================= Chat tab (§5.5 tab 3) ================= */
+
+.eva-page {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.eva-tabbar {
+    display: flex;
+    gap: 0.25rem;
+    padding: 0.5rem 1rem 0;
+    background: var(--eva-panel);
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.eva-tab-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 8px 8px 0 0;
+    color: var(--eva-muted);
+    font: inherit;
+    font-size: 0.9rem;
+    padding: 0.5rem 1rem;
+    cursor: pointer;
+}
+
+.eva-tab-btn:hover {
+    color: var(--eva-text);
+    background: #262b35;
+}
+
+.eva-tab-btn.active {
+    color: var(--eva-text);
+    background: var(--eva-bg);
+    border-color: var(--eva-border);
+    position: relative;
+    top: 1px;
+}
+
+.eva-tabpage {
+    flex: 1;
+    min-height: 0;
+}
+
+/* -- chat layout ---------------------------------------------------------- */
+
+.chat-panel {
+    display: flex;
+    height: calc(100vh - 96px);
+    min-height: 420px;
+}
+
+.chat-sidebar {
+    width: 280px;
+    min-width: 220px;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--eva-border);
+    background: var(--eva-panel);
+}
+
+.chat-sidebar-head {
+    padding: 0.7rem 0.8rem 0.4rem;
+}
+
+.chat-new {
+    width: 100%;
+    background: var(--eva-accent);
+    border: none;
+    border-radius: 8px;
+    color: #ffffff;
+    font: inherit;
+    font-weight: 600;
+    padding: 0.5rem 0.8rem;
+    cursor: pointer;
+}
+
+.chat-new:hover {
+    filter: brightness(1.1);
+}
+
+.chat-search-wrap {
+    padding: 0.4rem 0.8rem;
+}
+
+.chat-search {
+    width: 100%;
+    box-sizing: border-box;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.85rem;
+    padding: 0.45rem 0.6rem;
+}
+
+.chat-search:focus {
+    outline: 1px solid var(--eva-accent);
+}
+
+.chat-sidebar-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0.2rem 0.5rem 0.8rem;
+}
+
+.chat-sidebar-caption {
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 0.5rem 0.3rem 0.25rem;
+}
+
+.chat-sidebar-empty {
+    color: var(--eva-muted);
+    font-size: 0.82rem;
+    padding: 0.6rem 0.4rem;
+}
+
+.chat-conversation,
+.chat-hit {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    padding: 0.5rem 0.6rem;
+    cursor: pointer;
+    margin-bottom: 0.2rem;
+}
+
+.chat-conversation:hover,
+.chat-hit:hover {
+    background: #262b35;
+}
+
+.chat-conversation.active,
+.chat-hit.active {
+    background: #2a3140;
+    border-color: var(--eva-border);
+}
+
+.chat-conversation-title,
+.chat-hit-title {
+    font-size: 0.88rem;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.chat-conversation-meta,
+.chat-hit-meta {
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+}
+
+.chat-hit-snippet {
+    color: var(--eva-muted);
+    font-size: 0.78rem;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.chat-offline {
+    color: #e0b568;
+    background: #3a3222;
+    border-top: 1px solid #5a4a2a;
+    font-size: 0.78rem;
+    padding: 0.45rem 0.8rem;
+}
+
+/* -- thread ---------------------------------------------------------------- */
+
+.chat-main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.chat-messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 1rem 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+}
+
+.chat-empty-thread {
+    color: var(--eva-muted);
+    max-width: 52ch;
+    margin: 1rem auto;
+    text-align: center;
+    font-size: 0.9rem;
+}
+
+.chat-bubble {
+    max-width: 76ch;
+    background: var(--eva-panel);
+    border: 1px solid var(--eva-border);
+    border-radius: 10px;
+    padding: 0.55rem 0.8rem;
+}
+
+/* User bubble: violet-tinted dark surface (same hue family as --eva-accent,
+   mirroring the widget's accent-outlined attached chip). */
+.chat-bubble.user {
+    align-self: flex-end;
+    background: #2a2745;
+    border-color: #453f68;
+}
+
+.chat-bubble.assistant {
+    align-self: flex-start;
+}
+
+.chat-bubble.streaming {
+    border-color: var(--eva-accent);
+}
+
+.chat-bubble-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.6rem;
+    margin-bottom: 0.25rem;
+}
+
+.chat-bubble-role {
+    color: var(--eva-accent-soft);
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.chat-bubble.user .chat-bubble-role {
+    color: var(--eva-accent-soft);
+}
+
+.chat-bubble-time {
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+}
+
+.chat-bubble-time.pulse {
+    color: var(--eva-accent-soft);
+    animation: eva-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes eva-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+}
+
+.chat-bubble-content {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 0.9rem;
+    line-height: 1.45;
+}
+
+.chat-attachment {
+    margin-top: 0.45rem;
+    border-top: 1px dashed var(--eva-border);
+    padding-top: 0.35rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+}
+
+/* Long attachment labels (mime + size) stay on one line with an ellipsis. */
+.chat-attachment-label {
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+}
+
+.chat-attachment-text {
+    color: var(--eva-text);
+    font-size: 0.8rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.chat-error-block {
+    align-self: flex-start;
+    max-width: 76ch;
+    background: #3a2226;
+    border: 1px solid #5c3038;
+    border-radius: 10px;
+    color: #f0b8be;
+    font-size: 0.85rem;
+    padding: 0.5rem 0.8rem;
+}
+
+.chat-error-block button {
+    margin-top: 0.3rem;
+    background: #5c3038;
+    border: none;
+    border-radius: 6px;
+    color: #f0b8be;
+    font: inherit;
+    font-size: 0.8rem;
+    padding: 0.25rem 0.7rem;
+    cursor: pointer;
+}
+
+/* -- composer ---------------------------------------------------------------- */
+
+.chat-composer {
+    display: flex;
+    align-items: flex-end;
+    gap: 0.5rem;
+    padding: 0.7rem 1.2rem 0.9rem;
+    border-top: 1px solid var(--eva-border);
+    background: var(--eva-panel);
+}
+
+.tpl-picker {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+}
+
+.tpl-select {
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.82rem;
+    padding: 0.4rem 0.5rem;
+    max-width: 170px;
+}
+
+.tpl-manage {
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-muted);
+    font: inherit;
+    line-height: 1;
+    padding: 0.4rem 0.55rem;
+    cursor: pointer;
+}
+
+.tpl-manage:hover {
+    color: var(--eva-text);
+}
+
+.chat-draft {
+    flex: 1;
+    /* No native resize grip — the composer grows with its content (rows + max-height). */
+    resize: none;
+    min-height: 2.2rem;
+    max-height: 9rem;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.9rem;
+    line-height: 1.4;
+    padding: 0.45rem 0.6rem;
+    box-sizing: border-box;
+}
+
+.chat-draft:focus,
+.tpl-select:focus {
+    outline: 1px solid var(--eva-accent);
+}
+
+.chat-send,
+.chat-stop {
+    background: var(--eva-accent);
+    border: none;
+    border-radius: 8px;
+    color: #ffffff;
+    font: inherit;
+    font-weight: 700;
+    padding: 0.55rem 1.1rem;
+    cursor: pointer;
+}
+
+/* Disabled Send reads as an inert neutral surface, not a washed-out accent. */
+.chat-send:disabled {
+    background: #262b35;
+    color: var(--eva-muted);
+    cursor: default;
+}
+
+.chat-stop {
+    background: #b3454e;
+    color: #ffffff;
+}
+
+/* -- template manager overlay -------------------------------------------------- */
+
+.tpl-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(10, 12, 16, 0.6);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+}
+
+.tpl-manager {
+    width: min(680px, 92vw);
+    max-height: 82vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--eva-panel);
+    border: 1px solid var(--eva-border);
+    border-radius: 12px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+.tpl-manager-head,
+.tpl-manager-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.7rem 0.9rem;
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.tpl-manager-foot {
+    border-bottom: none;
+    border-top: 1px solid var(--eva-border);
+}
+
+.tpl-close {
+    background: transparent;
+    border: none;
+    color: var(--eva-muted);
+    font: inherit;
+    cursor: pointer;
+}
+
+.tpl-close:hover {
+    color: var(--eva-text);
+}
+
+.tpl-manager-body {
+    display: flex;
+    gap: 0.9rem;
+    padding: 0.8rem 0.9rem;
+    overflow-y: auto;
+    min-height: 0;
+}
+
+.tpl-list {
+    width: 45%;
+    min-width: 200px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+.tpl-row {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 0.15rem 0.3rem;
+}
+
+.tpl-row.editing {
+    background: #2a3140;
+    border-color: var(--eva-border);
+}
+
+.tpl-row-name {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.85rem;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    padding: 0.3rem 0.2rem;
+}
+
+.tpl-row-actions {
+    display: flex;
+    gap: 0.15rem;
+}
+
+.tpl-row-actions button {
+    background: transparent;
+    border: none;
+    color: var(--eva-muted);
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+    padding: 0.2rem 0.3rem;
+    border-radius: 5px;
+}
+
+.tpl-row-actions button:hover:not(:disabled) {
+    color: var(--eva-text);
+    background: #333a49;
+}
+
+.tpl-row-actions button:disabled {
+    opacity: 0.35;
+    cursor: default;
+}
+
+.tpl-editor {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    min-width: 0;
+}
+
+.tpl-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+}
+
+.tpl-field span {
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.tpl-field input,
+.tpl-field textarea {
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.85rem;
+    padding: 0.4rem 0.55rem;
+    box-sizing: border-box;
+}
+
+.tpl-field textarea {
+    resize: vertical;
+    min-height: 5rem;
+    line-height: 1.4;
+}
+
+.tpl-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+.tpl-preview > span {
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.tpl-preview pre {
+    margin: 0;
+    background: var(--eva-bg);
+    border: 1px dashed var(--eva-border);
+    border-radius: 8px;
+    padding: 0.5rem 0.6rem;
+    font-size: 0.8rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 8rem;
+    overflow-y: auto;
+}
+
+.tpl-preview-hint {
+    margin: 0;
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+}
+
+.tpl-error {
+    margin: 0;
+    color: #f0b8be;
+    font-size: 0.8rem;
+}
+
+.tpl-editor-actions {
+    display: flex;
+    gap: 0.4rem;
+}
+
+.tpl-primary {
+    background: var(--eva-accent);
+    border: none;
+    border-radius: 8px;
+    color: #ffffff;
+    font: inherit;
+    font-weight: 700;
+    padding: 0.45rem 1rem;
+    cursor: pointer;
+}
+
+.tpl-primary:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.tpl-editor-actions button:not(.tpl-primary) {
+    background: transparent;
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    padding: 0.45rem 0.9rem;
+    cursor: pointer;
+}
+
+.tpl-new {
+    background: transparent;
+    border: 1px dashed var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    padding: 0.45rem 1rem;
+    cursor: pointer;
+}
+
+.tpl-new:hover {
+    border-color: var(--eva-accent);
 }

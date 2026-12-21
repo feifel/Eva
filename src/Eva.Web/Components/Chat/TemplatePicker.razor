@@ -1,0 +1,378 @@
+@inject IJSRuntime JS
+
+@* §5.3 template picker — identical behaviour to the widget's dropdown:
+   - selecting a template raises OnTemplatePicked (the caller fills its input with the
+     body rendered by the BACKEND render endpoint — never re-implemented client-side);
+   - "⋯" opens the manager: add/edit/delete/reorder + "New template…" with a live
+     placeholder preview via POST /api/templates/{id}/render. *@
+
+<div class="tpl-picker">
+    <select class="tpl-select" value="@_selectedId" @onchange="OnSelectChangedAsync">
+        <option value="">@Strings.Get("chat.templatePlaceholder")</option>
+        @foreach (var template in _templates.Where(t => t.Enabled))
+        {
+            <option value="@template.Id">@template.Name</option>
+        }
+    </select>
+    <button type="button" class="tpl-manage" title="@Strings.Get("chat.manageTemplates")"
+            @onclick="OpenManagerAsync">⋯</button>
+</div>
+
+@if (_managerOpen)
+{
+    <div class="tpl-overlay" @onclick="CloseManagerAsync" @onclick:stopPropagation="false">
+        <div class="tpl-manager" @onclick:stopPropagation="true">
+            <div class="tpl-manager-head">
+                <strong>@Strings.Get("chat.templateManager")</strong>
+                <button type="button" class="tpl-close" title="@Strings.Get("common.close")"
+                        @onclick="CloseManagerAsync">✕</button>
+            </div>
+
+            <div class="tpl-manager-body">
+                <div class="tpl-list">
+                    @foreach (var template in _templates)
+                    {
+                        var row = template;
+                        var index = _templates.IndexOf(row);
+                        <div class="tpl-row @(row.Id == _editingId ? "editing" : "")">
+                            <button type="button" class="tpl-row-name" title="@row.Body"
+                                    @onclick="() => BeginEditAsync(row)">@row.Name</button>
+                            <div class="tpl-row-actions">
+                                <button type="button" disabled="@(index <= 0)"
+                                        title="@Strings.Get("chat.templateUp")"
+                                        @onclick="() => MoveAsync(row, -1)">↑</button>
+                                <button type="button" disabled="@(index >= _templates.Count - 1)"
+                                        title="@Strings.Get("chat.templateDown")"
+                                        @onclick="() => MoveAsync(row, +1)">↓</button>
+                                <button type="button" title="@Strings.Get("chat.templateDelete")"
+                                        @onclick="() => DeleteAsync(row)">🗑</button>
+                            </div>
+                        </div>
+                    }
+                </div>
+
+                @if (_editorOpen)
+                {
+                    <div class="tpl-editor">
+                        <label class="tpl-field">
+                            <span>@Strings.Get("chat.templateName")</span>
+                            <input type="text" value="@_editName" @oninput="OnEditNameInput" />
+                        </label>
+                        <label class="tpl-field">
+                            <span>@Strings.Get("chat.templateBody")</span>
+                            <textarea rows="4" value="@_editBody" @oninput="OnEditBodyInput"></textarea>
+                        </label>
+
+                        <div class="tpl-preview">
+                            <span>@Strings.Get("chat.templatePreview")</span>
+                            @if (_editingId is null)
+                            {
+                                <p class="tpl-preview-hint">@Strings.Get("chat.templatePreviewNew")</p>
+                            }
+                            else
+                            {
+                                <pre>@_previewText</pre>
+                                @if (_previewPlaceholders.Count > 0)
+                                {
+                                    <p class="tpl-preview-hint">
+                                        @string.Format(Strings.Get("chat.templatePreviewHint"), string.Join(", ", _previewPlaceholders.Select(p => "{" + p + "}")))
+                                    </p>
+                                }
+                            }
+                        </div>
+
+                        @if (_error is not null)
+                        {
+                            <p class="tpl-error">@_error</p>
+                        }
+
+                        <div class="tpl-editor-actions">
+                            <button type="button" class="tpl-primary" disabled="@_busy"
+                                    @onclick="SaveAsync">@(_editingId is null ? Strings.Get("chat.templateCreate") : Strings.Get("chat.templateSave"))</button>
+                            <button type="button" disabled="@_busy"
+                                    @onclick="CancelEditAsync">@Strings.Get("chat.templateCancel")</button>
+                        </div>
+                    </div>
+                }
+            </div>
+
+            <div class="tpl-manager-foot">
+                <button type="button" class="tpl-new" @onclick="BeginNewAsync">＋ @Strings.Get("chat.newTemplate")</button>
+            </div>
+        </div>
+    </div>
+}
+
+@code
+{
+    private const int PreviewDebounceMs = 350;
+
+    /// <summary>The backend API client (same instance the ChatPanel uses).</summary>
+    [Parameter] public EvaApiClient? Api { get; set; }
+
+    /// <summary>Raised when the user picks a template — the caller fills its input with
+    /// the template body rendered by the backend (identical to the widget).</summary>
+    [Parameter] public EventCallback<TemplateDto> OnTemplatePicked { get; set; }
+
+    private List<TemplateDto> _templates = [];
+    private string _selectedId = "";
+
+    private bool _managerOpen;
+    private bool _editorOpen;
+    private string? _editingId;
+    private string _editName = "";
+    private string _editBody = "";
+    private string _previewText = "";
+    private IReadOnlyList<string> _previewPlaceholders = [];
+    private string? _error;
+    private bool _busy;
+    private CancellationTokenSource? _previewCts;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await ReloadAsync();
+    }
+
+    /// <summary>Re-fetches the template list (called by ChatPanel on state-changed events
+    /// and after every CRUD operation).</summary>
+    public async Task ReloadAsync()
+    {
+        try
+        {
+            if (Api is not null)
+                _templates = (await Api.GetTemplatesAsync()).ToList();
+
+            // keep the selection if the template still exists
+            if (_selectedId.Length > 0 && !_templates.Any(t => t.Id == _selectedId && t.Enabled))
+                _selectedId = "";
+        }
+        catch (Exception)
+        {
+            // keep the last known list — the picker stays usable
+        }
+
+        StateHasChanged();
+    }
+
+    // -- selection ------------------------------------------------------------------------------
+
+    private async Task OnSelectChangedAsync(ChangeEventArgs args)
+    {
+        var id = args.Value?.ToString() ?? "";
+        _selectedId = id;
+
+        if (id.Length > 0)
+        {
+            var template = _templates.FirstOrDefault(t => t.Id == id);
+            if (template is not null)
+                await OnTemplatePicked.InvokeAsync(template);
+        }
+
+        StateHasChanged();
+    }
+
+    // -- manager ---------------------------------------------------------------------------------
+
+    private void OpenManagerAsync()
+    {
+        _managerOpen = true;
+        _error = null;
+    }
+
+    private void CloseManagerAsync()
+    {
+        _managerOpen = false;
+        _editorOpen = false;
+        _editingId = null;
+    }
+
+    private async Task BeginEditAsync(TemplateDto template)
+    {
+        _editorOpen = true;
+        _editingId = template.Id;
+        _editName = template.Name;
+        _editBody = template.Body;
+        _error = null;
+        await RefreshPreviewAsync(immediate: true);
+    }
+
+    private void BeginNewAsync()
+    {
+        _editorOpen = true;
+        _editingId = null;
+        _editName = "";
+        _editBody = "";
+        _previewText = "";
+        _previewPlaceholders = [];
+        _error = null;
+    }
+
+    private void CancelEditAsync()
+    {
+        _editorOpen = false;
+        _editingId = null;
+        _error = null;
+    }
+
+    private async Task SaveAsync()
+    {
+        if (Api is null || string.IsNullOrWhiteSpace(_editName) || string.IsNullOrWhiteSpace(_editBody))
+        {
+            _error = Strings.Get("chat.templateError");
+            StateHasChanged();
+            return;
+        }
+
+        _busy = true;
+        _error = null;
+        try
+        {
+            var dto = new TemplateUpsertDto(Name: _editName.Trim(), Body: _editBody);
+            var saved = _editingId is null
+                ? await Api.CreateTemplateAsync(dto)
+                : await Api.UpdateTemplateAsync(_editingId, dto);
+
+            if (saved is null)
+                _error = Strings.Get("chat.templateError");
+            else
+                CancelEditAsync();
+
+            await ReloadAsync();
+        }
+        catch (Exception)
+        {
+            _error = Strings.Get("chat.templateError");
+        }
+        finally
+        {
+            _busy = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task DeleteAsync(TemplateDto template)
+    {
+        if (Api is null)
+            return;
+
+        var confirmed = false;
+        try
+        {
+            confirmed = await JS.InvokeAsync<bool>("confirm", Strings.Get("chat.templateDeleteConfirm"));
+        }
+        catch (Exception)
+        {
+            // JS interop unavailable — treat as "not confirmed" (delete is destructive)
+        }
+
+        if (!confirmed)
+            return;
+
+        _busy = true;
+        try
+        {
+            await Api.DeleteTemplateAsync(template.Id);
+            if (_editingId == template.Id)
+                CancelEditAsync();
+            if (_selectedId == template.Id)
+                _selectedId = "";
+            await ReloadAsync();
+        }
+        catch (Exception)
+        {
+            _error = Strings.Get("chat.templateError");
+        }
+        finally
+        {
+            _busy = false;
+            StateHasChanged();
+        }
+    }
+
+    /// <summary>Reorder (§5.3): swap the SortOrder of two adjacent templates (both PUT).</summary>
+    private async Task MoveAsync(TemplateDto template, int delta)
+    {
+        if (Api is null)
+            return;
+
+        var index = _templates.IndexOf(template);
+        var targetIndex = index + delta;
+        if (index < 0 || targetIndex < 0 || targetIndex >= _templates.Count)
+            return;
+
+        var target = _templates[targetIndex];
+        _busy = true;
+        try
+        {
+            // PUT requires the full row — swap the SortOrder of the two neighbours.
+            await Api.UpdateTemplateAsync(template.Id, new TemplateUpsertDto(
+                template.Name, template.Body, template.ContextRequirements, template.Target,
+                target.SortOrder, template.Enabled));
+            await Api.UpdateTemplateAsync(target.Id, new TemplateUpsertDto(
+                target.Name, target.Body, target.ContextRequirements, target.Target,
+                template.SortOrder, target.Enabled));
+            await ReloadAsync();
+        }
+        catch (Exception)
+        {
+            _error = Strings.Get("chat.templateError");
+        }
+        finally
+        {
+            _busy = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- live placeholder preview (rendered by the BACKEND — §5.3 decision) ----------------------
+
+    private void OnEditNameInput(ChangeEventArgs args) => _editName = args.Value?.ToString() ?? "";
+
+    private void OnEditBodyInput(ChangeEventArgs args)
+    {
+        _editBody = args.Value?.ToString() ?? "";
+        _ = RefreshPreviewAsync(immediate: false);
+    }
+
+    private async Task RefreshPreviewAsync(bool immediate)
+    {
+        if (_editingId is null || Api is null)
+            return;
+
+        // Supersede any in-flight preview render: cancel it, then release its CTS
+        // (the superseded call swallows OperationCanceledException — behaviour is
+        // identical, only the undisposed-CTS leak goes away).
+        var superseded = _previewCts;
+        _previewCts = null;
+        superseded?.Cancel();
+        superseded?.Dispose();
+
+        var cts = _previewCts = new CancellationTokenSource();
+        var templateId = _editingId;
+        var body = _editBody;
+
+        try
+        {
+            if (!immediate)
+                await Task.Delay(PreviewDebounceMs, cts.Token);
+            if (cts.IsCancellationRequested)
+                return;
+
+            var result = await Api.RenderTemplateAsync(templateId, new TemplateRenderRequestDto(), cts.Token);
+            if (cts.IsCancellationRequested || result is null || templateId != _editingId)
+                return;
+
+            _previewText = result.Body;
+            _previewPlaceholders = result.KnownPlaceholders;
+            StateHasChanged();
+        }
+        catch (OperationCanceledException)
+        {
+            // superseded
+        }
+        catch (Exception)
+        {
+            // keep the previous preview
+        }
+    }
+}

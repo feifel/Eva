@@ -105,18 +105,33 @@ yourself.
 - **Phase 0 done** (commit `1373f87`, 2026-12-20): vision spike proven end-to-end
   (llama.cpp b13558 + VisionPsy2-850M, CPU-only) — 20 golden fixtures, schema
   100 %, activity 90 %, report + repro tooling in `spike/`.
-- **Phase 1 done** (2026-12-21): three-project skeleton — `Eva.Backend` (Generic Host +
-  Kestrel on 127.0.0.1:5080, DI, config layering, Serilog, SQLite §6.7 cache + FTS5,
-  Git-vault store with reconciliation, counter scheduler, MockProviders, REST/SSE API),
-  `Eva.Web` (Blazor RCL, 4 tab placeholders), `Eva.Shell` (Avalonia 11.3 widget:
-  counter strip, template combo, prompt, toggles, tray, ⛶ Maximized → browser).
-  68/68 xUnit tests; `qa/run.sh` harness (12 checks + screenshots); QA PASS,
-  ui-review 6/10 baseline → fixes applied. Next: **Phase 2** (chat interface,
-  `prompts/phase-02-*.md`).
-- Known Phase-1 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
+- **Phase 1 done** (commits `95989c6` + hardening `a736181`, 2026-12-21): three-project
+  skeleton — `Eva.Backend` (Generic Host + Kestrel on 127.0.0.1:5080, DI, config layering,
+  Serilog, SQLite §6.7 cache + FTS5, Git-vault store with reconciliation, counter
+  scheduler, MockProviders, REST/SSE API), `Eva.Web` (Blazor RCL, 4 tab placeholders),
+  `Eva.Shell` (Avalonia 11.3 widget: counter strip, template combo, prompt, toggles,
+  tray, ⛶ Maximized → browser). Hardening pass fixed the independent review (DNS-rebinding
+  guard on the origin middleware, vault-first write orders, FK enforcement, host-kill-safe
+  scheduler, Blazor document skeleton).
+- **Phase 2 done** (2026-12-21): chat interface — `OpenAiCompatProvider` + config-selected
+  provider factory (MockProvider default per §13), conversation persistence (vault-first,
+  one commit per completed turn, crash-safe flush), SSE `POST /api/chat/stream`
+  (chat-conversation/token/done/error frames), FTS5 message search
+  `GET /api/search/messages`, backend-side template placeholder rendering
+  (`TemplateRenderer` + `/api/templates/{id}/render`), Blazor Chat tab (sidebar, search,
+  live streaming, template manager, `conversation-updated` events) and widget chat
+  (one-line prompt, response flyout, 📋 clipboard attachment, template CRUD with previews).
+  139/139 xUnit tests; `qa/run.sh` harness grown to 21 checks incl. chat E2E
+  (stream/persist/search/cancel + RAM-only vault proof), browser interactivity assertion
+  and console-error capture. QA PASS, ui-review 7/10 → polish applied. Next: **Phase 3**
+  (voice sidecar, `prompts/phase-03-*.md`).
+- Known Phase-1/2 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
-  forced (NVIDIA GLX segfault); emoji icon set until Phase 2 icon decision; widget
-  buttons inert except ⛶ Maximized; Blazor tabs are placeholders (Phase 2+).
+  forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
+  widget buttons Partial/Screen/Talk inert (Phases 8/3); Blazor TODO/Work Log/Wiki tabs
+  placeholders (Phase 3+); image attachments are metadata-only in vault + thread
+  (SPECS §16); **widget flyout visually unverified** — locked desktop session blocks
+  XTEST input, so re-run `bash qa/run.sh <label>` once unlocked to close that check.
 - `tests/smoke.spec.ts` + `playwright.config.ts` are a placeholder seed for the QA
   harness (it grows in Phases 1–3; see the `qa` agent's contract). The substantive
   E2E verification is `bash qa/run.sh <label>` → `qa/out/<label>/report.json`.

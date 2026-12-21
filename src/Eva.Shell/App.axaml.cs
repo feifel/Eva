@@ -41,6 +41,9 @@ public partial class App : Application
             desktop.MainWindow = window;
             window.Show();
 
+            // -- Response flyout (§5.1) — anchored next to the widget ----------------------
+            _services.GetRequiredService<FlyoutController>().AttachWindow(window);
+
             // -- State polling (GET /api/state, ~5 s; offline-safe) ----------------------
             _services.GetRequiredService<StatePollingService>().Start();
         }

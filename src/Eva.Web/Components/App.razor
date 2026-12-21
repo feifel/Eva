@@ -21,6 +21,15 @@
             </LayoutView>
         </NotFound>
     </Router>
+    <script>
+        // Chat thread auto-scroll target (ChatPanel calls this after each streamed flush
+        // and when a conversation is opened).
+        window.evaScrollBottom = function (el) {
+            if (el && typeof el.scrollIntoView === "function") {
+                el.scrollIntoView({ block: "end", behavior: "auto" });
+            }
+        };
+    </script>
     <script src="_framework/blazor.web.js"></script>
 </body>
 

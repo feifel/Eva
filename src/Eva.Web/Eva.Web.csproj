@@ -11,4 +11,10 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- i18n string sets (§10) — en default, de optional. Dash naming keeps them as
+         NEUTRAL resources embedded in this assembly (same pattern as Eva.Shell). -->
+    <EmbeddedResource Include="Resources/Strings-*.json" />
+  </ItemGroup>
+
 </Project>

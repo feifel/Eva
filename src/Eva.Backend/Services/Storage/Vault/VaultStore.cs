@@ -89,10 +89,14 @@ public sealed class VaultStore
     /// provided, a mismatch between the on-disk content and the expected hash is reported
     /// as <see cref="VaultWriteStatus.Conflict"/> instead of overwriting an external change.
     /// Writes are serialized in-process and use a unique temp file name.
+    /// With <paramref name="commit"/> = false the durable file is written but NOT committed
+    /// to Git — callers batch commits at bounded points (§6.7: "conversations/transcripts:
+    /// at conversation close or in bounded batches"); <see cref="CommitPendingAsync"/> (or
+    /// startup reconciliation) flushes whatever is left uncommitted.
     /// </summary>
     public async Task<VaultWriteResult> WriteRecordAsync(
         string relativePath, string content, string commitMessage,
-        string? expectedHash = null, CancellationToken ct = default)
+        string? expectedHash = null, bool commit = true, CancellationToken ct = default)
     {
         await _writeLock.WaitAsync(ct);
         try
@@ -118,12 +122,42 @@ public sealed class VaultStore
             await File.WriteAllTextAsync(tmp, content, ct);
             File.Move(tmp, fullPath, overwrite: true);
 
+            if (!commit)
+            {
+                // Durable file is on disk; the Git commit is deferred to a batch boundary.
+                await _hashes.SetAsync(relativePath, RecordHashing.Compute(content), ct);
+                return new VaultWriteResult(VaultWriteStatus.Written, relativePath, RecordHashing.Compute(content));
+            }
+
             await Git.AddAllAsync(ct);
             var committed = await Git.CommitAsync(commitMessage, ct);
             await _hashes.SetAsync(relativePath, RecordHashing.Compute(content), ct);
 
             return new VaultWriteResult(VaultWriteStatus.Written, relativePath, RecordHashing.Compute(content),
                 committed ? await LastCommitAsync(ct) : null);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Commits any uncommitted durable changes left in the working tree (§6.7: "Git
+    /// commits are batched… startup … commits any previously uncommitted durable
+    /// changes"). Returns the new commit id, or null when the tree was already clean.
+    /// </summary>
+    public async Task<string?> CommitPendingAsync(string commitMessage, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct);
+        try
+        {
+            var status = await Git.StatusPorcelainAsync(ct);
+            if (status.Count == 0)
+                return null;
+
+            await Git.AddAllAsync(ct);
+            return await Git.CommitAsync(commitMessage, ct) ? await LastCommitAsync(ct) : null;
         }
         finally
         {

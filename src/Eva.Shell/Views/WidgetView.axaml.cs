@@ -17,6 +17,9 @@ public partial class WidgetView : Window
     {
         InitializeComponent();
 
+        // §5.3 manager popup anchors to the ⋯ button (named elements — avoids # bindings).
+        TemplateManagerPopup.PlacementTarget = TemplateManageButton;
+
         // Drag anywhere on the widget chrome that is not an interactive control.
         AddHandler(PointerPressedEvent, OnPointerPressed, RoutingStrategies.Bubble);
     }

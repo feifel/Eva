@@ -8,6 +8,16 @@
     <AssemblyName>Eva.Backend</AssemblyName>
     <Version>0.1.0</Version>
     <NoWarn>$(NoWarn);CA2007</NoWarn>
+    <!-- The Blazor client bootstrap scripts (_framework/blazor.web.js etc.) ship in the
+         NuGet package Microsoft.AspNetCore.App.Internal.Assets, which the SDK injects as
+         an implicit package reference ONLY when RequiresAspNetWebAssets=true (set by
+         Microsoft.NET.Sdk.Web.ProjectSystem.targets when the web project itself owns
+         .razor files). Eva keeps all components in the Eva.Web RCL (Sdk.Razor), so the
+         SDK never sets it here — without this the script is absent from every static-web-
+         assets manifest and maximized views are inert in a real browser. Setting the
+         property on the app host is the same mechanism the SDK uses; the version is
+         resolved from the installed shared framework (no manual pinning). -->
+    <RequiresAspNetWebAssets>true</RequiresAspNetWebAssets>
   </PropertyGroup>
 
   <ItemGroup>

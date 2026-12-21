@@ -1,30 +1,132 @@
 @page "/"
+@rendermode InteractiveServer
+
+@* §5.5 maximized view — four tabs (TODO / Work Log / Chat / Wiki). The last tab is
+   remembered in localStorage; ?chat=<conversationId> deep-links straight into the Chat
+   tab (used by the widget flyout's "Open in maximized view"). All panels stay mounted
+   (inactive ones hidden) so an in-flight chat stream and the SSE event loop survive tab
+   switches. *@
 
 <PageTitle>Eva</PageTitle>
 
-<h1>Eva — Maximized View</h1>
+<nav class="eva-tabbar" role="tablist">
+    @foreach (var tab in _tabs)
+    {
+        var id = tab.Id;
+        <button type="button" role="tab"
+                class="eva-tab-btn @(id == _activeTab ? "active" : "")"
+                aria-selected="@(id == _activeTab ? "true" : "false")"
+                @onclick="() => SelectTabAsync(id)">@tab.Glyph @tab.Label</button>
+    }
+</nav>
 
-<p class="eva-intro">
-    The four tabs of the maximized view. Phase 1 renders placeholders only —
-    the real TODO / Work Log / Chat / Wiki implementations land in Phases 2–6,
-    all fed by the backend REST/SSE API.
-</p>
+<div class="eva-page">
+    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "todo"))">
+        <section class="eva-tab">
+            <h2>✅ @Strings.Get("tab.todo")</h2>
+            <p>@Strings.Get("todo.placeholder")</p>
+        </section>
+    </div>
 
-<div class="eva-tabs">
-    <section class="eva-tab">
-        <h2>✅ TODO</h2>
-        <p>Todos with AI-proposed next actions (§5.5, Phase 5).</p>
-    </section>
-    <section class="eva-tab">
-        <h2>🕒 Work Log</h2>
-        <p>Work segments and breaks timeline (§5.5, Phase 4).</p>
-    </section>
-    <section class="eva-tab">
-        <h2>💬 Chat</h2>
-        <p>Conversation history, streaming responses, search (§5.5, Phase 2).</p>
-    </section>
-    <section class="eva-tab">
-        <h2>📚 Wiki</h2>
-        <p>Accepted knowledge entries + inbox proposals (§5.5, Phase 6).</p>
-    </section>
+    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "worklog"))">
+        <section class="eva-tab">
+            <h2>📝 @Strings.Get("tab.worklog")</h2>
+            <p>@Strings.Get("worklog.placeholder")</p>
+        </section>
+    </div>
+
+    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "chat"))">
+        <ChatPanel InitialConversationId="@_pendingChatId" />
+    </div>
+
+    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "wiki"))">
+        <section class="eva-tab">
+            <h2>📚 @Strings.Get("tab.wiki")</h2>
+            <p>@Strings.Get("wiki.placeholder")</p>
+        </section>
+    </div>
 </div>
+
+@code
+{
+    private const string LastTabKey = "eva.lastTab";
+    private const string DefaultTab = "chat";
+
+    private static readonly (string Id, string Glyph, string LabelKey)[] _tabDefs =
+    [
+        ("todo", "✅", "tab.todo"),
+        ("worklog", "📝", "tab.worklog"),
+        ("chat", "💬", "tab.chat"),
+        ("wiki", "📚", "tab.wiki"),
+    ];
+
+    private record Tab(string Id, string Glyph, string Label);
+
+    private Tab[] _tabs = [];
+    private string _activeTab = DefaultTab;
+    private string? _pendingChatId;
+
+    /// <summary>Deep link: the widget flyout opens /?chat=&lt;id&gt; to jump into a
+    /// conversation (§5.1 "response streams into the Chat tab").</summary>
+    [SupplyParameterFromQuery(Name = "chat")]
+    public string? ChatConversationId
+    {
+        get => _pendingChatId;
+        set => _pendingChatId = value;
+    }
+
+    private static bool _stringsLoaded;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!_stringsLoaded)
+        {
+            Strings.Load(Strings.ResolveLanguage());
+            _stringsLoaded = true;
+        }
+
+        _tabs = _tabDefs.Select(t => new Tab(t.Id, t.Glyph, Strings.Get(t.LabelKey))).ToArray();
+
+        // §5.5: remember the last tab (localStorage); a ?chat= deep link wins.
+        _activeTab = !string.IsNullOrEmpty(_pendingChatId)
+            ? "chat"
+            : await LoadLastTabAsync();
+
+        if (!_tabs.Any(t => t.Id == _activeTab))
+            _activeTab = DefaultTab;
+    }
+
+    private async Task SelectTabAsync(string id)
+    {
+        if (_activeTab == id)
+            return;
+
+        _activeTab = id;
+        try
+        {
+            await JSRuntime.InvokeAsync<object>("localStorage.setItem", LastTabKey, id);
+        }
+        catch (Exception)
+        {
+            // persistence is best-effort — the tab still switches for this session
+        }
+    }
+
+    private async Task<string> LoadLastTabAsync()
+    {
+        try
+        {
+            var stored = await JSRuntime.InvokeAsync<string?>("localStorage.getItem", LastTabKey);
+            return string.IsNullOrEmpty(stored) ? DefaultTab : stored;
+        }
+        catch (Exception)
+        {
+            return DefaultTab;
+        }
+    }
+
+    private static string PageStyle(string activeTab, string id) =>
+        activeTab == id ? "flex" : "none";
+
+    [Inject] private IJSRuntime JSRuntime { get; set; } = default!;
+}
