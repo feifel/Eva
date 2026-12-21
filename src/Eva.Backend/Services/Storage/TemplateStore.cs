@@ -36,31 +36,32 @@ public sealed class TemplateStore
         _repository.GetAsync(id, ct);
 
     // -- durable writes ----------------------------------------------------------------
+    // Ordering (§6.7): the vault is the durable source, the cache is rebuildable.
+    // Writes go vault-first so a vault failure never leaves a cache row that a later
+    // rebuild would silently drop; deletes go vault-first so a vault failure never
+    // leaves a cache row for a record that is already gone. Cache and vault never
+    // diverge on error paths.
 
     public async Task<Template> CreateAsync(Template template, CancellationToken ct = default)
     {
-        await _repository.UpsertAsync(template, ct);
         await WriteToVaultAsync(template, $"templates: create {template.Id}", ct);
+        await _repository.UpsertAsync(template, ct);
         return template;
     }
 
     public async Task UpdateAsync(Template template, CancellationToken ct = default)
     {
-        await _repository.UpsertAsync(template, ct);
         await WriteToVaultAsync(template, $"templates: update {template.Id}", ct);
+        await _repository.UpsertAsync(template, ct);
     }
 
     public async Task DeleteAsync(string id, CancellationToken ct = default)
     {
+        // Missing vault records are tolerated (DeleteRecordAsync returns false); any
+        // real vault failure propagates BEFORE the cache row is removed, keeping both
+        // sides consistent (the cache delete then only runs on success/no-op).
+        await _vault.DeleteRecordAsync(VaultPath(id), $"templates: delete {id}", ct);
         await _repository.DeleteAsync(id, ct);
-        try
-        {
-            await _vault.DeleteRecordAsync(VaultPath(id), $"templates: delete {id}", ct);
-        }
-        catch (VaultException)
-        {
-            // No vault file (e.g. record predates this layout) — cache delete suffices.
-        }
     }
 
     /// <summary>

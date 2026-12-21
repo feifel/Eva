@@ -125,15 +125,4 @@ public sealed class TemplateRepository : CacheRepositoryBase
         cmd.Parameters.AddWithValue("$id", id);
         await cmd.ExecuteNonQueryAsync(ct);
     }
-
-    /// <summary>Seeds the §5.3 defaults if the table is empty (first run / rebuild fallback).</summary>
-    public async Task<int> SeedDefaultsIfEmptyAsync(CancellationToken ct = default)
-    {
-        var existing = await GetAllAsync(ct: ct);
-        if (existing.Count > 0)
-            return 0;
-        foreach (var t in TemplateDefaults.All)
-            await UpsertAsync(t, ct);
-        return TemplateDefaults.All.Count;
-    }
 }

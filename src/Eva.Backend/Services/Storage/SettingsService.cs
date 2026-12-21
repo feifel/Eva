@@ -48,7 +48,7 @@ public sealed class SettingsService
     {
         var merged = new Dictionary<string, string>(defaults ?? new Dictionary<string, string>());
 
-        foreach (var (key, value) in TryReadUserConfig(_paths.UserConfigPath))
+        foreach (var (key, value) in TryReadUserConfig(_paths.UserConfigPath, _logger))
             merged[key] = value;
 
         foreach (var (key, value) in await _repository.GetAllAsync(ct))
@@ -88,8 +88,10 @@ public sealed class SettingsService
         return merged;
     }
 
-    /// <summary>Reads a user config.json into a string dictionary; empty when missing/invalid.</summary>
-    public static IReadOnlyDictionary<string, string> TryReadUserConfig(string path)
+    /// <summary>Reads a user config.json into a string dictionary; empty when
+    /// missing/invalid/unreadable (a broken user config must never brick startup or
+    /// request handling — same posture as ShellConfig.Resolve).</summary>
+    public static IReadOnlyDictionary<string, string> TryReadUserConfig(string path, ILogger? logger = null)
     {
         try
         {
@@ -103,8 +105,11 @@ public sealed class SettingsService
                 result[prop.Name] = prop.Value.ToString();
             return result;
         }
-        catch (JsonException)
+        catch (Exception ex)
         {
+            // JsonException (corrupt file) AND IOException/UnauthorizedAccessException
+            // (locked/ACL-denied file) — everything falls back to an empty overlay.
+            logger?.LogWarning(ex, "Could not read user config {Path} — ignoring it", path);
             return new Dictionary<string, string>();
         }
     }

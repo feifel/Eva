@@ -35,11 +35,3 @@ public sealed record TemplateUpsertDto(
     string? Target = null,
     int? SortOrder = null,
     bool? Enabled = null);
-
-/// <summary>SSE envelope written on /api/events.</summary>
-public sealed class SseEnvelope
-{
-    public required string Type { get; init; }
-    public required object Payload { get; init; }
-    public required DateTimeOffset At { get; init; }
-}

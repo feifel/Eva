@@ -6,6 +6,11 @@ namespace Eva.Backend.Api;
 /// scheme://host[:port] exactly (default ports normalized away) — a same-name-but-different-
 /// port origin (e.g. http://localhost:3000 against our :5080) is a foreign origin and
 /// gets 403. Header-less clients (curl, native/Avalonia clients, navigations) pass.
+///
+/// DNS-rebinding defense (M1): the request's own host must ALSO be a loopback address —
+/// Origin-equality alone is not enough, because after a rebind an attacker-controlled
+/// hostname resolves to 127.0.0.1 and the attacker's page becomes "same-origin" (and
+/// header-less same-origin GETs carry no Origin at all). Non-loopback Host → 403.
 /// </summary>
 public sealed class LocalOriginMiddleware
 {
@@ -15,6 +20,13 @@ public sealed class LocalOriginMiddleware
 
     public async Task InvokeAsync(HttpContext context)
     {
+        if (!IsLoopbackHost(context.Request.Host.Host))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsync("requests must target a loopback host");
+            return;
+        }
+
         if (context.Request.Headers.TryGetValue("Origin", out var originValues))
         {
             var origin = originValues.ToString();
@@ -52,6 +64,14 @@ public sealed class LocalOriginMiddleware
 
     private static bool IsHttpScheme(string scheme) =>
         scheme is "http" or "https";
+
+    /// <summary>True iff the host is a loopback name/IP (case-insensitive, brackets tolerated).</summary>
+    private static bool IsLoopbackHost(string? host) =>
+        host is not null &&
+        (host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+         host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+         host.Equals("::1", StringComparison.OrdinalIgnoreCase) ||
+         host.Equals("[::1]", StringComparison.OrdinalIgnoreCase));
 
     private static int DefaultPort(string scheme) => scheme == "https" ? 443 : 80;
 

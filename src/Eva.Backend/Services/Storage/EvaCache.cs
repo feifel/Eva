@@ -15,7 +15,15 @@ public sealed class EvaCache : IDisposable
 
     public EvaCache(string dbPath)
     {
-        ConnectionString = new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString();
+        ConnectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            // §6.7 schema declares FK constraints, but Microsoft.Data.Sqlite defaults
+            // them OFF per connection — enable via the connection string so EVERY
+            // connection enforces them (the pragma in InitializeAsync only covered
+            // that one connection).
+            ForeignKeys = true,
+        }.ToString();
     }
 
     public SqliteConnection CreateConnection()
@@ -30,7 +38,9 @@ public sealed class EvaCache : IDisposable
     {
         await using var conn = CreateConnection();
         await using var pragma = conn.CreateCommand();
-        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;";
+        // Foreign keys are enabled per connection via the connection string
+        // (ForeignKeys = true in the constructor) — only journal mode needs a pragma.
+        pragma.CommandText = "PRAGMA journal_mode=WAL;";
         await pragma.ExecuteNonQueryAsync(ct);
 
         foreach (var statement in SchemaStatements)

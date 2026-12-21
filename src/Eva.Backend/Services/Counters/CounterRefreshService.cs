@@ -70,14 +70,38 @@ public sealed class CounterRefreshService : BackgroundService
             {
                 _logger.LogWarning(ex, "Counter provider '{Id}' failed — keeping cached value", provider.Id);
                 if (cached.TryGetValue(provider.Id, out var previous))
-                    await _repository.UpsertAsync(provider.Id, previous.Value, previous.FetchedAt, stale: true, ct);
+                {
+                    try
+                    {
+                        await _repository.UpsertAsync(provider.Id, previous.Value, previous.FetchedAt, stale: true, ct);
+                    }
+                    catch (Exception fallbackEx)
+                    {
+                        // The fallback write itself must never escape — it would abort
+                        // the remaining providers and, from ExecuteAsync, the host.
+                        _logger.LogError(fallbackEx, "Could not persist stale fallback for counter '{Id}'", provider.Id);
+                    }
+                }
             }
         }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await RefreshDueAsync(stoppingToken); // initial refresh right after startup
+        try
+        {
+            await RefreshDueAsync(stoppingToken); // initial refresh right after startup
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            return; // host is shutting down
+        }
+        catch (Exception ex)
+        {
+            // Never let an exception escape ExecuteAsync: BackgroundService's default
+            // behavior is to STOP THE WHOLE HOST. Log and continue instead.
+            _logger.LogError(ex, "Initial counter refresh failed — continuing with cached values");
+        }
 
         using var timer = new PeriodicTimer(MasterTick);
         while (await timer.WaitForNextTickAsync(stoppingToken))
@@ -89,6 +113,12 @@ public sealed class CounterRefreshService : BackgroundService
             catch (OperationCanceledException)
             {
                 break;
+            }
+            catch (Exception ex)
+            {
+                // Per-tick catch-all (log + continue): a leaked exception here would
+                // kill the entire host via the BackgroundService default behavior.
+                _logger.LogError(ex, "Counter refresh tick failed — will retry on the next tick");
             }
         }
     }

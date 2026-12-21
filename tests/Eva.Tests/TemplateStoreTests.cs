@@ -80,7 +80,12 @@ public sealed class TemplateStoreTests : IDisposable
 
         var seeded = await store.SeedDefaultsAsync();
         Assert.Equal(8, seeded);
-        Assert.Equal(8, (await store.GetAllAsync()).Count);
+        var all = await store.GetAllAsync();
+        Assert.Equal(8, all.Count);
+        // §5.3 defaults: names and sort order 1..8 (coverage kept from the
+        // repository-level seeding tests removed with SeedDefaultsIfEmptyAsync).
+        Assert.Equal(TemplateDefaults.All.Select(t => t.Name), all.Select(t => t.Name));
+        Assert.Equal(Enumerable.Range(1, 8), all.Select(t => t.SortOrder));
         Assert.True(store.HasVaultTemplates());
         foreach (var t in TemplateDefaults.All)
             Assert.True(File.Exists(Path.Combine(_vault.RootPath, "templates", $"{t.Id}.json")));

@@ -61,11 +61,12 @@ public sealed class VaultCacheBuilder
         }
 
         // Wipe rebuildable tables (settings are refreshed, not wiped — settings.json is
-        // the durable source and is re-imported below).
+        // the durable source and is re-imported below). Order matters: FKs are enforced
+        // on every connection (EvaCache connection string), so children go first.
         foreach (var table in new[]
                  {
                      "worklog_entries", "segments", "messages", "conversations",
-                     "todos", "todo_actions", "transcripts", "wiki_entries", "wiki_inbox",
+                     "todo_actions", "todos", "transcripts", "wiki_entries", "wiki_inbox",
                      "templates", "record_hashes",
                  })
         {

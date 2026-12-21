@@ -3,8 +3,10 @@ using Microsoft.AspNetCore.Http;
 
 namespace Eva.Tests;
 
-/// <summary>Origin guard incl. port (MAJOR 1): same scheme+host+port passes, anything
-/// else — including a same-name host on a different port — is rejected with 403.</summary>
+/// <summary>Origin guard incl. port (MAJOR 1) + DNS-rebinding defense (M1): same
+/// scheme+host+port passes, anything else — including a same-name host on a different
+/// port — is rejected with 403. A request whose own Host is not loopback is rejected
+/// even when its Origin "matches" it (post-rebind same-origin).</summary>
 public sealed class LocalOriginMiddlewareTests
 {
     private static async Task<int> InvokeWithOrigin(string? origin, string host, int? port)
@@ -40,5 +42,35 @@ public sealed class LocalOriginMiddlewareTests
     {
         // curl / native clients / navigations carry no Origin header.
         Assert.Equal(200, await InvokeWithOrigin(null, "127.0.0.1", 5080));
+    }
+
+    // -- M1: DNS rebinding -------------------------------------------------------
+    // After a rebind, evil.example resolves to 127.0.0.1, so the attacker's page
+    // becomes "same-origin" and the Origin-equality check alone would pass it.
+
+    [Fact]
+    public async Task Rebinding_OriginMatchesForeignHost_IsRejected403()
+    {
+        // Origin and Host agree (both evil.example:5080) — still rejected, because
+        // the request's own host is not loopback.
+        Assert.Equal(403, await InvokeWithOrigin("http://evil.example:5080", "evil.example", 5080));
+    }
+
+    [Fact]
+    public async Task Rebinding_HeaderlessGetToForeignHost_IsRejected403()
+    {
+        // Same-origin GETs carry no Origin header at all — the loopback host check
+        // must still reject them.
+        Assert.Equal(403, await InvokeWithOrigin(null, "evil.example", 5080));
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("LOCALHOST")]          // case-insensitive
+    [InlineData("::1")]
+    [InlineData("[::1]")]              // bracketed IPv6 tolerated
+    public async Task LoopbackHostsWithoutOrigin_AreAllowed(string host)
+    {
+        Assert.Equal(200, await InvokeWithOrigin(null, host, 5080));
     }
 }

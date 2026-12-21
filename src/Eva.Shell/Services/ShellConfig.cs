@@ -46,13 +46,25 @@ public sealed class ShellConfig
                 using var doc = JsonDocument.Parse(File.ReadAllText(path));
                 if (doc.RootElement.ValueKind == JsonValueKind.Object)
                 {
-                    if (doc.RootElement.TryGetProperty("port", out var portEl) &&
-                        portEl.ValueKind == JsonValueKind.Number &&
-                        portEl.TryGetInt32(out var cfgPort) && cfgPort is > 0 and <= 65535)
+                    // The backend mirrors config values as JSON strings when writing
+                    // config.json (SettingsService.WriteConfigFile) and its own readers
+                    // use int.TryParse — so accept both strings and numbers here,
+                    // with the same TryParse semantics (invalid → keep default).
+                    if (doc.RootElement.TryGetProperty("port", out var portEl))
                     {
-                        // Env wins over the file (qa harness), file wins over the default.
-                        if (env("EVA_PORT") is null)
-                            port = cfgPort;
+                        var portText = portEl.ValueKind switch
+                        {
+                            JsonValueKind.Number => portEl.GetRawText(),
+                            JsonValueKind.String => portEl.GetString(),
+                            _ => null,
+                        };
+                        if (portText is not null &&
+                            int.TryParse(portText, out var cfgPort) && cfgPort is > 0 and <= 65535)
+                        {
+                            // Env wins over the file (qa harness), file wins over the default.
+                            if (env("EVA_PORT") is null)
+                                port = cfgPort;
+                        }
                     }
 
                     if (doc.RootElement.TryGetProperty("language", out var langEl) &&

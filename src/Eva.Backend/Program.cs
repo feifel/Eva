@@ -135,11 +135,22 @@ try
         Log.Warning(ex, "Cache/vault/template initialization failed — continuing with empty cache");
     }
 
-    // -- Startup reconciliation (§6.7), async + non-fatal: rebuild stale cache.
+    // -- Startup reconciliation (§6.7), async + non-fatal.
+    //    Reconcile FIRST, then rebuild: RebuildFromVaultAsync re-hashes every record
+    //    from disk, so running it first would hide externally-changed records from
+    //    VaultStore.DetectExternalChangesAsync — their edits would never be committed
+    //    to the vault history. Reconcile commits external changes, then the rebuild
+    //    refreshes the cache from the (now consistent) vault.
     _ = Task.Run(async () =>
     {
         try
         {
+            var vault = app.Services.GetRequiredService<VaultStore>();
+            var reconciled = await vault.ReconcileAsync();
+            if (reconciled.Count > 0)
+                Log.Information("Vault reconciliation: {Count} externally changed record(s) re-hashed and committed",
+                    reconciled.Count);
+
             var builderCache = app.Services.GetRequiredService<VaultCacheBuilder>();
             var result = await builderCache.RebuildFromVaultAsync();
             Log.Information("Eva cache ready (vault rebuild: {Records} records hashed)", result.RecordsHashed);

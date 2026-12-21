@@ -2,7 +2,8 @@ using Eva.Backend.Services.Storage;
 
 namespace Eva.Tests;
 
-/// <summary>Template CRUD + §5.3 default seeding.</summary>
+/// <summary>Template CRUD (default seeding lives in TemplateStore.SeedDefaultsAsync and
+/// is covered by TemplateStoreTests).</summary>
 public sealed class TemplateRepositoryTests : IDisposable
 {
     private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"eva-templates-test-{Guid.NewGuid():N}.db");
@@ -17,29 +18,6 @@ public sealed class TemplateRepositoryTests : IDisposable
     public void Dispose() => EvaCache.GcTryDelete(_dbPath);
 
     private TemplateRepository Repo() => new(_cache);
-
-    [Fact]
-    public async Task SeedDefaults_InsertsEightSpecTemplates()
-    {
-        var repo = Repo();
-        var seeded = await repo.SeedDefaultsIfEmptyAsync();
-
-        Assert.Equal(8, seeded);
-        var all = await repo.GetAllAsync();
-        Assert.Equal(8, all.Count);
-        Assert.Equal(TemplateDefaults.All.Select(t => t.Name), all.Select(t => t.Name));
-        Assert.Equal(Enumerable.Range(1, 8), all.Select(t => t.SortOrder));
-    }
-
-    [Fact]
-    public async Task SeedDefaults_IsIdempotent()
-    {
-        var repo = Repo();
-        await repo.SeedDefaultsIfEmptyAsync();
-        var second = await repo.SeedDefaultsIfEmptyAsync();
-        Assert.Equal(0, second);
-        Assert.Equal(8, (await repo.GetAllAsync()).Count);
-    }
 
     [Fact]
     public async Task Create_Read_Update_Delete_RoundTrips()
