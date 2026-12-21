@@ -37,6 +37,10 @@ public partial class App : Application
             // -- Widget -------------------------------------------------------------------
             var viewModel = _services.GetRequiredService<WidgetViewModel>();
             var window = new WidgetView { DataContext = viewModel };
+            // State classes (recording / transcribed cues) are assigned explicitly —
+            // see WidgetView.BindStateClasses for why the dotted class binding is not
+            // used on Avalonia 11.3.24.
+            window.BindStateClasses(viewModel);
             tray.AttachWindow(window);
             desktop.MainWindow = window;
             window.Show();

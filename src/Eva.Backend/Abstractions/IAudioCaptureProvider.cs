@@ -1,8 +1,10 @@
 namespace Eva.Backend.Abstractions;
 
 /// <summary>
-/// Microphone + system-audio capture. Windows: NAudio/WASAPI; Linux: PipeWire monitor source.
-/// No real implementation exists on Linux for Phases 0–6 — mock/stub only.
+/// Microphone + system-audio capture (§6.2, §6.5, §7). Windows: NAudio/WASAPI;
+/// Linux: PipeWire (<c>pw-record</c>) with ALSA (<c>arecord</c>) fallback. Audio lives
+/// in RAM only (§6.1/§9 — never persisted). <see cref="AudioChunk"/> is defined in
+/// <c>IVoiceProvider.cs</c>.
 /// </summary>
 public interface IAudioCaptureProvider
 {
@@ -11,4 +13,61 @@ public interface IAudioCaptureProvider
 
     /// <summary>System-audio loopback (optional; meeting audio).</summary>
     IAsyncEnumerable<AudioChunk> CaptureSystemAudioAsync(CancellationToken ct = default);
+}
+
+/// <summary>Options for one microphone recording (Talk button, §5.2).</summary>
+public sealed record MicrophoneCaptureOptions
+{
+    /// <summary>Sample rate in Hz — 16 kHz mono is the STT norm (§6.5).</summary>
+    public int SampleRateHz { get; init; } = 16000;
+
+    /// <summary>Channel count (mic capture is mono).</summary>
+    public int Channels { get; init; } = 1;
+
+    /// <summary>Hard per-recording cap (§5.2 Talk: max 120 s). <c>null</c> disables the cap.</summary>
+    public TimeSpan? MaxDuration { get; init; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// Optional device/source selector — implementation-specific
+    /// (Linux: <c>pw-record</c> node target / <c>arecord</c> ALSA device). <c>null</c> = default source.
+    /// </summary>
+    public string? Device { get; init; }
+}
+
+/// <summary>
+/// A finished recording as a complete WAV buffer (PCM 16-bit). RAM-only by contract:
+/// consumers must not write it to disk (§6.1) unless the user explicitly persists it.
+/// </summary>
+public sealed record MicrophoneCaptureResult(
+    byte[] Wav,
+    int SampleRateHz,
+    int Channels,
+    TimeSpan Duration);
+
+/// <summary>
+/// Start/stop microphone recording yielding one RAM-only WAV (§5.2 Talk, §6.5):
+/// click → <see cref="StartAsync"/> → VAD/second click/expiry → <see cref="StopAsync"/>
+/// returns the assembled buffer. One recording at a time (the OS allows one capture
+/// stream per provider anyway).
+/// </summary>
+public interface IMicrophoneCapture : IAsyncDisposable
+{
+    /// <summary>True while a recording is in progress.</summary>
+    bool IsRecording { get; }
+
+    /// <summary>Elapsed recording time (0 when not recording).</summary>
+    TimeSpan Elapsed { get; }
+
+    /// <summary>Peak input level (0..1) of the most recent audio window — level indicator (§5.1).</summary>
+    float PeakLevel { get; }
+
+    /// <summary>Starts capture. Throws <see cref="InvalidOperationException"/> if already recording.</summary>
+    Task StartAsync(MicrophoneCaptureOptions? options = null, CancellationToken ct = default);
+
+    /// <summary>
+    /// Stops capture (idempotent) and returns the assembled WAV. When
+    /// <see cref="MicrophoneCaptureOptions.MaxDuration"/> expires the recording stops
+    /// on its own and this method still returns the captured buffer.
+    /// </summary>
+    Task<MicrophoneCaptureResult> StopAsync(CancellationToken ct = default);
 }

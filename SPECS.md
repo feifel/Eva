@@ -345,7 +345,7 @@ Four implementations, selected by configuration (and platform):
 | `POST /v1/audio/speech` | JSON: `{input, voice, language, speed}` → audio stream | TTS via Libra-TTS, 24 kHz mono |
 
 - **Lifecycle:** .NET starts the sidecar exe on first voice use, stops it after ~5 min idle. The sidecar loads models lazily on first request (with 64 GB RAM it may also keep them resident — configurable).
-- **Voices/language:** default English voice; German (`de`) selectable with a matching voice (e.g., `omar`/`nina`).
+- **Voices/language:** default English voice (`nina`); German (`de`) selectable with a matching voice (e.g., `omar` — Libra-TTS ships per-voice language samples; `nina` stays the English default).
 - **TODO extraction:** core schedules an LLM pass over recent transcripts; proposals surface in the TODO tab (source `voice`).
 - **Replaceability:** the sidecar is stateless and speaks HTTP; a future .NET implementation can replace it without core changes.
 
@@ -831,6 +831,11 @@ Eva/
 | **GitHub Copilot: browser OAuth like OpenCode** | Use the browser/GitHub-Copilot login flow like OpenCode for the corporate GitHub account. SDK vs. direct API vs. LiteLLM proxy remains an implementation decision |
 | **Blazor: interactive server-side rendering via SignalR** | The maximized view is served by the same local backend process; server-side rendering avoids separate WASM hosting and keeps the REST/SSE contract shared |
 | **Linux dev (Phases 0–6): Eva model runtimes CPU-only** | The dev GPU is occupied by the user-managed Strata server (the OpenCode team's model, ~14.6 of 16 GB VRAM; ~128 GB RAM). Eva starts its own llama-server instances (VisionPsy2, local chat LLM) with `-ngl 0`; Nemotron/faster-whisper/Libra-TTS are CPU-based by default anyway. Phase 0 records CPU latencies; the GPU-based targets (§8) are re-validated on the Windows target from Phase 7/8 |
+| **Image library: SkiaSharp 4.159.0 (MIT), pinned (Phase 3)** | Image downscaling (§5.2 ≤1024 px) needs a cross-platform decoder. SixLabors.ImageSharp rejected: Split License requires a paid commercial licence for closed-source for-profit use ≥$1M revenue, 4.x enforces a build-time licence key, 3.1.x carries high-severity advisories. SkiaSharp is MIT with no advisories; pin 4.159.0 (its ref assembly omits `SKFilterQuality` — use `SKSamplingOptions`; Linux native assets must be referenced explicitly) |
+| **`IVisionProvider` surface: ClassifyAsync + ExtractTextAsync (Phase 3)** | Refined from the §7 v1 draft (`DescribeAsync(VisionRequest)`) to the two real §5.3 consumer flows: worklog stage-1 classification (§6.1 schema) and template-6 text extraction, plus `IsAvailable` for the §13 MockProvider gate. The old draft surface was unreferenced |
+| **CatmullRom-cubic as the LANCZOS-equivalent downscale kernel (Phase 3)** | SkiaSharp exposes no Lanczos kernel; the spike measured PIL Lanczos3 on golden fixtures. CatmullRom-cubic is near-identical for screenshot content; deviation documented in `ImagePreprocessor.cs` and covered by dimension tests |
+| **Voice sidecar runs without an API key (Phase 3)** | The sidecar binds 127.0.0.1 on a dynamic port and is stateless (no user data at rest); §6.5's contract requires no auth. The llama-server key (§6.6) protects a resident model endpoint and stays. Rationale documented in `VoiceSidecarHost.cs`; revisit if the sidecar gains stateful endpoints |
+| **TTS voice/language mapping: `nina`=en default, `omar`=de (Phase 3)** | §6.5's earlier "(e.g., `omar`/`nina`)" example implied both voices suit German; the Libra-TTS card ships `nina` as the English default and `de_omar` as the German sample. Spec wording corrected; code is internally consistent (`defaultVoice=nina`, `defaultLanguage=en`) |
 
 ---
 

@@ -99,7 +99,8 @@ public sealed class WidgetViewModelTests
             chat,
             new UnreachableTemplateApi(),
             new NullClipboard(),
-            flyout);
+            flyout,
+            new UnreachableVoiceApi());
 
     private static ChatFrame Frame(string type, string payloadJson) =>
         new(type, JsonSerializer.Deserialize<JsonElement>(payloadJson), null);
@@ -189,5 +190,20 @@ public sealed class WidgetViewModelTests
     private sealed class NullClipboard : IClipboardService
     {
         public Task<string?> GetTextAsync() => Task.FromResult<string?>(null);
+    }
+
+    private sealed class UnreachableVoiceApi : IVoiceApiClient
+    {
+        public Task<VoiceRecordStartDto> StartRecordingAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException("The Talk flow must not run in chat tests");
+
+        public Task<VoiceTranscriptDto> StopRecordingAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task<VoiceSpeakResultDto> SpeakAsync(string input, CancellationToken ct = default) =>
+            throw new NotSupportedException();
     }
 }

@@ -42,7 +42,7 @@ Logs/
 
 # --- Eva runtime artifacts (local data, never committed) ---
 qa/out/
-Models/
+/models/
 *.db
 *.db-wal
 *.db-shm
@@ -51,3 +51,8 @@ Models/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# --- Voice sidecar (Python, sidecar/voice/) ---
+sidecar/voice/.venv/
+sidecar/voice/**/__pycache__/
+.pytest_cache/

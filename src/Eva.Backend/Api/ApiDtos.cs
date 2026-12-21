@@ -95,3 +95,45 @@ public sealed record TemplateRenderRequestDto(
 
 /// <summary>Rendered template body.</summary>
 public sealed record TemplateRenderResultDto(string Body, IReadOnlyList<string> KnownPlaceholders);
+
+// -- Voice (§5.2 Talk, §5.3 Read-aloud, §6.5 sidecar contract) -------------------------
+
+/// <summary>POST /api/voice/record/start — Talk button armed (§5.2).</summary>
+public sealed record VoiceRecordStartDto(bool Recording, int MaxDurationSeconds, bool SidecarRunning);
+
+/// <summary>
+/// Optional body of POST /api/voice/record/start. `language` selects the STT language
+/// for the upcoming transcription (m10, §6.5 "configurable"; default from config,
+/// validated against the sidecar's supported list). Absent body → defaults.
+/// </summary>
+public sealed record VoiceRecordStartRequestDto(string? Language = null);
+
+/// <summary>GET /api/voice/state — UI indicators: recording dot, sidecar status, defaults.</summary>
+public sealed record VoiceStateDto(
+    bool Recording,
+    bool SidecarRunning,
+    double ElapsedSeconds,
+    float PeakLevel,
+    string DefaultVoice,
+    string DefaultLanguage);
+
+/// <summary>
+/// POST /api/voice/speak — Read-aloud (§5.3 template 1). `play` defaults to true;
+/// `play=false` returns the WAV bytes instead (tests / later browser path). `speed`
+/// is validated (0.5–2.0) and forwarded but NOT applied — Libra-TTS has no rate
+/// parameter (sidecar report, open question 2).
+/// </summary>
+public sealed record VoiceSpeakRequestDto(
+    string Input,
+    string? Voice = null,
+    string? Language = null,
+    double? Speed = null,
+    bool? Play = null);
+
+/// <summary>POST /api/voice/speak with play=true — spoken, not returned as bytes.</summary>
+public sealed record VoiceSpeakResultDto(
+    bool Spoken,
+    string Voice,
+    string Language,
+    int SampleRateHz,
+    double? DurationSeconds);

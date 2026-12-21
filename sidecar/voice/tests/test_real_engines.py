@@ -1,0 +1,81 @@
+"""OPT-IN real-engine smoke tests (SPECS.md §15 risk 6 measurement aid).
+
+Skipped by default (pytest.ini: `-m "not real"`). Run manually with:
+
+    .venv/bin/pytest -m real -v
+
+These download (~1.6 GB Whisper + ~1 GB Libra) and load the real models on
+first use — they are the same code path the sidecar serves in production.
+
+NOTE: the STT timing here uses a synthetic tone, which VAD removes (near-zero
+inference). For meaningful transcription latency, transcribe TTS output — the
+README "Latency" section documents the measured numbers and curl repro.
+"""
+
+from __future__ import annotations
+
+import io
+import time
+import wave
+
+import pytest
+
+from conftest import make_wav  # noqa: F401  (pytest collects this module too)
+
+pytestmark = pytest.mark.real
+
+
+@pytest.fixture(scope="module")
+def real_client():
+    from fastapi.testclient import TestClient
+
+    from app import create_app
+
+    with TestClient(create_app()) as client:  # real Whisper + Libra engines
+        yield client
+
+
+def test_real_transcription_shape(real_client):
+    t0 = time.perf_counter()
+    r = real_client.post("/v1/audio/transcriptions",
+                         files={"file": ("tone.wav", make_wav(seconds=2.0),
+                                         "audio/wav")})
+    cold = time.perf_counter() - t0
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert set(body) == {"text", "language", "duration_s"}
+    assert body["language"] == "en"
+    assert 1.8 <= body["duration_s"] <= 2.2
+    # warm call
+    t0 = time.perf_counter()
+    r2 = real_client.post("/v1/audio/transcriptions",
+                          files={"file": ("tone.wav", make_wav(seconds=2.0),
+                                          "audio/wav")})
+    warm = time.perf_counter() - t0
+    assert r2.status_code == 200
+    print(f"\nSTT cold={cold:.2f}s warm={warm:.2f}s")
+
+
+def test_real_speech_roundtrip(real_client):
+    text = "Hello, this is Eva reading a sentence aloud."
+    t0 = time.perf_counter()
+    r = real_client.post("/v1/audio/speech", json={"input": text, "voice": "nina"})
+    cold = time.perf_counter() - t0
+    assert r.status_code == 200, r.text
+    with wave.open(io.BytesIO(r.content), "rb") as wf:
+        assert wf.getframerate() == 24000
+        assert wf.getnchannels() == 1
+        assert wf.getnframes() > 0
+    t0 = time.perf_counter()
+    r2 = real_client.post("/v1/audio/speech", json={"input": text})
+    warm = time.perf_counter() - t0
+    assert r2.status_code == 200
+    print(f"\nTTS cold={cold:.2f}s warm={warm:.2f}s")
+
+
+def test_real_german(real_client):
+    r = real_client.post("/v1/audio/speech",
+                         json={"input": "Guten Tag, ich bin Eva.",
+                               "voice": "omar", "language": "de"})
+    assert r.status_code == 200, r.text
+    assert len(r.content) > 44  # non-trivial WAV

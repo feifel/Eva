@@ -124,16 +124,42 @@ yourself.
   139/139 xUnit tests; `qa/run.sh` harness grown to 22 checks incl. chat E2E
   (stream/persist/search/cancel + RAM-only vault proof), browser interactivity assertion
   and console-error capture. QA PASS (22/22 incl. widget flyout, verified on an unlocked
-  session), ui-review 7/10 → polish applied. Next: **Phase 3**
-  (voice sidecar, `prompts/phase-03-*.md`).
-- Known Phase-1/2 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
+  session), ui-review 7/10 → polish applied.
+- **Phase 3 done** (2026-12-21): vision & voice sidecars —
+  **Platform:** `ModelManager` (manifest download w/ SHA256 + Range-resume + `.verified`
+  markers, seed-dir import for dev) spawning CPU-only llama-server (`-ngl 0`, dynamic
+  port, per-run API key via `--api-key-file` 0600 — never argv), generic
+  `ManagedProcessHost` (lazy start, health gate, crash-restart, 5-min idle-stop,
+  kill-by-PID), `IAudioCaptureProvider` + Linux pw-record/arecord capture (RAM-only WAV).
+  **Voice:** Python sidecar `sidecar/voice/` (FastAPI, faster-whisper large-v3-turbo int8
+  + Libra-TTS ONNX, §6.5 contract, lazy loads, pinned revisions; measured: STT ≈1.0×
+  realtime warm, TTS ≈3.5 s/sentence, RSS ≈3.3 GB) + backend `VoiceService`/
+  `VoiceSidecarClient`/`AudioPlaybackService` + `/api/voice/*` (record start/stop w/ 120 s
+  cap, state, transcribe, speak) + widget Talk button (record → transcript editable in
+  prompt, watchdog recovery, state polling) + read-aloud routing (template target
+  `audio` → TTS → tracked pw-play). **Vision:** `IVisionProvider` + `LocalVisionProvider`
+  (base64 data-URL content parts, strict §6.1 parser, SkiaSharp ≤1024 px CatmullRom
+  preprocessor w/ 100 MP decode budget), template #6 (VLM Markdown, `source:"screenshot"`)
+  + #8 (screenshot→todo proposal, chat-only until Phase 5), `vision:enabled=false`
+  default (§13). SSE shutdown hardening (hub `Shutdown()` on ApplicationStopping,
+  5 s cap — 30 s drain → 40 ms). 382/382 xUnit tests; harness grown to 32 checks
+  (voice health/transcribe/speak/talk, vision-disabled fallback, opt-in vision smoke:
+  real VisionPsy2 golden fixture, 2.8 s CPU-only); QA PASS 32/32, ui-review 7.5/10 SHIP
+  → affordance polish applied (hint contrast 6.44:1, Talk-chip border via code-behind
+  class sync, Rec-dot desaturation, amber transcript cue, idle microcopy).
+  Next: **Phase 4** (worklog generation).
+- Known Phase-1/2/3 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
-  widget buttons Partial/Screen/Talk inert (Phases 8/3); Blazor TODO/Work Log/Wiki tabs
-  placeholders (Phase 3+); image attachments are metadata-only in vault + thread
-  (SPECS §16). Widget flyout verified on an unlocked session (2026-12-21,
-  22/22 checks incl. flyout screenshot); the harness fails `widget-flyout` with an
-  actionable detail while the desktop is locked (KWin greeter swallows XTEST).
+  widget buttons Partial/Screen inert (Phase 8; Talk active since Phase 3); Blazor TODO/
+  Work Log/Wiki tabs placeholders (Phases 4/5/6); image attachments metadata-only in
+  vault + thread (SPECS §16); German TTS (`omar`) synthesizes but is not own-ears tested
+  (§15 risk 5, Piper fallback ready as engine-seam drop-in); STT language for Talk is
+  config-default (EN) — `de` selectable via transcribe upload only; Blazor Talk UI +
+  flyout 🔊 deferred; cross-surface Send-state styling nits deferred (ui-review item 6).
+  Widget flyout verified on an unlocked session (22/22 checks incl. flyout screenshot);
+  the harness fails `widget-flyout` with an actionable detail while the desktop is
+  locked (KWin greeter swallows XTEST).
 - `tests/smoke.spec.ts` + `playwright.config.ts` are a placeholder seed for the QA
   harness (it grows in Phases 1–3; see the `qa` agent's contract). The substantive
   E2E verification is `bash qa/run.sh <label>` → `qa/out/<label>/report.json`.

@@ -258,30 +258,40 @@ public static class ApiEndpoints
             var channel = hub.Subscribe();
             context.RequestAborted.Register(() => hub.Unsubscribe(channel));
 
+            // QA-MAJOR-2: link the hub's shutdown token — on ApplicationStopping the
+            // hub completes/cancels every subscription so this loop (and therefore
+            // Kestrel's graceful drain) ends immediately instead of holding the
+            // host for the full ShutdownTimeout and orphaning the sidecar.
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, hub.ShutdownToken);
+            var streamCt = linked.Token;
+
             // Initial frame so clients (and the qa harness) see the stream is live
             // without waiting for the first heartbeat.
             await WriteSseAsync(context.Response,
-                new ServerEvent("connected", new { }, DateTimeOffset.UtcNow), ct);
+                new ServerEvent("connected", new { }, DateTimeOffset.UtcNow), streamCt);
 
             using var heartbeat = new PeriodicTimer(TimeSpan.FromSeconds(15));
             try
             {
-                while (await heartbeat.WaitForNextTickAsync(ct))
+                while (await heartbeat.WaitForNextTickAsync(streamCt))
                 {
-                    await WriteSseAsync(context.Response, ServerEvent.Heartbeat(), ct);
+                    await WriteSseAsync(context.Response, ServerEvent.Heartbeat(), streamCt);
                     while (channel.Reader.TryRead(out var message))
-                        await WriteRawAsync(context.Response, message, ct);
+                        await WriteRawAsync(context.Response, message, streamCt);
                 }
             }
             catch (OperationCanceledException)
             {
-                // client disconnect — normal
+                // client disconnect or app shutdown — normal
             }
             finally
             {
                 hub.Unsubscribe(channel);
             }
         });
+
+        // Voice: Talk flow, Read-aloud, sidecar state (§5.2/§5.3/§6.5).
+        api.MapVoiceEndpoints();
 
         return app;
     }
@@ -344,6 +354,7 @@ public static class ApiEndpoints
                     messageId = evt.MessageId,
                     text = evt.Text,
                     error = evt.Error,
+                    source = evt.Source,
                 }, DateTimeOffset.UtcNow);
                 await WriteSseAsync(context.Response, frame, ct);
             }

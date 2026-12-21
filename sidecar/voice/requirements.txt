@@ -1,0 +1,28 @@
+# Eva voice sidecar — runtime dependencies (SPECS.md §6.5).
+# Pinned 2026-12-21 on Python 3.12 (Linux dev box). Rebuild reproducibly:
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+#
+# Libra-TTS is pinned to an exact GitHub commit + archive SHA-256 because the
+# project is young (§15 risk 5). Bump = update versions.py + this pin together.
+
+fastapi==0.168.3
+starlette==1.11.2
+uvicorn==0.58.0
+python-multipart==0.0.37
+pydantic==2.14.4
+
+# STT — faster-whisper large-v3-turbo, int8 on CPU (§8 Linux-dev note)
+faster-whisper==1.2.1
+ctranslate2==4.9.4
+av==19.1.0
+tokenizers==0.23.3
+huggingface_hub==2.8.0
+hf-xet==1.8.2
+
+# TTS — Libra-TTS v0.1.2 @ commit 700cd13 (main, 2026-12-13), ONNX/CPU path
+libra-tts[onnx] @ https://github.com/ekambrar100/Libra-TTS/archive/700cd13010f71a99f0ae8e84910351fcafff9fe7.zip#sha256=a5beead3992cd3b498b7902dd1a97ea474bbf95caee122bb675a71ecf6606be2
+onnxruntime==1.32.0
+soundfile==0.14.0
+
+# Numerics (shared by STT/TTS/WAV helpers)
+numpy==2.5.5

@@ -1,0 +1,263 @@
+"""Eva voice sidecar — stateless FastAPI app (SPECS.md §6.5).
+
+Endpoints:
+  GET  /health                     liveness + loaded/unloaded model state
+  GET  /v1/models                  available voices / capabilities
+  POST /v1/audio/transcriptions    multipart (file=WAV, language=en|de) → STT
+  POST /v1/audio/speech            JSON {input, voice, language, speed} → WAV
+
+Design rules:
+  * Stateless, HTTP-only — replaceable by a future .NET implementation
+    without core changes (§6.5). No mic capture here (that lives in the .NET
+    core behind IAudioCaptureProvider).
+  * Binds 127.0.0.1 only; no telemetry, no outbound calls except the initial
+    model download from Hugging Face (§9).
+  * Models load lazily on first request (§6.5) and are released on shutdown.
+  * STT/TTS sit behind small engine seams (stt.SttEngine / tts.TtsEngine) so
+    pytest runs hermetically against fake engines (§13 MockProvider discipline).
+
+The app is importable without side effects: `create_app()` builds it, and
+`main()` (the CLI entry point) is what binds the socket.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from contextlib import asynccontextmanager
+from typing import Optional
+
+import numpy as np
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+import wavutil
+from stt import FakeSttEngine, SttEngine, WhisperSttEngine
+from tts import FakeTtsEngine, LibraTtsEngine, TtsEngine
+from versions import (
+    LIBRA_TTS_SAMPLE_RATE,
+    SIDECAR_VERSION,
+    SUPPORTED_STT_LANGUAGES,
+    SUPPORTED_TTS_LANGUAGES,
+    TTS_DEFAULT_LANGUAGE,
+    TTS_VOICES,
+    WHISPER_COMPUTE_TYPE,
+    WHISPER_MODEL_SIZE,
+)
+
+logger = logging.getLogger("eva.voice")
+
+DEFAULT_STT_LANGUAGE = "en"
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024  # 30 s of 16-bit 48 kHz stereo ≈ 5.5 MB
+
+
+def _error(message: str, err_type: str = "invalid_request_error",
+           status_code: int = 400) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={
+        "error": {"message": message, "type": err_type},
+    })
+
+
+class SpeechRequest(BaseModel):
+    """POST /v1/audio/speech body (§6.5)."""
+
+    input: str = Field(..., min_length=1, description="Text to synthesize")
+    voice: str = Field(default="nina", description="Voice name (see /v1/models)")
+    language: str = Field(default=TTS_DEFAULT_LANGUAGE, description="ISO language code")
+    speed: float = Field(default=1.0, ge=0.5, le=2.0,
+                        description="Speech rate (accepted; see README limitations)")
+
+
+def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None) -> FastAPI:
+    """Build the sidecar app. Engines default to the real ones (lazy); tests
+    inject fakes. Importing this module has no side effects."""
+
+    engines = {
+        "stt": stt if stt is not None else WhisperSttEngine(),
+        "tts": tts if tts is not None else LibraTtsEngine(),
+    }
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            # Graceful shutdown: release models so memory is returned before
+            # the process exits (the .NET host SIGTERMs us after idle, §6.6).
+            for engine in engines.values():
+                release = getattr(engine, "release", None)
+                if callable(release):
+                    try:
+                        release()
+                    except Exception:  # noqa: BLE001 — shutdown must not raise
+                        logger.exception("error releasing engine")
+
+    app = FastAPI(
+        title="Eva voice sidecar",
+        version=SIDECAR_VERSION,
+        description="Stateless STT/TTS HTTP sidecar (SPECS.md §6.5). "
+                    "Replaceable by any implementation of this contract.",
+        lifespan=lifespan,
+    )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_handler(_request: Request, exc: RequestValidationError):
+        # Uniform error shape for malformed bodies (4xx, clear message).
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = "/".join(str(p) for p in first.get("loc", ()))
+        return JSONResponse(status_code=422, content={
+            "error": {
+                "message": f"invalid request body at '{loc}': {first.get('msg', 'invalid')}",
+                "type": "invalid_request_error",
+            },
+        })
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(_request: Request,
+                                     exc: StarletteHTTPException):
+        # Unwrap our HTTPException details into {"error": {...}} instead of
+        # FastAPI's default {"detail": ...} wrapper — one error shape for all
+        # 4xx/5xx responses (OpenAI-compatible style).
+        if isinstance(exc.detail, dict) and "error" in exc.detail:
+            return JSONResponse(status_code=exc.status_code, content=exc.detail)
+        return JSONResponse(status_code=exc.status_code, content={
+            "error": {"message": str(exc.detail), "type": "http_error"},
+        })
+
+    def _ensure_loaded(key: str) -> None:
+        engine = engines[key]
+        if not engine.loaded:
+            try:
+                engine.load()
+            except Exception as exc:  # noqa: BLE001 — surface as 503, not a crash
+                logger.exception("%s engine failed to load", key)
+                raise _error(f"{key} engine failed to load: {exc}",
+                             "service_unavailable_error", 503) from exc
+
+    # --- GET /health ---------------------------------------------------------
+
+    @app.get("/health")
+    def health() -> dict:
+        return {
+            "status": "ok",
+            "version": SIDECAR_VERSION,
+            "models": {
+                "stt": {"name": engines["stt"].name, "loaded": engines["stt"].loaded},
+                "tts": {"name": engines["tts"].name, "loaded": engines["tts"].loaded},
+            },
+        }
+
+    # --- GET /v1/models ------------------------------------------------------
+
+    @app.get("/v1/models")
+    def models() -> dict:
+        voices = [
+            {"id": name, **meta} for name, meta in TTS_VOICES.items()
+        ]
+        return {
+            "object": "list",
+            "data": [{"id": name} for name in TTS_VOICES],
+            "stt": {
+                "model": WHISPER_MODEL_SIZE,
+                "compute_type": WHISPER_COMPUTE_TYPE,
+                "languages": list(SUPPORTED_STT_LANGUAGES),
+                "default_language": DEFAULT_STT_LANGUAGE,
+                "loaded": engines["stt"].loaded,
+            },
+            "tts": {
+                "model": "libra-tts",
+                "voices": voices,
+                "default_voice": "nina",
+                "languages": list(SUPPORTED_TTS_LANGUAGES),
+                "default_language": TTS_DEFAULT_LANGUAGE,
+                "sample_rate": LIBRA_TTS_SAMPLE_RATE,
+                "loaded": engines["tts"].loaded,
+            },
+        }
+
+    # --- POST /v1/audio/transcriptions ---------------------------------------
+
+    @app.post("/v1/audio/transcriptions")
+    def transcribe(file: Optional[UploadFile] = File(None),
+                   language: str = Form(DEFAULT_STT_LANGUAGE)) -> dict:
+        if file is None:
+            raise _error("missing required multipart field 'file' (WAV audio)")
+        if language not in SUPPORTED_STT_LANGUAGES:
+            raise _error(f"unsupported language '{language}'; "
+                         f"supported: {', '.join(SUPPORTED_STT_LANGUAGES)}")
+        data = file.file.read(MAX_UPLOAD_BYTES + 1)
+        if not data:
+            raise _error("empty audio file")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise _error("audio file too large (max 64 MB)", status_code=413)
+        try:
+            samples, sample_rate = wavutil.decode_wav(data)
+        except ValueError as exc:
+            raise _error(str(exc)) from exc
+        if len(samples) == 0:
+            raise _error("audio file contains no samples")
+        duration = wavutil.duration_s(samples, sample_rate)
+        stt_audio, stt_rate = wavutil.to_stt_input(samples, sample_rate)
+        _ensure_loaded("stt")
+        text = engines["stt"].transcribe(stt_audio, stt_rate, language)
+        return {"text": text, "language": language, "duration_s": duration}
+
+    # --- POST /v1/audio/speech -------------------------------------------------
+
+    @app.post("/v1/audio/speech")
+    def speech(req: SpeechRequest) -> Response:
+        if req.voice not in TTS_VOICES:
+            raise _error(f"unsupported voice '{req.voice}'; "
+                         f"supported: {', '.join(sorted(TTS_VOICES))}")
+        if req.language not in SUPPORTED_TTS_LANGUAGES:
+            raise _error(f"unsupported language '{req.language}'; "
+                         f"supported: {', '.join(SUPPORTED_TTS_LANGUAGES)}")
+        _ensure_loaded("tts")
+        audio = engines["tts"].synthesize(req.input, req.voice, req.language, req.speed)
+        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if audio.size == 0:
+            raise _error("synthesis produced no audio", "service_unavailable_error", 503)
+        wav_bytes = wavutil.encode_wav_16bit_mono(audio, LIBRA_TTS_SAMPLE_RATE)
+        return Response(content=wav_bytes, media_type="audio/wav", headers={
+            "X-Sample-Rate": str(LIBRA_TTS_SAMPLE_RATE),
+            "X-Voice": req.voice,
+            "X-Language": req.language,
+        })
+
+    app.state.engines = engines
+    return app
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    parser = argparse.ArgumentParser(description="Eva voice sidecar (§6.5)")
+    parser.add_argument("--port", type=int, default=5095,
+                        help="loopback port to bind (the .NET host passes a dynamic one)")
+    parser.add_argument("--threads", type=int, default=None,
+                        help="CPU threads for inference (default: library default)")
+    parser.add_argument("--engines", choices=("real", "fake"), default="real",
+                        help="'fake' runs the HTTP contract with stub engines (smoke)")
+    parser.add_argument("--download-root", default=None,
+                        help="model cache directory (default: library default)")
+    args = parser.parse_args(argv)
+
+    if args.engines == "fake":
+        app = create_app(stt=FakeSttEngine(), tts=FakeTtsEngine())
+    else:
+        app = create_app(stt=WhisperSttEngine(cpu_threads=args.threads,
+                                              download_root=args.download_root),
+                         tts=LibraTtsEngine(threads=args.threads))
+
+    import uvicorn
+
+    # §9: bind to 127.0.0.1 only — never 0.0.0.0.
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

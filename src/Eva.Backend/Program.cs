@@ -1,15 +1,21 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Api;
+using Eva.Backend.Services.Audio;
 using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.Llm;
+using Eva.Backend.Services.Models;
+using Eva.Backend.Services.Processes;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
+using Eva.Backend.Services.Vision;
+using Eva.Backend.Services.Voice;
 using Eva.Web.Components;
 using Microsoft.AspNetCore.Hosting.StaticWebAssets;
 using Serilog;
 using Serilog.Events;
+using Serilog.Extensions.Logging;
 
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
@@ -65,6 +71,15 @@ try
     builder.Services.AddSingleton(paths);
     builder.Services.AddSingleton(_ => new EvaCache(paths.CacheDbPath));
 
+    // QA-MAJOR-2 (review round): cap the graceful-shutdown drain at 5 s. An open SSE
+    // connection used to hold the drain for the full 30 s default after SIGTERM —
+    // singleton disposal (sidecar/player/model-server kill-by-PID) never ran before
+    // an external kill orphaned the child. The /events handler ALSO links the hub's
+    // shutdown token (see below), so the drain normally ends in milliseconds; this
+    // is the backstop for any other in-flight request (e.g. a long chat turn).
+    builder.Services.Configure<HostOptions>(options =>
+        options.ShutdownTimeout = TimeSpan.FromSeconds(5));
+
     builder.Services.AddSingleton<SettingsRepository>();
     builder.Services.AddSingleton<TemplateRepository>();
     builder.Services.AddSingleton<TodoRepository>();
@@ -84,6 +99,18 @@ try
     builder.Services.AddSingleton<ILlmProvider>(sp =>
         LlmProviderFactory.Create(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Llm")));
 
+    // -- Vision pipeline (§6.3/§5.3 templates 6+8, §6.6 local VLM) ----------------------
+    //    MockProvider discipline (§13): `vision:enabled` defaults to false →
+    //    MockVisionProvider (IsAvailable=false) — the app runs with zero models and
+    //    nothing spawns. When enabled, LocalVisionProvider talks to the ModelManager's
+    //    local llama-server (VisionPsy2), spawning it lazily on the first vision call.
+    builder.Services.AddSingleton<IModelManager>(sp => sp.GetRequiredService<ModelManager>());
+    builder.Services.AddSingleton(sp => VisionOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<IVisionProvider>(sp => VisionProviderFactory.Create(
+        sp.GetRequiredService<VisionOptions>(),
+        sp.GetRequiredService<IModelManager>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Vision")));
+
     // Chat pipeline (§5.5 tab 3): stream → assemble → persist to vault + FTS index.
     builder.Services.AddSingleton<ChatService>();
 
@@ -95,6 +122,51 @@ try
     builder.Services.AddSingleton<EvaStateService>();
     builder.Services.AddSingleton<EvaEventHub>();
 
+    // -- ModelManager + llama-server lifecycle (§6.6) --------------------------------
+    //    Lazy by contract: no model download/spawn happens until the first
+    //    EnsureServerAsync — the app runs fully on MockProviders without models (§13).
+    //    Dev seed: models:seedDir (or EVA_MODELS_SEED_DIR) copies hash-verified files
+    //    from the spike seed instead of downloading; the download path stays the product
+    //    path. On host shutdown every running server is stopped gracefully (kill by PID).
+    builder.Services.AddSingleton(sp => ModelManagerOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton(sp => new ModelManager(
+        sp.GetRequiredService<ModelManagerOptions>(),
+        Path.Combine(paths.DataDir, "models"),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Models")));
+
+    // -- Managed child processes (§6.5 sidecar lifecycle) ------------------------------
+    //    Generic host: lazy start, dynamic 127.0.0.1 port, health gate, idle auto-stop,
+    //    restart-on-crash, kill-by-PID shutdown. The voice sidecar (next Phase-3 unit)
+    //    plugs in here; nothing is started until something asks for one.
+    builder.Services.AddSingleton<ManagedProcessHostFactory>();
+
+    // -- Voice sidecar client + lifecycle (§6.5, Phase 3 Unit B2) ---------------------
+    //    Lazy by contract: no sidecar process exists until the first Talk/Read-aloud
+    //    use (§13 MockProvider discipline — the app runs with zero sidecars otherwise).
+    //    Paths come from `voice:sidecar` config / EVA_VOICE_SIDECAR_* env / repo walk.
+    builder.Services.AddSingleton(sp => VoiceSidecarOptions.Bind(
+        sp.GetRequiredService<IConfiguration>(), AppContext.BaseDirectory));
+    builder.Services.AddSingleton<IVoiceSidecarHost, VoiceSidecarHost>();
+    builder.Services.AddSingleton(sp => new VoiceSidecarClient(
+        sp.GetRequiredService<IVoiceSidecarHost>().EnsureRunningAsync,
+        handler: null,
+        timeout: sp.GetRequiredService<VoiceSidecarOptions>().RequestTimeout));
+    // IAsyncDisposable: on app shutdown every tracked player is killed by PID (§9).
+    builder.Services.AddSingleton<IAudioPlayback>(sp => new AudioPlaybackService(
+        sp.GetRequiredService<VoiceSidecarOptions>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<AudioPlaybackService>()));
+    builder.Services.AddSingleton<VoiceService>();
+
+    // -- Microphone capture (§6.2/§6.5/§5.2 Talk) -------------------------------------
+    //    Default "fake" (synthetic WAV — tests/E2E never need a mic, §13); "external"
+    //    selects the real Linux path (pw-record/arecord subprocess → RAM-only WAV).
+    //    One shared instance backs both interfaces (the OS gives one capture stream).
+    using var audioLoggerProvider = new SerilogLoggerProvider(Log.Logger, dispose: false);
+    var audioCapture = AudioProviderFactory.Create(
+        builder.Configuration, audioLoggerProvider.CreateLogger("Eva.Audio"));
+    builder.Services.AddSingleton<IAudioCaptureProvider>(audioCapture.Capture);
+    builder.Services.AddSingleton<IMicrophoneCapture>(audioCapture.Recorder);
+
     // Counters are refreshed by the scheduler (§5.6); /api/state only reads the cache.
     builder.Services.AddHostedService<CounterRefreshService>();
 
@@ -102,6 +174,13 @@ try
         .AddInteractiveServerComponents();
 
     var app = builder.Build();
+
+    // QA-MAJOR-2: cancel every SSE subscription the moment ApplicationStopping fires
+    // (SIGTERM / Ctrl-C) so Kestrel's graceful drain finishes immediately and the
+    // hosted-service/singleton disposal chain — sidecar, players, model servers —
+    // actually runs before the process exits.
+    app.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() =>
+        app.Services.GetRequiredService<EvaEventHub>().Shutdown());
 
     app.UseMiddleware<LocalOriginMiddleware>();
     app.UseAntiforgery();

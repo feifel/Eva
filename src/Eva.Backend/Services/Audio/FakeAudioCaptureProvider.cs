@@ -1,0 +1,136 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Threading.Channels;
+using Eva.Backend.Abstractions;
+
+namespace Eva.Backend.Services.Audio;
+
+/// <summary>
+/// Test double for microphone capture (§13 MockProvider discipline): synthesizes a
+/// 440 Hz sine WAV in RAM so tests and E2E runs never need a physical mic. Implements
+/// both the start/stop recorder surface (<see cref="IMicrophoneCapture"/>, Talk) and
+/// the §7 streaming surface (<see cref="IAudioCaptureProvider"/>).
+/// </summary>
+public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCaptureProvider
+{
+    /// <summary>Default synthetic duration — long enough for STT smoke tests.</summary>
+    public static readonly TimeSpan DefaultSyntheticDuration = TimeSpan.FromSeconds(2);
+
+    private readonly TimeSpan _syntheticDuration;
+    private readonly int _sampleRateHz;
+    private readonly int _channels;
+    private FakeSession? _session;
+    private MicrophoneCaptureResult? _lastResult;
+
+    public FakeAudioCaptureProvider(
+        TimeSpan? syntheticDuration = null,
+        int sampleRateHz = 16000,
+        int channels = 1)
+    {
+        _syntheticDuration = syntheticDuration ?? DefaultSyntheticDuration;
+        _sampleRateHz = sampleRateHz;
+        _channels = channels;
+    }
+
+    // -- IMicrophoneCapture ----------------------------------------------------------
+
+    public bool IsRecording => _session is { } session && !session.Finished;
+
+    public TimeSpan Elapsed => _session is { } session ? session.Started.Elapsed : TimeSpan.Zero;
+
+    /// <summary>Synthetic level indicator — non-zero while "recording".</summary>
+    public float PeakLevel => IsRecording ? 0.8f : 0f;
+
+    public Task StartAsync(MicrophoneCaptureOptions? options = null, CancellationToken ct = default)
+    {
+        if (IsRecording)
+            throw new InvalidOperationException("A fake recording is already in progress");
+
+        _session = new FakeSession(
+            options?.SampleRateHz ?? _sampleRateHz,
+            options?.Channels ?? _channels,
+            Stopwatch.StartNew());
+        _lastResult = null;
+        return Task.CompletedTask;
+    }
+
+    public Task<MicrophoneCaptureResult> StopAsync(CancellationToken ct = default)
+    {
+        var session = _session;
+        if (session is null)
+            return _lastResult is not null
+                ? Task.FromResult(_lastResult)
+                : throw new InvalidOperationException("No fake recording in progress");
+
+        session.Finished = true;
+        var pcm = SynthesizePcm(session.SampleRateHz, session.Channels, _syntheticDuration);
+        var wav = WavWriter.BuildWav(pcm, session.SampleRateHz, session.Channels);
+        var result = new MicrophoneCaptureResult(
+            wav, session.SampleRateHz, session.Channels, _syntheticDuration);
+
+        _session = null;
+        _lastResult = result;
+        return Task.FromResult(result);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        _session = null;
+        _lastResult = null;
+        return ValueTask.CompletedTask;
+    }
+
+    // -- IAudioCaptureProvider (§7 streaming surface) ----------------------------------
+
+    public async IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await StartAsync(null, ct).ConfigureAwait(false);
+        var pcm = SynthesizePcm(_sampleRateHz, _channels, _syntheticDuration);
+        var chunkCount = Math.Max(1, _channels * 2);
+        var format = $"audio/x-pcm;rate={_sampleRateHz};channels={_channels};bits=16";
+
+        // Yield the synthetic recording in a few chunks, then finalize.
+        for (var offset = 0; offset < pcm.Length; offset += pcm.Length / chunkCount)
+        {
+            ct.ThrowIfCancellationRequested();
+            var length = Math.Min(pcm.Length / chunkCount, pcm.Length - offset);
+            yield return new AudioChunk(pcm.AsMemory(offset, length), format);
+        }
+
+        _ = await StopAsync(CancellationToken.None).ConfigureAwait(false);
+    }
+
+    public IAsyncEnumerable<AudioChunk> CaptureSystemAudioAsync(CancellationToken ct = default) =>
+        throw new NotSupportedException("System-audio loopback is not implemented in Phases 0–6 (§6.2).");
+
+    // -- synthesis ---------------------------------------------------------------------
+
+    /// <summary>440 Hz sine, PCM 16-bit — deterministic and non-silent.</summary>
+    internal static byte[] SynthesizePcm(int sampleRateHz, int channels, TimeSpan duration)
+    {
+        var sampleCount = (int)(sampleRateHz * duration.TotalSeconds);
+        var pcm = new byte[sampleCount * channels * 2];
+        var twoPiFreqOverRate = 2.0 * Math.PI * 440.0 / sampleRateHz;
+
+        for (var i = 0; i < sampleCount; i++)
+        {
+            var sample = (short)(Math.Sin(i * twoPiFreqOverRate) * 0.8 * short.MaxValue);
+            for (var c = 0; c < channels; c++)
+            {
+                var offset = (i * channels + c) * 2;
+                BitConverter.TryWriteBytes(pcm.AsSpan(offset, 2), sample);
+            }
+        }
+
+        return pcm;
+    }
+
+    private sealed class FakeSession(int sampleRateHz, int channels, Stopwatch started)
+    {
+        public int SampleRateHz { get; } = sampleRateHz;
+        public int Channels { get; } = channels;
+        public Stopwatch Started { get; } = started;
+        public volatile bool Finished;
+    }
+}

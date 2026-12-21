@@ -22,10 +22,13 @@
   <Border Classes="widget-root" CornerRadius="10"
           ToolTip.Tip="{Binding VersionText}"
           Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
-    <!-- Five equal star rows, content vertically centered in each: the spare height of the
-         fixed 380×260 default spreads evenly between the sections instead of inflating the
-         one-line prompt (§5.1). Resize reflows the same way; MinHeight keeps the rhythm tight. -->
-    <Grid RowDefinitions="*,*,*,*,*" Margin="12,10,12,10">
+    <!-- Rows 0–3 are equal star rows, content vertically centered in each: the spare
+         height of the fixed 380×260 default spreads evenly between the sections instead
+         of inflating the one-line prompt (§5.1). Resize reflows the same way; MinHeight
+         keeps the rhythm tight. Row 4 (footer) is Auto: it sizes to its content —
+         separator + single-line toggles + the reserved hint strip — so it can NEVER
+         clip, at the 260 px default or after a resize (QA-Major-1). -->
+    <Grid RowDefinitions="*,*,*,*,Auto" Margin="12,10,12,10">
 
       <!-- Row 0 — counter strip (§5.6) + minimize/close. Tiles are inert in Phase 1. -->
       <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8"
@@ -62,9 +65,9 @@
         </StackPanel>
       </Grid>
 
-      <!-- Row 1 — attachment buttons (§5.2). Partial/Screen/Talk are phase-inert
-           (chip-inert dims them to 0.55, the stale-tile TileOpacity precedent); the
-           📋 Text chip is functional and stays at full opacity.
+      <!-- Row 1 — attachment buttons (§5.2). Partial/Screen are phase-inert (chip-inert
+           dims them to 0.55, the stale-tile TileOpacity precedent) until Phase 8; the
+           📋 Text and 🎤 Talk chips are functional (Phase 2/3) and stay at full opacity.
            Chip content is a SPLIT layout (glyph TextBlock + label TextBlock, same
            pattern as the counter tiles): a single mixed "emoji + latin" string made
            Avalonia's shaper under-measure the run and hard-clip the tail ("✂ Pari").
@@ -94,11 +97,30 @@
               <TextBlock Text="{Binding AttachTextLabel}" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
-          <Button Classes="chip chip-inert" Command="{Binding AttachTalkCommand}"
-                  ToolTip.Tip="{Binding TooltipInert}">
+          <!-- 🎤 Talk (§5.2) — functional since Phase 3: click arms backend recording,
+               second click stops + transcribes into the prompt. While recording the chip
+               carries the red "recording" state: ● glyph + backend-reported elapsed.
+               NO-REFLOW (ui-review fix 3): the glyph lives in a fixed 15 px slot (the
+               measured 🎤 advance is 15 px, so the ●↔🎤 swap can never change the chip
+               width — before the slot the chip shrank 73→65 px while recording), the
+               label keeps its MinWidth and the chip carries MinWidth = its measured
+               idle width. The "recording" class itself is set deterministically from
+               code-behind (WidgetView.axaml.cs): the dotted Classes binding did not
+               render in Avalonia 11.3.24, so the red border/fill must not depend on it. -->
+          <Button x:Name="TalkButton" Classes="chip"
+                  MinWidth="73"
+                  Command="{Binding AttachTalkCommand}"
+                  IsEnabled="{Binding !IsTranscribing}"
+                  ToolTip.Tip="{Binding TalkTooltip}">
             <StackPanel Orientation="Horizontal" Spacing="6">
-              <TextBlock Text="🎤" FontSize="13" VerticalAlignment="Center"/>
-              <TextBlock Text="{Binding AttachTalkLabel}" VerticalAlignment="Center"/>
+              <Grid Width="15" VerticalAlignment="Center">
+                <TextBlock Text="🎤" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           IsVisible="{Binding !IsRecording}"/>
+                <Ellipse Width="9" Height="9" Fill="#FF7A7D" HorizontalAlignment="Center" VerticalAlignment="Center"
+                         IsVisible="{Binding IsRecording}"/>
+              </Grid>
+              <TextBlock Text="{Binding AttachTalkLabel}" VerticalAlignment="Center"
+                         MinWidth="34"/>
             </StackPanel>
           </Button>
         </WrapPanel>
@@ -235,7 +257,11 @@
            input reads as ONE line; the row no longer stretches into a 3-line box. -->
       <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="8"
             VerticalAlignment="Center">
-        <TextBox Classes="widget-prompt"
+        <!-- ui-review fix 4: while a transcript waits in the prompt the input gets an
+             amber "transcribed" border (matching the hint colour) so the editable
+             transcript state is visible at a glance; the class is set from code-behind
+             (WidgetView.axaml.cs). Border thickness is unchanged → no reflow. -->
+        <TextBox x:Name="PromptBox" Classes="widget-prompt"
                  Text="{Binding PromptText, Mode=TwoWay}"
                  Watermark="{Binding PromptPlaceholder}"
                  Height="32"
@@ -243,46 +269,87 @@
                  AcceptsReturn="False"/>
         <Button Grid.Column="1" Classes="send"
                 Command="{Binding SendCommand}"
-                IsEnabled="{Binding !IsSending}"
+                IsEnabled="{Binding !IsBusy}"
                 ToolTip.Tip="{Binding TooltipSend}"
                 Content="{Binding SendLabel}"
                 Height="32"/>
       </Grid>
 
-      <!-- Row 4 — recording toggles (§5.4, inert) + Maximized (active) + offline hint.
+      <!-- Row 4 — recording toggles (§5.4, inert) + Maximized (active) + hint strip.
            Rec dot and maximize corners are VECTOR icons (PathGeometry/Ellipse): U+23FA
            rendered as an orange square and U+26F6 had no glyph coverage (tofu box) on
-           this box. Chip glyphs stay split glyph+label (see row 1); emoji 🖥🎤 remain. -->
-      <StackPanel Grid.Row="4" Spacing="10" VerticalAlignment="Center">
+           this box. Chip glyphs stay split glyph+label (see row 1); emoji 🖥🎤 remain.
+
+           QA-Major-1: the voice hint used to share THIS row's right column (MaxWidth
+           170) — a live hint squeezed the toggle WrapPanel to ~178 px, the chips
+           wrapped to a hidden second row (Audio→TODO clipped at the window bottom,
+           ⛶ Maximized off-window/unclickable) and the hint itself trimmed at the edge.
+           The hint now owns a FULL-WIDTH strip BELOW the toggles: the toggle row is
+           single-line at every allowed size (≥306 px of content vs ~281 px of chips,
+           and the Auto root row makes any wrap non-fatal anyway), and the strip's
+           FIXED height keeps the footer from jumping between states. -->
+      <StackPanel Grid.Row="4" Spacing="6">
         <Separator Classes="hsep"/>
-        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-          <WrapPanel Orientation="Horizontal">
-            <Button Classes="chip" Command="{Binding ToggleScreenRecordingCommand}"
-                    ToolTip.Tip="{Binding TooltipInert}">
-              <StackPanel Orientation="Horizontal" Spacing="6">
-                <Ellipse Width="9" Height="9" Fill="#E5484D" VerticalAlignment="Center"/>
-                <TextBlock Text="{Binding ToggleRecLabel}" VerticalAlignment="Center"/>
-              </StackPanel>
-            </Button>
-            <Button Classes="chip" Command="{Binding ToggleAudioRecordingCommand}"
-                    ToolTip.Tip="{Binding TooltipInert}">
-              <StackPanel Orientation="Horizontal" Spacing="6">
-                <TextBlock Text="🎙" FontSize="13" VerticalAlignment="Center"/>
-                <TextBlock Text="{Binding ToggleAudioLabel}" VerticalAlignment="Center"/>
-              </StackPanel>
-            </Button>
-            <Button Classes="chip chip-accent" Command="{Binding OpenMaximizedCommand}">
-              <StackPanel Orientation="Horizontal" Spacing="6">
-                <Path Width="11" Height="11" Stretch="Uniform"
-                      Data="M1,5 V1 H5 M9,1 H13 V5 M13,9 V13 H9 M5,13 H1 V9"
-                      Stroke="#FFFFFF" StrokeThickness="1.6"/>
-                <TextBlock Text="{Binding ToggleMaximizedLabel}" VerticalAlignment="Center"/>
-              </StackPanel>
-            </Button>
-          </WrapPanel>
-          <TextBlock Grid.Column="1" Text="{Binding StatusText}"
-                     Classes="status-offline" VerticalAlignment="Center"
-                     IsVisible="{Binding !IsConnected}"/>
+        <WrapPanel Orientation="Horizontal">
+          <Button Classes="chip" Command="{Binding ToggleScreenRecordingCommand}"
+                  ToolTip.Tip="{Binding TooltipInert}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <!-- ui-review fix 2: red ● must mean "LIVE" and nothing else — while the
+                   toggle is OFF (its inert state until Phase 4/8) the dot is a grey
+                   OUTLINE, so the only red ● in the widget is the live Talk recording.
+                   Both ellipses are 9×9 → the swap never reflows the footer row. -->
+              <Ellipse Width="9" Height="9" VerticalAlignment="Center"
+                       Fill="Transparent" Stroke="#8A8FA3" StrokeThickness="1.5"
+                       IsVisible="{Binding !ScreenRecording}"/>
+              <Ellipse Width="9" Height="9" VerticalAlignment="Center"
+                       Fill="#FF7A7D" IsVisible="{Binding ScreenRecording}"/>
+              <TextBlock Text="{Binding ToggleRecLabel}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Button Classes="chip" Command="{Binding ToggleAudioRecordingCommand}"
+                  ToolTip.Tip="{Binding TooltipInert}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <TextBlock Text="🎙" FontSize="13" VerticalAlignment="Center"/>
+              <TextBlock Text="{Binding ToggleAudioLabel}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Button Classes="chip chip-accent" Command="{Binding OpenMaximizedCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <Path Width="11" Height="11" Stretch="Uniform"
+                    Data="M1,5 V1 H5 M9,1 H13 V5 M13,9 V13 H9 M5,13 H1 V9"
+                    Stroke="#FFFFFF" StrokeThickness="1.6"/>
+              <TextBlock Text="{Binding ToggleMaximizedLabel}" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+        </WrapPanel>
+        <!-- Hint strip — reserved height, full width: the voice hint (recording /
+             transcribing / speaking / errors), the offline hint and the idle microcopy
+             share it and never coexist (ShowOfflineHint yields to HasVoiceHint; the
+             idle line yields to both). The strip keeps its FIXED 15 px reservation in
+             EVERY state — that reservation is the no-jump property (QA-verified): the
+             footer never moves when the state changes, only the text inside it does.
+             The hint turns red while recording (§5.4 spirit: visible recording
+             indicator); long messages trim with an ellipsis instead of stretching the
+             strip. The "recording" class on the hint is set from code-behind (same
+             deterministic mechanism as the Talk chip — no dotted class bindings). -->
+        <Grid Height="15">
+          <TextBlock x:Name="VoiceHintBlock" Text="{Binding VoiceHintText}"
+                     Classes="status-voice"
+                     HorizontalAlignment="Left" VerticalAlignment="Center"
+                     TextTrimming="CharacterEllipsis"
+                     IsVisible="{Binding HasVoiceHint}"/>
+          <TextBlock Text="{Binding StatusText}"
+                     Classes="status-offline"
+                     HorizontalAlignment="Left" VerticalAlignment="Center"
+                     IsVisible="{Binding ShowOfflineHint}"/>
+          <!-- ui-review fix 5: neutral microcopy fills the idle strip (was dead space);
+               10 px #8A8FA3 = 5.05:1 on #1E2029 — present but never competing with the
+               live states above it. -->
+          <TextBlock Text="{Binding IdleHintText}"
+                     Classes="status-idle"
+                     HorizontalAlignment="Left" VerticalAlignment="Center"
+                     TextTrimming="CharacterEllipsis"
+                     IsVisible="{Binding ShowIdleHint}"/>
         </Grid>
       </StackPanel>
 
@@ -339,12 +406,29 @@
       <Setter Property="Background" Value="#303549"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
-    <!-- Phase-inert chips (Partial/Screen/Talk): dimmed like stale counter tiles
+    <!-- Phase-inert chips (Partial/Screen until Phase 8): dimmed like stale counter tiles
          (CounterTileViewModel.TileOpacity = 0.55) so "not available yet" reads
-         unambiguously; the functional 📋 Text chip keeps full opacity. Tooltips
-         still explain on hover. -->
+         unambiguously; the functional 📋 Text and 🎤 Talk chips keep full opacity.
+         Tooltips still explain on hover. -->
     <Style Selector="Button.chip-inert">
       <Setter Property="Opacity" Value="0.55"/>
+    </Style>
+    <!-- 🎤 Talk while recording (§5.2/§5.4 spirit): dominant live state — bright red
+         border + reddish fill + white text; the glyph swaps to a red ● with the
+         backend-reported elapsed seconds. ui-review fix 3: the old 1 px #E5484D border
+         was invisible on the dark chip in practice — #FF7A7D (5.65:1 on the fill) reads
+         unambiguously. BorderThickness stays 1 → geometry identical to the idle chip,
+         no reflow. The class is applied from code-behind (the dotted Classes binding
+         did not render on chips carrying a static Classes attribute). -->
+    <Style Selector="Button.chip.recording">
+      <Setter Property="Background" Value="#38222A"/>
+      <Setter Property="BorderBrush" Value="#FF7A7D"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <!-- keep the live tint under hover (the plain chip hover would repaint grey) -->
+    <Style Selector="Button.chip.recording:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#4A2C36"/>
     </Style>
     <Style Selector="Button.chip-accent">
       <Setter Property="Background" Value="#6C5CE7"/>
@@ -401,6 +485,13 @@
       <Setter Property="CaretBrush" Value="#8A8FA3"/>
       <Setter Property="Padding" Value="9,4"/>
     </Style>
+    <!-- ui-review fix 4: while a transcript waits in the prompt (editable before send,
+         §5.2) the input border turns amber — the same colour language as the "Transcript
+         ready" hint (#C9A45C = 6.92:1 on #1E2029). Border thickness unchanged → the
+         prompt row geometry is identical in every state. Class set from code-behind. -->
+    <Style Selector="TextBox.widget-prompt.transcribed">
+      <Setter Property="BorderBrush" Value="#C9A45C"/>
+    </Style>
 
     <Style Selector="Separator.hsep">
       <Setter Property="Background" Value="#2A2E40"/>
@@ -411,6 +502,30 @@
     <Style Selector="TextBlock.status-offline">
       <Setter Property="Foreground" Value="#C9A45C"/>
       <Setter Property="FontSize" Value="10"/>
+    </Style>
+
+    <!-- Idle microcopy in the reserved hint strip (ui-review fix 5): neutral grey
+         #8A8FA3 = 5.05:1 on #1E2029 — readable, never competing with live states. -->
+    <Style Selector="TextBlock.status-idle">
+      <Setter Property="Foreground" Value="#8A8FA3"/>
+      <Setter Property="FontSize" Value="10"/>
+    </Style>
+
+    <!-- Voice footer hint (§5.2 Talk / §5.3 Read-aloud states): amber by default
+         (transcribing, speaking, errors — same hint colour language as offline),
+         red while the recording is live. -->
+    <Style Selector="TextBlock.status-voice">
+      <Setter Property="Foreground" Value="#C9A45C"/>
+      <Setter Property="FontSize" Value="10"/>
+    </Style>
+    <Style Selector="TextBlock.status-voice.recording">
+      <!-- ui-review fix 1: #E5484D on #1E2029 measured 4.15:1 — below WCAG AA 4.5:1
+           for 10 px text. #FF7A7D measures 6.44:1 on the strip background (5.65:1 even
+           on the chip fill), and 11 px SemiBold keeps the live hint legible at a glance.
+           The amber transcript hint above stays as-is (6.92:1 — fine). -->
+      <Setter Property="Foreground" Value="#FF7A7D"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
 
     <!-- §5.2 📋 Text chip while clipboard text is attached (accent outline). -->

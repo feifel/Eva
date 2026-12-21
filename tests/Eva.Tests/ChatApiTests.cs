@@ -122,6 +122,31 @@ public sealed class ChatApiTests
     }
 
     [Fact]
+    public async Task ChatStream_Template6WithImage_VisionDisabled_FallsBackToMockLlm()
+    {
+        // §13 MockProvider discipline through the real API: vision disabled (repo
+        // default) → template 6 with an image degrades to the plain LLM path; the
+        // done frame carries no source marker.
+        var frames = await PostChatStreamAsync(new ChatRequestDto(
+            "extract please",
+            TemplateId: "extract-text",
+            Attachments: [new ChatAttachmentDto("image", ImageBase64: TinyPngBase64, MimeType: "image/png")]));
+
+        Assert.Equal("chat-conversation", frames[0].Type);
+        Assert.DoesNotContain(frames, f => f.Type == "chat-error");
+        Assert.Contains(frames, f => f.Type == "chat-token" && f.Payload!.Text!.StartsWith("mock:"));
+        var done = Assert.Single(frames, f => f.Type == "chat-done");
+        Assert.Null(done.Payload!.Source);
+
+        // The image was accepted (RAM-only) — only metadata is persisted (§6.1/§9).
+        var detail = await _client.GetFromJsonAsync<ConversationDetailDto>(
+            $"/api/conversations/{done.Payload.ConversationId}");
+        Assert.NotNull(detail);
+        Assert.Equal(2, detail!.Messages.Count);
+        Assert.Contains("\"kind\":\"image\"", detail.Messages[0].AttachmentJson ?? "");
+    }
+
+    [Fact]
     public async Task ChatStream_WithTemplate_ReachesLlmAndCompletes()
     {
         // The seeded §5.3 default "Translate this to German" renders {text}.
@@ -226,5 +251,9 @@ public sealed class ChatApiTests
     // SSE envelope as the server writes it (ServerEvent + chat payload).
     private sealed record ChatFrame(string Type, FramePayload? Payload);
 
-    private sealed record FramePayload(string? ConversationId, string? MessageId, string? Text, string? Error);
+    private sealed record FramePayload(string? ConversationId, string? MessageId, string? Text, string? Error, string? Source);
+
+    /// <summary>1×1 transparent PNG (valid image bytes for attachment transport tests).</summary>
+    private const string TinyPngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 }

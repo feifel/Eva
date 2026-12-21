@@ -1,4 +1,8 @@
+using Eva.Backend.Services.Voice;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Eva.Tests;
 
@@ -6,6 +10,18 @@ namespace Eva.Tests;
 /// Shared, hermetic host fixture for every test class that drives the real API
 /// (WebApplicationFactory&lt;Program&gt;). All EVA_* paths point at one temporary
 /// directory so tests never touch the real user config/data/vault.
+///
+/// Voice is stubbed here too (§13 MockProvider discipline): the sidecar host,
+/// the typed client (on a <see cref="FakeSidecarStub"/> handler) and playback are
+/// replaced with in-memory doubles via <see cref="ConfigureWebHost"/>, so API tests
+/// never spawn a Python sidecar or play audio. Tests tweak <see cref="SidecarStub"/>
+/// for edge cases.
+///
+/// NOTE: the stubs MUST be injected through the <c>ConfigureWebHost</c> override —
+/// <c>WithWebHostBuilder(...)</c> returns a *new derived factory* and silently
+/// discards the configuration when its return value is ignored (WebApplicationFactory
+/// is immutable by design). <see cref="VoiceApiTests"/> asserts the wiring so a
+/// regression fails loudly instead of hitting the real sidecar.
 ///
 /// Classes using this fixture MUST declare <c>[Collection("eva-api")]</c> — the
 /// factory sets process-global environment variables at construction, so only one
@@ -16,6 +32,12 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
     public string Root { get; } =
         Path.Combine(Path.GetTempPath(), $"eva-api-test-{Guid.NewGuid():N}");
 
+    /// <summary>In-memory fake of the sidecar HTTP contract (route-aware defaults).</summary>
+    public FakeSidecarStub SidecarStub { get; } = new();
+
+    /// <summary>Stub lifecycle host (no process; fixed URL the stub intercepts).</summary>
+    public StubVoiceSidecarHost SidecarHost { get; } = new();
+
     public EvaApiFactory()
     {
         Directory.CreateDirectory(Root);
@@ -23,6 +45,18 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         Environment.SetEnvironmentVariable("EVA_DATA_DIR", Path.Combine(Root, "data"));
         Environment.SetEnvironmentVariable("EVA_VAULT_DIR", Path.Combine(Root, "vault"));
         Environment.SetEnvironmentVariable("EVA_PORT", "5080");
+    }
+
+    /// <summary>Replaces the voice services with in-memory test doubles (last-write-wins DI).</summary>
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.ConfigureTestServices(services =>
+        {
+            services.AddSingleton<IVoiceSidecarHost>(SidecarHost);
+            services.AddSingleton<VoiceSidecarClient>(_ => new VoiceSidecarClient(
+                _ => Task.FromResult(StubVoiceSidecarHost.FixedUrl), SidecarStub));
+            services.AddSingleton<IAudioPlayback>(new NoAudioPlayback());
+        });
     }
 
     public override ValueTask DisposeAsync()

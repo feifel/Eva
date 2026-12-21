@@ -6,6 +6,7 @@ using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
+using Eva.Backend.Services.Vision;
 
 namespace Eva.Tests;
 
@@ -47,8 +48,8 @@ public sealed class ChatServiceTests : IDisposable
         _cache.Dispose();
     }
 
-    private ChatService CreateService(ILlmProvider provider) =>
-        new(provider, _store, _templates, _hub);
+    private ChatService CreateService(ILlmProvider provider, IVisionProvider? vision = null) =>
+        new(provider, _store, _templates, _hub, vision ?? new MockVisionProvider(available: false));
 
     // -- happy path --------------------------------------------------------------------
 

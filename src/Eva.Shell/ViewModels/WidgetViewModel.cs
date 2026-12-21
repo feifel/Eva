@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -8,11 +9,15 @@ namespace Eva.Shell.ViewModels;
 
 /// <summary>
 /// Widget view model (§5.1) — THIN CLIENT: every rendered value arrives via the backend
-/// REST/SSE API; no business logic lives here. Phase 2 brings the one-line prompt to
-/// life: Send streams a chat turn (POST /api/chat/stream) into the response flyout,
-/// 📋 Text attaches the clipboard, and the template dropdown is editable with
-/// backend-rendered placeholder previews. Partial/Screen/Talk and the recording
-/// toggles stay inert until their phases (8/8/3/4).
+/// REST/SSE API; no business logic lives here. Phase 2 brought the one-line prompt to
+/// life (Send streams POST /api/chat/stream into the response flyout, 📋 Text attaches
+/// the clipboard, the template dropdown is editable with backend-rendered previews).
+/// Phase 3 Unit D activates 🎤 Talk (§5.2: POST /api/voice/record/start → second click
+/// /api/voice/record/stop → transcript lands EDITABLE in the prompt; state polled from
+/// GET /api/voice/state) and Read-aloud (§5.3: templates with backend target "audio"
+/// route Send to POST /api/voice/speak). Partial/Screen and the recording toggles stay
+/// inert until their phases (8/8/3/4) — the widget never computes recording/STT/TTS
+/// state itself, it only triggers the API and displays backend results.
 /// </summary>
 public partial class WidgetViewModel : ObservableObject
 {
@@ -33,6 +38,17 @@ public partial class WidgetViewModel : ObservableObject
     private readonly ITemplateApiClient _templates;
     private readonly IClipboardService _clipboard;
     private readonly IChatFlyout _flyout;
+    private readonly IVoiceApiClient _voice;
+
+    /// <summary>
+    /// Voice state polling interval while the Talk recording is live (§5.2: the backend
+    /// watchdog enforces the 120 s cap — the widget must SEE it end, so it mirrors
+    /// GET /api/voice/state instead of trusting a local stopwatch).
+    /// </summary>
+    private const double VoicePollIntervalSeconds = 1.5;
+
+    /// <summary>Cancellation of the recording-state poll (null when not recording).</summary>
+    private CancellationTokenSource? _voicePollCts;
 
     /// <summary>True while the template collection is being rebuilt (B1): Clear()+re-Add
     /// fires OnSelectedTemplateChanged for the re-created option even though the user's
@@ -77,6 +93,35 @@ public partial class WidgetViewModel : ObservableObject
     [ObservableProperty]
     private bool _isSending;
 
+    // -- Voice (§5.2 Talk, §5.3 Read-aloud) — all values are backend truth -----------------
+
+    /// <summary>Talk recording is live (chip shows ● + elapsed; second click stops).</summary>
+    [ObservableProperty]
+    private bool _isRecording;
+
+    /// <summary>Stop clicked — STT running (lazy sidecar start can take seconds).</summary>
+    [ObservableProperty]
+    private bool _isTranscribing;
+
+    /// <summary>Read-aloud in flight (§5.3: /api/voice/speak).</summary>
+    [ObservableProperty]
+    private bool _isSpeaking;
+
+    /// <summary>Elapsed recording seconds AS REPORTED BY THE BACKEND (GET /api/voice/state).</summary>
+    [ObservableProperty]
+    private double _recordingElapsedSeconds;
+
+    /// <summary>Transient footer hint (recording/listening, transcribing, speaking, errors).</summary>
+    [ObservableProperty]
+    private string? _voiceHintText;
+
+    /// <summary>True while the one-line prompt holds an UNCOMMITTED voice transcript
+    /// (§5.2: editable before send) — drives the amber prompt-border cue (ui-review
+    /// fix 4). Reverts on send, on a template overwrite or when the prompt is cleared;
+    /// the view turns the class on/off via <c>WidgetView.BindStateClasses</c>.</summary>
+    [ObservableProperty]
+    private bool _promptHasTranscript;
+
     /// <summary>Clipboard text attached to the next prompt (§5.2 📋 Text) — null when none.</summary>
     [ObservableProperty]
     private string? _pendingClipboardText;
@@ -100,7 +145,20 @@ public partial class WidgetViewModel : ObservableObject
     public string AttachTextLabel => string.IsNullOrEmpty(PendingClipboardText)
         ? Strings.Get("attach.text")
         : Strings.Get("attach.text.attached");
-    public string AttachTalkLabel => Strings.Get("attach.talk");
+    /// <summary>
+    /// 🎤 chip label (§5.2): idle → "Talk", recording → backend-reported elapsed time
+    /// ("0:07"), transcribing → "…". MinWidth in the view keeps the chip from shifting.
+    /// </summary>
+    public string AttachTalkLabel => IsTranscribing
+        ? "…"
+        : IsRecording
+            ? FormatElapsed(RecordingElapsedSeconds)
+            : Strings.Get("attach.talk");
+
+    public string TalkTooltip => IsRecording
+        ? Strings.Get("voice.stop.tooltip")
+        : Strings.Get("voice.talk.tooltip");
+
     public string ToggleRecLabel => Strings.Get("toggle.rec");
     public string ToggleAudioLabel => Strings.Get("toggle.audio");
     public string ToggleMaximizedLabel => Strings.Get("toggle.maximized");
@@ -116,12 +174,76 @@ public partial class WidgetViewModel : ObservableObject
 
     public bool HasClipboardAttachment => !string.IsNullOrEmpty(PendingClipboardText);
 
+    /// <summary>Send gate: a chat turn, a transcription or a Read-aloud is in flight.</summary>
+    public bool IsBusy => IsSending || IsTranscribing || IsSpeaking;
+
+    /// <summary>Footer hint visible (§5.4 spirit: the widget shows what voice is doing).</summary>
+    public bool HasVoiceHint => !string.IsNullOrEmpty(VoiceHintText);
+
+    /// <summary>Offline hint yields to the voice hint when both would compete for the slot.</summary>
+    public bool ShowOfflineHint => !IsConnected && !HasVoiceHint;
+
+    /// <summary>Idle microcopy for the reserved hint strip (ui-review fix 5): the 15 px
+    /// reservation never changes (the no-jump property), only the text inside it does.</summary>
+    public string IdleHintText => Strings.Get("voice.idleHint");
+
+    /// <summary>Idle microcopy shows only while connected and no voice hint owns the strip.</summary>
+    public bool ShowIdleHint => IsConnected && !HasVoiceHint;
+
     partial void OnPendingClipboardTextChanged(string? value)
     {
         OnPropertyChanged(nameof(HasClipboardAttachment));
         OnPropertyChanged(nameof(AttachTextLabel));
         OnPropertyChanged(nameof(TooltipAttachText));
     }
+
+    partial void OnIsRecordingChanged(bool value) => NotifyVoiceDependents();
+
+    partial void OnIsTranscribingChanged(bool value) => NotifyVoiceDependents();
+
+    partial void OnIsSpeakingChanged(bool value) => NotifyVoiceDependents();
+
+    partial void OnRecordingElapsedSecondsChanged(double value)
+        => OnPropertyChanged(nameof(AttachTalkLabel));
+
+    partial void OnVoiceHintTextChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasVoiceHint));
+        OnPropertyChanged(nameof(ShowOfflineHint));
+        // ShowIdleHint derives from HasVoiceHint too — without this notification the
+        // idle microcopy stays visible while a voice hint shows and the two overlap
+        // in the shared 15 px strip (found in the phase3-polish screenshots).
+        OnPropertyChanged(nameof(ShowIdleHint));
+    }
+
+    partial void OnIsConnectedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ShowOfflineHint));
+        OnPropertyChanged(nameof(ShowIdleHint));
+    }
+
+    partial void OnPromptTextChanged(string value)
+    {
+        // Clearing the prompt (manually or after a send) retires the transcript cue —
+        // the amber border reverts to the idle treatment (ui-review fix 4).
+        if (string.IsNullOrEmpty(value))
+            PromptHasTranscript = false;
+    }
+
+    private void NotifyVoiceDependents()
+    {
+        OnPropertyChanged(nameof(AttachTalkLabel));
+        OnPropertyChanged(nameof(TalkTooltip));
+        OnPropertyChanged(nameof(IsBusy));
+    }
+
+    /// <summary>
+    /// Marshals async voice pushes onto the UI thread. Production wires Avalonia's
+    /// dispatcher; headless tests inject a synchronous executor (the recording poll runs
+    /// on a background task, like StatePollingService — same discipline).
+    /// </summary>
+    public Action<Action> UiInvoke { get; set; } =
+        static action => Dispatcher.UIThread.InvokeAsync(action);
 
     public WidgetViewModel(
         IWindowActions window,
@@ -131,7 +253,8 @@ public partial class WidgetViewModel : ObservableObject
         IChatApiClient chat,
         ITemplateApiClient templates,
         IClipboardService clipboard,
-        IChatFlyout flyout)
+        IChatFlyout flyout,
+        IVoiceApiClient voice)
     {
         _window = window;
         _browser = browser;
@@ -141,6 +264,7 @@ public partial class WidgetViewModel : ObservableObject
         _templates = templates;
         _clipboard = clipboard;
         _flyout = flyout;
+        _voice = voice;
 
         _flyout.StopRequested += () => _sendCts?.Cancel();
     }
@@ -163,6 +287,7 @@ public partial class WidgetViewModel : ObservableObject
     private async Task FillPromptFromTemplateAsync(TemplateOption template)
     {
         var seq = ++_templateFillSeq;
+        PromptHasTranscript = false; // the prompt is about to be overwritten by the template body
         try
         {
             var rendered = await _templates.RenderAsync(template.Id, new TemplateRenderRequestDto(
@@ -207,7 +332,7 @@ public partial class WidgetViewModel : ObservableObject
         // Templates — rebuild only when the set actually changed (avoids combobox
         // flicker/selection resets on every 5 s poll); keep the selection by id.
         var incoming = snapshot.Templates
-            .Select(t => new TemplateOption(t.Id, t.Name, t.Body))
+            .Select(t => new TemplateOption(t.Id, t.Name, t.Body, t.Target))
             .ToList();
         if (!incoming.SequenceEqual(Templates))
         {
@@ -270,8 +395,21 @@ public partial class WidgetViewModel : ObservableObject
     private async Task SendAsync()
     {
         var text = PromptText?.Trim();
-        if (string.IsNullOrEmpty(text) || IsSending)
+        if (string.IsNullOrEmpty(text) || IsBusy)
             return;
+
+        PromptHasTranscript = false; // sending consumes the transcript cue (ui-review fix 4)
+        VoiceHintText = null; // a new turn supersedes any stale voice hint
+
+        // Read-aloud (§5.3 template 1): a template whose backend target is "audio" is
+        // SPOKEN via POST /api/voice/speak instead of the chat stream. Routing is
+        // data-driven — the widget only reads the template's target field, no
+        // template-id special case; voice/language stay the sidecar defaults (§10).
+        if (string.Equals(SelectedTemplate?.Target, "audio", StringComparison.OrdinalIgnoreCase))
+        {
+            await SpeakPromptAsync(text);
+            return;
+        }
 
         IsSending = true;
         _flyout.StartTurn();
@@ -381,8 +519,245 @@ public partial class WidgetViewModel : ObservableObject
     [RelayCommand]
     private void AttachScreen() { /* Phase 8: backend screen capture */ }
 
-    [RelayCommand]
-    private void AttachTalk() { /* Phase 3: STT via voice sidecar */ }
+    /// <summary>
+    /// 🎤 Talk (§5.2): click → POST /api/voice/record/start → the chip flips to the
+    /// RECORDING state (red ● + backend-reported elapsed); a second click stops and
+    /// transcribes. The backend owns recording, the 120 s watchdog and STT — the widget
+    /// only triggers and displays. 409 on start means a recording is already live
+    /// (double click / started elsewhere) → sync to the backend truth.
+    /// </summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task AttachTalkAsync()
+    {
+        if (IsTranscribing)
+            return;
+
+        if (IsRecording)
+        {
+            await StopTalkAsync();
+            return;
+        }
+
+        try
+        {
+            var started = await _voice.StartRecordingAsync();
+            BeginRecordingUi(started.MaxDurationSeconds);
+        }
+        catch (VoiceApiException ex) when (ex.StatusCode == 409)
+        {
+            // Already recording — adopt the live recording instead of fighting it.
+            BeginRecordingUi(0);
+        }
+        catch (Exception ex)
+        {
+            // Sidecar/process problems (503), transport errors — surface the message.
+            VoiceHintText = ex.Message;
+        }
+    }
+
+    private void BeginRecordingUi(int maxDurationSeconds)
+    {
+        IsRecording = true;
+        RecordingElapsedSeconds = 0;
+        VoiceHintText = string.Format(CultureInfo.InvariantCulture,
+            Strings.Get("voice.recording"),
+            maxDurationSeconds > 0 ? maxDurationSeconds : 120); // §5.2 cap
+        StartVoicePolling();
+    }
+
+    /// <summary>
+    /// Stops the live recording session and brings the transcript back into the prompt.
+    /// Shared by BOTH stop paths: the second Talk click (§5.2) and the external-end
+    /// recovery in the state poll (M1: after the 120 s watchdog fired the backend KEEPS
+    /// the buffer, so the poll path recovers the transcript here instead of dropping up
+    /// to 2 min of audio). STT lazy-starts the sidecar (the first call can take seconds),
+    /// so this runs behind the "Transcribing…" state; the UI stays responsive (the call
+    /// is async, nothing blocks the dispatcher).
+    /// </summary>
+    private async Task StopTalkAsync()
+    {
+        StopVoicePolling();
+        // The backend ends capture before STT runs — the chip leaves the recording
+        // state right away and shows the (patient) transcribing state instead.
+        IsRecording = false;
+        IsTranscribing = true;
+        VoiceHintText = Strings.Get("voice.transcribing");
+
+        try
+        {
+            var transcript = await _voice.StopRecordingAsync();
+
+            var text = transcript.Text?.Trim();
+            if (!string.IsNullOrEmpty(text))
+            {
+                // The transcript lands in the one-line prompt — EDITABLE before send (§5.2).
+                PromptText = text;
+                PromptHasTranscript = true; // amber cue: the transcript waits, uncommitted
+                VoiceHintText = Strings.Get("voice.transcribed");
+            }
+            else
+            {
+                VoiceHintText = Strings.Get("voice.transcribedEmpty");
+            }
+        }
+        catch (VoiceApiException ex) when (ex.StatusCode == 409)
+        {
+            // The backend already finalized/discarded the recording (e.g. the turn was
+            // completed elsewhere) — GET /api/voice/state carries no transcript, so
+            // there is nothing recoverable: tell the user plainly instead of inventing one.
+            VoiceHintText = Strings.Get("voice.recordingEnded");
+        }
+        catch (Exception ex)
+        {
+            // Sidecar/transport failure — capture already stopped server-side.
+            VoiceHintText = ex.Message;
+        }
+        finally
+        {
+            IsTranscribing = false;
+        }
+    }
+
+    // -- recording-state polling (§5.2 watchdog visibility) ---------------------------------
+
+    /// <summary>
+    /// Mirrors GET /api/voice/state every ~1.5 s WHILE recording: elapsed time comes from
+    /// the backend (never a local stopwatch — thin client), and when the backend says the
+    /// recording ended (120 s watchdog, §5.2) the stop path runs WITHOUT user action and
+    /// recovers the transcript (M1: the backend keeps the buffer after the watchdog).
+    /// </summary>
+    private void StartVoicePolling()
+    {
+        StopVoicePolling();
+
+        var cts = _voicePollCts = new CancellationTokenSource();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(VoicePollIntervalSeconds));
+                while (!cts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await timer.WaitForNextTickAsync(cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    await PollVoiceStateOnceAsync(cts.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // shutdown — nothing to clean up
+            }
+        });
+    }
+
+    /// <summary>
+    /// One polling tick: fetch GET /api/voice/state and apply it (elapsed from the
+    /// backend; when the recording ended server-side — 120 s watchdog, §5.2 — run the
+    /// stop path to RECOVER the transcript instead of dropping it; M1: the backend keeps
+    /// the buffer after the watchdog). Public so headless tests can drive ticks
+    /// deterministically instead of waiting on the timer.
+    /// </summary>
+    public async Task PollVoiceStateOnceAsync(CancellationToken ct = default)
+    {
+        VoiceStateDto state;
+        try
+        {
+            state = await _voice.GetStateAsync(ct);
+        }
+        catch (Exception)
+        {
+            return; // backend briefly unreachable — keep the last known state
+        }
+
+        UiInvoke(() =>
+        {
+            if (!IsRecording)
+                return; // superseded — the user stopped or the flow reset
+
+            RecordingElapsedSeconds = state.ElapsedSeconds;
+            if (!state.Recording)
+            {
+                // External end (watchdog cap / stopped elsewhere): stop polling and run
+                // the shared stop path — it shows "Transcribing…", then lands the
+                // recovered transcript in the prompt (or the plain "ended" hint when the
+                // backend 409s, i.e. the recording is already gone and unrecoverable).
+                // Fire-and-forget on the UI thread: every exception is handled inside.
+                _ = StopTalkAsync();
+            }
+        });
+    }
+
+    /// <summary>
+    /// Stops the recording-state poll. The CTS is deliberately NOT disposed here (m9):
+    /// the background loop may still be between a cancellation check and its next
+    /// <c>WaitForNextTickAsync(cts.Token)</c> await, and touching a disposed source
+    /// throws ObjectDisposedException on a fire-and-forget task (unobserved). Cancel
+    /// alone unwinds the loop cleanly; the GC reclaims the source.
+    /// </summary>
+    private void StopVoicePolling()
+    {
+        var cts = _voicePollCts;
+        _voicePollCts = null;
+        cts?.Cancel();
+    }
+
+    // -- Read-aloud (§5.3 template 1: TTS via the backend) ----------------------------------
+
+    /// <summary>
+    /// Speaks the prompt through POST /api/voice/speak (play=true → the backend plays it
+    /// via the sidecar's player). 503 (no player) and sidecar errors surface as a clear
+    /// footer hint; the prompt stays editable for a retry.
+    /// </summary>
+    private async Task SpeakPromptAsync(string text)
+    {
+        IsSpeaking = true;
+        VoiceHintText = Strings.Get("voice.speaking");
+        try
+        {
+            await _voice.SpeakAsync(text);
+            PromptText = ""; // what you sent is what the backend spoke
+            _ = ShowTransientHintAsync(Strings.Get("voice.spoken"), 3000);
+        }
+        catch (Exception ex)
+        {
+            VoiceHintText = ex.Message;
+        }
+        finally
+        {
+            IsSpeaking = false;
+        }
+    }
+
+    /// <summary>Shows a hint for <paramref name="milliseconds"/> then clears it — unless a
+    /// newer hint (or state) took over the slot in the meantime.</summary>
+    private async Task ShowTransientHintAsync(string text, int milliseconds)
+    {
+        VoiceHintText = text;
+        try
+        {
+            await Task.Delay(milliseconds);
+        }
+        catch (Exception)
+        {
+            // delay interrupted — leave whatever hint is current
+        }
+
+        if (VoiceHintText == text)
+            VoiceHintText = null;
+    }
+
+    private static string FormatElapsed(double seconds)
+    {
+        var span = TimeSpan.FromSeconds(Math.Max(0, seconds));
+        return span.ToString(@"m\:ss", CultureInfo.InvariantCulture);
+    }
 
     /// <summary>Phase 3+/8: recording toggles need backend endpoints (see report — API needs).</summary>
     [RelayCommand]

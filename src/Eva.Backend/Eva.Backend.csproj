@@ -26,6 +26,18 @@
     <PackageReference Include="Serilog.Extensions.Hosting" Version="9.0.0" />
     <PackageReference Include="Serilog.Sinks.Console" Version="6.0.0" />
     <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+    <!-- Image preprocessing for the vision pipeline (§5.2 downscale). SkiaSharp (MIT)
+         over SixLabors.ImageSharp: the latter's Split License requires a paid commercial
+         licence for closed-source for-profit use and its 4.x line enforces a build-time
+         licence key; 3.1.x carries known high-severity NuGet advisories. Pinned because
+         4.159.0's ref assembly omits SKFilterQuality (packaging inconsistency) — use
+         SKSamplingOptions overloads only (see Services/Vision/ImagePreprocessor.cs). -->
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
+    <!-- SkiaSharp 4.x does NOT pull the Linux native assets transitively (its net10.0
+         dependency group covers macOS + Win32 only) — without this the Linux dev box
+         fails at first native use with a DllNotFoundException. Harmless on Windows
+         (runtimes are RID-filtered at publish). Verified: 4.159.0 native + managed OK. -->
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.159.0" />
   </ItemGroup>
 
   <ItemGroup>
