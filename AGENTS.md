@@ -121,17 +121,19 @@ yourself.
   (`TemplateRenderer` + `/api/templates/{id}/render`), Blazor Chat tab (sidebar, search,
   live streaming, template manager, `conversation-updated` events) and widget chat
   (one-line prompt, response flyout, 📋 clipboard attachment, template CRUD with previews).
-  139/139 xUnit tests; `qa/run.sh` harness grown to 21 checks incl. chat E2E
+  139/139 xUnit tests; `qa/run.sh` harness grown to 22 checks incl. chat E2E
   (stream/persist/search/cancel + RAM-only vault proof), browser interactivity assertion
-  and console-error capture. QA PASS, ui-review 7/10 → polish applied. Next: **Phase 3**
+  and console-error capture. QA PASS (22/22 incl. widget flyout, verified on an unlocked
+  session), ui-review 7/10 → polish applied. Next: **Phase 3**
   (voice sidecar, `prompts/phase-03-*.md`).
 - Known Phase-1/2 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
   widget buttons Partial/Screen/Talk inert (Phases 8/3); Blazor TODO/Work Log/Wiki tabs
   placeholders (Phase 3+); image attachments are metadata-only in vault + thread
-  (SPECS §16); **widget flyout visually unverified** — locked desktop session blocks
-  XTEST input, so re-run `bash qa/run.sh <label>` once unlocked to close that check.
+  (SPECS §16). Widget flyout verified on an unlocked session (2026-12-21,
+  22/22 checks incl. flyout screenshot); the harness fails `widget-flyout` with an
+  actionable detail while the desktop is locked (KWin greeter swallows XTEST).
 - `tests/smoke.spec.ts` + `playwright.config.ts` are a placeholder seed for the QA
   harness (it grows in Phases 1–3; see the `qa` agent's contract). The substantive
   E2E verification is `bash qa/run.sh <label>` → `qa/out/<label>/report.json`.

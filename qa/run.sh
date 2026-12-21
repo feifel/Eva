@@ -475,7 +475,12 @@ PY
     WIDGET_INFO=$("$VENV_PY" "$REPO_ROOT/qa/find-widget.py" "$SHELL_PID" "Eva" 2>>"$RUNTIME_DIR/shell.log" || true)
     read -r WID WX WY WW HH MAPSTATE <<< "$WIDGET_INFO"
 
-    "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+    # XTEST keystroke injection is best-effort on this box — one observed run lost
+    # 10 of 11 keys to a focus/timing race (the flyout still opened, but the check
+    # was one dropped keystroke away from flaking). Retry the whole prompt+Send
+    # probe and give focus longer to settle before the first key.
+    probe_flyout() {
+        "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
 from Xlib import display, X
 from Xlib.ext import xtest
@@ -486,7 +491,7 @@ w = d.create_resource_object('window', wid)
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
-time.sleep(0.4)
+time.sleep(0.6)
 
 def click(x, y):
     xtest.fake_input(d, X.MotionNotify, x=x, y=y)
@@ -496,31 +501,47 @@ def click(x, y):
     time.sleep(0.05)
     xtest.fake_input(d, X.ButtonRelease, 1)
     d.sync()
-    time.sleep(0.35)
+    time.sleep(0.4)
 
 click(wx + 100, wy + 170)            # one-line prompt TextBox (row 3, col 0)
+time.sleep(0.4)                      # let focus settle before the first key
 for ch in "flyout probe":
-    xtest.fake_input(d, X.KeyPress, ord(ch))
-    time.sleep(0.02)
-    xtest.fake_input(d, X.KeyRelease, ord(ch))
-    time.sleep(0.02)
+    # fake_input's detail is a KEYCODE, not a keysym — ord() only lands by
+    # coincidence (observed: 10 of 11 keys vanished, one stray char arrived).
+    kc = d.keysym_to_keycode(ord(ch))
+    if kc == 0:
+        continue
+    xtest.fake_input(d, X.KeyPress, kc)
+    time.sleep(0.05)
+    xtest.fake_input(d, X.KeyRelease, kc)
+    time.sleep(0.05)
 d.sync()
-time.sleep(0.2)
+time.sleep(0.3)
 click(wx + 337, wy + 170)            # Send button (row 3, col 1)
 PY
 
-    # The flyout must show up as another viewable window of the shell pid
-    # (find-windows.py prints `<wid> <x> <y> <w> <h> <state>` per window).
+        # The flyout must show up as another viewable window of the shell pid
+        # (find-windows.py prints `<wid> <x> <y> <w> <h> <state>` per window).
+        FLYOUT_INFO=""
+        for _ in $(seq 1 12); do     # ~6 s per attempt
+            FLYOUT_INFO=$("$VENV_PY" "$REPO_ROOT/qa/find-windows.py" "$SHELL_PID" 2>>"$RUNTIME_DIR/shell.log" \
+                | awk -v skip="$WID" '$1 != skip && $6 == "IsViewable" && $5 >= 150 { print; exit }' || true)
+            [[ -n "$FLYOUT_INFO" ]] && return 0
+            sleep 0.5
+        done
+        return 1
+    }
+
     FLYOUT_INFO=""
-    for _ in $(seq 1 30); do
-        FLYOUT_INFO=$("$VENV_PY" "$REPO_ROOT/qa/find-windows.py" "$SHELL_PID" 2>>"$RUNTIME_DIR/shell.log" \
-            | awk -v skip="$WID" '$1 != skip && $6 == "IsViewable" && $5 >= 150 { print; exit }' || true)
-        [[ -n "$FLYOUT_INFO" ]] && break
-        sleep 0.5
+    for attempt in 1 2 3; do
+        if probe_flyout; then
+            break
+        fi
+        echo "flyout probe attempt $attempt: no flyout window — retrying" >> "$RUNTIME_DIR/shell.log"
     done
 
     if [[ -z "$FLYOUT_INFO" ]]; then
-        add_check "widget-flyout" "false" "no flyout window appeared after the XTEST Send (see runtime/shell.log)"
+        add_check "widget-flyout" "false" "no flyout window after 3 XTEST prompt+Send attempts (see runtime/shell.log)"
     else
         read -r FID FX FY FW FH FSTATE <<< "$FLYOUT_INFO"
         add_check "widget-flyout" "true" "flyout window $FID appeared beside the widget (${FW}x${FH})"
