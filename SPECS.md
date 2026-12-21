@@ -856,6 +856,18 @@ Resolved/removed from the open-question list:
 
 - Feature list; Teams unread semantics; action-handler scope; Azure OpenAI priority; JIRA project/base URL; Git vault; code signing (removed); counter click behavior; recording policy; template editing UX; and Blazor rendering mode.
 
+## 19. Future Ideas / Exploration
+
+The following items are **not committed to the current roadmap**. They are recorded for future product and technical exploration.
+
+| # | Idea | Notes / open questions |
+|---|---|---|
+| 1 | **Three additional status counters** | Add counters for **laptop vulnerabilities**, **Veracode vulnerabilities — static**, and **Veracode vulnerabilities — SCA**. Sources, authentication, data semantics, polling intervals and click targets still need to be defined. |
+| 2 | **AI-assisted ToDo execution with human verification** | Whenever possible, the AI should first propose how to complete a ToDo item. The user must confirm that proposal before execution. After execution, the user must verify the result before the item can be marked complete. The workflow should preserve proposal, confirmation, execution outcome and verification status. |
+| 3 | **Read Aloud button in Chat** | The Chat tab must provide a clearly visible **Read Aloud** button for the currently displayed text/answer. It should use the existing TTS sidecar and allow the user to stop or replay playback. |
+| 4 | **Investigate Work Log classification paths** | Compare whether Work Log entries should be categorized by **VisionPsy2** or by the normal AI model (currently **Strata Qwen on Linux**). Evaluate accuracy, latency, privacy, model coexistence and consistency for screenshot-based versus window-context-based classification. |
+| 5 | **Evaluate a decision model for Work Log categorization** | Investigate [`laya-typed-decisions`](https://huggingface.co/convaiinnovations/laya-typed-decisions) as a dedicated decision model for Work Log categorization. Compare it against VisionPsy2 and the normal chat model, including schema adherence, latency, resource use and quality. |
+
 ---
 
 ## Appendix A: Model Sources
