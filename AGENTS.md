@@ -147,7 +147,7 @@ yourself.
   real VisionPsy2 golden fixture, 2.8 s CPU-only); QA PASS 32/32, ui-review 7.5/10 SHIP
   → affordance polish applied (hint contrast 6.44:1, Talk-chip border via code-behind
   class sync, Rec-dot desaturation, amber transcript cue, idle microcopy).
-- **Phase 4 done** (2026-12-21/22): worklog generation —
+- **Phase 4 done** (commit `3a89ac6`, 2026-12-21/22): worklog generation —
   **Pipeline:** `WorklogPipelineService` ticks every 60 s (configurable) only while
   screen recording is ON and the user is not idle; stage 0 = rule engine (config-bound
   compiled regexes per project, first match wins, 1 s match timeout) over the X11
