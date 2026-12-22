@@ -147,19 +147,61 @@ yourself.
   real VisionPsy2 golden fixture, 2.8 s CPU-only); QA PASS 32/32, ui-review 7.5/10 SHIP
   → affordance polish applied (hint contrast 6.44:1, Talk-chip border via code-behind
   class sync, Rec-dot desaturation, amber transcript cue, idle microcopy).
-  Next: **Phase 4** (worklog generation).
-- Known Phase-1/2/3 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
+- **Phase 4 done** (2026-12-21/22): worklog generation —
+  **Pipeline:** `WorklogPipelineService` ticks every 60 s (configurable) only while
+  screen recording is ON and the user is not idle; stage 0 = rule engine (config-bound
+  compiled regexes per project, first match wins, 1 s match timeout) over the X11
+  foreground window → JSONL entry; stage 1 VLM seam present but capture-off on this box
+  (honest degraded state via `/api/state` → `worklog:{captureAvailable,reason,sessionType}`);
+  dedupe = same window context extends the open span. **Segments/breaks (§5.4):** toggle
+  authoritative — ON opens a work segment, OFF closes entry+segment and opens a break.
+  **Vault (§6.7):** daily `worklog/YYYY-MM-DD.jsonl` + `segments-*.jsonl`, vault-first,
+  Git commits batched (daily / `POST /api/worklog/sync` / shutdown — never per tick),
+  conflict-checked read-modify-write (expectedHash + bounded retry), `started_at` indexes.
+  **API:** `POST /api/state/recording/screen`; `GET /api/worklog` (day-grouped + derived
+  spans), `/segments`, `PATCH /{id}` (whole edit under the session gate — user fields vs
+  Eva-owned fields, 8 KB caps, vault fallback on cache miss), export (Markdown/CSV with
+  BOM + formula-injection guard), sync; SSE `worklog-updated` + `recording-state`
+  (event-driven delivery — the old 15 s heartbeat-drain latency is gone).
+  **UI:** Blazor Work Log tab (timeline of segments/breaks + entries, detail/edit panel,
+  day/week grouping, filters, export, sync, degraded banner, SSE live) and the widget
+  Rec 60s chip is LIVE (posts the toggle API, red ● indicator).
+  **Platform:** `X11ForegroundWindowProvider` (libX11 P/Invoke `_NET_ACTIVE_WINDOW` →
+  `_NET_WM_NAME`/`WM_NAME` + `_NET_WM_PID` → `/proc/comm`; per-tick open/close + custom
+  `XSetIOErrorHandler` so an X server crash is diagnosable instead of a silent
+  `exit(1)`), `LinuxIdleDetector` (KScreenLocker `GetSessionIdleTime` ms; failure →
+  not-idle, toggle authoritative; zombie-reaped qdbus), `LinuxWorklogEnvironment`
+  (`XDG_SESSION_TYPE` + honest reason matrix), session-conditional `WorklogPlatformFactory`
+  (Windows → §13 fakes until Phase 8).
+  Review: 2 MAJOR (PATCH-vs-tick vault race → gate-held edit + 2 deterministic barrier
+  tests; Xlib I/O-error exit(1) → per-tick connection + IO handler) + 9 MINOR fixed;
+  3 new §16 rows (+1 spec correction: stage 0 = title+process, window class dropped).
+  490/490 xUnit tests; harness grown to 39 checks (+7 worklog: toggle/entry/edit/export/
+  sync/ui + wiki-tab switch + widget-rec toggle). QA PASS 39/39 on an unlocked session
+  (incl. the live XTEST widget trio + Rec toggle; the one MAJOR found mid-round — the
+  Work Log tab 400'ing on the client's empty filter params — fixed both sides: server
+  treats empty/whitespace as absent, client omits empty params). ui-review: first pass
+  7/10 NO-SHIP (dead gutter, unreadable confidence digit, debug-string banner) → 10-point
+  polish pass (root cause of the gutter: a shrink-wrap bug that also hit the Chat panel)
+  → re-judgment **8/10 SHIP**, strongest surface in the app; chevron contrast nit fixed
+  (0.65 opacity, ≥3:1). Also fixed the ModelDownloaderTests progress flake (sync
+  IProgress recorder — ThreadPool delivery had no ordering guarantee).
+  Next: **Phase 5** (TODO list + Audio→TODO + action handlers).
+- Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
-  widget buttons Partial/Screen inert (Phase 8; Talk active since Phase 3); Blazor TODO/
-  Work Log/Wiki tabs placeholders (Phases 4/5/6); image attachments metadata-only in
-  vault + thread (SPECS §16); German TTS (`omar`) synthesizes but is not own-ears tested
-  (§15 risk 5, Piper fallback ready as engine-seam drop-in); STT language for Talk is
-  config-default (EN) — `de` selectable via transcribe upload only; Blazor Talk UI +
-  flyout 🔊 deferred; cross-surface Send-state styling nits deferred (ui-review item 6).
-  Widget flyout verified on an unlocked session (22/22 checks incl. flyout screenshot);
-  the harness fails `widget-flyout` with an actionable detail while the desktop is
-  locked (KWin greeter swallows XTEST).
+  widget buttons Partial/Screen inert (Phase 8; Talk + Rec active since Phases 3/4);
+  Blazor TODO/Wiki tabs placeholders (Phases 5/6; Work Log live since Phase 4); image
+  attachments metadata-only in vault + thread (SPECS §16); German TTS (`omar`)
+  synthesizes but is not own-ears tested (§15 risk 5, Piper fallback ready as engine-seam
+  drop-in); STT language for Talk is config-default (EN) — `de` selectable via transcribe
+  upload only; Blazor Talk UI + flyout 🔊 deferred; cross-surface Send-state styling nits
+  deferred (ui-review item 6); idle-suggested breaks not implemented (toggle
+  authoritative, §5.4 — suggestion-only breaks stay on the Phase-5+ list); stage-1 auto
+  capture off on X11 (`Worklog:Stage1Capture` seam; Wayland portal detection only);
+  voice-contract error-shape unification deferred (pre-existing); locked desktop blocks
+  the XTEST widget checks (harness skips/fails them with an actionable detail —
+  verified live on an unlocked session).
 - `tests/smoke.spec.ts` + `playwright.config.ts` are a placeholder seed for the QA
   harness (it grows in Phases 1–3; see the `qa` agent's contract). The substantive
   E2E verification is `bash qa/run.sh <label>` → `qa/out/<label>/report.json`.

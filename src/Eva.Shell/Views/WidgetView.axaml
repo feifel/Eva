@@ -275,7 +275,8 @@
                 Height="32"/>
       </Grid>
 
-      <!-- Row 4 — recording toggles (§5.4, inert) + Maximized (active) + hint strip.
+      <!-- Row 4 — recording toggles (§5.4: ⏺ Rec active since Phase 4, audio inert)
+           + Maximized (active) + hint strip.
            Rec dot and maximize corners are VECTOR icons (PathGeometry/Ellipse): U+23FA
            rendered as an orange square and U+26F6 had no glyph coverage (tofu box) on
            this box. Chip glyphs stay split glyph+label (see row 1); emoji 🖥🎤 remain.
@@ -292,11 +293,11 @@
         <Separator Classes="hsep"/>
         <WrapPanel Orientation="Horizontal">
           <Button Classes="chip" Command="{Binding ToggleScreenRecordingCommand}"
-                  ToolTip.Tip="{Binding TooltipInert}">
+                  ToolTip.Tip="{Binding TooltipRec}">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <!-- ui-review fix 2: red ● must mean "LIVE" and nothing else — while the
-                   toggle is OFF (its inert state until Phase 4/8) the dot is a grey
-                   OUTLINE, so the only red ● in the widget is the live Talk recording.
+                   toggle is OFF the dot is a grey OUTLINE, so the only red ● in the
+                   widget is the live Talk recording.
                    Both ellipses are 9×9 → the swap never reflows the footer row. -->
               <Ellipse Width="9" Height="9" VerticalAlignment="Center"
                        Fill="Transparent" Stroke="#8A8FA3" StrokeThickness="1.5"

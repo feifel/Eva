@@ -352,6 +352,16 @@ public sealed class ManagedProcessHost : IAsyncDisposable
         Exception? lastError = null;
         while (true)
         {
+            // The timeout token may fire in the window between the poll delay below
+            // and this check — route a PURE health timeout into the managed "timed
+            // out" throw at the bottom of the loop instead of leaking a raw
+            // OperationCanceledException (pre-existing race; caught intermittently
+            // by HealthGate_Timeout_ThrowsAndKillsChild_NoOrphans). Caller/host
+            // cancellation keeps propagating as OCE, as before.
+            if (timeoutCts.IsCancellationRequested &&
+                !ct.IsCancellationRequested && !_shutdownCts.IsCancellationRequested)
+                break;
+
             timeoutCts.Token.ThrowIfCancellationRequested();
 
             if (process.HasExited)

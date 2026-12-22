@@ -58,6 +58,15 @@ public sealed class EvaEventHub
     }
 
     /// <summary>
+    /// Serializes the periodic heartbeat frame with the SAME options as
+    /// <see cref="Publish"/>. The /api/events handler injects it into its own
+    /// subscriber channel so one reader loop can stream events + heartbeats in
+    /// arrival order (events stay prompt instead of waiting for the next tick).
+    /// </summary>
+    public static string HeartbeatFrame() =>
+        System.Text.Json.JsonSerializer.Serialize(ServerEvent.Heartbeat(), JsonOptions);
+
+    /// <summary>
     /// App shutdown: cancel the shutdown token and complete every subscriber channel,
     /// so open SSE responses finish and Kestrel's graceful drain ends at once
     /// (QA-MAJOR-2). Idempotent.

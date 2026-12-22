@@ -10,6 +10,9 @@ public sealed record CounterDto(string Id, string Label, int? Value, bool Stale,
 /// <summary>Recording toggles (§5.4) — Phase 1: both off.</summary>
 public sealed record RecordingStatusDto(bool ScreenRecording, bool AudioRecording);
 
+/// <summary>POST /api/state/recording/screen — the §5.4 screen-recording toggle request.</summary>
+public sealed record RecordingToggleDto(bool On);
+
 /// <summary>Template row for the widget dropdown (§5.3).</summary>
 public sealed record TemplateDto(
     string Id,

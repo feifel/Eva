@@ -129,6 +129,9 @@ body {
     border-color: var(--eva-border);
     position: relative;
     top: 1px;
+    /* ui-review P4-9: the active tab needs the same violet signal as the Day/Week
+       segment control — an inset underline instead of a heavy fill (four tabs). */
+    box-shadow: inset 0 -2px 0 0 var(--eva-accent);
 }
 
 .eva-tabpage {
@@ -138,8 +141,12 @@ body {
 
 /* -- chat layout ---------------------------------------------------------- */
 
+/* flex:1 — .eva-tabpage is a row-flex container when active; without this the panel is
+   content-sized (max-content) and leaves a featureless gutter on the right (ui-review P4-1). */
 .chat-panel {
     display: flex;
+    flex: 1;
+    min-width: 0;
     height: calc(100vh - 96px);
     min-height: 420px;
 }
@@ -743,4 +750,622 @@ body {
 
 .tpl-new:hover {
     border-color: var(--eva-accent);
+}
+
+/* ============ Work Log tab (§5.5 tab 2) ============ */
+
+/* flex:1 + min-width:0 — .eva-tabpage is a row-flex container when active; without this
+   the panel is content-sized (toolbar max-content ≈ 1060px) and leaves a featureless
+   darker gutter on the right that reads as a layout bug (ui-review P4-1). */
+.worklog-panel {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+    height: calc(100vh - 96px);
+    min-height: 420px;
+}
+
+/* -- toolbar -------------------------------------------------------------- */
+
+.worklog-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 0.7rem 1rem;
+    padding: 0.7rem 1rem;
+    background: var(--eva-panel);
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.worklog-filters,
+.worklog-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.6rem;
+}
+
+.worklog-actions {
+    align-items: center;
+}
+
+.worklog-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+}
+
+.worklog-field > span {
+    color: var(--eva-muted);
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.worklog-select,
+.worklog-input {
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.82rem;
+    padding: 0.35rem 0.5rem;
+}
+
+.worklog-select:focus,
+.worklog-input:focus,
+.worklog-textarea:focus {
+    outline: 1px solid var(--eva-accent);
+}
+
+.worklog-group-toggle {
+    display: flex;
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    overflow: hidden;
+}
+
+.worklog-group-toggle button {
+    background: var(--eva-bg);
+    border: none;
+    color: var(--eva-muted);
+    font: inherit;
+    font-size: 0.8rem;
+    padding: 0.38rem 0.7rem;
+    cursor: pointer;
+}
+
+.worklog-group-toggle button + button {
+    border-left: 1px solid var(--eva-border);
+}
+
+.worklog-group-toggle button.active {
+    background: var(--eva-accent);
+    color: #ffffff;
+    font-weight: 600;
+}
+
+/* -- recording chip (mirrors the widget's ⏺ indicator, §5.4) ---------------- */
+
+.worklog-rec {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    border: 1px solid var(--eva-border);
+    border-radius: 999px;
+    color: var(--eva-muted);
+    font-size: 0.76rem;
+    padding: 0.25rem 0.65rem;
+    white-space: nowrap;
+}
+
+.worklog-rec-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #8a8fa3;
+}
+
+.worklog-rec.on {
+    border-color: #5c3038;
+    color: #f0b8be;
+}
+
+.worklog-rec.on .worklog-rec-dot {
+    background: #ff7a7d;
+    animation: eva-pulse 1.2s ease-in-out infinite;
+}
+
+/* -- degraded-state banner (§6.2: record degraded state visibly) ------------- */
+
+/* User-facing localized notice (ui-review P4-3): a real ⚠ badge glyph, the §10 sentence
+   — the raw API reason + session type move into a quiet "Details" expander so the
+   internals stay available without being shouted at the user. */
+.worklog-degraded {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.5rem;
+    align-items: baseline;
+    color: #e0b568;
+    background: #3a3222;
+    border-bottom: 1px solid #5a4a2a;
+    font-size: 0.8rem;
+    padding: 0.45rem 1rem;
+}
+
+.worklog-degraded-icon {
+    font-size: 0.85rem;
+    line-height: 1;
+    /* Explicit emoji chain so the glyph never degrades to a bare "i"/tofu. */
+    font-family: "Noto Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", sans-serif;
+}
+
+.worklog-degraded-text {
+    flex: 1;
+    min-width: 20ch;
+}
+
+.worklog-degraded-details > summary {
+    cursor: pointer;
+    color: #e0b568;
+    font-size: 0.74rem;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.worklog-degraded-details > summary:hover {
+    color: #f0cd8a;
+}
+
+.worklog-degraded-reason {
+    display: block;
+    color: #b8a06a;
+    font-size: 0.74rem;
+    line-height: 1.45;
+    max-width: 110ch;
+    padding: 0.25rem 0 0.1rem 1.1rem;
+    overflow-wrap: anywhere;
+}
+
+/* -- body: timeline + detail ------------------------------------------------ */
+
+.worklog-body {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+}
+
+.worklog-timeline {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 0.6rem 1rem 1.2rem;
+}
+
+.worklog-empty {
+    color: var(--eva-muted);
+    max-width: 60ch;
+    margin: 1.4rem auto;
+    text-align: center;
+    font-size: 0.9rem;
+    line-height: 1.5;
+}
+
+.worklog-error-block {
+    max-width: 60ch;
+    margin: 1.4rem auto;
+    background: #3a2226;
+    border: 1px solid #5c3038;
+    border-radius: 10px;
+    color: #f0b8be;
+    font-size: 0.85rem;
+    padding: 0.5rem 0.8rem;
+    text-align: center;
+}
+
+.worklog-error-block button {
+    margin-top: 0.3rem;
+    background: #5c3038;
+    border: none;
+    border-radius: 6px;
+    color: #f0b8be;
+    font: inherit;
+    font-size: 0.8rem;
+    padding: 0.25rem 0.7rem;
+    cursor: pointer;
+}
+
+.worklog-week-header {
+    margin: 0.9rem 0 0.3rem;
+    color: var(--eva-accent-soft);
+    font-size: 0.95rem;
+    font-weight: 700;
+}
+
+.worklog-day {
+    margin-bottom: 0.8rem;
+}
+
+/* Sticky date header (§5.5: day grouping with sticky headers). */
+.worklog-day-header.sticky {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--eva-bg);
+}
+
+.worklog-day-header {
+    margin: 0.4rem 0 0.3rem;
+    color: var(--eva-muted);
+    font-size: 0.76rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    padding: 0.35rem 0.2rem;
+    border-bottom: 1px solid var(--eva-border);
+}
+
+/* -- timeline bands: work = violet accent, break = dimmed grey (§5.4) -------- */
+
+/* Vertical rhythm (ui-review P4-7): 8px above each band (segment-group separation),
+   4px below rows — adjacent margins collapse to max(), so an entry row sits 4px from
+   the next entry and 8px from the following band. */
+.worklog-band {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    border-radius: 8px;
+    font-size: 0.8rem;
+    margin: 0.5rem 0 0.25rem;
+    padding: 0.35rem 0.6rem;
+    border-left: 3px solid;
+}
+
+.worklog-band.work {
+    background: #2a2745; /* same hue family as --eva-accent, user-bubble style */
+    border-left-color: var(--eva-accent);
+    color: var(--eva-text);
+}
+
+.worklog-band.break {
+    background: #21242c;
+    border-left-color: #4a4f5c;
+    color: var(--eva-muted);
+}
+
+.worklog-band-icon {
+    font-size: 0.7rem;
+}
+
+.worklog-band-kind {
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    font-size: 0.72rem;
+}
+
+.worklog-band.work .worklog-band-kind {
+    color: var(--eva-accent-soft);
+}
+
+.worklog-band-range {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.76rem;
+}
+
+.worklog-band .worklog-ongoing {
+    margin-left: auto;
+}
+
+/* -- entry rows ------------------------------------------------------------------ */
+
+.worklog-entry {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: var(--eva-text);
+    font-size: 0.84rem;
+    margin: 0 0 0.25rem 0.9rem;
+    padding: 0.32rem 0.55rem;
+    cursor: pointer;
+}
+
+/* Nested rows tie visually to their WORK band: faint violet left inset (ui-review P4-4). */
+.worklog-entry.nested {
+    margin-left: 1.6rem;
+    border-left: 2px solid #37325e;
+}
+
+.worklog-entry:hover {
+    background: #21242c;
+}
+
+.worklog-entry.active {
+    background: #2a3140;
+    border-color: var(--eva-accent);
+}
+
+.worklog-entry-time {
+    color: var(--eva-muted);
+    font-size: 0.76rem;
+    font-variant-numeric: tabular-nums;
+    min-width: 3.4em;
+    flex: none;
+}
+
+/* Task + muted window/process context stack (ui-review P4-5: §5.5 lists window
+   title/process per entry — the second line also relieves the badge cluster). */
+.worklog-entry-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.05rem;
+}
+
+.worklog-entry-task {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.worklog-entry-context {
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Right-edge chevron = "opens the detail/review panel" (ui-review P4-4). */
+.worklog-entry-chevron {
+    flex: none;
+    color: var(--eva-muted);
+    /* 0.55 measured 2.98:1 on the row bg — under the 3:1 non-text guideline
+       (ui-review phase4 re-judgment); 0.65 lifts it above 3:1 while hover
+       still brightens to full text. */
+    opacity: 0.65;
+}
+
+.worklog-entry:hover .worklog-entry-chevron {
+    color: var(--eva-text);
+    opacity: 1;
+}
+
+.worklog-badge {
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.1rem 0.5rem;
+    white-space: nowrap;
+}
+
+.worklog-badge.project {
+    background: #2a2745;
+    border: 1px solid #453f68;
+    color: var(--eva-accent-soft);
+}
+
+.worklog-badge.activity {
+    background: #21242c;
+    border: 1px solid var(--eva-border);
+    color: var(--eva-muted);
+}
+
+/* Solid outline = certain (rule-engine stage 0). The dashed outline is reserved for
+   genuinely uncertain values only (ui-review P4-2): stage-1 VLM entries or low
+   confidence — amber tint, still 9.28:1 on the row background. */
+.worklog-badge.stage {
+    background: transparent;
+    border: 1px solid #4a4f5c;
+    color: var(--eva-muted);
+}
+
+.worklog-badge.stage.low {
+    border-style: dashed;
+    border-color: #8a6f3e;
+    color: #e0b568;
+}
+
+/* Labeled confidence chip (§5.5: confidence must be readable). #9AA3B2 on the row
+   background #16181d = 6.98:1, on hover #21242c = 6.10:1, on active #2a3140 = 5.12:1
+   — all ≥ 4.5:1 (WCAG AA). */
+.worklog-conf {
+    border: 1px solid var(--eva-border);
+    border-radius: 999px;
+    color: var(--eva-muted);
+    font-size: 0.68rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    padding: 0.1rem 0.5rem;
+    white-space: nowrap;
+    flex: none;
+}
+
+/* "Ongoing" state chip for open spans (ui-review P4-6): violet pill + pulsing dot,
+   #A99DF5 on #2A2745 = 5.99:1 — replaces the gray "02:07-open" text string. */
+.worklog-ongoing {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    background: #2a2745;
+    border: 1px solid #453f68;
+    border-radius: 999px;
+    color: var(--eva-accent-soft);
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.1rem 0.5rem;
+    white-space: nowrap;
+    flex: none;
+}
+
+.worklog-ongoing-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--eva-accent-soft);
+    animation: eva-pulse 1.2s ease-in-out infinite;
+}
+
+/* -- detail / review panel ------------------------------------------------------ */
+
+/* The column is ALWAYS present (ui-review P4-1): an intentional 1px-bordered panel
+   with a designed empty state, so the right side reads as part of the layout instead
+   of a featureless gutter — and selecting an entry never shifts the timeline width. */
+.worklog-detail {
+    width: 330px;
+    min-width: 280px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    overflow-y: auto;
+    background: var(--eva-panel);
+    border-left: 1px solid var(--eva-border);
+    padding: 0.8rem 0.9rem;
+}
+
+/* Small-caps caption shared by the empty state and the selected state (typography
+   consistent with the toolbar field labels). */
+.worklog-detail-caption {
+    color: var(--eva-muted);
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.worklog-detail-hint {
+    margin: 0;
+    color: var(--eva-muted);
+    font-size: 0.8rem;
+    line-height: 1.5;
+    max-width: 30ch;
+}
+
+.worklog-detail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+.worklog-detail-close {
+    background: transparent;
+    border: none;
+    color: var(--eva-muted);
+    font: inherit;
+    cursor: pointer;
+    padding: 0.1rem 0.3rem;
+}
+
+.worklog-detail-close:hover {
+    color: var(--eva-text);
+}
+
+.worklog-detail-meta {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    border-bottom: 1px dashed var(--eva-border);
+    padding-bottom: 0.6rem;
+}
+
+.worklog-detail-meta > div {
+    display: flex;
+    gap: 0.5rem;
+    font-size: 0.8rem;
+}
+
+.worklog-detail-meta dt {
+    color: var(--eva-muted);
+    min-width: 6.5em;
+}
+
+.worklog-detail-meta dd {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.worklog-detail .worklog-field {
+    gap: 0.2rem;
+}
+
+.worklog-detail .worklog-input,
+.worklog-detail .worklog-select {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.worklog-textarea {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.85rem;
+    line-height: 1.4;
+    padding: 0.4rem 0.55rem;
+}
+
+.worklog-save-error {
+    margin: 0;
+    color: #f0b8be;
+    font-size: 0.8rem;
+}
+
+.worklog-detail-actions {
+    display: flex;
+    gap: 0.4rem;
+    margin-top: auto;
+}
+
+/* -- buttons --------------------------------------------------------------------- */
+
+.worklog-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.8rem;
+    padding: 0.38rem 0.75rem;
+    cursor: pointer;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.worklog-btn:hover {
+    border-color: var(--eva-accent);
+}
+
+.worklog-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.worklog-btn.primary {
+    background: var(--eva-accent);
+    border-color: var(--eva-accent);
+    color: #ffffff;
+    font-weight: 700;
+}
+
+.worklog-sync-msg {
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+    white-space: nowrap;
 }

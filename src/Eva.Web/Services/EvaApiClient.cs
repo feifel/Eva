@@ -115,6 +115,116 @@ public sealed class EvaApiClient : IDisposable
         return await response.Content.ReadFromJsonAsync<TemplateRenderResultDto>(Json, ct);
     }
 
+    // -- Worklog (§5.5 tab 2, Phase 4) ------------------------------------------------------
+
+    /// <summary>GET /api/worklog — day-grouped entries + derived task spans for a range.</summary>
+    public async Task<WorklogListDto> GetWorklogAsync(
+        string? from,
+        string? to,
+        string? activity,
+        string? project,
+        CancellationToken ct = default)
+    {
+        var url = "/api/worklog?" + BuildQuery(
+            ("from", from), ("to", to), ("activity", activity), ("project", project));
+        var result = await _rest.GetFromJsonAsync<WorklogListDto>(url, Json, ct);
+        return result ?? new WorklogListDto([], []);
+    }
+
+    /// <summary>GET /api/worklog/segments — the work/break timeline for a range.</summary>
+    public async Task<IReadOnlyList<WorklogSegmentDto>> GetSegmentsAsync(
+        string? from,
+        string? to,
+        CancellationToken ct = default)
+    {
+        var url = "/api/worklog/segments?" + BuildQuery(("from", from), ("to", to));
+        var result = await _rest.GetFromJsonAsync<WorklogSegmentsDto>(url, Json, ct);
+        return result?.Segments ?? [];
+    }
+
+    /// <summary>
+    /// PATCH /api/worklog/{id} — user review/edit. Returns the updated entry, or the
+    /// backend's error text (400 invalid activity / 404 unknown) for the detail panel.
+    /// </summary>
+    public async Task<(WorklogEntryDto? Entry, string? Error)> PatchEntryAsync(
+        string id,
+        WorklogEntryPatchDto patch,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PatchAsync(
+            $"/api/worklog/{Uri.EscapeDataString(id)}", JsonContent.Create(patch, options: Json), ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var entry = await response.Content.ReadFromJsonAsync<WorklogEntryDto>(Json, ct);
+        return (entry, null);
+    }
+
+    /// <summary>POST /api/worklog/sync — explicit batched vault commit (§6.7).</summary>
+    public async Task<WorklogSyncDto?> SyncWorklogAsync(CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync("/api/worklog/sync", content: null, ct);
+        if (!response.IsSuccessStatusCode)
+            return null;
+
+        return await response.Content.ReadFromJsonAsync<WorklogSyncDto>(Json, ct);
+    }
+
+    /// <summary>
+    /// GET /api/state — minimal projection (recording chip + §6.2 degraded-state block);
+    /// null when unreachable (the banner/chip simply keep their last known values).
+    /// </summary>
+    public async Task<WebStateDto?> GetStateAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            return await _rest.GetFromJsonAsync<WebStateDto>("/api/state", Json, ct);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Builds a query string omitting empty values — an unset filter must never be sent
+    /// as `to=`/`activity=` (QA phase4 MAJOR: empty params 400'd the Work Log tab).
+    /// The backend also treats empty/whitespace as absent, so this is defense in depth.
+    /// </summary>
+    private static string BuildQuery(params (string Key, string? Value)[] parameters)
+    {
+        var parts = new List<string>(parameters.Length);
+        foreach (var (key, value) in parameters)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+                parts.Add($"{Uri.EscapeDataString(key)}={Uri.EscapeDataString(value)}");
+        }
+        return string.Join("&", parts);
+    }
+
+    /// <summary>Reads the backend's <c>{"error": "…"}</c> body; falls back to the status line.</summary>
+    private static async Task<string> ReadErrorAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            var json = await response.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("error", out var error) &&
+                error.ValueKind == JsonValueKind.String)
+            {
+                return error.GetString()!;
+            }
+        }
+        catch (Exception)
+        {
+            // no body / not JSON — fall through to the status line
+        }
+
+        return $"HTTP {(int)response.StatusCode}: {response.ReasonPhrase}";
+    }
+
     // -- Chat streaming (SSE) ------------------------------------------------------------
 
     /// <summary>

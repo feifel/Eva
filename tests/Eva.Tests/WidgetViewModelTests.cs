@@ -166,6 +166,9 @@ public sealed class WidgetViewModelTests
     {
         public Task<StateSnapshotDto> GetStateAsync(CancellationToken ct = default) =>
             throw new NotSupportedException("SendAsync must not poll state");
+
+        public Task<RecordingStatusDto> SetScreenRecordingAsync(bool on, CancellationToken ct = default) =>
+            throw new NotSupportedException("The chat tests never toggle screen recording");
     }
 
     private sealed class UnreachableTemplateApi : ITemplateApiClient

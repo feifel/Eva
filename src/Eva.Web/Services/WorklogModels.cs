@@ -1,0 +1,88 @@
+namespace Eva.Web.Services;
+
+// Contract mirrors of the Phase-4 worklog REST API (Unit 1 backend) — Eva.Web consumes
+// exactly the same surface as the Avalonia widget, so the Work Log tab and any future
+// surface cannot drift. Kept as local records on purpose: Eva.Web must not reference
+// Eva.Backend.
+
+/// <summary>
+/// One worklog entry (§5.5 tab 2). Eva-owned fields (source, confidence, timestamps,
+/// window/process) are read-only in the UI; project/task/activity/notes are the
+/// user-owned partition (§6.7) editable via PATCH.
+/// </summary>
+public sealed record WorklogEntryDto(
+    string Id,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? EndedAt,
+    string? Project,
+    string? Task,
+    string? Activity,
+    string Source,
+    string? WindowTitle,
+    string? ProcessName,
+    double? Confidence,
+    string? Notes);
+
+/// <summary>A derived task span (§5.4: consecutive entries with the same project+task).</summary>
+public sealed record WorklogSpanDto(
+    string? Project,
+    string? Task,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? EndedAt,
+    int EntryCount,
+    IReadOnlyList<string> EntryIds);
+
+/// <summary>One day's entries (grouped by the UTC date of the entry start).</summary>
+public sealed record WorklogDayGroupDto(string Date, IReadOnlyList<WorklogEntryDto> Entries);
+
+/// <summary>GET /api/worklog — day-grouped entries plus read-time derived spans.</summary>
+public sealed record WorklogListDto(
+    IReadOnlyList<WorklogDayGroupDto> Days,
+    IReadOnlyList<WorklogSpanDto> Spans);
+
+/// <summary>One work/break segment on the timeline (§5.4).</summary>
+public sealed record WorklogSegmentDto(
+    string Id,
+    string Kind,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? EndedAt,
+    string Trigger);
+
+/// <summary>GET /api/worklog/segments.</summary>
+public sealed record WorklogSegmentsDto(IReadOnlyList<WorklogSegmentDto> Segments);
+
+/// <summary>
+/// PATCH /api/worklog/{id} — user review/edit. Only non-null fields change; everything
+/// else is preserved server-side. <c>activity</c> must be one of the seven §6.1 values.
+/// An empty string clears a field (null would keep the old value server-side).
+/// </summary>
+public sealed record WorklogEntryPatchDto(
+    string? Project = null,
+    string? Task = null,
+    string? Activity = null,
+    string? Notes = null);
+
+/// <summary>POST /api/worklog/sync — the batched vault-commit outcome (§6.7).</summary>
+public sealed record WorklogSyncDto(bool Committed, string? Commit);
+
+/// <summary>
+/// Worklog degraded-state visibility (§6.2) — part of GET /api/state, so the Work Log
+/// tab can show WHY automatic capture is skipped (e.g. "X11 XGetImage unavailable").
+/// </summary>
+public sealed record WorklogEnvironmentDto(
+    bool CaptureAvailable,
+    string? Reason,
+    string SessionType);
+
+/// <summary>Recording toggles (§5.4) — returned by POST /api/state/recording/screen.</summary>
+public sealed record WebRecordingStatusDto(bool ScreenRecording, bool AudioRecording);
+
+/// <summary>
+/// Minimal GET /api/state projection for the Work Log tab — only the recording chip and
+/// the §6.2 degraded-state block are consumed here (counters/templates are other
+/// surfaces' business; unknown JSON fields are ignored by the deserializer).
+/// </summary>
+public sealed record WebStateDto(
+    string Version,
+    WebRecordingStatusDto Recording,
+    WorklogEnvironmentDto Worklog);

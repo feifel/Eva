@@ -114,4 +114,93 @@ public sealed class WorklogRepository : CacheRepositoryBase
         cmd.Parameters.AddWithValue("$trigger", segment.Trigger);
         await cmd.ExecuteNonQueryAsync(ct);
     }
+
+    /// <summary>Fetches one entry by its durable vault id (null when absent).</summary>
+    public async Task<WorklogEntryRow?> GetAsync(string id, CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = SelectColumns + " WHERE id = $id LIMIT 1;";
+        cmd.Parameters.AddWithValue("$id", id);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? ReadEntry(reader) : null;
+    }
+
+    /// <summary>
+    /// Range/filter query for the Work Log tab (§5.5 tab 2). Filters are inclusive on
+    /// started_at; null parameters are no-ops. ISO-8601 "O" strings sort
+    /// lexicographically = chronologically (all pipeline timestamps are UTC).
+    /// </summary>
+    public async Task<IReadOnlyList<WorklogEntryRow>> QueryAsync(
+        DateTimeOffset? from, DateTimeOffset? to, string? activity, string? project,
+        CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        // "\n" separator: the SelectColumns raw literal carries no trailing newline —
+        // without it the table name and WHERE would fuse into one token.
+        cmd.CommandText = SelectColumns + "\n" + """
+            WHERE ($from IS NULL OR started_at >= $from)
+              AND ($to IS NULL OR started_at <= $to)
+              AND ($activity IS NULL OR activity = $activity)
+              AND ($project IS NULL OR project = $project)
+            ORDER BY started_at;
+            """;
+        cmd.Parameters.AddWithValue("$from", from is null ? DBNull.Value : from.Value.ToUniversalTime().ToString("O"));
+        cmd.Parameters.AddWithValue("$to", to is null ? DBNull.Value : to.Value.ToUniversalTime().ToString("O"));
+        cmd.Parameters.AddWithValue("$activity", (object?)activity ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$project", (object?)project ?? DBNull.Value);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var result = new List<WorklogEntryRow>();
+        while (await reader.ReadAsync(ct))
+            result.Add(ReadEntry(reader));
+        return result;
+    }
+
+    /// <summary>Segment/break timeline query (§5.4), ordered by start.</summary>
+    public async Task<IReadOnlyList<SegmentRow>> GetSegmentsAsync(
+        DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, kind, started_at, ended_at, trigger
+            FROM segments
+            WHERE ($from IS NULL OR started_at >= $from)
+              AND ($to IS NULL OR started_at <= $to)
+            ORDER BY started_at;
+            """;
+        cmd.Parameters.AddWithValue("$from", from is null ? DBNull.Value : from.Value.ToUniversalTime().ToString("O"));
+        cmd.Parameters.AddWithValue("$to", to is null ? DBNull.Value : to.Value.ToUniversalTime().ToString("O"));
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var result = new List<SegmentRow>();
+        while (await reader.ReadAsync(ct))
+        {
+            result.Add(new SegmentRow(
+                reader.GetString(0), reader.GetString(1), reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetString(4)));
+        }
+        return result;
+    }
+
+    private const string SelectColumns = """
+        SELECT id, started_at, ended_at, project, task, activity, source,
+               window_title, process_name, confidence, notes,
+               exported_jira_id, exported_wiki_path
+        FROM worklog_entries
+        """;
+
+    private static WorklogEntryRow ReadEntry(Microsoft.Data.Sqlite.SqliteDataReader reader) => new(
+        reader.GetString(0), reader.GetString(1),
+        reader.IsDBNull(2) ? null : reader.GetString(2),
+        reader.IsDBNull(3) ? null : reader.GetString(3),
+        reader.IsDBNull(4) ? null : reader.GetString(4),
+        reader.IsDBNull(5) ? null : reader.GetString(5),
+        reader.GetString(6),
+        reader.IsDBNull(7) ? null : reader.GetString(7),
+        reader.IsDBNull(8) ? null : reader.GetString(8),
+        reader.IsDBNull(9) ? null : reader.GetDouble(9),
+        reader.IsDBNull(10) ? null : reader.GetString(10),
+        reader.IsDBNull(11) ? null : reader.GetString(11),
+        reader.IsDBNull(12) ? null : reader.GetString(12));
 }

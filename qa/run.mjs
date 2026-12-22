@@ -37,7 +37,7 @@ const vaultDir = path.join(outDirArg.replace(/\/+$/, ''), 'runtime', 'vault');
 const e2ePath = path.join(outDirArg.replace(/\/+$/, ''), 'e2e.json');
 
 const checks = [];
-const shots = { main: false, chat: false };
+const shots = { main: false, chat: false, worklog: false };
 let conversationId = null;
 
 const record = (name, pass, detail) => {
@@ -329,6 +329,26 @@ try {
         shots.main = true;
         console.log('screenshot.png captured');
 
+        // §5.5: all four tabs open and switch — Wiki is the one never clicked above.
+        try {
+            const wikiBtn = page.locator('.eva-tab-btn', { hasText: 'Wiki' });
+            await wikiBtn.click();
+            let wikiActive = false;
+            for (let attempt = 0; attempt < 10 && !wikiActive; attempt++) {
+                if (attempt > 0) await wikiBtn.click({ trial: false }).catch(() => {});
+                wikiActive = await page.evaluate(() => {
+                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Wiki'));
+                    return !!btn && btn.classList.contains('active');
+                });
+                if (!wikiActive) await sleep(300);
+            }
+            record('tab-wiki-switch', wikiActive, wikiActive
+                ? 'Wiki tab click moved .active/aria-selected — four-tab navigation works (§5.5)'
+                : 'Wiki tab did not become active after 10 clicks');
+        } catch (err) {
+            record('tab-wiki-switch', false, err.message);
+        }
+
         if (conversationId) {
             // §5.5 deep link — Chat tab with an active conversation (the ?chat= win).
             await page.goto(`${base}/?chat=${encodeURIComponent(conversationId)}`, { waitUntil: 'load', timeout: 20000 });
@@ -337,6 +357,56 @@ try {
             await page.screenshot({ path: path.join(outDirArg, 'chat-screenshot.png'), fullPage: true });
             shots.chat = true;
             console.log('chat-screenshot.png captured');
+        }
+
+        // -- Phase-4: Work Log tab (§5.5 tab 2) — timeline + degraded banner + shot --------
+        try {
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            const worklogBtn = page.locator('.eva-tab-btn', { hasText: 'Work Log' });
+            await worklogBtn.click();
+            let active = false;
+            for (let attempt = 0; attempt < 10 && !active; attempt++) {
+                if (attempt > 0) await worklogBtn.click({ trial: false }).catch(() => {});
+                active = await page.evaluate(() => {
+                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Work Log'));
+                    return !!btn && btn.classList.contains('active');
+                });
+                if (!active) await sleep(300);
+            }
+            if (!active) throw new Error('Work Log tab did not become active — circuit is inert');
+            await page.waitForSelector('.worklog-panel', { timeout: 15000 });
+            await page.waitForSelector('.worklog-toolbar', { timeout: 15000 });
+            const degradedVisible = await page.isVisible('.worklog-degraded');
+            const entryCount = await page.locator('.worklog-entry').count();
+            const bandCount = await page.locator('.worklog-band').count();
+            const emptyVisible = await page.isVisible('.worklog-empty');
+            await page.screenshot({ path: path.join(outDirArg, 'worklog-screenshot.png'), fullPage: true });
+            shots.worklog = true;
+            console.log('worklog-screenshot.png captured');
+
+            // Diagnostic: the EXACT UI-shaped range request the panel makes (empty
+            // to=/activity=/project=). Blazor runs a SERVER circuit — the app's data
+            // fetches never traverse the browser network stack, so the page-level
+            // response listener cannot see them; this probe pins the server's answer
+            // into the check detail when the panel falls into "Backend unreachable".
+            let rangeProbe = '';
+            try {
+                const from = encodeURIComponent(new Date(Date.now() - 7 * 86400000).toISOString());
+                const probeRes = await fetch(`${base}/api/worklog?from=${from}&to=&activity=&project=`);
+                rangeProbe = `; UI-shaped range probe → HTTP ${probeRes.status}`;
+            } catch (probeErr) {
+                rangeProbe = `; UI-shaped range probe failed: ${probeErr.message}`;
+            }
+            const problems = [];
+            if (!degradedVisible) problems.push('degraded banner (.worklog-degraded) not visible (captureAvailable=false expected on this box)');
+            if (entryCount === 0 && !emptyVisible) problems.push('neither entries (.worklog-entry) nor empty-state microcopy (.worklog-empty) rendered');
+            if (bandCount === 0) problems.push('no segment bands (.worklog-band) rendered');
+            record('worklog-ui', problems.length === 0,
+                (problems.length === 0
+                    ? `Work Log tab active: ${entryCount} entry row(s), ${bandCount} band(s), degraded banner visible → worklog-screenshot.png`
+                    : problems.join('; ')) + rangeProbe);
+        } catch (err) {
+            record('worklog-ui', false, err.message);
         }
 
         // Browser-phase health: any console error / pageerror / failed request / 4xx-5xx

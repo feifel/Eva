@@ -688,6 +688,9 @@ public sealed class WidgetVoiceTests
     {
         public Task<StateSnapshotDto> GetStateAsync(CancellationToken ct = default) =>
             throw new NotSupportedException("the voice tests do not poll /api/state");
+
+        public Task<RecordingStatusDto> SetScreenRecordingAsync(bool on, CancellationToken ct = default) =>
+            throw new NotSupportedException("the voice tests never toggle screen recording");
     }
 
     private sealed class UnreachableTemplateApi : ITemplateApiClient

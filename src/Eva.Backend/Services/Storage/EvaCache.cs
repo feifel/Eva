@@ -64,6 +64,11 @@ public sealed class EvaCache : IDisposable
     /// <summary>
     /// §6.7 "SQLite cache schema draft (v1)". Cache artifacts only — every row maps to a
     /// durable vault record id and can be regenerated from the vault.
+    ///
+    /// Migration-safe by construction: <see cref="InitializeAsync"/> runs the WHOLE
+    /// script (every statement is IF NOT EXISTS) on every initialization, so indexes
+    /// added in a later version also land on PRE-EXISTING cache DBs — no separate
+    /// migration step is needed (review m8).
     /// </summary>
     public static IReadOnlyList<string> SchemaStatements { get; } =
     [
@@ -78,6 +83,11 @@ public sealed class EvaCache : IDisposable
           confidence REAL, notes TEXT,
           exported_jira_id TEXT, exported_wiki_path TEXT
         );
+        """,
+        // Range queries (GET /api/worklog) filter + sort on started_at — without the
+        // index every query is a full scan + sort (review m8).
+        """
+        CREATE INDEX IF NOT EXISTS idx_worklog_entries_started_at ON worklog_entries(started_at);
         """,
         """
         CREATE VIRTUAL TABLE IF NOT EXISTS worklog_fts USING fts5(
@@ -110,6 +120,9 @@ public sealed class EvaCache : IDisposable
           started_at TEXT NOT NULL, ended_at TEXT,
           trigger TEXT NOT NULL
         );
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_segments_started_at ON segments(started_at);
         """,
         // -- conversations & messages -------------------------------------------
         """

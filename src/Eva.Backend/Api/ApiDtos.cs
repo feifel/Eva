@@ -25,7 +25,8 @@ public sealed record StateSnapshotDto(
     DateTimeOffset UtcNow,
     IReadOnlyList<CounterDto> Counters,
     IReadOnlyList<TemplateDto> Templates,
-    RecordingStatusDto Recording);
+    RecordingStatusDto Recording,
+    WorklogEnvironmentDto Worklog);
 
 /// <summary>POST/PUT template payloads.</summary>
 public sealed record TemplateUpsertDto(

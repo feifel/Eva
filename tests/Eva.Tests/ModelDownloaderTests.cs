@@ -76,10 +76,11 @@ public sealed class ModelDownloaderTests : IDisposable
     public async Task DownloadAsync_Progress_ReportsIncreasingTotals_EndingAtFullSize()
     {
         var content = Content(200_000); // > 2 buffers (80 KiB) → several progress reports
-        var reports = new List<long>();
+        var progress = new RecordingProgress();
         var downloader = new ModelDownloader(new StubHttpHandler(_ => Bytes(HttpStatusCode.OK, content)));
 
-        await downloader.DownloadAsync(Entry(content), Dest(), new Progress<long>(reports.Add));
+        await downloader.DownloadAsync(Entry(content), Dest(), progress);
+        var reports = progress.Reports;
 
         Assert.NotEmpty(reports);
         Assert.Equal(content.Length, reports[^1]);
@@ -239,4 +240,17 @@ public sealed class ModelDownloaderTests : IDisposable
     }
 
     private static ModelDownloader downloader(StubHttpHandler handler) => new(handler);
+
+    /// <summary>
+    /// Synchronous IProgress recorder. Progress&lt;T&gt; posts its callbacks through the
+    /// thread pool with NO ordering guarantee — under full-suite load it delivered the
+    /// cumulative reports out of order and flaked the monotonicity assertion (~2 in 5
+    /// runs). The contract under test is the downloader's reporting (cumulative,
+    /// monotonic, ending at full size), which this records in true call order.
+    /// </summary>
+    private sealed class RecordingProgress : IProgress<long>
+    {
+        public List<long> Reports { get; } = [];
+        public void Report(long value) => Reports.Add(value);
+    }
 }

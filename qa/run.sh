@@ -2,7 +2,9 @@
 # Eva QA harness — starts Eva.Backend (MockProvider) AND Eva.Shell (the Avalonia
 # widget) on isolated runtime dirs, checks the REST API (incl. the Phase-2 chat
 # contract: stream → persist → search → cancel, and the Phase-3 voice/vision
-# contract: lazy sidecar, transcribe/speak/talk, vision-disabled fallback),
+# contract: lazy sidecar, transcribe/speak/talk, vision-disabled fallback), and the
+# Phase-4 worklog contract: recording toggle → stage-0 entries → edit → export → sync,
+# the Work Log tab (Playwright) and the widget ⏺ Rec chip (XTEST),
 # screenshots the Blazor maximized view + Chat tab (Playwright), the native widget,
 # its response flyout and the Talk recording state (X11/spectacle + XTEST), and
 # writes qa/out/<label>/report.json.
@@ -39,6 +41,7 @@ rm -f "$REPORT" "$CHECKS"
 # widget check failed this time — delete them up front, together with the report.
 rm -f "$OUT_DIR/screenshot.png" "$WIDGET_SHOT" "$OUT_DIR/chat-screenshot.png" "$OUT_DIR/flyout-screenshot.png"
 rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-transcribed-screenshot.png"
+rm -f "$OUT_DIR/worklog-screenshot.png" "$OUT_DIR/widget-rec-screenshot.png"
 
 BACKEND_PID=""
 SHELL_PID=""
@@ -105,6 +108,16 @@ with open(path, "a", encoding="utf-8") as f:
 PY
 }
 
+add_skip() { # <name> <reason> — a NON-failing record (locked session etc.); pass=true
+             # with an explicit skip flag so the report shows SKIP, the run stays green
+    python3 - "$CHECKS" "$1" "$2" <<'PY'
+import json, sys
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    f.write(json.dumps({"name": sys.argv[2], "pass": True, "skip": True,
+                        "detail": "SKIPPED — " + sys.argv[3]}, ensure_ascii=False) + "\n")
+PY
+}
+
 fail_early() { # <name> <detail> — records a failed check and exits 1
     add_check "$1" "false" "$2"
     write_report
@@ -128,7 +141,8 @@ except FileNotFoundError:
 # List every screenshot artifact actually produced (Blazor + widget + flyout).
 shots = []
 for name in ("screenshot.png", "chat-screenshot.png", "widget-screenshot.png", "flyout-screenshot.png",
-             "widget-recording-screenshot.png", "widget-transcribed-screenshot.png"):
+             "widget-recording-screenshot.png", "widget-transcribed-screenshot.png",
+             "worklog-screenshot.png", "widget-rec-screenshot.png"):
     p = os.path.join(out_dir, name)
     if os.path.exists(p):
         shots.append(f"qa/out/{label}/{name}")
@@ -216,6 +230,10 @@ echo "== starting backend (pid tracked)"
     EVA_VAULT_DIR="$RUNTIME_DIR/vault" \
     EVA_PORT="$PORT" \
     EVA_VOICE_SIDECAR_PYTHON="$FAKE_SIDECAR_PY" \
+    Worklog__TickSeconds=2 \
+    Worklog__IdleAfterSeconds=86400 \
+    Worklog__Rules__0__Project=QAProbe \
+    Worklog__Rules__0__TitleRegex='.*' \
     exec dotnet "$BACKEND_DLL"
 ) > "$RUNTIME_DIR/app.log" 2>&1 &
 BACKEND_PID=$!
@@ -616,6 +634,295 @@ if [[ "${EVA_QA_VISION_SMOKE:-}" == "1" ]]; then
     fi
 fi
 
+# -- 5e. Phase-4 worklog API (§5.4 toggle, §6.1 stage-0 pipeline, §5.5 reads/edit/export, §6.7 sync)
+# Determinism (Phase-4 brief): the backend was started with Worklog__TickSeconds=2,
+# Worklog__IdleAfterSeconds=86400 (idle gate disarmed) and a catch-all stage-0 rule
+# (QAProbe / .*), so ANY foreground window yields an entry within ~2 ticks. The real
+# idle source (ScreenSaver D-Bus) stays live — the threshold simply never trips here.
+echo "== phase-4 worklog API checks"
+
+wl_lock="false"
+if dbus-send --print-reply --dest=org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver \
+        org.freedesktop.ScreenSaver.GetActive 2>/dev/null | grep -q "boolean true"; then
+    wl_lock="true"
+fi
+
+# -- worklog-toggle: ON → state true + SSE recording-state; OFF → false + break segment ----
+curl -sN --max-time 12 "$BASE_URL/api/events" > "$RUNTIME_DIR/sse-worklog.txt" 2>/dev/null &
+WL_SSE_PID=$!
+sleep 1
+wl_on_code=$(curl -s -o "$RUNTIME_DIR/wl-toggle-on.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' -d '{"on":true}' \
+    "$BASE_URL/api/state/recording/screen")
+curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/wl-state-on.json" 2>/dev/null || true
+sleep 1
+wl_off_code=$(curl -s -o "$RUNTIME_DIR/wl-toggle-off.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' -d '{"on":false}' \
+    "$BASE_URL/api/state/recording/screen")
+curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/wl-state-off.json" 2>/dev/null || true
+sleep 2
+kill "$WL_SSE_PID" 2>/dev/null || true
+wait "$WL_SSE_PID" 2>/dev/null || true
+curl -sf "$BASE_URL/api/worklog/segments" -o "$RUNTIME_DIR/wl-segments.json" 2>/dev/null || true
+
+wl_tog_res=$(python3 - "$wl_on_code" "$wl_off_code" "$RUNTIME_DIR/wl-state-on.json" \
+    "$RUNTIME_DIR/wl-state-off.json" "$RUNTIME_DIR/sse-worklog.txt" "$RUNTIME_DIR/wl-segments.json" <<'PY'
+import json, sys
+on_code, off_code = sys.argv[1], sys.argv[2]
+probs = []
+if on_code != "200" or off_code != "200":
+    probs.append(f"toggle POST on={on_code} off={off_code} (expected 200/200)")
+for path, want in ((sys.argv[3], True), (sys.argv[4], False)):
+    try:
+        rec = json.load(open(path, encoding="utf-8")).get("recording", {})
+        if rec.get("screenRecording") is not want:
+            probs.append(f"state screenRecording={rec.get('screenRecording')!r} (expected {want})")
+    except Exception as e:
+        probs.append(f"state unreadable ({path}): {e}")
+frames = []
+for line in open(sys.argv[5], encoding="utf-8", errors="replace"):
+    if line.startswith("data: "):
+        try:
+            frames.append(json.loads(line[len("data: "):]))
+        except Exception:
+            pass
+rec_frames = [f.get("payload", {}) for f in frames if f.get("type") == "recording-state"]
+if not any(p.get("screenRecording") is True for p in rec_frames):
+    probs.append(f"no recording-state(true) SSE frame (types={[f.get('type') for f in frames][:6]})")
+if not any(p.get("screenRecording") is False for p in rec_frames):
+    probs.append("no recording-state(false) SSE frame")
+try:
+    segs = json.load(open(sys.argv[6], encoding="utf-8")).get("segments", [])
+    if not any(s.get("kind") == "break" for s in segs):
+        probs.append(f"no break segment in /api/worklog/segments ({[s.get('kind') for s in segs]})")
+    if not any(s.get("kind") == "work" and s.get("endedAt") is not None for s in segs):
+        probs.append("no closed work segment after OFF")
+except Exception as e:
+    probs.append(f"segments unreadable: {e}")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$wl_tog_res" == "ok" ]]; then
+    add_check "worklog-toggle" "true" "POST on → 200 + state true + SSE recording-state(true); POST off → 200 + state false + SSE recording-state(false); break segment open, work segment closed (§5.4)"
+else
+    add_check "worklog-toggle" "false" "$wl_tog_res"
+fi
+
+# -- worklog-entry: catch-all rule + 2 s ticks → ≥1 stage-0 entry with real window context --
+curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d '{"on":true}' "$BASE_URL/api/state/recording/screen" || true
+wl_entry_found="false"
+for _ in $(seq 1 14); do
+    sleep 1
+    curl -sf "$BASE_URL/api/worklog" -o "$RUNTIME_DIR/wl-entries.json" 2>/dev/null || true
+    wl_n=$(python3 - "$RUNTIME_DIR/wl-entries.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(sum(len(g.get("entries", [])) for g in d.get("days", [])))
+except Exception:
+    print(0)
+PY
+    )
+    if [[ "${wl_n:-0}" -ge 1 ]]; then
+        wl_entry_found="true"
+        break
+    fi
+done
+
+wl_entry_res=$(python3 - "$wl_entry_found" "$RUNTIME_DIR/wl-entries.json" <<'PY'
+import json, sys
+found, path = sys.argv[1], sys.argv[2]
+if found != "true":
+    print("empty"); raise SystemExit
+try:
+    d = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(f"fail:unreadable: {e}"); raise SystemExit
+entries = [e for g in d.get("days", []) for e in g.get("entries", [])]
+if not entries:
+    print("empty"); raise SystemExit
+e = entries[0]
+probs = []
+if e.get("source") != "stage0":
+    probs.append(f"source={e.get('source')!r} (expected 'stage0')")
+if e.get("confidence") != 1.0:
+    probs.append(f"confidence={e.get('confidence')!r} (expected 1.0 for an unambiguous rule match)")
+if not (e.get("windowTitle") or "").strip():
+    probs.append(f"windowTitle={e.get('windowTitle')!r} (expected a real title)")
+if not (e.get("processName") or "").strip():
+    probs.append(f"processName={e.get('processName')!r} (expected a real process name)")
+if probs:
+    print("fail:" + ";".join(probs)); raise SystemExit
+print(f"ok {e['id']} {e.get('windowTitle')} | {e.get('processName')}")
+PY
+)
+case "$wl_entry_res" in
+    ok*)
+        wl_id=$(printf '%s' "$wl_entry_res" | awk '{print $2}')
+        wl_ctx=$(printf '%s' "$wl_entry_res" | cut -d' ' -f3-)
+        add_check "worklog-entry" "true" "≥1 entry within 14 s of 2 s ticks: source=stage0, confidence=1, window='${wl_ctx%'|'*}' | proc='${wl_ctx#*| }' (id ${wl_id:0:8}…) — catch-all QAProbe rule matched the X11 foreground window"
+        ;;
+    empty*)
+        if [[ "$wl_lock" == "true" ]]; then
+            add_skip "worklog-entry" "locked session — X11 gave no foreground window context; honest zero entries (stage 0 never invents work, §6.2)"
+        else
+            add_check "worklog-entry" "false" "no entries after 14 s of 2 s ticks with recording ON and a catch-all rule (unlocked session)"
+        fi
+        wl_id=""
+        ;;
+    *)
+        add_check "worklog-entry" "false" "${wl_entry_res#fail:}"
+        wl_id=""
+        ;;
+esac
+
+# -- worklog-edit: PATCH user fields; Eva fields preserved; over-limit/invalid → 400 --------
+if [[ -z "$wl_id" ]]; then
+    add_skip "worklog-edit" "no entry to edit (see worklog-entry)"
+else
+    wl_before=$(python3 - "$wl_id" "$RUNTIME_DIR/wl-entries.json" <<'PY'
+import json, sys
+want = sys.argv[1]
+d = json.load(open(sys.argv[2], encoding="utf-8"))
+for g in d.get("days", []):
+    for e in g.get("entries", []):
+        if e["id"] == want:
+            print(json.dumps({k: e.get(k) for k in
+                ("source", "confidence", "startedAt", "windowTitle", "processName")}))
+            raise SystemExit
+print("{}")
+PY
+)
+    wl_edit_code=$(curl -s -o "$RUNTIME_DIR/wl-edit.json" -w "%{http_code}" -X PATCH \
+        -H 'Content-Type: application/json' \
+        -d '{"project":"QAEditedProject","task":"QA edited task","activity":"writing","notes":"QA harness edit"}' \
+        "$BASE_URL/api/worklog/$wl_id")
+    wl_big_notes=$(python3 -c 'print("x" * 9000)')
+    wl_over_code=$(curl -s -o "$RUNTIME_DIR/wl-over.json" -w "%{http_code}" -X PATCH \
+        -H 'Content-Type: application/json' -d "{\"notes\":\"$wl_big_notes\"}" \
+        "$BASE_URL/api/worklog/$wl_id")
+    wl_badact_code=$(curl -s -o "$RUNTIME_DIR/wl-badact.json" -w "%{http_code}" -X PATCH \
+        -H 'Content-Type: application/json' -d '{"activity":"nonsense"}' \
+        "$BASE_URL/api/worklog/$wl_id")
+    wl_404_code=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH \
+        -H 'Content-Type: application/json' -d '{"notes":"x"}' \
+        "$BASE_URL/api/worklog/qa-does-not-exist-000")
+
+    wl_edit_res=$(python3 - "$wl_edit_code" "$wl_over_code" "$wl_badact_code" "$wl_404_code" \
+        "$wl_before" "$RUNTIME_DIR/wl-edit.json" <<'PY'
+import json, sys
+edit_code, over_code, bad_code, notfound_code, before_json, edited_path = sys.argv[1:7]
+probs = []
+if edit_code != "200":
+    probs.append(f"PATCH → HTTP {edit_code} (expected 200)")
+else:
+    try:
+        e = json.load(open(edited_path, encoding="utf-8"))
+    except Exception as ex:
+        probs.append(f"edited body unreadable: {ex}")
+        e = {}
+    before = json.loads(before_json) if before_json.strip() else {}
+    if e.get("project") != "QAEditedProject":
+        probs.append(f"project={e.get('project')!r} (expected QAEditedProject)")
+    if e.get("task") != "QA edited task":
+        probs.append(f"task={e.get('task')!r}")
+    if e.get("activity") != "writing":
+        probs.append(f"activity={e.get('activity')!r}")
+    if e.get("notes") != "QA harness edit":
+        probs.append(f"notes={e.get('notes')!r}")
+    for k in ("source", "confidence", "startedAt", "windowTitle", "processName"):
+        if before and e.get(k) != before.get(k):
+            probs.append(f"Eva field {k} changed: {before.get(k)!r} → {e.get(k)!r}")
+if over_code != "400":
+    probs.append(f"9 KB notes → HTTP {over_code} (expected 400)")
+if bad_code != "400":
+    probs.append(f"invalid activity → HTTP {bad_code} (expected 400)")
+if notfound_code != "404":
+    probs.append(f"unknown id → HTTP {notfound_code} (expected 404)")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+    if [[ "$wl_edit_res" == "ok" ]]; then
+        add_check "worklog-edit" "true" "PATCH user fields → 200 with fields changed; Eva fields (source/confidence/startedAt/window/process) preserved; 9 KB notes → 400; invalid activity → 400; unknown id → 404"
+    else
+        add_check "worklog-edit" "false" "$wl_edit_res"
+    fi
+fi
+
+# -- worklog-export: markdown + csv downloads (content-disposition, BOM, CRLF) ---------------
+wl_md_code=$(curl -s -D "$RUNTIME_DIR/wl-export-md-headers.txt" -o "$RUNTIME_DIR/wl-export.md" \
+    -w "%{http_code}" "$BASE_URL/api/worklog/export?format=markdown")
+wl_csv_code=$(curl -s -D "$RUNTIME_DIR/wl-export-csv-headers.txt" -o "$RUNTIME_DIR/wl-export.csv" \
+    -w "%{http_code}" "$BASE_URL/api/worklog/export?format=csv")
+wl_exp_res=$(python3 - "$wl_md_code" "$wl_csv_code" "$RUNTIME_DIR/wl-export-md-headers.txt" \
+    "$RUNTIME_DIR/wl-export.md" "$RUNTIME_DIR/wl-export-csv-headers.txt" "$RUNTIME_DIR/wl-export.csv" <<'PY'
+import sys
+md_code, csv_code, md_hdr_path, md_path, csv_hdr_path, csv_path = sys.argv[1:7]
+probs = []
+if md_code != "200":
+    probs.append(f"markdown export → HTTP {md_code}")
+else:
+    hdr = open(md_hdr_path, encoding="utf-8", errors="replace").read().lower()
+    if "content-disposition" not in hdr or "attachment" not in hdr:
+        probs.append("markdown: content-disposition attachment missing")
+    if "filename=" not in hdr:
+        probs.append("markdown: no filename in content-disposition")
+    if "text/markdown" not in hdr:
+        probs.append("markdown: content-type not text/markdown")
+    body = open(md_path, encoding="utf-8").read()
+    if not body.startswith("# Work Log Export"):
+        probs.append("markdown: body does not start with the export header")
+if csv_code != "200":
+    probs.append(f"csv export → HTTP {csv_code}")
+else:
+    hdr = open(csv_hdr_path, encoding="utf-8", errors="replace").read().lower()
+    if "content-disposition" not in hdr or "attachment" not in hdr or "filename=" not in hdr:
+        probs.append("csv: content-disposition attachment/filename missing")
+    if "text/csv" not in hdr:
+        probs.append("csv: content-type not text/csv")
+    raw = open(csv_path, "rb").read()
+    if not raw.startswith(b"\xef\xbb\xbf"):
+        probs.append("csv: UTF-8 BOM missing")
+    if b"\r\n" not in raw:
+        probs.append("csv: CRLF line endings missing")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$wl_exp_res" == "ok" ]]; then
+    add_check "worklog-export" "true" "markdown + csv → 200 with content-disposition attachment; CSV starts with UTF-8 BOM and uses CRLF (RFC-4180)"
+else
+    add_check "worklog-export" "false" "$wl_exp_res"
+fi
+
+# -- worklog-sync: explicit batched vault commit (§6.7) ---------------------------------------
+wl_sync_code=$(curl -s -o "$RUNTIME_DIR/wl-sync.json" -w "%{http_code}" -X POST "$BASE_URL/api/worklog/sync")
+wl_sync_res=$(python3 - "$wl_sync_code" "$RUNTIME_DIR/wl-sync.json" "$wl_id" <<'PY'
+import json, sys
+code, path, entry_id = sys.argv[1:4]
+if code != "200":
+    print(f"fail:POST sync → HTTP {code}"); raise SystemExit
+try:
+    b = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(f"fail:unreadable: {e}"); raise SystemExit
+if entry_id and b.get("committed") is not True:
+    print(f"fail:committed={b.get('committed')} with a pending entry (expected true)"); raise SystemExit
+if not entry_id and b.get("committed") is not False:
+    print(f"fail:committed={b.get('committed')} with nothing pending (expected false)"); raise SystemExit
+print(f"ok committed={b.get('committed')} commit={str(b.get('commit'))[:8]}")
+PY
+)
+if [[ "$wl_sync_res" == ok* ]]; then
+    add_check "worklog-sync" "true" "POST /api/worklog/sync → 200 ${wl_sync_res#ok } (batched vault commit, §6.7)"
+else
+    add_check "worklog-sync" "false" "${wl_sync_res#fail:}"
+fi
+
+# leave recording OFF for the later widget/UI checks
+curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+    -d '{"on":false}' "$BASE_URL/api/state/recording/screen" || true
+
 # -- 6. Shell process up --------------------------------------------------------------
 echo "== checking shell process"
 shell_alive="false"
@@ -676,7 +983,7 @@ print("e2e folded:", ", ".join(f"{r['name']}={'pass' if r['pass'] else 'FAIL'}" 
 PY
 else
     tail -10 "$RUNTIME_DIR/e2e.log" >&2
-    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot browser-errors; do
+    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors; do
         add_check "$name" "false" "run.mjs produced no e2e.json (see runtime/e2e.log)"
     done
 fi
@@ -1066,6 +1373,97 @@ PY
             else
                 add_check "widget-talk-transcript" "false" "spectacle capture of the post-stop state failed (see runtime/shell.log)"
             fi
+        fi
+    fi
+fi
+
+# -- 8d. Widget ⏺ Rec chip (§5.4) — XTEST click + capture -----------------------------------
+# The footer chip (row 4, first position, centre ≈ (51, 219) of the 380×260 widget — see
+# qa/out/*/widget-screenshot.png) now POSTs /api/state/recording/screen. While ON the chip
+# shows a red ● and the hint "Screen recording on — logging work every 60 s".
+REC_SHOT="$OUT_DIR/widget-rec-screenshot.png"
+rm -f "$REC_SHOT"
+echo "== widget Rec: XTEST click on the ⏺ Rec 60s chip"
+wl_screen_rec() {
+    python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("recording",{}).get("screenRecording"))' "$1" 2>/dev/null || echo ""
+}
+
+if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+    add_skip "widget-rec-toggle" "widget not viewable or no DISPLAY"
+elif [[ "$lock_active" == "true" ]]; then
+    add_skip "widget-rec-toggle" "session locked — KWin's greeter swallows XTEST input; unlock the display and re-run"
+else
+    rec_click() {
+        "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+from Xlib.ext import xtest
+
+wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
+d = display.Display()
+w = d.create_resource_object('window', wid)
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(0.6)
+
+# ⏺ Rec 60s chip — footer row, first chip (centre of its 74×~28 px box).
+xtest.fake_input(d, X.MotionNotify, x=wx + 51, y=wy + 219)
+d.sync()
+time.sleep(0.15)
+xtest.fake_input(d, X.ButtonPress, 1)
+time.sleep(0.05)
+xtest.fake_input(d, X.ButtonRelease, 1)
+d.sync()
+time.sleep(0.4)
+PY
+    }
+
+    rec_on="false"
+    for attempt in 1 2 3; do
+        rec_click
+        for _ in $(seq 1 8); do
+            sleep 0.5
+            curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
+            [[ "$(wl_screen_rec "$RUNTIME_DIR/rec-state.json")" == "True" ]] && { rec_on="true"; break; }
+        done
+        [[ "$rec_on" == "true" ]] && break
+        echo "rec probe attempt $attempt: chip did not arm screen recording — retrying" >> "$RUNTIME_DIR/shell.log"
+    done
+
+    if [[ "$rec_on" != "true" ]]; then
+        add_check "widget-rec-toggle" "false" "⏺ Rec chip click did not arm backend recording after 3 XTEST attempts (see runtime/shell.log)"
+    else
+        sleep 1.6   # let the state poller apply the snapshot + the hint strip render
+        "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(1.2)
+PY
+        if spectacle -b -n -a -e -o "$REC_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$REC_SHOT" ]]; then
+            dims=$(python3 -c "from PIL import Image;im=Image.open('$REC_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+            add_check "widget-rec-toggle" "true" "⏺ chip armed backend recording (red ● + 'Screen recording on' hint) → $REC_SHOT ($dims); second click disarms"
+        else
+            add_check "widget-rec-toggle" "false" "spectacle capture of the recording state failed (see runtime/shell.log)"
+        fi
+
+        # second click stops — never leave recording armed into the shutdown
+        rec_click
+        rec_off="false"
+        for _ in $(seq 1 10); do
+            sleep 0.5
+            curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
+            [[ "$(wl_screen_rec "$RUNTIME_DIR/rec-state.json")" == "False" ]] && { rec_off="true"; break; }
+        done
+        if [[ "$rec_off" != "true" ]]; then
+            curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+                -d '{"on":false}' "$BASE_URL/api/state/recording/screen" 2>/dev/null || true
+            add_check "widget-rec-toggle" "false" "second chip click did not disarm (force-stopped via API)"
         fi
     fi
 fi

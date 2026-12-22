@@ -1,0 +1,865 @@
+@implements IAsyncDisposable
+@using System.Globalization
+@using System.Text.Json
+@inject NavigationManager NavigationManager
+
+@* §5.5 tab 2 — Work Log: timeline of work segments + breaks with entries nested under
+   their span, day/week grouping with sticky headers, review/edit (PATCH), filters,
+   Markdown/CSV export, explicit vault sync and the §6.2 degraded-state banner.
+   THIN CLIENT: every rendered value comes from the backend API; the only local state is
+   UI state (filters, selection, edit draft, toolbar messages). Live updates ride the
+   shared SSE stream (worklog-updated / recording-state) — no polling here. *@
+
+<div class="worklog-panel">
+
+    <div class="worklog-toolbar">
+        <div class="worklog-filters">
+            <label class="worklog-field">
+                <span>@Strings.Get("worklog.range")</span>
+                <select class="worklog-select" value="@_rangePreset" @onchange="OnRangePresetChanged">
+                    <option value="today">@Strings.Get("worklog.range.today")</option>
+                    <option value="7d">@Strings.Get("worklog.range.7d")</option>
+                    <option value="30d">@Strings.Get("worklog.range.30d")</option>
+                    <option value="custom">@Strings.Get("worklog.range.custom")</option>
+                </select>
+            </label>
+
+            @if (_rangePreset == "custom")
+            {
+                <label class="worklog-field">
+                    <span>@Strings.Get("worklog.from")</span>
+                    <input class="worklog-input" type="datetime-local"
+                           value="@FormatForInput(_customFrom)" @onchange="e => OnCustomDateChanged(e, isFrom: true)" />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("worklog.to")</span>
+                    <input class="worklog-input" type="datetime-local"
+                           value="@FormatForInput(_customTo)" @onchange="e => OnCustomDateChanged(e, isFrom: false)" />
+                </label>
+            }
+
+            <label class="worklog-field">
+                <span>@Strings.Get("worklog.activity")</span>
+                <select class="worklog-select" value="@_activityFilter" @onchange="OnActivityFilterChanged">
+                    <option value="">@Strings.Get("worklog.activityAny")</option>
+                    @foreach (var activity in Activities)
+                    {
+                        <option value="@activity">@activity</option>
+                    }
+                </select>
+            </label>
+
+            <label class="worklog-field">
+                <span>@Strings.Get("worklog.project")</span>
+                <select class="worklog-select" value="@_projectFilter" @onchange="OnProjectFilterChanged">
+                    <option value="">@Strings.Get("worklog.projectAny")</option>
+                    @foreach (var project in ProjectOptions)
+                    {
+                        <option value="@project">@project</option>
+                    }
+                </select>
+            </label>
+
+            <div class="worklog-group-toggle" role="group" aria-label="@Strings.Get("worklog.group")">
+                <button type="button" class="@(_groupMode == "day" ? "active" : "")"
+                        @onclick='() => SetGroupMode("day")'>@Strings.Get("worklog.groupDay")</button>
+                <button type="button" class="@(_groupMode == "week" ? "active" : "")"
+                        @onclick='() => SetGroupMode("week")'>@Strings.Get("worklog.groupWeek")</button>
+            </div>
+
+            @* Recording state chip groups with the filters (ui-review P4-10): the right
+               side stays a tight action cluster (Sync / export) instead of a floating chip. *@
+            @if (_state is not null)
+            {
+                <span class="worklog-rec @(_recScreen ? "on" : "off")" title="@Strings.Get("worklog.recTooltip")">
+                    <span class="worklog-rec-dot"></span>
+                    @(_recScreen ? Strings.Get("worklog.recOn") : Strings.Get("worklog.recOff"))
+                </span>
+                @if (_recAudio)
+                {
+                    <span class="worklog-rec audio on" title="@Strings.Get("worklog.recAudioTooltip")">
+                        🎙 @Strings.Get("worklog.recAudioOn")
+                    </span>
+                }
+            }
+        </div>
+
+        <div class="worklog-actions">
+            <button type="button" class="worklog-btn" disabled="@_syncPending"
+                    @onclick="SyncAsync">⇪ @Strings.Get("worklog.sync")</button>
+            @if (_syncMessage is not null)
+            {
+                <span class="worklog-sync-msg">@_syncMessage</span>
+            }
+
+            <a class="worklog-btn" href="@ExportUrl("markdown")">@Strings.Get("worklog.exportMarkdown")</a>
+            <a class="worklog-btn" href="@ExportUrl("csv")">@Strings.Get("worklog.exportCsv")</a>
+        </div>
+    </div>
+
+    @if (_state?.Worklog is { CaptureAvailable: false } degraded)
+    {
+        @* §6.2 degraded state (ui-review P4-3): user-facing localized notice + ⚠ badge;
+           the raw API reason and session type stay available in a quiet "Details"
+           expander — visible, informative, but not shouted. *@
+        <div class="worklog-degraded">
+            <span class="worklog-degraded-icon" aria-hidden="true">⚠️</span>
+            <span class="worklog-degraded-text">@Strings.Get("worklog.degradedNotice")</span>
+            <details class="worklog-degraded-details">
+                <summary>@Strings.Get("worklog.degradedDetails")</summary>
+                <span class="worklog-degraded-reason">
+                    @(string.IsNullOrEmpty(degraded.Reason) ? "—" : degraded.Reason)
+                    @($" · {Strings.Get("worklog.sessionType")} {degraded.SessionType}")
+                </span>
+            </details>
+        </div>
+    }
+
+    <div class="worklog-body">
+        <div class="worklog-timeline">
+            @if (_loadFailed)
+            {
+                <div class="worklog-error-block">
+                    <p>@Strings.Get("chat.offline")</p>
+                    <button type="button" @onclick="ReloadAsync">@Strings.Get("worklog.retry")</button>
+                </div>
+            }
+            else if (_days.Count == 0)
+            {
+                @if (_hasAnyFilter)
+                {
+                    <p class="worklog-empty">@Strings.Get("worklog.emptyFiltered")</p>
+                }
+                else
+                {
+                    <p class="worklog-empty">@Strings.Get("worklog.empty")</p>
+                }
+            }
+            else
+            {
+                @foreach (var section in Sections)
+                {
+                    if (_groupMode == "week")
+                    {
+                        <h3 class="worklog-week-header">@section.Heading</h3>
+                    }
+
+                    foreach (var day in section.Days)
+                    {
+                        <section class="worklog-day">
+                            <h4 class="worklog-day-header @(_groupMode == "day" ? "sticky" : "")">
+                                @FormatDayHeading(day.Date)
+                            </h4>
+
+                            @foreach (var item in day.Items)
+                            {
+                                @if (item is SegmentBand band)
+                                {
+                                    @* Band carries the TOTAL span (ui-review P4-8); open
+                                       spans get the violet "ongoing" pill instead of the
+                                       gray "–open" suffix (P4-6). *@
+                                    <div class="worklog-band @(band.Segment.Kind == "work" ? "work" : "break")"
+                                         title="@SpanTooltip(band.Segment.StartedAt, band.Segment.EndedAt)">
+                                        <span class="worklog-band-icon">@(band.Segment.Kind == "work" ? "▶" : "⏸")</span>
+                                        <span class="worklog-band-kind">@BandKindLabel(band.Segment.Kind)</span>
+                                        @if (band.Segment.EndedAt is null)
+                                        {
+                                            @OngoingChip()
+                                        }
+                                        else
+                                        {
+                                            <span class="worklog-band-range">@FormatBandRange(band.Segment.StartedAt, band.Segment.EndedAt.Value)</span>
+                                        }
+                                    </div>
+
+                                    foreach (var entry in band.NestedEntries)
+                                    {
+                                        @EntryRow(entry, nested: true)
+                                    }
+                                }
+                                else
+                                {
+                                    @EntryRow(((PlainEntryRow)item).Entry, nested: false)
+                                }
+                            }
+                        </section>
+                    }
+                }
+            }
+        </div>
+
+        @* The detail column is ALWAYS rendered (ui-review P4-1): designed empty state when
+           nothing is selected, edit form when an entry is picked — the timeline width no
+           longer jumps on selection and the right column reads as intentional. *@
+        <aside class="worklog-detail">
+            <div class="worklog-detail-head">
+                <span class="worklog-detail-caption">@Strings.Get("worklog.detail")</span>
+                @if (_selected is not null)
+                {
+                    <button type="button" class="worklog-detail-close"
+                            aria-label="@Strings.Get("worklog.cancel")"
+                            @onclick="CloseDetail">✕</button>
+                }
+            </div>
+
+            @if (_selected is null)
+            {
+                <p class="worklog-detail-hint">@Strings.Get("worklog.detailHint")</p>
+            }
+            else
+            {
+                <dl class="worklog-detail-meta">
+                    <div><dt>@Strings.Get("worklog.started")</dt><dd>@TimeRangeDisplay(_selected.StartedAt, _selected.EndedAt)</dd></div>
+                    <div><dt>@Strings.Get("worklog.source")</dt>
+                        <dd><span class="worklog-badge stage @StageToneClass(_selected)">@StageLabel(_selected.Source)</span></dd></div>
+                    <div><dt>@Strings.Get("worklog.confidence")</dt>
+                        <dd>@(_selected.Confidence is null ? "—" : FormattableString.Invariant($"{_selected.Confidence.Value * 100:0.#}%"))</dd></div>
+                    <div><dt>@Strings.Get("worklog.window")</dt><dd>@(_selected.WindowTitle ?? "—")</dd></div>
+                    <div><dt>@Strings.Get("worklog.process")</dt><dd>@(_selected.ProcessName ?? "—")</dd></div>
+                </dl>
+
+                <label class="worklog-field">
+                    <span>@Strings.Get("worklog.fieldProject")</span>
+                    <input class="worklog-input" value="@_editProject"
+                           @oninput='e => _editProject = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("worklog.fieldTask")</span>
+                    <input class="worklog-input" value="@_editTask"
+                           @oninput='e => _editTask = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("worklog.fieldActivity")</span>
+                    <select class="worklog-select" value="@_editActivity"
+                            @onchange='e => _editActivity = e.Value?.ToString() ?? ""'>
+                        @foreach (var activity in Activities)
+                        {
+                            <option value="@activity">@activity</option>
+                        }
+                    </select>
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("worklog.fieldNotes")</span>
+                    <textarea class="worklog-textarea" rows="3" value="@_editNotes"
+                              @oninput='e => _editNotes = e.Value?.ToString() ?? ""'></textarea>
+                </label>
+
+                @if (_saveError is not null)
+                {
+                    <p class="worklog-save-error">@_saveError</p>
+                }
+
+                <div class="worklog-detail-actions">
+                    <button type="button" class="worklog-btn primary" disabled="@_savePending"
+                            @onclick="SaveEditAsync">@Strings.Get("worklog.save")</button>
+                    <button type="button" class="worklog-btn" @onclick="CloseDetail">
+                        @Strings.Get("worklog.cancel")
+                    </button>
+                </div>
+            }
+        </aside>
+    </div>
+</div>
+
+@code
+{
+    /// <summary>The seven §6.1 activity values — the PATCH contract rejects anything else.</summary>
+    private static readonly string[] Activities = ["coding", "meeting", "writing", "email", "browsing", "design", "other"];
+
+    private const int EventReconnectMs = 2000;
+
+    private EvaApiClient? _api;
+    private readonly CancellationTokenSource _disposeCts = new();
+
+    private IReadOnlyList<WorklogDayGroupDto> _days = [];
+    private IReadOnlyList<WorklogSegmentDto> _segments = [];
+    private WebStateDto? _state;
+    private bool _recScreen;
+    private bool _recAudio;
+    private bool _loadFailed;
+
+    // -- UI state (filters / selection / toolbar) ------------------------------------------
+    private string _rangePreset = "7d";
+    private DateTime? _customFrom;
+    private DateTime? _customTo;
+    private string _activityFilter = "";
+    private string _projectFilter = "";
+    private string _groupMode = "day";
+
+    private WorklogEntryDto? _selected;
+    private string _editProject = "";
+    private string _editTask = "";
+    private string _editActivity = "other";
+    private string _editNotes = "";
+    private string? _saveError;
+    private bool _savePending;
+
+    private string? _syncMessage;
+    private bool _syncPending;
+    private static bool _stringsLoaded;
+
+    private bool _hasAnyFilter =>
+        _activityFilter.Length > 0 || _projectFilter.Length > 0;
+
+    /// <summary>Distinct project values across the loaded entries (dropdown source).</summary>
+    private IEnumerable<string> ProjectOptions =>
+        _days.SelectMany(d => d.Entries)
+             .Select(e => e.Project)
+             .Where(p => !string.IsNullOrEmpty(p))
+             .Select(p => p!)
+             .Distinct(StringComparer.Ordinal)
+             .OrderBy(p => p, StringComparer.Ordinal);
+
+    // -- timeline view model -----------------------------------------------------------------
+
+    private sealed record Section(string Heading, IReadOnlyList<DayView> Days);
+
+    private sealed record DayView(string Date, IReadOnlyList<TimelineItem> Items);
+
+    private abstract record TimelineItem;
+
+    /// <summary>A work/break band; work bands own the entries nested beneath them.</summary>
+    private sealed record SegmentBand(WorklogSegmentDto Segment, IReadOnlyList<WorklogEntryDto> NestedEntries)
+        : TimelineItem;
+
+    private sealed record PlainEntryRow(WorklogEntryDto Entry) : TimelineItem;
+
+    /// <summary>
+    /// Day (or week) sections with segments + entries merged chronologically, entries
+    /// nested under the work segment they fall into (§5.5: "entries nested under their
+    /// span"). Recomputed per render — the loaded range is small.
+    /// </summary>
+    private IReadOnlyList<Section> Sections
+    {
+        get
+        {
+            var days = _days.Select(BuildDay).ToList();
+
+            if (_groupMode == "day")
+                return [new Section("", days)];
+
+            return days
+                .GroupBy(d => WeekStart(d.Date), StringComparer.Ordinal)
+                .OrderBy(g => g.Key, StringComparer.Ordinal)
+                .Select(g => new Section(
+                    Strings.Get("worklog.weekOf") + " " + g.Key,
+                    g.ToList()))
+                .ToList();
+        }
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!_stringsLoaded)
+        {
+            Strings.Load(Strings.ResolveLanguage());
+            _stringsLoaded = true;
+        }
+
+        _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
+        await ReloadAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            // Shared SSE event stream (§5.5): worklog-updated refreshes the view (the
+            // active filters are respected — ReloadAsync reads them), recording-state
+            // updates the toolbar chip. Reconnects transparently if the stream drops.
+            _ = Task.Run(EventLoopAsync);
+        }
+    }
+
+    // -- data loading ----------------------------------------------------------------------
+
+    private async Task ReloadAsync()
+    {
+        if (_api is null)
+            return;
+
+        var (from, to) = ComputeRange();
+
+        try
+        {
+            var worklogTask = _api.GetWorklogAsync(
+                from, to, NullIfEmpty(_activityFilter), NullIfEmpty(_projectFilter), _disposeCts.Token);
+            var segmentsTask = _api.GetSegmentsAsync(from, to, _disposeCts.Token);
+            var stateTask = _api.GetStateAsync(_disposeCts.Token);
+
+            await Task.WhenAll(worklogTask, segmentsTask, stateTask);
+
+            _days = worklogTask.Result.Days;
+            _segments = segmentsTask.Result;
+            if (stateTask.Result is { } state)
+            {
+                _state = state; // unreachable backend keeps the last known chip/banner
+                _recScreen = state.Recording.ScreenRecording;
+                _recAudio = state.Recording.AudioRecording;
+            }
+            _loadFailed = false;
+        }
+        catch (OperationCanceledException)
+        {
+            return; // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _loadFailed = true; // keep the last rendered data; the error block owns the view
+        }
+
+        StateHasChanged();
+    }
+
+    private (string? From, string? To) ComputeRange()
+    {
+        var now = DateTimeOffset.Now;
+        return _rangePreset switch
+        {
+            "today" => (StartOfToday().ToString("O", CultureInfo.InvariantCulture), null),
+            "7d" => (now.AddDays(-7).ToString("O", CultureInfo.InvariantCulture), null),
+            "30d" => (now.AddDays(-30).ToString("O", CultureInfo.InvariantCulture), null),
+            "custom" => (
+                _customFrom is null
+                    ? null
+                    : new DateTimeOffset(_customFrom.Value).ToString("O", CultureInfo.InvariantCulture),
+                _customTo is null
+                    ? null
+                    : new DateTimeOffset(_customTo.Value).ToString("O", CultureInfo.InvariantCulture)),
+            _ => (null, null),
+        };
+    }
+
+    private static DateTimeOffset StartOfToday()
+    {
+        var now = DateTimeOffset.Now;
+        return new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, now.Offset);
+    }
+
+    private static string? NullIfEmpty(string value) => value.Length == 0 ? null : value;
+
+    // -- filter handlers ---------------------------------------------------------------------
+
+    private async Task OnRangePresetChanged(ChangeEventArgs e)
+    {
+        _rangePreset = e.Value?.ToString() ?? "7d";
+        await ReloadAsync();
+    }
+
+    private async Task OnCustomDateChanged(ChangeEventArgs e, bool isFrom)
+    {
+        var raw = e.Value?.ToString();
+        var parsed = DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
+            ? value
+            : (DateTime?)null;
+
+        if (isFrom)
+            _customFrom = parsed;
+        else
+            _customTo = parsed;
+
+        await ReloadAsync(); // datetime-local fires on commit — refresh immediately
+    }
+
+    private async Task OnActivityFilterChanged(ChangeEventArgs e)
+    {
+        _activityFilter = e.Value?.ToString() ?? "";
+        await ReloadAsync();
+    }
+
+    private async Task OnProjectFilterChanged(ChangeEventArgs e)
+    {
+        _projectFilter = e.Value?.ToString() ?? "";
+        await ReloadAsync();
+    }
+
+    private void SetGroupMode(string mode)
+    {
+        if (_groupMode == mode)
+            return;
+
+        _groupMode = mode;
+        StateHasChanged();
+    }
+
+    // -- export (plain anchors — the endpoint sets Content-Disposition) ----------------------
+
+    private string ExportUrl(string format)
+    {
+        var (from, to) = ComputeRange();
+        var url = $"/api/worklog/export?format={format}";
+        if (from is not null)
+            url += $"&from={Uri.EscapeDataString(from)}";
+        if (to is not null)
+            url += $"&to={Uri.EscapeDataString(to)}";
+        return url;
+    }
+
+    // -- sync (§6.7 explicit vault commit) ----------------------------------------------------
+
+    private async Task SyncAsync()
+    {
+        if (_syncPending || _api is null)
+            return;
+
+        _syncPending = true;
+        _syncMessage = null;
+        try
+        {
+            var result = await _api.SyncWorklogAsync(_disposeCts.Token);
+            _syncMessage = result is null
+                ? Strings.Get("worklog.syncFailed")
+                : result.Committed && result.Commit is not null
+                    ? string.Format(
+                        CultureInfo.InvariantCulture,
+                        Strings.Get("worklog.syncCommitted"),
+                        result.Commit[..Math.Min(7, result.Commit.Length)])
+                    : Strings.Get("worklog.synced");
+        }
+        catch (Exception)
+        {
+            _syncMessage = Strings.Get("worklog.syncFailed");
+        }
+        finally
+        {
+            _syncPending = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- entry detail + review/edit (§5.5: reviewable, editable) -------------------------------
+
+    private void OpenDetail(WorklogEntryDto entry)
+    {
+        _selected = entry;
+        _editProject = entry.Project ?? "";
+        _editTask = entry.Task ?? "";
+        _editActivity = string.IsNullOrEmpty(entry.Activity) ? "other" : entry.Activity;
+        _editNotes = entry.Notes ?? "";
+        _saveError = null;
+        StateHasChanged();
+    }
+
+    private void CloseDetail()
+    {
+        _selected = null;
+        _saveError = null;
+        StateHasChanged();
+    }
+
+    private async Task SaveEditAsync()
+    {
+        if (_selected is null || _savePending || _api is null)
+            return;
+
+        _savePending = true;
+        _saveError = null;
+        try
+        {
+            // Empty strings CLEAR a field (null would keep the old value server-side).
+            var (entry, error) = await _api.PatchEntryAsync(
+                _selected.Id,
+                new WorklogEntryPatchDto(
+                    Project: _editProject.Trim(),
+                    Task: _editTask.Trim(),
+                    Activity: _editActivity,
+                    Notes: _editNotes),
+                _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _saveError = error;
+            }
+            else
+            {
+                CloseDetail();
+                await ReloadAsync(); // the SSE echo arrives too — reload is idempotent
+            }
+        }
+        catch (Exception)
+        {
+            _saveError = Strings.Get("worklog.saveFailed");
+        }
+        finally
+        {
+            _savePending = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- shared SSE event stream (no polling) ---------------------------------------------------
+
+    private async Task EventLoopAsync()
+    {
+        var ct = _disposeCts.Token;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await foreach (var frame in _api!.OpenEventStreamAsync(ct))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await InvokeAsync(async () => await HandleEventAsync(frame));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                // stream dropped — fall through to the reconnect delay
+            }
+
+            if (ct.IsCancellationRequested)
+                break;
+
+            try
+            {
+                await Task.Delay(EventReconnectMs, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task HandleEventAsync(ServerFrame frame)
+    {
+        switch (frame.Type)
+        {
+            case "worklog-updated":
+                // created / extended / closed / edited — refresh respecting the filters.
+                await ReloadAsync();
+                break;
+
+            case "recording-state":
+                // §5.4: keep the toolbar chip in sync with backend truth.
+                _recScreen = ReadBool(frame, "screenRecording");
+                _recAudio = ReadBool(frame, "audioRecording");
+                break;
+        }
+
+        StateHasChanged();
+    }
+
+    private static bool ReadBool(ServerFrame frame, string property)
+    {
+        if (frame.Payload.ValueKind == JsonValueKind.Object &&
+            frame.Payload.TryGetProperty(property, out var value) &&
+            value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            return value.GetBoolean();
+        }
+
+        return false;
+    }
+
+    // -- rendering helpers ----------------------------------------------------------------------
+
+    /// <summary>One entry row (timeline item): clickable → detail/review panel.
+    /// The row shows its own START time (the band above carries the full span — no
+    /// duplicated "02:07–02:07", ui-review P4-8), the muted window/process context
+    /// line (§5.5, P4-5), a labeled confidence chip (P4-2) and a chevron affordance (P4-4).</summary>
+    private RenderFragment EntryRow(WorklogEntryDto entry, bool nested) => @<div class="worklog-entry @(nested ? "nested" : "") @(entry.Id == _selected?.Id ? "active" : "")"
+         role="button" tabindex="0"
+         title="@SpanTooltip(entry.StartedAt, entry.EndedAt)"
+         @onclick="() => OpenDetail(entry)">
+        <span class="worklog-entry-time">@FormatClock(entry.StartedAt)</span>
+        <span class="worklog-entry-main">
+            <span class="worklog-entry-task">@(string.IsNullOrEmpty(entry.Task) ? Strings.Get("worklog.noTask") : entry.Task)</span>
+            @if (ContextLine(entry) is { } context)
+            {
+                <span class="worklog-entry-context">@context</span>
+            }
+        </span>
+        @if (!string.IsNullOrEmpty(entry.Project))
+        {
+            <span class="worklog-badge project">@entry.Project</span>
+        }
+        @if (!string.IsNullOrEmpty(entry.Activity))
+        {
+            <span class="worklog-badge activity">@entry.Activity</span>
+        }
+        <span class="worklog-badge stage @StageToneClass(entry)">@StageLabel(entry.Source)</span>
+        @if (entry.Confidence is not null)
+        {
+            <span class="worklog-conf" title="@Strings.Get("worklog.confidence")">@ConfidenceLabel(entry.Confidence.Value)</span>
+        }
+        <svg class="worklog-entry-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+    </div>;
+
+    private static string BandKindLabel(string kind) =>
+        kind == "work" ? Strings.Get("worklog.bandWork") : Strings.Get("worklog.bandBreak");
+
+    private static string StageLabel(string source) =>
+        string.Format(
+            CultureInfo.InvariantCulture,
+            Strings.Get("worklog.stage"),
+            source == "stage1" ? "1" : "0");
+
+    /// <summary>
+    /// "low" tone modifier for the stage badge: the dashed amber outline is reserved
+    /// for genuinely uncertain values — stage-1 VLM entries or confidence below 0.75
+    /// (ui-review P4-2). Certain stage-0 entries keep the solid neutral outline.
+    /// </summary>
+    private static string StageToneClass(WorklogEntryDto entry) =>
+        entry.Source == "stage1" || (entry.Confidence is not null && entry.Confidence.Value < 0.75)
+            ? "low"
+            : "";
+
+    /// <summary>Labeled confidence chip text — "Conf 100%" / "Konf. 50%" (§10).</summary>
+    private static string ConfidenceLabel(double confidence) =>
+        string.Format(
+            CultureInfo.InvariantCulture,
+            Strings.Get("worklog.confShort"),
+            FormattableString.Invariant($"{confidence * 100:0.#}"));
+
+    /// <summary>
+    /// Muted context line for an entry row: "window title · process" (§5.5 lists both
+    /// per entry; ui-review P4-5). Null when the entry carries neither — the line is
+    /// then omitted entirely rather than rendered empty.
+    /// </summary>
+    private static string? ContextLine(WorklogEntryDto entry)
+    {
+        var window = entry.WindowTitle?.Trim();
+        var process = entry.ProcessName?.Trim();
+
+        if (!string.IsNullOrEmpty(window) && !string.IsNullOrEmpty(process))
+            return $"{window} · {process}";
+
+        return !string.IsNullOrEmpty(window) ? window : process;
+    }
+
+    /// <summary>Violet "ongoing" pill + pulsing dot for open spans (ui-review P4-6).</summary>
+    private static RenderFragment OngoingChip() => @<span class="worklog-ongoing"><span class="worklog-ongoing-dot"></span>@Strings.Get("worklog.ongoing")</span>;
+
+    /// <summary>Detail-panel time display: "HH:mm–HH:mm", or start + ongoing pill.</summary>
+    private RenderFragment TimeRangeDisplay(DateTimeOffset start, DateTimeOffset? end)
+    {
+        if (end is null)
+            return @<span>@FormatClock(start) @OngoingChip()</span>;
+
+        return @<span>@FormatClock(start)–@FormatClock(end.Value)</span>;
+    }
+
+    private static string FormatClock(DateTimeOffset value) =>
+        value.ToLocalTime().ToString("HH:mm", CultureInfo.CurrentCulture);
+
+    /// <summary>
+    /// Band span "HH:mm–HH:mm"; a zero-length span collapses to a single time instead
+    /// of printing the same minute twice as a degenerate "02:07–02:07" (ui-review P4-6).
+    /// </summary>
+    private static string FormatBandRange(DateTimeOffset start, DateTimeOffset end)
+    {
+        var startClock = FormatClock(start);
+        var endClock = FormatClock(end);
+        return startClock == endClock ? startClock : $"{startClock}–{endClock}";
+    }
+
+    /// <summary>Hover/focus tooltip: the full local span plus the duration.</summary>
+    private static string SpanTooltip(DateTimeOffset start, DateTimeOffset? end) =>
+        end is null
+            ? $"{FormatClock(start)} – {Strings.Get("worklog.ongoing")}"
+            : $"{FormatClock(start)}–{FormatClock(end.Value)} · {FormatDuration(end.Value - start)}";
+
+    private static string FormatDuration(TimeSpan span)
+    {
+        if (span <= TimeSpan.Zero)
+            return "0m";
+        if (span.TotalMinutes < 1)
+            return "<1m";
+        if (span.TotalHours < 1)
+            return $"{(int)span.TotalMinutes}m";
+
+        var hours = (int)span.TotalHours;
+        return span.Minutes == 0 ? $"{hours}h" : $"{hours}h {span.Minutes}m";
+    }
+
+    private static string FormatDayHeading(string utcDate)
+    {
+        if (!TryParseUtcDay(utcDate, out var day))
+            return utcDate;
+
+        return day.ToLocalTime().ToString("dddd, d MMMM yyyy", CultureInfo.CurrentCulture);
+    }
+
+    private static string FormatForInput(DateTime? value) =>
+        value?.ToString("yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture) ?? "";
+
+    /// <summary>Monday of the UTC day (ISO week start) — the week-grouping key.</summary>
+    private static string WeekStart(string utcDate)
+    {
+        if (!TryParseUtcDay(utcDate, out var day))
+            return utcDate;
+
+        var monday = day.AddDays(-(((int)day.DayOfWeek + 6) % 7));
+        return monday.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryParseUtcDay(string utcDate, out DateTimeOffset day) =>
+        DateTimeOffset.TryParse(
+            utcDate + "T00:00:00Z",
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out day);
+
+    /// <summary>
+    /// Merges a day's entries + segments into the timeline item list: work bands own the
+    /// entries that start inside their span, breaks stand alone, leftovers render plain.
+    /// </summary>
+    private DayView BuildDay(WorklogDayGroupDto day)
+    {
+        if (!TryParseUtcDay(day.Date, out var dayStart))
+            dayStart = DateTimeOffset.MinValue;
+
+        var dayEnd = dayStart.AddDays(1);
+        var consumed = new HashSet<string>(StringComparer.Ordinal);
+        var items = new List<TimelineItem>();
+
+        foreach (var segment in _segments
+                     .Where(s => s.StartedAt >= dayStart && s.StartedAt < dayEnd)
+                     .OrderBy(s => s.StartedAt))
+        {
+            var nested = new List<WorklogEntryDto>();
+            if (segment.Kind == "work")
+            {
+                var segmentEnd = segment.EndedAt ?? dayEnd;
+                foreach (var entry in day.Entries)
+                {
+                    if (consumed.Contains(entry.Id))
+                        continue;
+
+                    if (entry.StartedAt >= segment.StartedAt && entry.StartedAt < segmentEnd)
+                    {
+                        nested.Add(entry);
+                        consumed.Add(entry.Id);
+                    }
+                }
+            }
+
+            items.Add(new SegmentBand(segment, nested));
+        }
+
+        foreach (var entry in day.Entries)
+        {
+            if (!consumed.Contains(entry.Id))
+                items.Add(new PlainEntryRow(entry));
+        }
+
+        return new DayView(day.Date, items);
+    }
+
+    // -- disposal ----------------------------------------------------------------------------------
+
+    public async ValueTask DisposeAsync()
+    {
+        _disposeCts.Cancel();
+        _disposeCts.Dispose();
+        _api?.Dispose();
+        await Task.CompletedTask;
+    }
+}

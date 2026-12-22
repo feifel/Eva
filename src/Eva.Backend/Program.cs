@@ -11,6 +11,7 @@ using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
 using Eva.Backend.Services.Vision;
 using Eva.Backend.Services.Voice;
+using Eva.Backend.Services.Worklog;
 using Eva.Web.Components;
 using Microsoft.AspNetCore.Hosting.StaticWebAssets;
 using Serilog;
@@ -50,12 +51,16 @@ try
             restrictedToMinimumLevel: LogEventLevel.Information));
 
     // -- Config layering (§6.9), precedence (highest first):
-    //    EVA_PORT env  >  user config.json  >  appsettings.json defaults.
+    //    env vars  >  user config.json  >  appsettings.json defaults.
     //    The generic PORT env var is deliberately NOT consulted (must not hijack us).
+    //    NOTE: the explicit AddJsonFile calls below are appended AFTER the builder's
+    //    default environment-variable source, so env vars are re-added LAST to keep
+    //    the documented precedence (otherwise appsettings.json would shadow them).
     builder.Configuration
         .SetBasePath(AppContext.BaseDirectory)
         .AddJsonFile("appsettings.json", optional: true, reloadOnChange: false)
-        .AddJsonFile(paths.UserConfigPath, optional: true, reloadOnChange: false);
+        .AddJsonFile(paths.UserConfigPath, optional: true, reloadOnChange: false)
+        .AddEnvironmentVariables();
 
     var port = paths.Port; // EVA_PORT env, else default 5080
     if (int.TryParse(userConfig.GetValueOrDefault("port"), out var configuredPort) &&
@@ -105,11 +110,52 @@ try
     //    nothing spawns. When enabled, LocalVisionProvider talks to the ModelManager's
     //    local llama-server (VisionPsy2), spawning it lazily on the first vision call.
     builder.Services.AddSingleton<IModelManager>(sp => sp.GetRequiredService<ModelManager>());
-    builder.Services.AddSingleton(sp => VisionOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<VisionOptions>(sp => VisionOptions.Bind(sp.GetRequiredService<IConfiguration>()));
     builder.Services.AddSingleton<IVisionProvider>(sp => VisionProviderFactory.Create(
         sp.GetRequiredService<VisionOptions>(),
         sp.GetRequiredService<IModelManager>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Vision")));
+
+    // -- Worklog pipeline (§6.1, Phase 4 Units 1+3) ------------------------------------------
+    //    Platform seams are selected by the OS session (WorklogPlatformFactory): on Linux
+    //    the REAL stage-0 (X11 libX11 window titles), the real idle gate (ScreenSaver
+    //    D-Bus) and the honest degraded-state environment are registered; Windows keeps
+    //    the §13 fakes until Phase 8. Wayland/unknown sessions degrade stage 0 visibly
+    //    (§6.2). Everything stays model-free: no seam spawns a model, and the degradations
+    //    only ever suppress work — they never invent it. The fakes remain settable via the
+    //    same DI override pattern tests use (ConfigureTestServices).
+    builder.Services.AddSingleton(sp => WorklogOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton(sp => WorklogPlatformFactory.Create(
+        sp.GetRequiredService<IConfiguration>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Worklog")));
+    builder.Services.AddSingleton<IForegroundWindowProvider>(sp => sp.GetRequiredService<WorklogPlatform>().Foreground);
+    builder.Services.AddSingleton<IIdleDetector>(sp => sp.GetRequiredService<WorklogPlatform>().Idle);
+    // One environment instance backs both interfaces (the probe extends the environment).
+    builder.Services.AddSingleton<IWorklogCaptureProbe>(sp => sp.GetRequiredService<WorklogPlatform>().Environment);
+    builder.Services.AddSingleton<IWorklogEnvironment>(sp => sp.GetRequiredService<WorklogPlatform>().Environment);
+    builder.Services.AddSingleton<WorklogVaultService>(sp => new WorklogVaultService(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<WorklogRepository>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogVaultService>()));
+    builder.Services.AddSingleton<WorklogSessionService>(sp => new WorklogSessionService(
+        sp.GetRequiredService<WorklogVaultService>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<EvaStateService>(),
+        sp.GetRequiredService<WorklogRepository>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogSessionService>()));
+    builder.Services.AddSingleton<WorklogQueryService>(sp => new WorklogQueryService(
+        sp.GetRequiredService<WorklogRepository>()));
+    builder.Services.AddHostedService(sp => new WorklogPipelineService(
+        sp.GetRequiredService<EvaStateService>(),
+        sp.GetRequiredService<IIdleDetector>(),
+        sp.GetRequiredService<IForegroundWindowProvider>(),
+        sp.GetRequiredService<IWorklogCaptureProbe>(),
+        sp.GetRequiredService<IVisionProvider>(),
+        sp.GetRequiredService<VisionOptions>(),
+        sp.GetRequiredService<WorklogSessionService>(),
+        sp.GetRequiredService<WorklogVaultService>(),
+        sp.GetRequiredService<WorklogOptions>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogPipelineService>()));
 
     // Chat pipeline (§5.5 tab 3): stream → assemble → persist to vault + FTS index.
     builder.Services.AddSingleton<ChatService>();

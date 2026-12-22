@@ -29,10 +29,7 @@
     </div>
 
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "worklog"))">
-        <section class="eva-tab">
-            <h2>📝 @Strings.Get("tab.worklog")</h2>
-            <p>@Strings.Get("worklog.placeholder")</p>
-        </section>
+        <WorklogPanel />
     </div>
 
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "chat"))">

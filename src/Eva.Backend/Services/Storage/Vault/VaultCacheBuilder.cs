@@ -33,6 +33,7 @@ public sealed class VaultCacheBuilder
         await _cache.InitializeAsync(ct);
 
         var worklogEntries = 0;
+        var segments = 0;
         var todos = 0;
         var conversations = 0;
         var messages = 0;
@@ -79,6 +80,10 @@ public sealed class VaultCacheBuilder
         // -- worklog/*.jsonl ------------------------------------------------------
         foreach (var file in EnumerateVaultFiles("worklog", "*.jsonl", SearchOption.AllDirectories))
         {
+            // segments-*.jsonl are SEGMENT records, not entries — imported below.
+            if (Path.GetFileName(file).StartsWith("segments-", StringComparison.Ordinal))
+                continue;
+
             var relative = ToVaultRelative(file);
             foreach (var line in await File.ReadAllLinesAsync(file, ct))
             {
@@ -116,6 +121,42 @@ public sealed class VaultCacheBuilder
                 AddParam(cmd, "$notes", GetString(entry, "notes"));
                 await cmd.ExecuteNonQueryAsync(ct);
                 worklogEntries++;
+            }
+            await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
+            recordsHashed++;
+        }
+
+        // -- worklog/segments-*.jsonl (segment/break timeline, §5.4) -----------------
+        foreach (var file in EnumerateVaultFiles("worklog", "segments-*.jsonl", SearchOption.AllDirectories))
+        {
+            var relative = ToVaultRelative(file);
+            foreach (var line in await File.ReadAllLinesAsync(file, ct))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+                JsonElement segment;
+                try { segment = JsonDocument.Parse(line).RootElement; }
+                catch (JsonException) { continue; }
+
+                var id = GetString(segment, "id");
+                var kind = GetString(segment, "kind");
+                var started = GetString(segment, "started_at", "startedAt");
+                if (id is null || kind is null || started is null)
+                    continue;
+
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT OR REPLACE INTO segments(id, kind, started_at, ended_at, trigger)
+                    VALUES ($id, $kind, $started, $ended, $trigger);
+                    """;
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.Parameters.AddWithValue("$kind", kind);
+                cmd.Parameters.AddWithValue("$started", started);
+                AddParam(cmd, "$ended", GetString(segment, "ended_at", "endedAt"));
+                AddParam(cmd, "$trigger", GetString(segment, "trigger") ?? "toggle");
+                await cmd.ExecuteNonQueryAsync(ct);
+                segments++;
             }
             await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
             recordsHashed++;
@@ -334,9 +375,9 @@ public sealed class VaultCacheBuilder
 
         await tx.CommitAsync(ct);
         _logger.LogInformation(
-            "Vault rebuild complete: {Worklog} worklog entries, {Todos} todos, {Conversations} conversations, " +
-            "{Messages} messages, {Wiki} wiki entries, {Inbox} inbox, {Settings} settings",
-            worklogEntries, todos, conversations, messages, wikiEntries, wikiInbox, settingsCount);
+            "Vault rebuild complete: {Worklog} worklog entries, {Segments} segments, {Todos} todos, " +
+            "{Conversations} conversations, {Messages} messages, {Wiki} wiki entries, {Inbox} inbox, {Settings} settings",
+            worklogEntries, segments, todos, conversations, messages, wikiEntries, wikiInbox, settingsCount);
 
         return new RebuildResult(worklogEntries, todos, conversations, messages, wikiEntries, wikiInbox,
             settingsCount, recordsHashed);

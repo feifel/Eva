@@ -15,9 +15,11 @@ namespace Eva.Shell.ViewModels;
 /// Phase 3 Unit D activates 🎤 Talk (§5.2: POST /api/voice/record/start → second click
 /// /api/voice/record/stop → transcript lands EDITABLE in the prompt; state polled from
 /// GET /api/voice/state) and Read-aloud (§5.3: templates with backend target "audio"
-/// route Send to POST /api/voice/speak). Partial/Screen and the recording toggles stay
-/// inert until their phases (8/8/3/4) — the widget never computes recording/STT/TTS
-/// state itself, it only triggers the API and displays backend results.
+/// route Send to POST /api/voice/speak). Phase 4 Unit B activates ⏺ Rec (§5.4:
+/// POST /api/state/recording/screen; the state poll stays the reconciliation path).
+/// Partial/Screen and the audio toggle stay inert until their phases — the widget never
+/// computes recording/STT/TTS state itself, it only triggers the API and displays
+/// backend results.
 /// </summary>
 public partial class WidgetViewModel : ObservableObject
 {
@@ -166,6 +168,7 @@ public partial class WidgetViewModel : ObservableObject
     public string TooltipClose => Strings.Get("tooltip.close");
     public string TooltipSend => Strings.Get("tooltip.send");
     public string TooltipInert => Strings.Get("tooltip.inert");
+    public string TooltipRec => Strings.Get("tooltip.rec");
     public string TooltipTemplateManager => Strings.Get("tooltip.templateManager");
 
     public string TooltipAttachText => string.IsNullOrEmpty(PendingClipboardText)
@@ -759,12 +762,36 @@ public partial class WidgetViewModel : ObservableObject
         return span.ToString(@"m\:ss", CultureInfo.InvariantCulture);
     }
 
-    /// <summary>Phase 3+/8: recording toggles need backend endpoints (see report — API needs).</summary>
-    [RelayCommand]
-    private void ToggleScreenRecording() { /* inert */ }
+    /// <summary>
+    /// ⏺ Rec (§5.4): POST /api/state/recording/screen with the inverse of the current
+    /// state. On success the RETURNED snapshot is applied immediately — the red ● chip
+    /// is the visible recording indicator. On failure nothing was flipped locally (the
+    /// toggle is not optimistic), so the last known state stands and the hint explains;
+    /// the /api/state poll stays the reconciliation path (the backend may have flipped
+    /// the flag before a persistence error — the next poll corrects the widget).
+    /// AllowConcurrentExecutions=false gives the double-click safety the chip binding
+    /// needs (Avalonia disables the button while the command runs).
+    /// </summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task ToggleScreenRecordingAsync()
+    {
+        try
+        {
+            var status = await _state.SetScreenRecordingAsync(!ScreenRecording);
+            ScreenRecording = status.ScreenRecording;
+            AudioRecording = status.AudioRecording;
+            VoiceHintText = status.ScreenRecording
+                ? Strings.Get("recording.screen.on")
+                : Strings.Get("recording.screen.off");
+        }
+        catch (Exception)
+        {
+            VoiceHintText = Strings.Get("recording.screen.failed");
+        }
+    }
 
     [RelayCommand]
-    private void ToggleAudioRecording() { /* inert */ }
+    private void ToggleAudioRecording() { /* Phase 8+: audio recording toggle */ }
 
     // -- Template manager (§5.3 editable dropdown) ---------------------------------------------
 

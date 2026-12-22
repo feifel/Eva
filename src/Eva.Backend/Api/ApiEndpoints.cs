@@ -44,9 +44,10 @@ public static class ApiEndpoints
             TemplateStore templates,
             CountersRepository counterCache,
             EvaStateService state,
+            IWorklogEnvironment worklogEnvironment,
             CancellationToken ct) =>
         {
-            var snapshot = await BuildStateAsync(templates, counterCache, state, ct);
+            var snapshot = await BuildStateAsync(templates, counterCache, state, worklogEnvironment, ct);
             return Results.Json(snapshot);
         });
 
@@ -270,12 +271,32 @@ public static class ApiEndpoints
             await WriteSseAsync(context.Response,
                 new ServerEvent("connected", new { }, DateTimeOffset.UtcNow), streamCt);
 
-            using var heartbeat = new PeriodicTimer(TimeSpan.FromSeconds(15));
+            // Event-driven delivery: heartbeats are INJECTED into this connection's
+            // channel every 15 s and the loop below simply drains it. Publish() wakes
+            // the reader immediately (TryWrite), so events like worklog-updated /
+            // recording-state are no longer delayed until the next heartbeat tick
+            // (was: up to 15 s latency). One writer loop = frames stay ordered.
+            using var heartbeatCts = CancellationTokenSource.CreateLinkedTokenSource(streamCt);
+            var injector = Task.Run(async () =>
+            {
+                try
+                {
+                    using var heartbeat = new PeriodicTimer(TimeSpan.FromSeconds(15));
+                    while (await heartbeat.WaitForNextTickAsync(heartbeatCts.Token))
+                        channel.Writer.TryWrite(EvaEventHub.HeartbeatFrame());
+                }
+                catch (OperationCanceledException)
+                {
+                    // stream shutdown — injector stops with it
+                }
+            }, CancellationToken.None);
+
             try
             {
-                while (await heartbeat.WaitForNextTickAsync(streamCt))
+                // WaitToReadAsync returns false when the hub completes the channel
+                // (ApplicationStopping) — the loop ends and the finally block runs.
+                while (await channel.Reader.WaitToReadAsync(streamCt))
                 {
-                    await WriteSseAsync(context.Response, ServerEvent.Heartbeat(), streamCt);
                     while (channel.Reader.TryRead(out var message))
                         await WriteRawAsync(context.Response, message, streamCt);
                 }
@@ -286,12 +307,17 @@ public static class ApiEndpoints
             }
             finally
             {
+                heartbeatCts.Cancel();
                 hub.Unsubscribe(channel);
+                try { await injector; } catch (OperationCanceledException) { }
             }
         });
 
         // Voice: Talk flow, Read-aloud, sidecar state (§5.2/§5.3/§6.5).
         api.MapVoiceEndpoints();
+
+        // Worklog: recording toggle, Work Log tab APIs, export, sync (§5.4/§5.5 tab 2/§6.1).
+        api.MapWorklogEndpoints();
 
         return app;
     }
@@ -305,6 +331,7 @@ public static class ApiEndpoints
         TemplateStore templates,
         CountersRepository counterCache,
         EvaStateService state,
+        IWorklogEnvironment worklogEnvironment,
         CancellationToken ct)
     {
         var cached = await counterCache.GetAllAsync(ct);
@@ -323,7 +350,12 @@ public static class ApiEndpoints
             DateTimeOffset.UtcNow,
             counterDtos,
             templateDtos,
-            new RecordingStatusDto(state.ScreenRecording, state.AudioRecording));
+            new RecordingStatusDto(state.ScreenRecording, state.AudioRecording),
+            // §6.2 degraded-state visibility: the UI renders WHY stage 1 is skipped.
+            new WorklogEnvironmentDto(
+                worklogEnvironment.CaptureAvailable,
+                worklogEnvironment.Reason,
+                worklogEnvironment.SessionType));
     }
 
     private static TemplateDto ToDto(Template t) =>
