@@ -226,12 +226,60 @@ yourself.
   default-off ×2, German backend, widget audio chip). QA PASS 54/54 on an unlocked
   session; DoD proven: voice TODO appears with suggestion + todo suggestion executes
   end-to-end. Next: **Phase 6** (Wiki maintenance).
+- **Phase 6 done** (2026-12-22): wiki maintenance —
+  **Domain:** accepted entries as Markdown+YAML-frontmatter files in vault
+  `wiki/<slug>-<idslice>.md` (slug frozen at creation; the `context:` boolean is the
+  §5.5 chat-grounding toggle; no `status` key — accepted-ness structural), pending
+  proposals only in `wiki/inbox/`; approve = ONE-commit move (`MoveRecordAsync`)
+  preserving id/createdAt/source/source_context. FTS5 (`wiki_entries_fts` external
+  content + triggers; LIKE degrade), schema v4→v5 (`embedding_hash` + one FTS
+  'rebuild' per migration so legacy DBs keep search). REST+SSE: `/api/wiki*`
+  (list/create/patch/delete/context), `/api/wiki/inbox*` (list/detail/approve/
+  discard), `/api/wiki/search` → `{hits, searchMode}`; `wiki-updated` (6 kinds).
+  **Template-3 (§5.5):** draft turns auto-persist to the inbox on completion
+  (bounded 15 s CTS → deterministic fallback ALWAYS persists a proposal; raw draft
+  JSON never streamed — one readable preview); `{wiki_context}` producer for chat
+  grounding (cap `wiki:maxContextChars`=4000).
+  **Embeddings (§16):** `wiki:embeddings:enabled` default **off**, provider
+  `mock|nemotron`. Mock = SHA-256 token hash → 2048 signed buckets → L2-normalized
+  (prefix tokens load-bearing; whitespace → honest zero vector). Nemotron =
+  dedicated llama-server (`--embedding -c 2048 -ngl 0`, lazy spawn via ModelManager,
+  `/v1/embeddings`, loopback guard, per-run API key via 0600 file — never argv).
+  Document string = title+tags+body (4000-char truncation), SHA-256 in
+  `embedding_hash` (unchanged doc+identity ⇒ never re-embed); index identity in
+  `settings.wiki_embeddings_identity` (mismatch ⇒ clear ALL vectors first).
+  Hybrid = RRF k=60 over FTS + cosine legs (cos ≤ 0 filtered); `searchMode` honest
+  (fts|hybrid); scores mode-dependent — never rendered.
+  **Real-model DoD (Nemotron-3-Embed-1B-Q4_K_M on llama.cpp b13558):** 2048D,
+  ‖v‖₂ deviation 9.7e-09, prefix cos 0.843 (query ≠ passage — prefixes are
+  load-bearing), ranking 0.82 vs 0.31, warm embed 32–49 ms, warm search 38–48 ms,
+  cold path (seed copy + hash + spawn + load + embed) ~2.2 s, server RSS ~1.3 GB
+  (§8 estimate holds), graceful shutdown stops the server.
+  **UI:** Blazor Wiki tab — inbox review band (approve / edit&approve with prefetched
+  overrides / discard-with-confirm + designed inbox-zero strip), entry list with
+  debounced search + mode badge + tag filter + sort, §5.5 context chip, always-present
+  detail column (expectedHash edit → 409 → reload + retry once, delete-with-confirm),
+  manual create (directly accepted), SSE live refresh (no polling); i18n web 221/221
+  (+66 wiki.* keys EN+DE, parity test).
+  **Review:** code-review FIX-THEN-SHIP (no BLOCKER/CRITICAL/MAJOR) — 5 MINOR fixed
+  (M1 list-q FTS sanitizer, M2 path pinning against hostile ids, M3 edit-hash
+  snapshot vs SSE clobber, M4 discard event only on actual delete, M5 quote-aware
+  ParseTags for comma round-trip) + Nemotron `AllowAutoRedirect=false` nit; the
+  harness caught 2 real bugs review missed — approve read the cache-only inbox row
+  (body/tags silently dropped → bodyless approved entries) and FTS5 `snippet()`
+  NULL → search 500 (manual create without body) — both fixed + 10 regression tests
+  (818→828). ui-review **8.5/10 SHIP** (meets the TODO-tab bar, no must-fix) →
+  polish applied (conversation-GUID truncation chip, inbox-zero glyph, "Entry
+  details" caption).
+  828/828 xUnit; harness grown to 64 checks (+10: 8 wiki API + wiki-ui + wiki-german).
+  QA PASS 64/64 on an unlocked session; DoD proven: draft → inbox → approve →
+  searchable entry end-to-end (API + UI + real model). Next: **Phase 7** (Windows).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
   widget buttons Partial/Screen inert (Phase 8; Talk + Rec active since Phases 3/4,
-  Audio→TODO active since Phase 5); Blazor Wiki tab placeholder (Phase 6; TODO live
-  since Phase 5, Work Log since Phase 4); image
+  Audio→TODO active since Phase 5); Blazor Wiki tab live since Phase 6 (TODO since
+  Phase 5, Work Log since Phase 4); image
   attachments metadata-only in vault + thread (SPECS §16); German TTS (`omar`)
   synthesizes but is not own-ears tested (§15 risk 5, Piper fallback ready as engine-seam
   drop-in); STT language for Talk is config-default (EN) — `de` selectable via transcribe
@@ -257,6 +305,19 @@ yourself.
   item 6); system-audio loopback for Audio→TODO is seam-only (Phase 8, NAudio/WASAPI
   + PipeWire monitor); Audio→TODO capture yields to Talk (409 on collision) — no
   mixer in v1.
+- Phase-6 limitations (deliberate): embeddings default OFF — the production default
+  is a Phase-7 decision; Nemotron is CPU-only on this box (`-ngl 0`, §8); the first
+  hybrid search after startup can sit on the 15 s embed bound during a cold Nemotron
+  spawn before degrading honestly to FTS (a startup warm-up ping would remove the
+  wait — deferred); wiki bodies render as whitespace-preserving blocks (no Markdown
+  library — deliberate, consistent with chat bubbles); the ~900px crush check was
+  not re-run this round (harness shots are 1280×800; the list+detail structure
+  mirrors Work Log, which survived that width); ui-review polish items deferred:
+  context chip uses fill-only state (same label in both states), timestamp column
+  floats between rows (matches the established TODO pattern), delete button has no
+  destructive tint (two-step confirm protects the action, not the affordance);
+  chat confirmation (Phase 5) still has no production UI producer of
+  conversation-bound actions.
 - `tests/smoke.spec.ts` + `playwright.config.ts` are a placeholder seed for the QA
   harness (it grows in Phases 1–3; see the `qa` agent's contract). The substantive
   E2E verification is `bash qa/run.sh <label>` → `qa/out/<label>/report.json`.

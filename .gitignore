@@ -18,6 +18,7 @@ obj/
 # --- Build artifacts / packages ---
 artifacts/
 *.nupkg
+TestResults/
 publish/
 
 # --- Phase 0 spike (throwaway; models & binaries stay local) ---

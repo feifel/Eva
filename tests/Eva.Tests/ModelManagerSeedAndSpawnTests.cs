@@ -242,6 +242,34 @@ public sealed class ModelManagerSeedAndSpawnTests : IDisposable
     }
 
     /// <summary>
+    /// The dedicated embedding runtime (§6.6/§6.7): the Nemotron manifest's spawn shape
+    /// carries <c>--embedding</c> (dedicated embedding server — never a chat/VLM server)
+    /// and NO mmproj; the vision manifest carries neither.
+    /// </summary>
+    [Fact]
+    public void BuildLlamaArguments_EmbeddingManifest_AddsEmbeddingFlag_NoMmproj()
+    {
+        var args = ModelManager.BuildLlamaArguments(
+            ModelCatalog.NemotronEmbed1B, "/models/nemotron-embed-1b", 4321, "/tmp/eva-key.key",
+            ModelCatalog.NemotronEmbed1B.ContextSize ?? 8192, 0);
+
+        Assert.Equal("-m", args[0]);
+        Assert.EndsWith(Path.Combine("nemotron-embed-1b", "nemotron-3-embed-1b-q4_k_m.gguf"), args[1],
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("--mmproj", args); // text-only — no projector
+        Assert.Contains("--host", args);
+        Assert.Contains("--embedding", args);    // dedicated embedding runtime
+        Assert.Equal("--embedding", args[^3]);   // … after -ngl, before the key file
+        Assert.Equal("--api-key-file", args[^2]);
+        Assert.Equal("/tmp/eva-key.key", args[^1]);
+
+        // The vision manifest (not embedding-only) never gets the flag.
+        var visionArgs = ModelManager.BuildLlamaArguments(
+            ModelCatalog.VisionPsy2_850M, "/models/v", 1, null, 8192, 0);
+        Assert.DoesNotContain("--embedding", visionArgs);
+    }
+
+    /// <summary>
     /// M3/§9: while the health gate is still open, the key file exists with 0600
     /// (owner-only) permissions and its content IS the run's API key; once the gate
     /// passes, EnsureRunningAsync deletes it.

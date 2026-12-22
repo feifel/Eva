@@ -23,7 +23,8 @@
 //
 // Requires: playwright (repo node_modules) with a chromium browser installed.
 import { chromium } from 'playwright';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { execSync } from 'node:child_process';
 import path from 'node:path';
 
 const [,, outDirArg, portArg] = process.argv;
@@ -453,6 +454,255 @@ try {
     record('chat-confirm-unbound', false, err.message);
 }
 
+// -- 6. Phase-6 wiki API contract (§5.5 tab 4, §6.8 inbox review) ----------------------
+// The full wiki surface against the MockProvider backend: manual create → template-3
+// draft turn (readable preview, raw JSON never leaks) → inbox review (approve / edit &
+// approve / discard — each a durable vault commit) → FTS search (pending proposals are
+// NEVER searchable) → chat-context toggle ({wiki_context} render fill) → optimistic
+// concurrency (expectedHash → 409).
+const vaultWikiDir = path.join(vaultDir, 'wiki');
+const vaultInboxDir = path.join(vaultWikiDir, 'inbox');
+const uniq = (n) => `wkn${n}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+const dirCount = (dir) => {
+    try { return readdirSync(dir).filter((f) => f.endsWith('.md')).length; } catch { return -1; }
+};
+const commitCount = () => {
+    try { return parseInt(execSync(`git -C "${vaultDir}" rev-list --count HEAD`, { encoding: 'utf8' }).trim(), 10); }
+    catch { return -1; }
+};
+const sendJson = async (method, url, body) => {
+    const res = await fetch(base + url, {
+        method,
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let json = null;
+    try { json = await res.json(); } catch { /* 204 / empty body */ }
+    return { code: res.status, json };
+};
+// A template-3 wiki draft turn: streams the chat, returns the preview + frame facts.
+const wikiDraftTurn = async (text) => {
+    const { frames } = await streamChat({ text, templateId: 'wiki-entry' });
+    const preview = frames.filter((f) => f.type === 'chat-token' && f.payload?.text)
+        .map((f) => f.payload.text).join('');
+    const err = frames.find((f) => f.type === 'chat-error');
+    const done = frames.some((f) => f.type === 'chat-done');
+    return { preview, done, error: err ? JSON.stringify(err.payload ?? {}).slice(0, 120) : null };
+};
+// Waits for a NEW inbox proposal id (the draft turn persists it before chat-done, but
+// poll briefly so a slow disk cannot flake the check).
+const newInboxItem = async (beforeIds) => {
+    for (let i = 0; i < 20; i++) {
+        const list = await getJson('/api/wiki/inbox');
+        const fresh = (Array.isArray(list) ? list : []).filter((p) => !beforeIds.has(p.id));
+        if (fresh.length) return fresh[0];
+        await sleep(250);
+    }
+    return null;
+};
+
+const manualToken = uniq('m');
+let manualId = null;
+let draftProposal = null;
+
+try {
+    // 6a. wiki-manual-create — POST → 201 + Location; durable file; commit; listable.
+    const commitsBefore = commitCount();
+    const acceptedBefore = dirCount(vaultWikiDir);
+    const created = await sendJson('POST', '/api/wiki', {
+        title: `QA Wiki ${manualToken}`, body: `Knowledge about ${manualToken} for the QA harness.`,
+        tags: ['qa', 'harness'], source: 'manual',
+    });
+    const problems = [];
+    if (created.code !== 201) problems.push(`POST /api/wiki → HTTP ${created.code} (expected 201)`);
+    const manual = created.json;
+    if (!manual?.id) {
+        problems.push('201 body carries no id');
+    } else {
+        manualId = manual.id;
+        const fetched = await getJson(`/api/wiki/${manual.id}`);
+        if (fetched.title !== `QA Wiki ${manualToken}`) problems.push(`GET id → title ${JSON.stringify(fetched.title)}`);
+        if (!fetched.hash) problems.push('entry DTO carries no hash (expectedHash token)');
+        const listed = await getJson('/api/wiki?tag=qa');
+        if (!Array.isArray(listed) || !listed.some((e) => e.id === manual.id)) problems.push('tag=qa list misses the new entry');
+    }
+    if (dirCount(vaultWikiDir) <= acceptedBefore) problems.push('no accepted file appeared under vault/wiki/');
+    if (commitCount() <= commitsBefore) problems.push('no vault commit for the manual create (§6.8 save=commit)');
+    record('wiki-manual-create', problems.length === 0, problems.length === 0
+        ? `POST → 201 + Location; entry ${String(manualId).slice(0, 8)}… durable in vault/wiki/ with a commit; tag list + GET ok`
+        : problems.join('; '));
+} catch (err) {
+    record('wiki-manual-create', false, err.message);
+}
+
+try {
+    // 6b. wiki-inbox-template3 — template-3 draft turn: readable preview + inbox proposal.
+    const before = new Set((await getJson('/api/wiki/inbox')).map((p) => p.id));
+    const inboxBefore = dirCount(vaultInboxDir);
+    const token = uniq('d');
+    const turn = await wikiDraftTurn(`Draft a knowledge entry about ${token} for the wiki test.`);
+    const problems = [];
+    if (!turn.done) problems.push('no chat-done frame');
+    if (turn.error) problems.push(`chat-error: ${turn.error}`);
+    if (!turn.preview.includes('Saved to the **Wiki Inbox**')) problems.push('preview lacks the inbox note');
+    if (turn.preview.includes('{"title"')) problems.push('raw draft JSON leaked into the preview');
+    draftProposal = await newInboxItem(before);
+    if (!draftProposal) {
+        problems.push('no new inbox proposal after the draft turn');
+    } else {
+        if (draftProposal.source !== 'chat') problems.push(`source=${draftProposal.source} (expected chat)`);
+        if (!draftProposal.title) problems.push('proposal carries no title');
+        if (dirCount(vaultInboxDir) <= inboxBefore) problems.push('no durable inbox file (§6.7 wiki/inbox/)');
+        const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(token)}`);
+        if ((search.hits?.length ?? 0) > 0) problems.push('pending proposal IS searchable (§6.8 exclusion violated)');
+        if (!['fts', 'hybrid'].includes(search.searchMode)) problems.push(`searchMode=${JSON.stringify(search.searchMode)}`);
+    }
+    record('wiki-inbox-template3', problems.length === 0, problems.length === 0
+        ? `template-3 turn → readable preview (no raw JSON) + inbox proposal ${String(draftProposal?.id).slice(0, 8)}… (source=chat, durable file); pending not searchable`
+        : problems.join('; '));
+} catch (err) {
+    record('wiki-inbox-template3', false, err.message);
+}
+
+try {
+    // 6c. wiki-inbox-approve — approve moves inbox→accepted as ONE commit; then searchable.
+    if (!draftProposal) throw new Error('no proposal from the template-3 check');
+    const commitsBefore = commitCount();
+    const inboxBefore = dirCount(vaultInboxDir);
+    const approved = await sendJson('POST', `/api/wiki/inbox/${draftProposal.id}/approve`, {});
+    const problems = [];
+    if (approved.code !== 200) problems.push(`approve → HTTP ${approved.code} (expected 200)`);
+    const entry = approved.json;
+    if (!entry?.id) {
+        problems.push('approve body carries no entry DTO');
+    } else {
+        const fetched = await getJson(`/api/wiki/${entry.id}`);
+        if (fetched.title !== draftProposal.title) problems.push('approved title differs from proposal (no overrides sent)');
+    }
+    const inbox = await getJson('/api/wiki/inbox');
+    if (inbox.some((p) => p.id === draftProposal.id)) problems.push('proposal still listed after approve');
+    if (dirCount(vaultInboxDir) >= inboxBefore) problems.push('inbox file not removed by the move');
+    if (commitCount() <= commitsBefore) problems.push('approve made no vault commit (one-commit move, §6.8)');
+    // The approved proposal title carries the draft topic → now searchable.
+    const topicWord = String(draftProposal.title).split(/\s+/).find((w) => w.length >= 6) ?? '';
+    if (topicWord) {
+        const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(topicWord)}`);
+        if (!search.hits?.some((h) => h.id === entry?.id)) problems.push('approved entry not searchable');
+    }
+    record('wiki-inbox-approve', problems.length === 0, problems.length === 0
+        ? `approve → 200 entry ${String(entry?.id).slice(0, 8)}…; inbox file gone, accepted file + commit in vault; searchable afterwards`
+        : problems.join('; '));
+} catch (err) {
+    record('wiki-inbox-approve', false, err.message);
+}
+
+try {
+    // 6d. wiki-inbox-edit-approve — approve WITH overrides writes the edited record.
+    const before = new Set((await getJson('/api/wiki/inbox')).map((p) => p.id));
+    const token = uniq('e');
+    await wikiDraftTurn(`Draft a knowledge entry about ${token}.`);
+    const proposal = await newInboxItem(before);
+    if (!proposal) throw new Error('no inbox proposal for the edit&approve check');
+    const editedTitle = `QA Edited ${token}`;
+    const res = await sendJson('POST', `/api/wiki/inbox/${proposal.id}/approve`,
+        { title: editedTitle, body: `Edited body ${token}.` });
+    const problems = [];
+    if (res.code !== 200) problems.push(`edit&approve → HTTP ${res.code} (expected 200)`);
+    if (res.json?.id) {
+        const fetched = await getJson(`/api/wiki/${res.json.id}`);
+        if (fetched.title !== editedTitle) problems.push(`edited title ${JSON.stringify(fetched.title)} not applied`);
+        if (!(fetched.body ?? '').includes(token)) problems.push('edited body not applied');
+    } else {
+        problems.push('approve body carries no entry DTO');
+    }
+    record('wiki-inbox-edit-approve', problems.length === 0, problems.length === 0
+        ? `draft → approve {title,body} → 200; accepted entry carries the edited title+body`
+        : problems.join('; '));
+} catch (err) {
+    record('wiki-inbox-edit-approve', false, err.message);
+}
+
+try {
+    // 6e. wiki-inbox-discard — discard removes the proposal durably (204 → 404).
+    const before = new Set((await getJson('/api/wiki/inbox')).map((p) => p.id));
+    const token = uniq('x');
+    await wikiDraftTurn(`Draft a knowledge entry about ${token}.`);
+    const proposal = await newInboxItem(before);
+    if (!proposal) throw new Error('no inbox proposal for the discard check');
+    const inboxBefore = dirCount(vaultInboxDir);
+    const res = await sendJson('POST', `/api/wiki/inbox/${proposal.id}/discard`, undefined);
+    const problems = [];
+    if (res.code !== 204) problems.push(`discard → HTTP ${res.code} (expected 204)`);
+    const gone = await sendJson('GET', `/api/wiki/inbox/${proposal.id}`, undefined);
+    if (gone.code !== 404) problems.push(`GET discarded proposal → HTTP ${gone.code} (expected 404)`);
+    if (dirCount(vaultInboxDir) >= inboxBefore) problems.push('inbox file survived the discard');
+    const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(token)}`);
+    if ((search.hits?.length ?? 0) > 0) problems.push('discarded proposal is searchable');
+    record('wiki-inbox-discard', problems.length === 0, problems.length === 0
+        ? `discard → 204; proposal 404s, inbox file removed from the vault, never searchable`
+        : problems.join('; '));
+} catch (err) {
+    record('wiki-inbox-discard', false, err.message);
+}
+
+try {
+    // 6f. wiki-search-fts — accepted entry findable w/ snippet; hostile query degrades.
+    const problems = [];
+    const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(manualToken)}`);
+    const hit = search.hits?.find((h) => h.id === manualId);
+    if (!hit) problems.push(`no hit for the manual entry token (mode=${search.searchMode})`);
+    else if (!hit.snippet) problems.push('hit carries no snippet');
+    if (!['fts', 'hybrid'].includes(search.searchMode)) problems.push(`searchMode=${JSON.stringify(search.searchMode)}`);
+    const advRes = await fetch(`${base}/api/wiki/search?q=${encodeURIComponent('NEAR("a b" OR ((( ')}`);
+    if (advRes.status >= 500) problems.push(`hostile FTS query → HTTP ${advRes.status} (must degrade, never 5xx)`);
+    record('wiki-search-fts', problems.length === 0, problems.length === 0
+        ? `q=<manual token> → hit w/ snippet (searchMode=${search.searchMode}); hostile query → HTTP ${advRes.status} (degraded, no 5xx)`
+        : problems.join('; '));
+} catch (err) {
+    record('wiki-search-fts', false, err.message);
+}
+
+try {
+    // 6g. wiki-context-toggle — the §5.5 chat toggle feeds {wiki_context} renders.
+    if (!manualId) throw new Error('no manual entry from the create check');
+    const on = await sendJson('POST', `/api/wiki/${manualId}/context`, undefined); // no body = toggle
+    const problems = [];
+    if (on.code !== 200 || on.json?.context !== true) problems.push(`toggle on → HTTP ${on.code} context=${JSON.stringify(on.json?.context)}`);
+    const render = await sendJson('POST', '/api/templates/wiki-entry/render', { text: 'probe' });
+    if (render.code !== 200) problems.push(`render → HTTP ${render.code}`);
+    else if (!(render.json?.body ?? '').includes(manualToken)) problems.push('{wiki_context} render misses the toggled entry');
+    const off = await sendJson('POST', `/api/wiki/${manualId}/context`, { context: false });
+    if (off.code !== 200 || off.json?.context !== false) problems.push(`toggle off → HTTP ${off.code} context=${JSON.stringify(off.json?.context)}`);
+    const render2 = await sendJson('POST', '/api/templates/wiki-entry/render', { text: 'probe' });
+    if (render2.code === 200 && (render2.json?.body ?? '').includes(manualToken)) problems.push('toggled-off entry still in {wiki_context}');
+    record('wiki-context-toggle', problems.length === 0, problems.length === 0
+        ? `toggle on → context feeds {wiki_context} render; toggle off → entry gone from the context`
+        : problems.join('; '));
+} catch (err) {
+    record('wiki-context-toggle', false, err.message);
+}
+
+try {
+    // 6h. wiki-conflict — expectedHash optimistic concurrency (409) + 404 shape.
+    if (!manualId) throw new Error('no manual entry from the create check');
+    const fetched = await getJson(`/api/wiki/${manualId}`);
+    const problems = [];
+    const wrong = await sendJson('PATCH', `/api/wiki/${manualId}`, { title: 'QA Conflict Probe', expectedHash: 'deadbeef' });
+    if (wrong.code !== 409) problems.push(`stale expectedHash → HTTP ${wrong.code} (expected 409)`);
+    const ok = await sendJson('PATCH', `/api/wiki/${manualId}`,
+        { title: `QA Manual ${manualToken} v2`, expectedHash: fetched.hash });
+    if (ok.code !== 200) problems.push(`current expectedHash → HTTP ${ok.code} (expected 200)`);
+    const after = await getJson(`/api/wiki/${manualId}`);
+    if (after.title !== `QA Manual ${manualToken} v2`) problems.push('PATCH did not apply the new title');
+    const nf = await sendJson('PATCH', '/api/wiki/qa-does-not-exist-000', { title: 'x' });
+    if (nf.code !== 404) problems.push(`unknown id → HTTP ${nf.code} (expected 404)`);
+    record('wiki-conflict', problems.length === 0, problems.length === 0
+        ? `stale hash → 409; current hash → 200 (title applied); unknown id → 404`
+        : problems.join('; '));
+} catch (err) {
+    record('wiki-conflict', false, err.message);
+}
+
 writeE2e(); // API results are durable even if the browser phase fails below
 
 // -- 5. screenshots + interactivity: maximized view + Chat tab on the live conversation
@@ -677,6 +927,108 @@ try {
             record('todo-voice-accept', false, err.message);
         }
 
+        // -- Phase-6: Wiki tab (§5.5 tab 4) — inbox review through the UI, detail,
+        // context toggle, manual create, search. The fresh proposal is created via the
+        // template-3 API path (same as check 6b); the open panel must pick it up over
+        // SSE (inbox_added) WITHOUT a reload — that is the live-refresh proof.
+        try {
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            const wikiTabBtn = page.locator('.eva-tab-btn', { hasText: 'Wiki' });
+            await wikiTabBtn.click();
+            let wikiUiActive = false;
+            for (let attempt = 0; attempt < 10 && !wikiUiActive; attempt++) {
+                if (attempt > 0) await wikiTabBtn.click({ trial: false }).catch(() => {});
+                wikiUiActive = await page.evaluate(() => {
+                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Wiki'));
+                    return !!btn && btn.classList.contains('active');
+                });
+                if (!wikiUiActive) await sleep(300);
+            }
+            if (!wikiUiActive) throw new Error('Wiki tab did not become active — circuit is inert');
+            await page.waitForSelector('.wiki-panel', { timeout: 15000 });
+            await page.waitForSelector('.wiki-panel .worklog-toolbar', { timeout: 15000 });
+
+            const problems = [];
+            // Section 6 consumed every proposal (approve / edit&approve / discard) —
+            // the band must show its designed "inbox zero" strip, not vanish.
+            const inboxEmptySeen = await page.isVisible('.wiki-panel .wiki-inbox-empty');
+            if (!inboxEmptySeen) problems.push('inbox band did not show the inbox-zero strip (expected empty after the section-6 checks)');
+
+            // Fresh template-3 proposal → the band refreshes over SSE (no reload).
+            const uiToken = uniq('u');
+            const beforeIds = new Set((await getJson('/api/wiki/inbox')).map((p) => p.id));
+            const turn = await wikiDraftTurn(`Draft a knowledge entry about ${uiToken} for the wiki UI check.`);
+            if (!turn.done) throw new Error(`template-3 draft turn did not complete (error: ${turn.error})`);
+            const proposal = await newInboxItem(beforeIds);
+            if (!proposal) throw new Error('no inbox proposal after the draft turn');
+            await page.waitForSelector(`.wiki-panel .todo-suggestion:has-text("${uiToken}")`, { timeout: 15000 });
+
+            // Edit & approve through the UI: inline form prefetched from the inbox
+            // detail endpoint, approve sends the edited overrides.
+            const card = page.locator('.wiki-panel .todo-suggestion', { hasText: uiToken });
+            await card.locator('.todo-btn', { hasText: 'Edit' }).click();
+            const editedTitle = `QA Wiki UI ${uiToken}`;
+            const inboxTitleInput = card.locator('.todo-suggestion-edit input').first();
+            await inboxTitleInput.fill(editedTitle);
+            await card.locator('.todo-suggestion-edit-actions .todo-btn.primary').click();
+            await page.waitForSelector(`.wiki-panel .wiki-row:has-text("${editedTitle}")`, { timeout: 15000 });
+
+            // Detail: row click opens the body (whitespace-preserving block).
+            await page.locator(`.wiki-panel .wiki-row:has-text("${editedTitle}")`).first().click();
+            await page.waitForSelector('.wiki-panel .wiki-body', { timeout: 15000 });
+            const bodyText = (await page.textContent('.wiki-panel .wiki-body')) ?? '';
+            if (!bodyText.includes('Mock wiki body')) problems.push(`detail body lacks the proposal body (got '${bodyText.slice(0, 60)}')`);
+
+            // §5.5 context toggle in the detail — API is the source of truth.
+            const entries = await getJson('/api/wiki?sort=updated');
+            const target = entries.find((e) => e.title === editedTitle);
+            if (!target) throw new Error('edited entry not found via API after the UI approve');
+            await page.click('.wiki-panel .wiki-context-row .wiki-context-chip');
+            let ctxOn = false;
+            for (let i = 0; i < 30 && !ctxOn; i++) {
+                const fresh = await getJson(`/api/wiki/${target.id}`);
+                ctxOn = fresh.context === true;
+                if (!ctxOn) await sleep(200);
+            }
+            if (!ctxOn) problems.push('context chip click did not flip the entry to context=true (API)');
+
+            // Manual create through the UI form → directly accepted (source=manual).
+            await page.click('.wiki-panel .todo-actions .worklog-btn.primary');
+            await page.waitForSelector('.wiki-panel .wiki-create', { timeout: 10000 });
+            const createTitle = `QA Wiki Create ${uiToken}`;
+            await page.locator('.wiki-panel .wiki-create-fields input').nth(0).fill(createTitle);
+            await page.locator('.wiki-panel .wiki-create-fields input').nth(1).fill('qa, harness');
+            await page.locator('.wiki-panel .wiki-create textarea').fill(`Created through the wiki UI with ${uiToken}.`);
+            await page.click('.wiki-panel .wiki-create-actions .worklog-btn.primary');
+            await page.waitForSelector(`.wiki-panel .wiki-row:has-text("${createTitle}")`, { timeout: 15000 });
+            const created = (await getJson('/api/wiki?tag=qa')).find((e) => e.title === createTitle);
+            if (!created) problems.push('manually created entry missing from the API list (tag=qa)');
+            else if (created.source !== 'manual') problems.push(`manual create → source=${created.source} (expected manual)`);
+
+            // Search through the UI — embeddings are OFF in the harness run, so the
+            // honest mode badge must read "keyword" (FTS5); scores are never rendered.
+            await page.fill('.wiki-panel .wiki-search-input', uiToken);
+            await page.waitForSelector('.wiki-panel .wiki-results-head', { timeout: 15000 });
+            const badge = ((await page.textContent('.wiki-panel .wiki-mode-badge')) ?? '').trim();
+            if (badge !== 'keyword') problems.push(`search mode badge '${badge}' (expected 'keyword' with embeddings off)`);
+            const hitRows = await page.locator('.wiki-panel .wiki-row').count();
+            if (hitRows < 2) problems.push(`search for ${uiToken} returned ${hitRows} row(s) (expected ≥2: the approved + created entry)`);
+
+            // Final shot in a rich state: list + open detail (ui-reviewer's input).
+            await page.fill('.wiki-panel .wiki-search-input', '');
+            await page.waitForSelector(`.wiki-panel .wiki-row:has-text("${editedTitle}")`, { timeout: 15000 });
+            await page.locator(`.wiki-panel .wiki-row:has-text("${editedTitle}")`).first().click();
+            await page.waitForSelector('.wiki-panel .wiki-body', { timeout: 10000 });
+            await page.screenshot({ path: path.join(outDirArg, 'wiki-screenshot.png'), fullPage: true });
+            shots.wiki = true;
+
+            record('wiki-ui', problems.length === 0, problems.length === 0
+                ? `inbox-zero strip, SSE-delivered proposal card, edit&approve → accepted row, detail body, context toggle (API-verified), manual create (source=manual), search badge 'keyword' → wiki-screenshot.png`
+                : problems.join('; '));
+        } catch (err) {
+            record('wiki-ui', false, err.message);
+        }
+
         // -- Phase-5: German TODO-tab render spot-check (§10) — second backend (EVA_LANGUAGE=de)
         if (deBase) {
             try {
@@ -716,6 +1068,57 @@ try {
             }
         } else {
             record('todo-german', true, 'SKIPPED — no German backend port passed (see qa/run.sh §5g)');
+        }
+
+        // -- Phase-6: German Wiki-tab render spot-check (§10) — same second backend.
+        // Seeds one accepted entry through the DE backend's REST API (the run.sh todo
+        // seed pattern) so the list has a rendered row.
+        if (deBase) {
+            try {
+                const seedRes = await fetch(`${deBase}/api/wiki`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ title: 'QA Deutsch Wiki', body: 'Deutscher Render-Test des Wiki-Tabs.', tags: ['qa'], source: 'manual' }),
+                });
+                if (seedRes.status !== 201) throw new Error(`DE wiki seed → HTTP ${seedRes.status}`);
+                const pageWikiDe = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+                pageWikiDe.on('console', (msg) => { if (msg.type() === 'error') noteBrowserError('console(de-wiki)', msg.text()); });
+                pageWikiDe.on('pageerror', (err) => noteBrowserError('pageerror(de-wiki)', err.message));
+                await pageWikiDe.goto(`${deBase}/`, { waitUntil: 'load', timeout: 20000 });
+                await pageWikiDe.waitForSelector('.eva-tab-btn', { timeout: 10000 });
+                const wikiBtnDe = pageWikiDe.locator('.eva-tab-btn', { hasText: 'Wiki' });
+                await wikiBtnDe.click();
+                let activeWikiDe = false;
+                for (let attempt = 0; attempt < 10 && !activeWikiDe; attempt++) {
+                    if (attempt > 0) await wikiBtnDe.click({ trial: false }).catch(() => {});
+                    activeWikiDe = await pageWikiDe.evaluate(() => {
+                        const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Wiki'));
+                        return !!btn && btn.classList.contains('active');
+                    });
+                    if (!activeWikiDe) await sleep(300);
+                }
+                if (!activeWikiDe) throw new Error('Wiki tab did not become active on the German backend');
+                await pageWikiDe.waitForSelector('.wiki-panel', { timeout: 15000 });
+                const problems = [];
+                const placeholder = await pageWikiDe.getAttribute('.wiki-panel .wiki-search-input', 'placeholder');
+                if (placeholder !== 'Wiki durchsuchen…') problems.push(`search placeholder '${placeholder}' (expected 'Wiki durchsuchen…')`);
+                const newLabel = ((await pageWikiDe.textContent('.wiki-panel .todo-actions .worklog-btn.primary')) ?? '').trim();
+                if (!newLabel.includes('Neuer Eintrag')) problems.push(`new-entry button '${newLabel}' (expected to contain 'Neuer Eintrag')`);
+                const inboxTitle = ((await pageWikiDe.textContent('.wiki-panel .todo-suggestions-title')) ?? '').trim();
+                if (!inboxTitle.includes('Inbox')) problems.push(`inbox title '${inboxTitle}' (expected to contain 'Inbox')`);
+                const seeded = await pageWikiDe.locator('.wiki-panel .wiki-row', { hasText: 'QA Deutsch Wiki' }).count();
+                if (seeded === 0) problems.push('seeded wiki row missing');
+                await pageWikiDe.screenshot({ path: path.join(outDirArg, 'wiki-german-screenshot.png'), fullPage: true });
+                shots.wikiGerman = true;
+                record('wiki-german', problems.length === 0, problems.length === 0
+                    ? `German Wiki tab: localized placeholder + create/inbox labels, seeded row rendered → wiki-german-screenshot.png`
+                    : problems.join('; '));
+                await pageWikiDe.close();
+            } catch (err) {
+                record('wiki-german', false, err.message);
+            }
+        } else {
+            record('wiki-german', true, 'SKIPPED — no German backend port passed (see qa/run.sh §5g)');
         }
 
         // Browser-phase health: any console error / pageerror / failed request / 4xx-5xx

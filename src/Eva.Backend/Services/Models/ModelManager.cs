@@ -435,7 +435,8 @@ public sealed class ModelManager : IModelManager
                 // reference it with --api-key-file (llama-server b13558, verified).
                 var keyFilePath = apiKey is null ? null : apiKeyFile.Write(apiKey);
                 return BuildLlamaArguments(
-                    manifest, modelDirectory, port, keyFilePath, _options.ContextSize, _options.Ngl);
+                    manifest, modelDirectory, port, keyFilePath,
+                    manifest.ContextSize ?? _options.ContextSize, _options.Ngl);
             },
             HealthPath = "/health",
             UseApiKey = true,
@@ -460,13 +461,17 @@ public sealed class ModelManager : IModelManager
 
     /// <summary>
     /// §6.6 spawn command: <c>-m &lt;gguf&gt; [--mmproj &lt;mmproj&gt;] --host 127.0.0.1
-    /// --port &lt;dynamic&gt; -c &lt;ctx&gt; -ngl &lt;ngl&gt; --api-key-file &lt;0600 temp file&gt;</c>.
-    /// The API key NEVER rides in argv (§9 — <c>/proc/&lt;pid&gt;/cmdline</c> is
-    /// world-readable); <paramref name="apiKeyFilePath"/> points at the owner-only temp
-    /// file llama-server b13558 reads at startup (<c>--api-key-file</c>, verified via
-    /// <c>--help</c>), deleted once the health gate passes. On the
-    /// Linux dev box <c>-ngl</c> defaults to 0 (CPU-only, §8 — the GPU belongs to the
-    /// user-managed Strata server, which Eva never touches).
+    /// --port &lt;dynamic&gt; -c &lt;ctx&gt; -ngl &lt;ngl&gt; [--embedding] --api-key-file
+    /// &lt;0600 temp file&gt;</c>. The API key NEVER rides in argv (§9 —
+    /// <c>/proc/&lt;pid&gt;/cmdline</c> is world-readable); <paramref name="apiKeyFilePath"/>
+    /// points at the owner-only temp file llama-server b13558 reads at startup
+    /// (<c>--api-key-file</c>, verified via <c>--help</c>), deleted once the health gate
+    /// passes. On the Linux dev box <c>-ngl</c> defaults to 0 (CPU-only, §8 — the GPU
+    /// belongs to the user-managed Strata server, which Eva never touches).
+    /// <paramref name="contextSize"/> honours the manifest's per-model override
+    /// (Nemotron embedding pins 2048); <c>--embedding</c> is added ONLY for manifests
+    /// flagged <see cref="ModelManifest.EmbeddingOnly"/> (dedicated embedding runtime,
+    /// §6.6 — never a chat/VLM server).
     /// </summary>
     internal static IReadOnlyList<string> BuildLlamaArguments(
         ModelManifest manifest,
@@ -493,6 +498,9 @@ public sealed class ModelManager : IModelManager
             "-c", contextSize.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "-ngl", ngl.ToString(System.Globalization.CultureInfo.InvariantCulture),
         ]);
+
+        if (manifest.EmbeddingOnly)
+            arguments.Add("--embedding");
 
         if (!string.IsNullOrEmpty(apiKeyFilePath))
         {

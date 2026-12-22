@@ -29,6 +29,63 @@ public sealed class ModelCatalogTests : IDisposable
     }
 
     [Fact]
+    public void BuiltIn_NemotronEmbed1B_IsKnown_WithTheFixed67Contract()
+    {
+        var catalog = new ModelCatalog();
+
+        Assert.Contains(ModelCatalog.NemotronEmbed1BId, catalog.ModelIds);
+        var manifest = catalog.Find(ModelCatalog.NemotronEmbed1BId);
+
+        // §6.7 contract: exact repository revision pinned in the URL (never main),
+        // the spec SHA-256, the real file size, dedicated-embedding spawn flags.
+        Assert.Equal(ModelCatalog.NemotronEmbed1BRevision, manifest.Revision);
+        Assert.True(manifest.EmbeddingOnly, "the embedding runtime is dedicated (§6.6)");
+        Assert.Equal(2048, manifest.ContextSize);
+
+        var file = manifest.MainFile;
+        Assert.Equal("nemotron-3-embed-1b-q4_k_m.gguf", file.FileName);
+        Assert.Contains($"/resolve/{ModelCatalog.NemotronEmbed1BRevision}/", file.Url, StringComparison.Ordinal);
+        Assert.DoesNotContain("/resolve/main/", file.Url, StringComparison.Ordinal);
+        Assert.Equal(ModelCatalog.NemotronEmbed1BGgufSha256, file.Sha256);
+        Assert.Equal(749_352_096, file.SizeBytes); // the HF API's exact byte count
+        Assert.Null(manifest.MmprojFile); // text-only embedding model — no projector
+    }
+
+    [Fact]
+    public void Manifest_ParsesTheUnit2Fields()
+    {
+        var manifest = ModelManifest.Parse("""
+        {
+          "modelId": "custom-embed",
+          "displayName": "Custom",
+          "revision": "deadbeef",
+          "embeddingOnly": true,
+          "contextSize": 1024,
+          "files": [
+            { "fileName": "e.gguf", "url": "https://x.invalid/e", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sizeBytes": 10 }
+          ]
+        }
+        """);
+        Assert.Equal("deadbeef", manifest.Revision);
+        Assert.True(manifest.EmbeddingOnly);
+        Assert.Equal(1024, manifest.ContextSize);
+
+        // Older manifests (no revision/embedding flags) still parse — optional fields.
+        var legacy = ModelManifest.Parse("""
+        {
+          "modelId": "old",
+          "displayName": "Old",
+          "files": [
+            { "fileName": "o.gguf", "url": "https://x.invalid/o", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "sizeBytes": 10 }
+          ]
+        }
+        """);
+        Assert.Null(legacy.Revision);
+        Assert.False(legacy.EmbeddingOnly);
+        Assert.Null(legacy.ContextSize);
+    }
+
+    [Fact]
     public void Find_IsCaseInsensitive()
     {
         var catalog = new ModelCatalog();

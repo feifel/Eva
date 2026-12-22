@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Voice;
+using Eva.Backend.Services.Wiki;
 
 namespace Eva.Backend.Services.Llm;
 
@@ -67,6 +68,12 @@ public sealed class MockLlmProvider : ILlmProvider
         // the two marker families can never cross-dispatch.
         if (lastUser.Contains(VoiceTodoExtractionPrompts.RequestMarker, StringComparison.Ordinal))
             return BuildVoiceTodoProposal(lastUser);
+
+        // Wiki draft requests (§5.5 tab 4 / template 3, Phase 6 Unit 1): a
+        // deterministic, wiki-draft-parseable JSON answer — the whole template-3
+        // pipeline (strict parse → inbox proposal → preview) runs without a model.
+        if (lastUser.Contains(WikiDraftPrompts.RequestMarker, StringComparison.Ordinal))
+            return BuildWikiDraft(lastUser);
 
         // Proposal requests: deterministic, todo-aware JSON (never the echo — the
         // proposal parser would reject it and everything would fall back, hiding the
@@ -214,5 +221,60 @@ public sealed class MockLlmProvider : ILlmProvider
                 },
             },
         });
+    }
+
+    /// <summary>
+    /// Builds the deterministic answer to a wiki draft request
+    /// (<see cref="Wiki.WikiDraftPrompts.RequestMarker"/>): the "User request:" line of
+    /// the prompt becomes a "Mock:"-prefixed title and a deterministic body, so the
+    /// whole template-3 pipeline (strict parse → inbox proposal → preview) is exercised
+    /// end-to-end without a model (§13). ANY parsing surprise degrades to a generic but
+    /// schema-valid draft — the mock must never emit malformed JSON.
+    /// </summary>
+    private static string BuildWikiDraft(string prompt)
+    {
+        try
+        {
+            const string key = "User request: ";
+            string? topic = null;
+            foreach (var line in prompt.Split('\n'))
+            {
+                if (line.StartsWith(key, StringComparison.Ordinal))
+                {
+                    topic = line[key.Length..].Trim();
+                    break;
+                }
+            }
+
+            if (string.IsNullOrEmpty(topic))
+                topic = "the attached context";
+
+            // First ~80 chars, cut at the last space — a readable deterministic title.
+            var budget = Math.Min(80, topic.Length);
+            var cut = topic.AsSpan(0, budget);
+            var lastSpace = cut.LastIndexOf(' ');
+            if (lastSpace > 20)
+                cut = cut[..lastSpace];
+            var title = "Mock: " + cut.ToString().TrimEnd(',', ';', ':');
+
+            return System.Text.Json.JsonSerializer.Serialize(new
+            {
+                title,
+                tags = new[] { "mock" },
+                body = $"Mock wiki body for: {topic}\n\n" +
+                       "Deterministic mock answer — the template-3 pipeline (strict parse → " +
+                       "inbox proposal → preview) ran without a model (§13).",
+            });
+        }
+        catch (Exception)
+        {
+            // Last resort: a generic but schema-valid draft.
+            return System.Text.Json.JsonSerializer.Serialize(new
+            {
+                title = "Mock: wiki draft",
+                tags = Array.Empty<string>(),
+                body = "Mock wiki body — no user request found (deterministic mock path).",
+            });
+        }
     }
 }

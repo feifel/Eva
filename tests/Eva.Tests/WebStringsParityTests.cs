@@ -66,6 +66,48 @@ public sealed class WebStringsParityTests
         Assert.False(en.ContainsKey("todo.placeholder"));
     }
 
+    [Fact]
+    public void Strings_WikiTabKeys_ExistInBothLanguages()
+    {
+        // The Phase-6 Wiki-tab contract (§5.5 tab 4): the panel renders these keys
+        // directly, so a missing key would surface as the raw key string in the UI
+        // (§10). The two placeholder-style keys carry {0} and are checked by the
+        // parity test above; this locks the rest in.
+        var en = EmbeddedSet("en");
+        var de = EmbeddedSet("de");
+
+        foreach (var key in new[]
+        {
+            "wiki.search", "wiki.searchPlaceholder", "wiki.tag", "wiki.tagDisabledHint",
+            "wiki.tagAny", "wiki.sort", "wiki.sortUpdated", "wiki.sortCreated",
+            "wiki.sortTitle", "wiki.newEntry", "wiki.newEntryTitle", "wiki.fieldTitle",
+            "wiki.fieldTags", "wiki.fieldTagsPlaceholder", "wiki.fieldBody", "wiki.create",
+            "wiki.cancel", "wiki.retry", "wiki.inbox", "wiki.inboxPending",
+            "wiki.inboxToggle", "wiki.inboxEmpty", "wiki.inboxLoadFailed",
+            "wiki.searching", "wiki.searchFailed", "wiki.searchResults",
+            "wiki.searchModeFts", "wiki.searchModeFtsHint", "wiki.searchModeHybrid",
+            "wiki.searchModeHybridHint", "wiki.searchEmpty", "wiki.empty",
+            "wiki.emptyFiltered", "wiki.detail", "wiki.loading", "wiki.notFound",
+            "wiki.detailHint", "wiki.created", "wiki.updated", "wiki.source",
+            "wiki.tags", "wiki.sourceContext", "wiki.context", "wiki.contextShort",
+            "wiki.contextOn", "wiki.contextOff", "wiki.contextTooltipOn",
+            "wiki.contextTooltipOff", "wiki.body", "wiki.save", "wiki.edit",
+            "wiki.delete", "wiki.deleteConfirm", "wiki.opFailed", "wiki.saveFailed",
+            "wiki.titleRequired", "wiki.conflictHint", "wiki.approve",
+            "wiki.editApprove", "wiki.discard", "wiki.discardConfirm",
+            "wiki.confidenceTooltip", "wiki.sourceManual", "wiki.sourceChat",
+            "wiki.sourceTodo", "wiki.sourceScreenshot",
+        })
+        {
+            Assert.True(en.ContainsKey(key), $"Strings-en.json is missing '{key}'");
+            Assert.True(de.ContainsKey(key), $"Strings-de.json is missing '{key}'");
+        }
+
+        // The Phase-1 placeholder copy is gone — the tab is real now.
+        Assert.False(en.ContainsKey("wiki.placeholder"));
+        Assert.False(de.ContainsKey("wiki.placeholder"));
+    }
+
     private static Dictionary<string, string> EmbeddedSet(string language)
     {
         var assembly = typeof(WebStrings).Assembly;

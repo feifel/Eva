@@ -1399,7 +1399,8 @@ body {
    worklog-error-block. (No "star-slash" sequences inside this comment — they would
    close it early and swallow the rule below.) */
 
-.todo-panel {
+.todo-panel,
+.wiki-panel {
     display: flex;
     flex-direction: column;
     flex: 1;
@@ -1896,4 +1897,312 @@ body {
 
 .eva-toast-close:hover {
     color: #f0cd8a;
+}
+
+/* ============ Wiki tab (§5.5 tab 4) ============ */
+
+/* Same family discipline as the TODO tab: the panel root shares .todo-panel's
+   geometry, the toolbar reuses worklog-toolbar + the todo-filters/todo-actions
+   clusters, and the inbox review band rides the amber todo-suggestions family
+   (the app's "needs your attention" surface). The rules below are the wiki-
+   specific pieces: rows, chips, the context toggle, the search-result header,
+   the body block, the create card and the inbox-empty strip. */
+
+.wiki-search-input {
+    width: 240px;
+}
+
+/* -- inbox band extras -------------------------------------------------------- */
+
+/* Empty inbox: a designed "inbox zero" strip (icon + hint, same amber family) —
+   the review gate stays discoverable instead of the band vanishing (the TODO
+   band hides when empty; the wiki band is a permanent, honest surface). */
+
+.wiki-inbox-empty {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: #b8a06a;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    padding: 0.15rem 0.1rem 0.05rem;
+}
+
+.wiki-inbox-empty-icon {
+    font-size: 0.95rem;
+    line-height: 1;
+    /* Explicit emoji chain so the glyph never degrades to tofu (todo pattern). */
+    font-family: "Noto Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", sans-serif;
+    opacity: 0.8;
+}
+
+/* Confidence chip on an inbox card (LLM self-rating, when the draft carried one —
+   §5.5 inbox shape). Violet-attention family, muted so it never outshouts the title. */
+
+.wiki-confidence {
+    flex: none;
+    background: #2a2745;
+    border: 1px solid #453f68;
+    border-radius: 999px;
+    color: var(--eva-accent-soft);
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.05rem 0.45rem;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+/* -- entry rows ------------------------------------------------------------------ */
+
+/* Mirrors .todo-row (flex + wrap so the badge cluster drops to a second line
+   instead of starving the title at ~900px — the phase-5 badge-crush fix). */
+
+.wiki-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem 0.5rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: var(--eva-text);
+    font-size: 0.84rem;
+    margin: 0 0 0.3rem;
+    padding: 0.35rem 0.6rem;
+    cursor: pointer;
+}
+
+.wiki-row:hover {
+    background: #21242c;
+}
+
+.wiki-row.active {
+    background: #2a3140;
+    border-color: var(--eva-accent);
+}
+
+.wiki-row-main {
+    flex: 1 1 16ch;
+    /* floor so the title never collapses to an unreadable stub when the badge
+       cluster wraps (same protection as todo-row-main) */
+    min-width: 16ch;
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
+}
+
+.wiki-row-title {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Search-hit snippet (second line of a hit row — the hit shape carries no tags). */
+
+.wiki-row-snippet {
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wiki-tag-chip {
+    flex: none;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 999px;
+    color: var(--eva-muted);
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.05rem 0.5rem;
+    max-width: 16ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.wiki-time {
+    flex: none;
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+/* -- §5.5 chat-context (grounding) toggle ----------------------------------------- */
+
+/* The visible grounding switch: violet-filled when the entry IS chat context,
+   outline+muted when it is not — state at a glance, tooltip explains the effect.
+   Same palette as the violet todo-badge.attach family. */
+
+.wiki-context-chip {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    background: transparent;
+    border: 1px solid var(--eva-border);
+    border-radius: 999px;
+    color: var(--eva-muted);
+    font: inherit;
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.1rem 0.55rem;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.wiki-context-chip:hover {
+    border-color: var(--eva-accent);
+}
+
+.wiki-context-chip.on {
+    background: #2a2745;
+    border-color: #453f68;
+    color: var(--eva-accent-soft);
+}
+
+.wiki-context-chip:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+/* Detail-panel context row: caption + the full-label chip. */
+
+.wiki-context-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+
+/* -- search results header --------------------------------------------------------- */
+
+/* Honest mode signal — the ONLY ranking info rendered (scores differ in sign and
+   scale between fts/bm25 and hybrid/RRF; comparing them across modes is a lie). */
+
+.wiki-results-head {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    margin: 0.1rem 0 0.55rem;
+    padding: 0 0.1rem;
+}
+
+.wiki-results-count {
+    color: var(--eva-muted);
+    font-size: 0.78rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.wiki-mode-badge {
+    border: 1px solid var(--eva-border);
+    border-radius: 999px;
+    color: var(--eva-muted);
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 0.05rem 0.55rem;
+    white-space: nowrap;
+}
+
+.wiki-mode-badge.semantic {
+    background: #2a2745;
+    border-color: #453f68;
+    color: var(--eva-accent-soft);
+}
+
+/* -- detail: body block + conflict hint ---------------------------------------------- */
+
+/* No Markdown renderer in the app (deliberate — no new dependency): the entry body
+   renders as a whitespace-preserving block, the same treatment the chat bubbles
+   use (pre-wrap). Monospace stack keeps the Markdown source honest. */
+
+.wiki-body {
+    margin: 0;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font-family: "Cascadia Mono", "JetBrains Mono", "Fira Mono", monospace;
+    font-size: 0.78rem;
+    line-height: 1.5;
+    padding: 0.5rem 0.6rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 45vh;
+    overflow-y: auto;
+}
+
+.wiki-detail-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+}
+
+/* Provenance note: the conversation GUID is an internal artifact — it renders as a
+   smaller monospace chip (truncated, full value in the tooltip) so the detail meta
+   stays readable (ui-review Phase 6 item 1). */
+.wiki-source-context {
+    word-break: break-word;
+}
+
+.wiki-id {
+    font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+    font-size: 0.85em;
+    opacity: 0.85;
+}
+
+/* 409 → reload + retry-once landed on the latest version — visible, calm notice
+   (amber-attention family, quieter than the error red). */
+
+.wiki-conflict-hint {
+    margin: 0;
+    color: #e0b568;
+    font-size: 0.78rem;
+    line-height: 1.4;
+}
+
+/* -- manual create card ------------------------------------------------------------------- */
+
+/* Inline form card below the toolbar (the app has no dialog framework — the same
+   approach the template manager and the suggestion editors use). Neutral panel,
+   NOT amber: this is compose, not review. */
+
+.wiki-create {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.7rem 1rem 0.8rem;
+    background: var(--eva-panel);
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.wiki-create-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 0.5rem 0.9rem;
+}
+
+.wiki-create-fields .worklog-field {
+    gap: 0.2rem;
+    min-width: 0;
+}
+
+.wiki-create-fields .worklog-input,
+.wiki-create-fields .worklog-textarea {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+/* The body field spans the full row — a knowledge entry is written, not typed in. */
+
+.wiki-create-fields .worklog-field:last-child {
+    grid-column: 1 / -1;
+}
+
+.wiki-create-actions {
+    display: flex;
+    gap: 0.4rem;
 }

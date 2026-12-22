@@ -311,6 +311,171 @@ public sealed class EvaApiClient : IDisposable
         return (proposal, null);
     }
 
+    // -- Wiki (§5.5 tab 4, Phase 6) ------------------------------------------------------
+
+    /// <summary>GET /api/wiki — accepted entries, filtered (empty filters omitted).
+    /// <paramref name="sort"/>: updated | created | title (backend 400s on anything
+    /// else — the panel only ever sends the three constants).</summary>
+    public async Task<IReadOnlyList<WikiEntryDto>> GetWikiEntriesAsync(
+        string? tag,
+        string? sort,
+        CancellationToken ct = default)
+    {
+        var url = "/api/wiki?" + BuildQuery(("tag", tag), ("sort", sort));
+        var result = await _rest.GetFromJsonAsync<List<WikiEntryDto>>(url, Json, ct);
+        return result ?? [];
+    }
+
+    /// <summary>GET /api/wiki/{id} — one entry (used to open a search hit's detail —
+    /// search hits carry no body/hash); null when unknown (404).</summary>
+    public async Task<WikiEntryDto?> GetWikiEntryAsync(string id, CancellationToken ct = default)
+    {
+        using var response = await _rest.GetAsync($"/api/wiki/{Uri.EscapeDataString(id)}", ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<WikiEntryDto>(Json, ct);
+    }
+
+    /// <summary>POST /api/wiki — manual create (directly accepted, §5.5). Returns the
+    /// 201 entry, or the backend's error text on 400/409.</summary>
+    public async Task<(WikiEntryDto? Entry, string? Error)> CreateWikiEntryAsync(
+        WikiCreateDto dto,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            "/api/wiki", JsonContent.Create(dto, options: Json), ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var entry = await response.Content.ReadFromJsonAsync<WikiEntryDto>(Json, ct);
+        return (entry, null);
+    }
+
+    /// <summary>
+    /// PATCH /api/wiki/{id} — user review/edit with the optional <c>expectedHash</c>
+    /// token. <paramref name="Conflict"/> is true on 409 (stale token — the panel
+    /// reloads the entry and retries once with a visible hint, per the tab-4 spec).
+    /// </summary>
+    public async Task<(WikiEntryDto? Entry, string? Error, bool Conflict)> PatchWikiEntryAsync(
+        string id,
+        WikiPatchDto patch,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PatchAsync(
+            $"/api/wiki/{Uri.EscapeDataString(id)}", JsonContent.Create(patch, options: Json), ct);
+
+        if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+            return (null, await ReadErrorAsync(response, ct), true);
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct), false);
+
+        var entry = await response.Content.ReadFromJsonAsync<WikiEntryDto>(Json, ct);
+        return (entry, null, false);
+    }
+
+    /// <summary>DELETE /api/wiki/{id} — false on 404; the error text rides the tuple.</summary>
+    public async Task<(bool Deleted, string? Error)> DeleteWikiEntryAsync(
+        string id,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.DeleteAsync(
+            $"/api/wiki/{Uri.EscapeDataString(id)}", ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (false, await ReadErrorAsync(response, ct));
+
+        return (true, null);
+    }
+
+    /// <summary>POST /api/wiki/{id}/context — the §5.5 grounding toggle. The client
+    /// always sends the explicit target state (the body-less backend toggle is never
+    /// relied on — the UI knows the current state).</summary>
+    public async Task<(WikiEntryDto? Entry, string? Error)> SetWikiContextAsync(
+        string id,
+        bool context,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/wiki/{Uri.EscapeDataString(id)}/context",
+            JsonContent.Create(new WikiContextSetDto(context), options: Json),
+            ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var entry = await response.Content.ReadFromJsonAsync<WikiEntryDto>(Json, ct);
+        return (entry, null);
+    }
+
+    /// <summary>GET /api/wiki/search — full-text (+embedding, Unit 2) search over the
+    /// ACCEPTED entries only. The mode ("fts" | "hybrid") rides the response; scores
+    /// are mode-dependent and never rendered.</summary>
+    public async Task<WikiSearchResponseDto> SearchWikiAsync(
+        string query,
+        int limit = 20,
+        CancellationToken ct = default)
+    {
+        var url = $"/api/wiki/search?q={Uri.EscapeDataString(query)}&limit={limit}";
+        var result = await _rest.GetFromJsonAsync<WikiSearchResponseDto>(url, Json, ct);
+        return result ?? new WikiSearchResponseDto([], "fts");
+    }
+
+    /// <summary>GET /api/wiki/inbox — pending proposals (list shape, no bodies).</summary>
+    public async Task<IReadOnlyList<WikiInboxItemDto>> GetWikiInboxAsync(CancellationToken ct = default)
+    {
+        var result = await _rest.GetFromJsonAsync<List<WikiInboxItemDto>>("/api/wiki/inbox", Json, ct);
+        return result ?? [];
+    }
+
+    /// <summary>GET /api/wiki/inbox/{id} — the proposal WITH its Markdown body (the
+    /// edit-&-approve editor prefills from here); null when unknown (404).</summary>
+    public async Task<WikiInboxDetailDto?> GetWikiInboxDetailAsync(string id, CancellationToken ct = default)
+    {
+        using var response = await _rest.GetAsync($"/api/wiki/inbox/{Uri.EscapeDataString(id)}", ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<WikiInboxDetailDto>(Json, ct);
+    }
+
+    /// <summary>POST /api/wiki/inbox/{id}/approve — moves the proposal into the
+    /// accepted wiki (200 entry body); <paramref name="overrides"/> carry the
+    /// edit-&-approve values (nulls keep the proposal's).</summary>
+    public async Task<(WikiEntryDto? Entry, string? Error)> ApproveWikiInboxAsync(
+        string id,
+        WikiApproveDto? overrides,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/wiki/inbox/{Uri.EscapeDataString(id)}/approve",
+            JsonContent.Create(overrides ?? new WikiApproveDto(), options: Json),
+            ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var entry = await response.Content.ReadFromJsonAsync<WikiEntryDto>(Json, ct);
+        return (entry, null);
+    }
+
+    /// <summary>POST /api/wiki/inbox/{id}/discard — drops a pending proposal (204).</summary>
+    public async Task<(bool Discarded, string? Error)> DiscardWikiInboxAsync(
+        string id,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/wiki/inbox/{Uri.EscapeDataString(id)}/discard", content: null, ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (false, await ReadErrorAsync(response, ct));
+
+        return (true, null);
+    }
+
     /// <summary>
     /// GET /api/state — minimal projection (recording chip + §6.2 degraded-state block);
     /// null when unreachable (the banner/chip simply keep their last known values).

@@ -7,6 +7,7 @@ using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Templates;
 using Eva.Backend.Services.Voice;
+using Eva.Backend.Services.Wiki;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Eva.Backend.Api;
@@ -233,22 +234,30 @@ public static class ApiEndpoints
 
         // Template placeholder preview (§5.3) — rendering lives in Eva.Backend so every
         // client shares one implementation; clients only POST the context values.
+        // {wiki_context} (Phase 6 Unit 1): when the client does not supply one, the
+        // server fills it from the ACCEPTED entries toggled as chat context (§5.5) —
+        // the same producer the chat-send path uses, so live previews match real turns.
         api.MapPost("/templates/{id}/render", async (
             string id,
             [FromBody] TemplateRenderRequestDto dto,
             TemplateStore templates,
+            WikiService wiki,
             CancellationToken ct) =>
         {
             var template = await templates.GetAsync(id, ct);
             if (template is null)
                 return Results.NotFound(new { error = $"template '{id}' not found" });
 
+            var wikiContext = string.IsNullOrWhiteSpace(dto.WikiContext)
+                ? await wiki.BuildContextAsync(ct)
+                : dto.WikiContext;
+
             var body = TemplateRenderer.Render(template.Body, new TemplateContext(
                 Text: dto.Text,
                 Screenshot: dto.Screenshot,
                 Prompt: dto.Prompt,
                 Worklog: dto.Worklog,
-                WikiContext: dto.WikiContext));
+                WikiContext: wikiContext));
             return Results.Json(new TemplateRenderResultDto(body, TemplateRenderer.KnownPlaceholders));
         });
 
@@ -324,6 +333,10 @@ public static class ApiEndpoints
 
         // Todos: quick-add, filters, FTS search, edit, delete + todo-updated SSE (§5.5 tab 1/§6.7/§6.8).
         api.MapTodoEndpoints();
+
+        // Wiki: accepted entries, inbox review gate (approve/discard), FTS search +
+        // chat-context toggle + wiki-updated SSE (§5.5 tab 4/§6.7/§6.8, Phase 6).
+        api.MapWikiEndpoints();
 
         // Audio→TODO: listen toggle, voice-proposal lifecycle, transcript search (§5.4).
         api.MapVoiceTodoEndpoints();

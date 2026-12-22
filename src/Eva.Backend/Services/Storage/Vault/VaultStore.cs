@@ -187,6 +187,70 @@ public sealed class VaultStore
         }
     }
 
+    /// <summary>
+    /// Moves a record to a new vault-relative path in ONE Git commit — the wiki
+    /// approval flow's inbox → accepted move (§6.7: "approving … commits the move").
+    /// The write follows the same discipline as <see cref="WriteRecordAsync"/> (unique
+    /// temp file + rename, in-process write lock); when <paramref name="expectedSourceHash"/>
+    /// is given, an externally-edited source surfaces as
+    /// <see cref="VaultWriteStatus.Conflict"/> instead of moving a changed file.
+    /// Both hash rows are refreshed inside the same lock window — the move never
+    /// interleaves with another writer.
+    /// </summary>
+    /// <returns>Conflict when the target path exists or the source hash mismatched;
+    /// throws <see cref="VaultException"/> when the source file is missing.</returns>
+    public async Task<VaultWriteResult> MoveRecordAsync(
+        string sourceRelativePath,
+        string targetRelativePath,
+        string targetContent,
+        string commitMessage,
+        string? expectedSourceHash = null,
+        CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct);
+        try
+        {
+            var sourceFull = Resolve(sourceRelativePath);
+            if (!File.Exists(sourceFull))
+                throw new VaultException($"move source '{sourceRelativePath}' does not exist");
+
+            if (expectedSourceHash is not null)
+            {
+                var sourceHash = RecordHashing.Compute(await File.ReadAllTextAsync(sourceFull, ct));
+                if (sourceHash != expectedSourceHash)
+                    return new VaultWriteResult(VaultWriteStatus.Conflict, sourceRelativePath, sourceHash);
+            }
+
+            var targetFull = Resolve(targetRelativePath);
+            if (File.Exists(targetFull))
+                return new VaultWriteResult(VaultWriteStatus.Conflict, targetRelativePath,
+                    RecordHashing.Compute(await File.ReadAllTextAsync(targetFull, ct)));
+
+            // Atomic: temp file + rename into place, then drop the source — the single
+            // commit below covers BOTH paths (add -A sees the rename as delete+add).
+            var tmp = Path.Combine(
+                Path.GetDirectoryName(targetFull)!,
+                $"{Path.GetFileName(targetFull)}.{Guid.NewGuid():N}.tmp");
+            await File.WriteAllTextAsync(tmp, targetContent, ct);
+            File.Move(tmp, targetFull, overwrite: true);
+            File.Delete(sourceFull);
+
+            await Git.AddAllAsync(ct);
+            var committed = await Git.CommitAsync(commitMessage, ct);
+
+            await _hashes.SetAsync(targetRelativePath, RecordHashing.Compute(targetContent), ct);
+            await _hashes.DeleteAsync(sourceRelativePath, ct);
+
+            return new VaultWriteResult(VaultWriteStatus.Written, targetRelativePath,
+                RecordHashing.Compute(targetContent),
+                committed ? await LastCommitAsync(ct) : null);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
     public async Task<string?> ReadRecordAsync(string relativePath, CancellationToken ct = default)
     {
         var fullPath = Resolve(relativePath);

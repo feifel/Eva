@@ -1,0 +1,1444 @@
+@implements IAsyncDisposable
+@using System.Globalization
+@inject NavigationManager NavigationManager
+
+@* §5.5 tab 4 — LLM Wiki: the inbox review band (approve / edit & approve / discard),
+   the accepted-entry list with FTS/hybrid search + tag filter + the §5.5 chat-context
+   (grounding) toggle, the manual-create form and the always-present detail column
+   (read / edit with optimistic concurrency / delete). Style + structure mirror the
+   TODO tab (same toolbar rhythm, the same amber "needs your attention" band family,
+   the same detail-column vocabulary). THIN CLIENT: every rendered value comes from
+   the backend API; the only local state is UI state (filters, selection, edit drafts,
+   toolbar messages) — live updates ride the shared SSE stream (wiki-updated), no
+   polling here. *@
+
+<div class="wiki-panel">
+
+    <div class="worklog-toolbar">
+        <div class="todo-filters">
+            <label class="worklog-field">
+                <span>@Strings.Get("wiki.search")</span>
+                <input class="worklog-input wiki-search-input" type="search"
+                       placeholder="@Strings.Get("wiki.searchPlaceholder")"
+                       value="@_searchQuery" @oninput="OnSearchInputAsync" />
+            </label>
+
+            <label class="worklog-field">
+                <span>@Strings.Get("wiki.tag")</span>
+                <select class="worklog-select" value="@_tagFilter"
+                        disabled="@HasSearch"
+                        title="@(HasSearch ? Strings.Get("wiki.tagDisabledHint") : null)"
+                        @onchange="OnTagFilterChanged">
+                    <option value="">@Strings.Get("wiki.tagAny")</option>
+                    @foreach (var tag in TagOptions)
+                    {
+                        <option value="@tag">@tag</option>
+                    }
+                </select>
+            </label>
+
+            <label class="worklog-field">
+                <span>@Strings.Get("wiki.sort")</span>
+                <select class="worklog-select" value="@_sort" @onchange="OnSortChanged">
+                    <option value="updated">@Strings.Get("wiki.sortUpdated")</option>
+                    <option value="created">@Strings.Get("wiki.sortCreated")</option>
+                    <option value="title">@Strings.Get("wiki.sortTitle")</option>
+                </select>
+            </label>
+        </div>
+
+        <div class="todo-actions">
+            @if (_opError is not null)
+            {
+                <span class="todo-op-error">@_opError</span>
+            }
+            <button type="button" class="worklog-btn primary" @onclick="ToggleCreate">
+                ＋ @Strings.Get("wiki.newEntry")
+            </button>
+        </div>
+    </div>
+
+    @* Manual create (§5.5 tab 4: manual entries save DIRECTLY accepted — AI-generated
+       entries must pass through the inbox). Inline form card, same field vocabulary as
+       the todo quick-add/suggestion editors. *@
+    @if (_creating)
+    {
+        <section class="wiki-create">
+            <span class="worklog-detail-caption">@Strings.Get("wiki.newEntryTitle")</span>
+            <div class="wiki-create-fields">
+                <label class="worklog-field">
+                    <span>@Strings.Get("wiki.fieldTitle")</span>
+                    <input class="worklog-input" type="text" maxlength="2048"
+                           value="@_newTitle"
+                           @oninput='e => _newTitle = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("wiki.fieldTags")</span>
+                    <input class="worklog-input" type="text"
+                           placeholder="@Strings.Get("wiki.fieldTagsPlaceholder")"
+                           value="@_newTags"
+                           @oninput='e => _newTags = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("wiki.fieldBody")</span>
+                    <textarea class="worklog-textarea" rows="5" maxlength="65536" value="@_newBody"
+                              @oninput='e => _newBody = e.Value?.ToString() ?? ""'></textarea>
+                </label>
+            </div>
+            @if (_createError is not null)
+            {
+                <p class="worklog-save-error">@_createError</p>
+            }
+            <div class="wiki-create-actions">
+                <button type="button" class="worklog-btn primary"
+                        disabled="@(_createPending || string.IsNullOrWhiteSpace(_newTitle))"
+                        @onclick="CreateEntryAsync">＋ @Strings.Get("wiki.create")</button>
+                <button type="button" class="worklog-btn" @onclick="CancelCreate">
+                    @Strings.Get("wiki.cancel")
+                </button>
+            </div>
+        </section>
+    }
+
+    @* Inbox band (§5.5 tab 4: AI-generated proposals live here until reviewed — the
+       same amber "needs your attention" family as the §5.4 voice-suggestion band).
+       Always rendered: an empty inbox shows a designed "inbox zero" strip, so the
+       review gate stays discoverable instead of vanishing. *@
+    <section class="todo-suggestions">
+        <div class="todo-suggestions-head">
+            <span class="todo-suggestions-title">📥 @Strings.Get("wiki.inbox")</span>
+            @if (_inbox.Count > 0)
+            {
+                <span class="todo-suggestions-count">@string.Format(CultureInfo.InvariantCulture, Strings.Get("wiki.inboxPending"), _inbox.Count)</span>
+            }
+            @if (_inbox.Count > 0)
+            {
+                <button type="button" class="todo-suggestions-toggle"
+                        aria-expanded="@(_inboxCollapsed ? "false" : "true")"
+                        title="@Strings.Get("wiki.inboxToggle")"
+                        @onclick="ToggleInbox">
+                    @(_inboxCollapsed ? "▸" : "▾")
+                </button>
+            }
+        </div>
+        @if (_inbox.Count == 0)
+        {
+            <div class="wiki-inbox-empty">
+                <span class="wiki-inbox-empty-icon" aria-hidden="true">📭</span>
+                <span>@Strings.Get("wiki.inboxEmpty")</span>
+            </div>
+        }
+        else if (!_inboxCollapsed)
+        {
+            @foreach (var proposal in _inbox)
+            {
+                @InboxCard(proposal)
+            }
+        }
+    </section>
+
+    <div class="worklog-body">
+        <div class="worklog-timeline">
+            @if (_loadFailed)
+            {
+                <div class="worklog-error-block">
+                    <p>@Strings.Get("chat.offline")</p>
+                    <button type="button" @onclick="ReloadAllAsync">@Strings.Get("wiki.retry")</button>
+                </div>
+            }
+            else if (HasSearch)
+            {
+                @* Search mode (§5.5: FTS5 + embedding similarity). The mode badge is
+                   the ONLY ranking signal shown — scores are mode-dependent (bm25 vs
+                   RRF) and never rendered or compared across modes. *@
+                @if (_searchFailed)
+                {
+                    <div class="worklog-error-block">
+                        <p>@Strings.Get("wiki.searchFailed")</p>
+                        <button type="button" @onclick="() => RunSearchAsync(_searchQuery)">@Strings.Get("wiki.retry")</button>
+                    </div>
+                }
+                else if (_searchHits is null)
+                {
+                    <p class="worklog-empty">@Strings.Get("wiki.searching")</p>
+                }
+                else if (_searchHits.Count == 0)
+                {
+                    <p class="worklog-empty">@Strings.Get("wiki.searchEmpty")</p>
+                }
+                else
+                {
+                    <div class="wiki-results-head">
+                        <span class="wiki-results-count">🔍 @string.Format(CultureInfo.InvariantCulture, Strings.Get("wiki.searchResults"), _searchHits.Count)</span>
+                        <span class="wiki-mode-badge @(_searchMode == "hybrid" ? "semantic" : "keyword")"
+                              title="@(_searchMode == "hybrid" ? Strings.Get("wiki.searchModeHybridHint") : Strings.Get("wiki.searchModeFtsHint"))">
+                            @(_searchMode == "hybrid" ? Strings.Get("wiki.searchModeHybrid") : Strings.Get("wiki.searchModeFts"))
+                        </span>
+                    </div>
+                    @foreach (var hit in _searchHits)
+                    {
+                        @SearchHitRow(hit)
+                    }
+                }
+            }
+            else if (_entries.Count == 0)
+            {
+                <p class="worklog-empty">@(_tagFilter.Length > 0 ? Strings.Get("wiki.emptyFiltered") : Strings.Get("wiki.empty"))</p>
+            }
+            else
+            {
+                @foreach (var entry in _entries)
+                {
+                    @EntryRow(entry)
+                }
+            }
+        </div>
+
+        @* Detail column — ALWAYS rendered (the Work Log ui-review P4-1 pattern): a
+           designed empty state when nothing is selected, the entry view/edit form
+           when one is picked. The generic detail/meta/field classes are shared with
+           the Work Log + TODO polish. *@
+        <aside class="worklog-detail">
+            <div class="worklog-detail-head">
+                <span class="worklog-detail-caption">@Strings.Get("wiki.detail")</span>
+                @if (_selected is not null || _detailLoading || _detailMissing)
+                {
+                    <button type="button" class="worklog-detail-close"
+                            aria-label="@Strings.Get("common.close")"
+                            @onclick="CloseDetail">✕</button>
+                }
+            </div>
+
+            @if (_selected is null)
+            {
+                @if (_detailLoading)
+                {
+                    <div class="todo-detail-empty">
+                        <span class="todo-detail-empty-icon" aria-hidden="true">📚</span>
+                        <p class="worklog-detail-hint">@Strings.Get("wiki.loading")</p>
+                    </div>
+                }
+                else if (_detailMissing)
+                {
+                    <div class="todo-detail-empty">
+                        <span class="todo-detail-empty-icon" aria-hidden="true">📚</span>
+                        <p class="worklog-detail-hint">@Strings.Get("wiki.notFound")</p>
+                    </div>
+                }
+                else
+                {
+                    <div class="todo-detail-empty">
+                        <span class="todo-detail-empty-icon" aria-hidden="true">📚</span>
+                        <p class="worklog-detail-hint">@Strings.Get("wiki.detailHint")</p>
+                    </div>
+                }
+            }
+            else
+            {
+                <dl class="worklog-detail-meta">
+                    <div><dt>@Strings.Get("wiki.created")</dt><dd>@FormatDateTime(_selected.CreatedAt)</dd></div>
+                    <div><dt>@Strings.Get("wiki.updated")</dt><dd>@FormatDateTime(_selected.UpdatedAt)</dd></div>
+                    <div><dt>@Strings.Get("wiki.source")</dt>
+                        <dd><span class="worklog-badge activity">@SourceLabel(_selected.Source)</span></dd></div>
+                    @if (_selected.Tags.Count > 0)
+                    {
+                        <div><dt>@Strings.Get("wiki.tags")</dt>
+                            <dd class="wiki-detail-tags">
+                                @foreach (var tag in _selected.Tags)
+                                {
+                                    <span class="wiki-tag-chip">@tag</span>
+                                }
+                            </dd></div>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(_selected.SourceContext))
+                    {
+                        @* §5.5: "Inbox proposals preserve their source context" — the
+                           provenance note rides the accepted entry for the record. *@
+                        <div><dt>@Strings.Get("wiki.sourceContext")</dt>
+                            <dd class="wiki-source-context">
+                                @if (SplitConversationId(_selected.SourceContext, out var head, out var convId, out var convTail))
+                                {
+                                    @head<span class="wiki-id" title="@convId">@ShortenId(convId)</span>@convTail
+                                }
+                                else
+                                {
+                                    @_selected.SourceContext
+                                }
+                            </dd>
+                        </div>
+                    }
+                </dl>
+
+                @* §5.5 grounding switch — the same chip as the list row, here with the
+                   full state label. *@
+                <div class="wiki-context-row">
+                    <span class="worklog-detail-caption">@Strings.Get("wiki.context")</span>
+                    @ContextChip(_selected, compact: false)
+                </div>
+
+                @if (!_editing)
+                {
+                    <span class="worklog-detail-caption">@Strings.Get("wiki.body")</span>
+                    @if (string.IsNullOrWhiteSpace(_selected.Body))
+                    {
+                        <p class="worklog-detail-hint">—</p>
+                    }
+                    else
+                    {
+                        @* No Markdown renderer in the app (deliberate — no new
+                           dependency): the entry body renders as a whitespace-preserving
+                           block, the same treatment the chat bubbles use. *@
+                        <pre class="wiki-body">@_selected.Body</pre>
+                    }
+                }
+                else
+                {
+                    <label class="worklog-field">
+                        <span>@Strings.Get("wiki.fieldTitle")</span>
+                        <input class="worklog-input" maxlength="2048" value="@_editTitle"
+                               @oninput='e => _editTitle = e.Value?.ToString() ?? ""' />
+                    </label>
+                    <label class="worklog-field">
+                        <span>@Strings.Get("wiki.fieldTags")</span>
+                        <input class="worklog-input" value="@_editTags"
+                               @oninput='e => _editTags = e.Value?.ToString() ?? ""' />
+                    </label>
+                    <label class="worklog-field">
+                        <span>@Strings.Get("wiki.fieldBody")</span>
+                        <textarea class="worklog-textarea" rows="10" maxlength="65536" value="@_editBody"
+                                  @oninput='e => _editBody = e.Value?.ToString() ?? ""'></textarea>
+                    </label>
+                }
+
+                @if (_saveError is not null)
+                {
+                    <p class="worklog-save-error">@_saveError</p>
+                }
+                @if (_conflictHint is not null)
+                {
+                    @* 409 → reload + retry once landed on the latest version — say so. *@
+                    <p class="wiki-conflict-hint">ℹ️ @_conflictHint</p>
+                }
+
+                <div class="worklog-detail-actions">
+                    @if (_editing)
+                    {
+                        <button type="button" class="worklog-btn primary"
+                                disabled="@(_savePending || string.IsNullOrWhiteSpace(_editTitle))"
+                                @onclick="SaveEditAsync">@Strings.Get("wiki.save")</button>
+                        <button type="button" class="worklog-btn" @onclick="CancelEdit">
+                            @Strings.Get("wiki.cancel")
+                        </button>
+                    }
+                    else
+                    {
+                        <button type="button" class="worklog-btn" @onclick="BeginEdit">
+                            ✎ @Strings.Get("wiki.edit")
+                        </button>
+                        <button type="button" class="worklog-btn todo-delete" disabled="@_deletePending"
+                                @onclick="DeleteEntryAsync">
+                            @(_confirmDelete ? Strings.Get("wiki.deleteConfirm") : Strings.Get("wiki.delete"))
+                        </button>
+                    }
+                </div>
+            }
+        </aside>
+    </div>
+</div>
+
+@code
+{
+    private const int EventReconnectMs = 2000;
+    private const int SearchDebounceMs = 300;
+    private const int SearchLimit = 20;
+
+    /// <summary>The three backend sort constants (GET /api/wiki 400s on anything else).</summary>
+    private const string SortUpdated = "updated";
+
+    private EvaApiClient? _api;
+    private readonly CancellationTokenSource _disposeCts = new();
+
+    private List<WikiEntryDto> _entries = [];
+    private bool _loadFailed;
+    private string? _opError;
+
+    // -- UI state (filters / search) ------------------------------------------------------
+    private string _tagFilter = "";
+    private string _sort = SortUpdated;
+    private string _searchQuery = "";
+    private CancellationTokenSource? _searchCts;
+
+    private List<WikiSearchHitDto>? _searchHits;
+    private string _searchMode = "fts";
+    private bool _searchFailed;
+
+    // -- manual create (§5.5: directly accepted) --------------------------------------------
+    private bool _creating;
+    private string _newTitle = "";
+    private string _newTags = "";
+    private string _newBody = "";
+    private bool _createPending;
+    private string? _createError;
+
+    // -- detail panel (read / edit / delete / context) ---------------------------------------
+    private string? _selectedId;
+    private WikiEntryDto? _selected;
+    private bool _detailLoading;
+    private bool _detailMissing;
+    private bool _editing;
+    private string _editTitle = "";
+    private string _editTags = "";
+    private string _editBody = "";
+    // The hash the user saw WHEN THE EDIT STARTED (review M3): an SSE refresh during
+    // the editing session must not silently re-base the PATCH onto a newer version —
+    // the snapshot keeps the expectedHash contract (§6.7) honest, so an external edit
+    // made mid-edit surfaces as 409 → reload → retry-once instead of a silent clobber.
+    private string? _editHash;
+    private bool _savePending;
+    private string? _saveError;
+    private string? _conflictHint;
+    private bool _confirmDelete;
+    private bool _deletePending;
+    private bool _contextPending;
+
+    // -- inbox review band -------------------------------------------------------------------
+    private List<WikiInboxItemDto> _inbox = [];
+    private bool _inboxCollapsed;
+    private string? _busyInboxId;
+    private string? _inboxError;
+    private string? _confirmDiscardId;
+    private string? _loadingInboxEditId;
+    private string? _editingInboxId;
+    private string _editInboxTitle = "";
+    private string _editInboxTags = "";
+    private string _editInboxBody = "";
+
+    private static bool _stringsLoaded;
+
+    private bool HasSearch => _searchQuery.Trim().Length > 0;
+
+    /// <summary>Distinct tags across the loaded entries (the filter dropdown source —
+    /// same pattern as the TODO project dropdown). Search hits carry no tags, so the
+    /// options come from the last list load.</summary>
+    private IEnumerable<string> TagOptions =>
+        _entries.SelectMany(e => e.Tags)
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(t => t, StringComparer.Ordinal);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!_stringsLoaded)
+        {
+            Strings.Load(Strings.ResolveLanguage());
+            _stringsLoaded = true;
+        }
+
+        _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
+        await ReloadAllAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            // Shared SSE event stream (§5.5): wiki-updated refreshes inbox + list +
+            // detail as applicable. Same wiring as the TODO / Work Log tabs — no polling.
+            _ = Task.Run(EventLoopAsync);
+        }
+    }
+
+    // -- data loading ---------------------------------------------------------------------------
+
+    private async Task ReloadAllAsync()
+    {
+        if (_api is null)
+            return;
+
+        var entriesTask = ReloadEntriesCoreAsync();
+        var inboxTask = ReloadInboxCoreAsync();
+        await Task.WhenAll(entriesTask, inboxTask);
+        StateHasChanged();
+    }
+
+    private async Task ReloadEntriesAsync()
+    {
+        if (_api is null)
+            return;
+
+        await ReloadEntriesCoreAsync();
+        StateHasChanged();
+    }
+
+    private async Task ReloadEntriesCoreAsync()
+    {
+        if (_api is null)
+            return;
+
+        try
+        {
+            // q is NOT sent here — the search endpoint owns query mode; empty filters
+            // are omitted entirely (BuildQuery drops them; the backend treats them as
+            // absent too — Phase-4 rule).
+            _entries = [.. await _api.GetWikiEntriesAsync(
+                NullIfEmpty(_tagFilter), _sort, _disposeCts.Token)];
+            _loadFailed = false;
+        }
+        catch (OperationCanceledException)
+        {
+            return; // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _loadFailed = true; // keep the last rendered data; the error block owns the view
+        }
+    }
+
+    private async Task ReloadInboxAsync()
+    {
+        if (_api is null)
+            return;
+
+        await ReloadInboxCoreAsync();
+        StateHasChanged();
+    }
+
+    private async Task ReloadInboxCoreAsync()
+    {
+        if (_api is null)
+            return;
+
+        try
+        {
+            _inbox = [.. await _api.GetWikiInboxAsync(_disposeCts.Token)];
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            // keep the last known proposals — the band simply shows stale state
+        }
+    }
+
+    /// <summary>Null/empty → null (an unset filter is never sent as an empty param).</summary>
+    private static string? NullIfEmpty(string? value) =>
+        string.IsNullOrEmpty(value) ? null : value;
+
+    // -- filter handlers -------------------------------------------------------------------------
+
+    private async Task OnTagFilterChanged(ChangeEventArgs e)
+    {
+        _tagFilter = e.Value?.ToString() ?? "";
+        await ReloadEntriesAsync();
+    }
+
+    private async Task OnSortChanged(ChangeEventArgs e)
+    {
+        _sort = e.Value?.ToString() ?? SortUpdated;
+        await ReloadEntriesAsync();
+    }
+
+    private async Task OnSearchInputAsync(ChangeEventArgs e)
+    {
+        _searchQuery = e.Value?.ToString() ?? "";
+
+        // Debounce + supersede (the TodoPanel pattern): each keystroke cancels the
+        // pending search; only the newest query hits the API.
+        var superseded = _searchCts;
+        _searchCts = null;
+        superseded?.Cancel();
+        superseded?.Dispose();
+
+        var query = _searchQuery;
+        if (query.Trim().Length == 0)
+        {
+            // Back to list mode — the list itself already reflects the filters.
+            _searchHits = null;
+            _searchFailed = false;
+            await ReloadEntriesAsync();
+            return;
+        }
+
+        var cts = _searchCts = new CancellationTokenSource();
+        try
+        {
+            await Task.Delay(SearchDebounceMs, cts.Token);
+            await RunSearchAsync(query, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // superseded by a newer keystroke
+        }
+        finally
+        {
+            if (ReferenceEquals(_searchCts, cts))
+                _searchCts = null;
+            cts.Dispose();
+        }
+    }
+
+    private async Task RunSearchAsync(string query, CancellationToken? overrideToken = null)
+    {
+        if (_api is null)
+            return;
+
+        _searchFailed = false;
+        try
+        {
+            var result = await _api.SearchWikiAsync(
+                query, SearchLimit, overrideToken ?? _disposeCts.Token);
+            _searchHits = [.. result.Hits];
+            _searchMode = string.Equals(result.SearchMode, "hybrid", StringComparison.OrdinalIgnoreCase)
+                ? "hybrid"
+                : "fts";
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            _searchHits = [];
+            _searchFailed = true;
+        }
+
+        StateHasChanged();
+    }
+
+    // -- manual create (§5.5 tab 4) -----------------------------------------------------------------
+
+    private void ToggleCreate()
+    {
+        _creating = !_creating;
+        _createError = null;
+        StateHasChanged();
+    }
+
+    private void CancelCreate()
+    {
+        _creating = false;
+        _createError = null;
+        _newTitle = "";
+        _newTags = "";
+        _newBody = "";
+        StateHasChanged();
+    }
+
+    private async Task CreateEntryAsync()
+    {
+        var title = _newTitle.Trim();
+        if (title.Length == 0 || _createPending || _api is null)
+            return;
+
+        _createPending = true;
+        _createError = null;
+        try
+        {
+            var (entry, error) = await _api.CreateWikiEntryAsync(
+                new WikiCreateDto(
+                    Title: title,
+                    Body: _newBody.Length == 0 ? null : _newBody,
+                    Tags: ParseTags(_newTags)),
+                _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _createError = error;
+            }
+            else if (entry is not null)
+            {
+                // Render immediately when the new entry actually matches the current
+                // view (the todo quick-add m8 discipline); the wiki-updated SSE echo
+                // reconciles via reload either way.
+                CancelCreate();
+                var matchesView =
+                    !HasSearch &&
+                    (_tagFilter.Length == 0 || entry.Tags.Any(t =>
+                        string.Equals(t, _tagFilter, StringComparison.OrdinalIgnoreCase)));
+                if (matchesView && !_entries.Any(e => e.Id == entry.Id))
+                    _entries.Insert(0, entry);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _createError = Strings.Get("wiki.opFailed");
+        }
+        finally
+        {
+            _createPending = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- detail: open / close -------------------------------------------------------------------------
+
+    /// <summary>Opens the detail for <paramref name="id"/> — from the loaded list when
+    /// present, otherwise fetched by id (a search hit carries no body/hash).</summary>
+    private async Task OpenDetailAsync(string id)
+    {
+        if (_api is null)
+            return;
+
+        _selectedId = id;
+        _detailMissing = false;
+        _saveError = null;
+        _conflictHint = null;
+        _confirmDelete = false;
+        _editing = false;
+
+        var entry = _entries.FirstOrDefault(e => e.Id == id);
+        if (entry is null)
+        {
+            _detailLoading = true;
+            StateHasChanged();
+            try
+            {
+                entry = await _api.GetWikiEntryAsync(id, _disposeCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                entry = null;
+            }
+            _detailLoading = false;
+        }
+
+        if (entry is null)
+        {
+            // Deleted between list load and click (or a stale search hit).
+            _selectedId = null;
+            _selected = null;
+            _detailMissing = true;
+            StateHasChanged();
+            return;
+        }
+
+        SetSelected(entry);
+        StateHasChanged();
+    }
+
+    private void SetSelected(WikiEntryDto entry)
+    {
+        _selected = entry;
+        _editTitle = entry.Title;
+        _editTags = string.Join(", ", entry.Tags);
+        _editBody = entry.Body ?? "";
+    }
+
+    private void CloseDetail()
+    {
+        _selectedId = null;
+        _selected = null;
+        _detailLoading = false;
+        _detailMissing = false;
+        _editing = false;
+        _saveError = null;
+        _conflictHint = null;
+        _confirmDelete = false;
+        StateHasChanged();
+    }
+
+    /// <summary>Re-resolves the open detail after a list reload (the SSE echo or a
+    /// successful mutation): a still-listed entry refreshes in place; an entry that
+    /// left the loaded view (filtered out / search-hit origin) keeps its last known
+    /// state — the panel stays usable either way.</summary>
+    private void ReresolveSelected()
+    {
+        if (_selected is null || _selectedId is null)
+            return;
+
+        var fresh = _entries.FirstOrDefault(e => e.Id == _selectedId);
+        if (fresh is not null)
+        {
+            _selected = fresh;
+            if (!_editing)
+            {
+                _editTitle = fresh.Title;
+                _editTags = string.Join(", ", fresh.Tags);
+                _editBody = fresh.Body ?? "";
+            }
+        }
+    }
+
+    /// <summary>Replaces a stale row/selection with a freshly-answered entry
+    /// (PATCH / context toggle / approve responses).</summary>
+    private void ReplaceEntry(WikiEntryDto updated)
+    {
+        var index = _entries.FindIndex(e => e.Id == updated.Id);
+        if (index >= 0)
+            _entries[index] = updated;
+        else
+            _entries.Insert(0, updated);
+
+        if (_selected?.Id == updated.Id)
+            _selected = updated;
+    }
+
+    // -- detail: edit (PATCH with expectedHash — 409 → reload + retry once) -------------------------
+
+    private void BeginEdit()
+    {
+        if (_selected is null)
+            return;
+
+        _editing = true;
+        _saveError = null;
+        _conflictHint = null;
+        _editTitle = _selected.Title;
+        _editTags = string.Join(", ", _selected.Tags);
+        _editBody = _selected.Body ?? "";
+        _editHash = _selected.Hash; // the version the draft was built from (M3)
+        StateHasChanged();
+    }
+
+    private void CancelEdit()
+    {
+        _editing = false;
+        _saveError = null;
+        _conflictHint = null;
+        if (_selected is { } entry)
+        {
+            _editTitle = entry.Title;
+            _editTags = string.Join(", ", entry.Tags);
+            _editBody = entry.Body ?? "";
+        }
+        StateHasChanged();
+    }
+
+    private async Task SaveEditAsync()
+    {
+        if (_selected is null || _savePending || _api is null)
+            return;
+
+        var id = _selected.Id;
+        var title = _editTitle.Trim();
+        if (title.Length == 0)
+        {
+            _saveError = Strings.Get("wiki.titleRequired");
+            StateHasChanged();
+            return;
+        }
+
+        _savePending = true;
+        _saveError = null;
+        _conflictHint = null;
+        try
+        {
+            var (entry, error, conflict) = await _api.PatchWikiEntryAsync(
+                id,
+                new WikiPatchDto(
+                    Title: title,
+                    Body: _editBody,
+                    Tags: ParseTags(_editTags),
+                    ExpectedHash: _editHash), // the edit-start snapshot — NOT _selected.Hash
+                _disposeCts.Token);
+
+            if (error is null && entry is not null)
+            {
+                ApplySavedEntry(entry);
+                return;
+            }
+
+            if (!conflict)
+            {
+                _saveError = error ?? Strings.Get("wiki.saveFailed");
+                return;
+            }
+
+            // 409 — the durable file changed since our read (external editor, another
+            // surface). Reload the entry for a fresh hash and retry ONCE with the
+            // user's draft; the hint makes the retry visible. A second mismatch is
+            // surfaced, never clobbered (§6.7).
+            var fresh = await _api.GetWikiEntryAsync(id, _disposeCts.Token);
+            if (fresh is null)
+            {
+                _saveError = Strings.Get("wiki.notFound");
+                CloseDetail();
+                return;
+            }
+
+            _selected = fresh;
+            var (retried, retriedError, retriedConflict) = await _api.PatchWikiEntryAsync(
+                id,
+                new WikiPatchDto(
+                    Title: title,
+                    Body: _editBody,
+                    Tags: ParseTags(_editTags),
+                    ExpectedHash: fresh.Hash),
+                _disposeCts.Token);
+
+            if (retriedError is null && retried is not null)
+            {
+                _conflictHint = Strings.Get("wiki.conflictHint");
+                ApplySavedEntry(retried);
+            }
+            else
+            {
+                _saveError = retriedError ?? Strings.Get("wiki.saveFailed");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return; // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _saveError = Strings.Get("wiki.saveFailed");
+        }
+        finally
+        {
+            _savePending = false;
+            StateHasChanged();
+        }
+    }
+
+    private void ApplySavedEntry(WikiEntryDto entry)
+    {
+        ReplaceEntry(entry);
+        _editing = false;
+        SetSelected(entry);
+        _ = ReloadEntriesAsync(); // the SSE echo arrives too — reload is idempotent
+    }
+
+    // -- detail: delete (two-step confirm — the todo/template delete vocabulary) -------------------
+
+    private async Task DeleteEntryAsync()
+    {
+        if (_selected is null || _deletePending || _api is null)
+            return;
+
+        if (!_confirmDelete)
+        {
+            _confirmDelete = true;
+            StateHasChanged();
+            return;
+        }
+
+        var id = _selected.Id;
+        _deletePending = true;
+        _saveError = null;
+        try
+        {
+            var (deleted, error) = await _api.DeleteWikiEntryAsync(id, _disposeCts.Token);
+            if (error is not null)
+            {
+                _saveError = error;
+            }
+            else if (deleted)
+            {
+                CloseDetail();
+                await ReloadEntriesAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            _saveError = Strings.Get("wiki.opFailed");
+        }
+        finally
+        {
+            _deletePending = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- detail/row: §5.5 chat-context (grounding) toggle ---------------------------------------------
+
+    private async Task ToggleContextAsync(WikiEntryDto entry)
+    {
+        if (_contextPending || _api is null)
+            return; // single in-flight toggle — the chips disable meanwhile
+
+        _contextPending = true;
+        _opError = null;
+        try
+        {
+            // The client always sends the EXPLICIT target state (the backend also
+            // supports a body-less flip, but relying on it would race a second
+            // surface's toggle).
+            var (updated, error) = await _api.SetWikiContextAsync(
+                entry.Id, !entry.Context, _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _opError = error;
+            }
+            else if (updated is not null)
+            {
+                ReplaceEntry(updated);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            _opError = Strings.Get("wiki.opFailed");
+        }
+        finally
+        {
+            _contextPending = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- inbox review band (§5.5: approve / edit & approve / discard) ---------------------------------
+
+    private void ToggleInbox()
+    {
+        _inboxCollapsed = !_inboxCollapsed;
+        StateHasChanged();
+    }
+
+    private async Task ApproveInboxAsync(WikiInboxItemDto proposal, WikiApproveDto? overrides)
+    {
+        if (_busyInboxId is not null || _api is null)
+            return;
+
+        _busyInboxId = proposal.Id;
+        _inboxError = null;
+        try
+        {
+            var (entry, error) = await _api.ApproveWikiInboxAsync(
+                proposal.Id, overrides, _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _inboxError = error;
+            }
+            else
+            {
+                // Approved → the proposal leaves the band and the entry joins the
+                // accepted list (searchable + available as chat context from now on).
+                CancelInboxEdit();
+                _confirmDiscardId = null;
+                await ReloadInboxAsync();
+                await ReloadEntriesAsync();
+                if (entry is not null)
+                    ReplaceEntry(entry); // render immediately; the SSE echo reconciles
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            _inboxError = Strings.Get("wiki.opFailed");
+        }
+        finally
+        {
+            _busyInboxId = null;
+            StateHasChanged();
+        }
+    }
+
+    /// <summary>"Edit &amp; approve" — prefills the inline editor from the inbox DETAIL
+    /// endpoint (the list shape carries no body), then approve sends the overrides.</summary>
+    private async Task BeginInboxEditAsync(WikiInboxItemDto proposal)
+    {
+        if (_api is null)
+            return;
+
+        if (_editingInboxId == proposal.Id)
+        {
+            CancelInboxEdit();
+            return;
+        }
+
+        _loadingInboxEditId = proposal.Id;
+        _editingInboxId = null;
+        _inboxError = null;
+        StateHasChanged();
+
+        try
+        {
+            var detail = await _api.GetWikiInboxDetailAsync(proposal.Id, _disposeCts.Token);
+            if (detail is null)
+            {
+                _inboxError = Strings.Get("wiki.inboxLoadFailed");
+                return;
+            }
+
+            _editingInboxId = proposal.Id;
+            _editInboxTitle = detail.Title;
+            _editInboxTags = string.Join(", ", detail.Tags);
+            _editInboxBody = detail.Body ?? "";
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            _inboxError = Strings.Get("wiki.inboxLoadFailed");
+        }
+        finally
+        {
+            _loadingInboxEditId = null;
+            StateHasChanged();
+        }
+    }
+
+    private void CancelInboxEdit()
+    {
+        _editingInboxId = null;
+        _inboxError = null;
+        StateHasChanged();
+    }
+
+    private async Task SaveInboxEditAsync(WikiInboxItemDto proposal)
+    {
+        var title = _editInboxTitle.Trim();
+        if (title.Length == 0 || _busyInboxId is not null)
+            return;
+
+        await ApproveInboxAsync(proposal, new WikiApproveDto(
+            Title: title,
+            Tags: ParseTags(_editInboxTags),
+            Body: _editInboxBody));
+    }
+
+    /// <summary>Discard is destructive (§5.5 review gate) — two-step confirm like the
+    /// todo/template delete.</summary>
+    private async Task DiscardInboxClickAsync(WikiInboxItemDto proposal)
+    {
+        if (_busyInboxId is not null || _api is null)
+            return;
+
+        if (_confirmDiscardId != proposal.Id)
+        {
+            _confirmDiscardId = proposal.Id;
+            StateHasChanged();
+            return;
+        }
+
+        _busyInboxId = proposal.Id;
+        _inboxError = null;
+        try
+        {
+            var (discarded, error) = await _api.DiscardWikiInboxAsync(
+                proposal.Id, _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _inboxError = error;
+            }
+            else if (discarded)
+            {
+                CancelInboxEdit();
+                _confirmDiscardId = null;
+                await ReloadInboxAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            _inboxError = Strings.Get("wiki.opFailed");
+        }
+        finally
+        {
+            _busyInboxId = null;
+            StateHasChanged();
+        }
+    }
+
+    // -- shared SSE event stream (no polling) ----------------------------------------------------------
+
+    private async Task EventLoopAsync()
+    {
+        var ct = _disposeCts.Token;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await foreach (var frame in _api!.OpenEventStreamAsync(ct))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await InvokeAsync(async () => await HandleEventAsync(frame));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                // stream dropped — fall through to the reconnect delay
+            }
+
+            if (ct.IsCancellationRequested)
+                break;
+
+            try
+            {
+                await Task.Delay(EventReconnectMs, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task HandleEventAsync(ServerFrame frame)
+    {
+        if (frame.Type != "wiki-updated")
+            return;
+
+        // Payload: {kind, id, title} — kind ∈ created | updated | deleted |
+        // inbox_added | inbox_approved | inbox_discarded. Every kind refreshes the
+        // inbox + the accepted list; the open detail re-resolves (or closes when the
+        // entry itself was deleted). In search mode the hits re-run too — a stale
+        // result set after a remote mutation would be a lie.
+        var kind = frame.GetString("kind");
+        await ReloadInboxCoreAsync();
+        await ReloadEntriesCoreAsync();
+        if (HasSearch && !string.IsNullOrWhiteSpace(_searchQuery))
+            await RunSearchAsync(_searchQuery);
+
+        if (kind == "deleted" && frame.GetString("id") == _selectedId)
+            CloseDetail();
+        else
+            ReresolveSelected();
+
+        StateHasChanged();
+    }
+
+    // -- row fragments --------------------------------------------------------------------------------
+
+    /// <summary>One accepted-entry row: title + tag chips + source badge + updated-at +
+    /// the §5.5 context chip + detail chevron. Click opens the detail panel; the
+    /// context chip stops propagation so it flips without navigating.</summary>
+    private RenderFragment EntryRow(WikiEntryDto entry) => @<div class="wiki-row @(entry.Id == _selectedId ? "active" : "")"
+         role="button" tabindex="0"
+         @onclick="() => OpenDetailAsync(entry.Id)">
+        <span class="wiki-row-main">
+            <span class="wiki-row-title">@entry.Title</span>
+        </span>
+        @foreach (var tag in entry.Tags)
+        {
+            <span class="wiki-tag-chip">@tag</span>
+        }
+        <span class="todo-badge source" title="@SourceLabel(entry.Source)">@SourceGlyph(entry.Source) @SourceLabel(entry.Source)</span>
+        <span class="wiki-time" title="@Strings.Get("wiki.updated")">@FormatDateTime(entry.UpdatedAt)</span>
+        @ContextChip(entry, compact: true)
+        <svg class="worklog-entry-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+    </div>;
+
+    /// <summary>One search hit: title + snippet (the hit shape carries no tags/source —
+    /// the full entry loads when the detail opens). Scores are NEVER rendered: they
+    /// differ in sign and scale between fts (bm25) and hybrid (RRF) modes.</summary>
+    private RenderFragment SearchHitRow(WikiSearchHitDto hit) => @<div class="wiki-row"
+         role="button" tabindex="0"
+         @onclick="() => OpenDetailAsync(hit.Id)">
+        <span class="wiki-row-main">
+            <span class="wiki-row-title">@hit.Title</span>
+            @if (!string.IsNullOrWhiteSpace(hit.Snippet))
+            {
+                <span class="wiki-row-snippet" title="@hit.Snippet">@Snippet(hit.Snippet, 160)</span>
+            }
+        </span>
+        <svg class="worklog-entry-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+    </div>;
+
+    /// <summary>The §5.5 grounding chip — visible state (violet-filled "in context" vs
+    /// outline "off"), tooltip explains the effect, aria-pressed carries the state for
+    /// assistive tech. Used compact in rows and with the full label in the detail.</summary>
+    private RenderFragment ContextChip(WikiEntryDto entry, bool compact) => @<button type="button"
+        class="wiki-context-chip @(entry.Context ? "on" : "")"
+        aria-pressed="@(entry.Context ? "true" : "false")"
+        disabled="@_contextPending"
+        title="@(entry.Context ? Strings.Get("wiki.contextTooltipOn") : Strings.Get("wiki.contextTooltipOff"))"
+        @onclick:stopPropagation="true"
+        @onclick="() => ToggleContextAsync(entry)">
+        💬 @(compact
+            ? Strings.Get("wiki.contextShort")
+            : entry.Context
+                ? Strings.Get("wiki.contextOn")
+                : Strings.Get("wiki.contextOff"))
+    </button>;
+
+    /// <summary>One pending inbox proposal: title + source badge + confidence + tags +
+    /// created-at, with the §5.5 review controls (Approve / Edit &amp; approve /
+    /// Discard-with-confirm). The edit form expands inline from the inbox detail
+    /// endpoint and approves with the edited overrides.</summary>
+    private RenderFragment InboxCard(WikiInboxItemDto proposal) => @<div class="todo-suggestion">
+        <div class="todo-suggestion-main">
+            <span class="todo-suggestion-title">📥 @proposal.Title</span>
+            <span class="todo-suggestion-meta">
+                <span class="todo-badge source" title="@SourceLabel(proposal.Source)">@SourceGlyph(proposal.Source) @SourceLabel(proposal.Source)</span>
+                @if (proposal.Confidence is { } confidence)
+                {
+                    <span class="wiki-confidence" title="@Strings.Get("wiki.confidenceTooltip")">@FormattableString.Invariant($"{confidence * 100:0.#}%")</span>
+                }
+                @foreach (var tag in proposal.Tags)
+                {
+                    <span class="wiki-tag-chip">@tag</span>
+                }
+                <span class="todo-suggestion-time">@FormatDateTime(proposal.CreatedAt)</span>
+            </span>
+        </div>
+        <div class="todo-suggestion-actions">
+            <button type="button" class="todo-btn primary" disabled="@(_busyInboxId is not null)"
+                    @onclick="() => ApproveInboxAsync(proposal, null)">✓ @Strings.Get("wiki.approve")</button>
+            <button type="button" class="todo-btn"
+                    @onclick="() => BeginInboxEditAsync(proposal)">✎ @Strings.Get("wiki.editApprove")</button>
+            <button type="button" class="todo-btn" disabled="@(_busyInboxId is not null)"
+                    @onclick="() => DiscardInboxClickAsync(proposal)">✕ @(_confirmDiscardId == proposal.Id ? Strings.Get("wiki.discardConfirm") : Strings.Get("wiki.discard"))</button>
+        </div>
+        @if (_loadingInboxEditId == proposal.Id)
+        {
+            <div class="todo-suggestion-edit">
+                <p class="worklog-detail-hint">@Strings.Get("wiki.loading")</p>
+            </div>
+        }
+        @if (_editingInboxId == proposal.Id)
+        {
+            <div class="todo-suggestion-edit">
+                <label class="worklog-field">
+                    <span>@Strings.Get("wiki.fieldTitle")</span>
+                    <input class="worklog-input" maxlength="2048" value="@_editInboxTitle"
+                           @oninput='e => _editInboxTitle = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("wiki.fieldTags")</span>
+                    <input class="worklog-input" value="@_editInboxTags"
+                           @oninput='e => _editInboxTags = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("wiki.fieldBody")</span>
+                    <textarea class="worklog-textarea" rows="6" maxlength="65536" value="@_editInboxBody"
+                              @oninput='e => _editInboxBody = e.Value?.ToString() ?? ""'></textarea>
+                </label>
+                @if (_inboxError is not null)
+                {
+                    <p class="worklog-save-error">@_inboxError</p>
+                }
+                <div class="todo-suggestion-edit-actions">
+                    <button type="button" class="todo-btn primary"
+                            disabled="@(_busyInboxId is not null || string.IsNullOrWhiteSpace(_editInboxTitle))"
+                            @onclick="() => SaveInboxEditAsync(proposal)">✓ @Strings.Get("wiki.approve")</button>
+                    <button type="button" class="todo-btn" @onclick="CancelInboxEdit">
+                        @Strings.Get("wiki.cancel")
+                    </button>
+                </div>
+            </div>
+        }
+    </div>;
+
+    // -- label + formatting helpers --------------------------------------------------------------------
+
+    /// <summary>The four §5.5 wiki source values — badge labels + glyphs (the same
+    /// glyph vocabulary as the TODO source badges where the concept overlaps).</summary>
+    private static string SourceLabel(string source) => source switch
+    {
+        "manual" => Strings.Get("wiki.sourceManual"),
+        "chat" => Strings.Get("wiki.sourceChat"),
+        "todo" => Strings.Get("wiki.sourceTodo"),
+        "screenshot" => Strings.Get("wiki.sourceScreenshot"),
+        _ => source, // unknown wire value — show it verbatim rather than blank
+    };
+
+    private static string SourceGlyph(string source) => source switch
+    {
+        "manual" => "✍",
+        "chat" => "💬",
+        "todo" => "✅",
+        "screenshot" => "📷",
+        _ => "•",
+    };
+
+    private static string FormatDateTime(DateTimeOffset value) =>
+        value.ToLocalTime().ToString("d MMM yyyy, HH:mm", CultureInfo.CurrentCulture);
+
+    private static string Snippet(string text, int max)
+    {
+        var trimmed = text.Replace('\n', ' ').Trim();
+        return trimmed.Length <= max ? trimmed : trimmed[..(max - 1)] + "…";
+    }
+
+    /// <summary>Splits the provenance note "conversation &lt;guid&gt;[ + suffixes]"
+    /// into its human head, the raw conversation id and the trailing text, so the id
+    /// can render as a truncated monospace chip (ui-review Phase 6 item 1 — an internal
+    /// artifact must not read as debug output). False for any other shape (rendered
+    /// as-is).</summary>
+    private static bool SplitConversationId(
+        string? context, out string head, out string convId, out string tail)
+    {
+        head = string.Empty;
+        convId = string.Empty;
+        tail = string.Empty;
+        const string prefix = "conversation ";
+        if (string.IsNullOrEmpty(context) ||
+            !context.StartsWith(prefix, StringComparison.Ordinal))
+            return false;
+
+        var rest = context[prefix.Length..];
+        var space = rest.IndexOf(' ');
+        if (space < 0)
+        {
+            if (rest.Length == 0) return false;
+            convId = rest;
+            return true;
+        }
+        if (space == 0) return false;
+        convId = rest[..space];
+        tail = rest[space..];
+        return true;
+    }
+
+    private static string ShortenId(string id) =>
+        id.Length <= 10 ? id : string.Concat(id.AsSpan(0, 10), "…");
+
+    /// <summary>Comma-separated tag input → trimmed, non-empty, case-insensitively
+    /// deduped list (the backend re-normalizes + caps; this just mirrors its shape).</summary>
+    private static IReadOnlyList<string> ParseTags(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return [];
+
+        var tags = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in raw.Split(','))
+        {
+            var tag = part.Trim();
+            if (tag.Length == 0 || !seen.Add(tag))
+                continue;
+            tags.Add(tag);
+        }
+        return tags;
+    }
+
+    // -- disposal ------------------------------------------------------------------------------------
+
+    public async ValueTask DisposeAsync()
+    {
+        _disposeCts.Cancel();
+        _searchCts?.Cancel();
+        _disposeCts.Dispose();
+        _searchCts?.Dispose();
+        _api?.Dispose();
+        await Task.CompletedTask;
+    }
+}

@@ -398,16 +398,24 @@ public sealed class VaultCacheBuilder
         }
 
         // -- wiki/*.md + wiki/inbox/*.md -------------------------------------------
+        //    Accepted entries mirror the durable file COMPLETELY (body included — the
+        //    FTS leg and chat-context assembly never read the vault per query).
+        //    Embedding columns stay NULL/'none'/0: Unit 2 fills them (BLOB + manual
+        //    cosine — sqlite-vec spike verdict, see EvaCache.WikiSchemaStatements).
+        //    `context` parses leniently ("true"/"1" = on); anything else is off.
         foreach (var file in EnumerateVaultFiles("wiki", "*.md", SearchOption.TopDirectoryOnly))
         {
-            var (fields, _) = Frontmatter.Parse(await File.ReadAllTextAsync(file, ct));
+            var (fields, body) = Frontmatter.Parse(await File.ReadAllTextAsync(file, ct));
             var id = Frontmatter.Get(fields, "id") ?? Path.GetFileNameWithoutExtension(file);
             await using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
                 INSERT OR REPLACE INTO wiki_entries(id, title, path, tags, created_at, updated_at,
+                    body, context, source, source_context,
                     embedding, embedding_model, embedding_dimensions)
-                VALUES ($id, $title, $path, $tags, $created, $updated, NULL, 'none', 0);
+                VALUES ($id, $title, $path, $tags, $created, $updated,
+                        $body, $context, $source, $source_context,
+                        NULL, 'none', 0);
                 """;
             cmd.Parameters.AddWithValue("$id", id);
             AddParam(cmd, "$title", Frontmatter.Get(fields, "title"));
@@ -415,6 +423,11 @@ public sealed class VaultCacheBuilder
             AddParam(cmd, "$tags", Frontmatter.Get(fields, "tags"));
             AddParam(cmd, "$created", Frontmatter.Get(fields, "created_at", "created"));
             AddParam(cmd, "$updated", Frontmatter.Get(fields, "updated_at", "updated"));
+            AddParam(cmd, "$body", body);
+            cmd.Parameters.AddWithValue("$context",
+                IsTruthyFlag(fields, "context") ? 1 : 0);
+            AddParam(cmd, "$source", Frontmatter.Get(fields, "source"));
+            AddParam(cmd, "$source_context", Frontmatter.Get(fields, "source_context"));
             await cmd.ExecuteNonQueryAsync(ct);
             wikiEntries++;
 
@@ -610,6 +623,12 @@ public sealed class VaultCacheBuilder
         }
         return null;
     }
+
+    /// <summary>Lenient truthy parse for boolean-ish frontmatter flags ("true"/"1"/"yes"/"on").</summary>
+    private static bool IsTruthyFlag(IReadOnlyDictionary<string, string> fields, string key) =>
+        fields.TryGetValue(key, out var raw) &&
+        (raw.Trim() is "true" or "1" ||
+         bool.TryParse(raw.Trim(), out var parsed) && parsed);
 
     private sealed record ConversationFile(
         string? Id,

@@ -4,6 +4,7 @@ using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Audio;
 using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
+using Eva.Backend.Services.Embeddings;
 using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.Models;
 using Eva.Backend.Services.Processes;
@@ -13,6 +14,7 @@ using Eva.Backend.Services.Storage.Vault;
 using Eva.Backend.Services.Todos;
 using Eva.Backend.Services.Vision;
 using Eva.Backend.Services.Voice;
+using Eva.Backend.Services.Wiki;
 using Eva.Backend.Services.Worklog;
 using Eva.Web.Components;
 using Microsoft.AspNetCore.Hosting.StaticWebAssets;
@@ -225,6 +227,65 @@ try
         sp.GetRequiredService<EvaEventHub>(),
         sp.GetRequiredService<TodosOptions>().ReminderTickSeconds,
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<ReminderSchedulerService>()));
+
+    // -- Wiki domain core (§5.5 tab 4, Phase 6 Unit 1) ------------------------------------------
+    //    Durable vault-first persistence (accepted entries: Markdown + YAML frontmatter
+    //    under wiki/, conflict-checked RMW, one commit per user-driven mutation) over the
+    //    rebuildable SQLite cache (wiki_entries + FTS). The inbox review gate (approve =
+    //    ONE-commit move inbox → accepted, discard = committed delete) keeps AI-generated
+    //    drafts out of search/context until a user approves them (§6.7/§16). The
+    //    template-3 draft flow (WikiDraftService) bounds its LLM leg at 15 s and ALWAYS
+    //    ends with a durable inbox proposal (strict parse → deterministic fallback).
+    //    Embeddings (Unit 2): BLOB + manual cosine (sqlite-vec spike verdict, see
+    //    EvaCache.WikiSchemaStatements); the lifecycle is gated by wiki:embeddings:enabled
+    //    below — DEFAULT OFF (§13: search stays searchMode:"fts", nothing spawns).
+    builder.Services.AddSingleton(sp => WikiOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<WikiRepository>();
+    builder.Services.AddSingleton<WikiVaultService>(sp => new WikiVaultService(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<WikiRepository>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiVaultService>()));
+    builder.Services.AddSingleton<WikiService>(sp => new WikiService(
+        sp.GetRequiredService<WikiVaultService>(),
+        sp.GetRequiredService<WikiRepository>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<WikiOptions>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiService>(),
+        // null when embeddings are disabled → the hybrid leg is structurally absent.
+        embeddings: sp.GetService<WikiEmbeddingService>()));
+    builder.Services.AddSingleton<WikiDraftService>(sp => new WikiDraftService(
+        sp.GetRequiredService<ILlmProvider>(),
+        sp.GetRequiredService<WikiService>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiDraftService>()));
+
+    // -- Wiki embeddings (§6.7 contract, Phase 6 Unit 2) -------------------------------------------
+    //    DEFAULT OFF — matches the vision:enabled=false precedent (§13: the app runs
+    //    without models; the production default is decided in Phase 7). Disabled →
+    //    EmbeddingProviderFactory returns null, no rebuild pass exists, search stays
+    //    searchMode:"fts" and NOTHING spawns. Enabled → mock (deterministic 2048D
+    //    vectors, no model) or nemotron (the §6.7 dedicated llama-server, lazy spawn on
+    //    first use, -ngl 0 CPU-only on this box, dynamic port, api-key via 0600 file).
+    var embeddingOptions = EmbeddingOptions.Bind(builder.Configuration);
+    builder.Services.AddSingleton(embeddingOptions);
+    if (embeddingOptions.Enabled)
+    {
+        builder.Services.AddSingleton<IEmbeddingProvider>(sp => EmbeddingProviderFactory.Create(
+            embeddingOptions,
+            sp.GetRequiredService<IModelManager>(),
+            handler: null,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Embeddings"))!);
+        builder.Services.AddSingleton<WikiEmbeddingService>(sp => new WikiEmbeddingService(
+            sp.GetRequiredService<WikiRepository>(),
+            sp.GetRequiredService<SettingsRepository>(),
+            sp.GetRequiredService<IEmbeddingProvider>(),
+            embeddingOptions,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiEmbeddingService>()));
+        builder.Services.AddHostedService(sp => new WikiEmbeddingRebuildService(
+            sp.GetRequiredService<WikiEmbeddingService>(),
+            sp.GetRequiredService<WikiRepository>(),
+            embeddingOptions,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiEmbeddingRebuildService>()));
+    }
 
     builder.Services.AddSingleton<ICounterProvider, MockMailCounterProvider>();
     builder.Services.AddSingleton<ICounterProvider, MockTeamsCounterProvider>();

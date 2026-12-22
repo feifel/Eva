@@ -19,8 +19,18 @@ public sealed class EvaCache : IDisposable
     ///     language, text, extraction watermark, vault pointer — audio is NEVER
     ///     persisted, §6.1), `transcripts_fts` lands, and `voice_proposals` tracks the
     ///     LLM todo proposals with their pending/accepted/rejected lifecycle.
+    /// 4 = Phase 6 Unit 1 (Wiki): `wiki_entries` gains the cache-side document columns
+    ///     (body, context toggle, source, source_context) and `wiki_entries_fts` lands
+    ///     — the accepted-wiki FTS leg of §5.5 tab 4 search. Embedding columns stay
+    ///     as they are (NULL/'none'/0 until Unit 2 fills them).
+    /// 5 = Phase 6 Unit 2 (Wiki embeddings): `wiki_entries` gains `embedding_hash`
+    ///     (SHA-256 of the deterministic §6.7 document string the stored vector was
+    ///     computed from) — the idempotence mechanism: an unchanged document + unchanged
+    ///     model identity never re-embeds. §6.7 index identity (model/revision/SHA/dims)
+    ///     lives in the `settings` table (`wiki_embeddings_identity`); a mismatch clears
+    ///     ALL vectors so old and new never mix.
     /// </summary>
-    public const int SchemaVersion = 3;
+    public const int SchemaVersion = 5;
 
     public string ConnectionString { get; }
 
@@ -54,6 +64,21 @@ public sealed class EvaCache : IDisposable
         pragma.CommandText = "PRAGMA journal_mode=WAL;";
         await pragma.ExecuteNonQueryAsync(ct);
 
+        // v4 pre-pass: an EXISTING (pre-v4) wiki_entries table must gain the new
+        // columns BEFORE the shared schema script below creates wiki_entries_fts and
+        // its triggers — SQLite validates trigger column references (new.body …) at
+        // CREATE TRIGGER time and would reject them otherwise. Fresh databases skip
+        // this (the table does not exist yet; SchemaStatements creates the full v4
+        // shape in order). MigrateV3ToV4Async re-runs the same idempotent helper.
+        if (await TableExistsAsync(conn, "wiki_entries", ct))
+            await EnsureWikiV4ColumnsAsync(conn, ct);
+
+        // v5 pre-pass: an EXISTING (pre-v5) wiki_entries table gains embedding_hash
+        // (Unit 2 idempotence mechanism). Independent of the v4 pre-pass — a v3 table
+        // gets both column sets before the schema script + triggers run.
+        if (await TableExistsAsync(conn, "wiki_entries", ct))
+            await EnsureWikiV5ColumnsAsync(conn, ct);
+
         foreach (var statement in SchemaStatements)
         {
             await using var cmd = conn.CreateCommand();
@@ -74,6 +99,10 @@ public sealed class EvaCache : IDisposable
                 await MigrateV1ToV2Async(conn, ct);
             if (current < 3)
                 await MigrateV2ToV3Async(conn, ct);
+            if (current < 4)
+                await MigrateV3ToV4Async(conn, ct);
+            if (current < 5)
+                await MigrateV4ToV5Async(conn, ct);
 
             await using var set = conn.CreateCommand();
             set.CommandText = $"PRAGMA user_version = {SchemaVersion};";
@@ -163,6 +192,112 @@ public sealed class EvaCache : IDisposable
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = statement;
             await cmd.ExecuteNonQueryAsync(ct);
+        }
+    }
+
+    /// <summary>
+    /// v3 → v4 (Phase 6 Unit 1, Wiki):
+    /// <list type="bullet">
+    ///   <item><c>wiki_entries</c> gains the cache-side document columns: <c>body</c>
+    ///     (the Markdown body mirrored from the vault file — the FTS leg needs it and
+    ///     the cache must never require a vault read per search), <c>context</c>
+    ///     (the §5.5 chat-context toggle), <c>source</c> (provenance) and
+    ///     <c>source_context</c> (the inbox proposal's origin note, kept on the
+    ///     accepted entry as provenance). Added one by one, only when missing
+    ///     (idempotent) — a pre-existing v3 table keeps its rows.</item>
+    ///   <item><c>wiki_entries_fts</c> lands (external-content FTS5 over title/tags/
+    ///     body, same trigger pattern as todos/transcripts). INBOX proposals are NEVER
+    ///     indexed here — pending entries stay excluded from search until approval
+    ///     (§6.7/§16 "Wiki inbox"), structurally: there is no inbox FTS table.</item>
+    /// </list>
+    /// Embedding columns (<c>embedding</c>/<c>embedding_model</c>/
+    /// <c>embedding_dimensions</c>) are untouched: Unit 2 fills them; the spike verdict
+    /// (see <see cref="WikiSchemaStatements"/> comment + Services/Wiki/WikiRepository.cs)
+    /// keeps the BLOB fallback — no sqlite-vec native dependency.
+    /// </summary>
+    private static async Task MigrateV3ToV4Async(SqliteConnection conn, CancellationToken ct)
+    {
+        await EnsureWikiV4ColumnsAsync(conn, ct);
+
+        foreach (var statement in WikiSchemaStatements)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = statement;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+    }
+
+    /// <summary>
+    /// v4 → v5 (Phase 6 Unit 2, Wiki embeddings):
+    /// <list type="bullet">
+    ///   <item><c>wiki_entries</c> gains <c>embedding_hash</c> — the SHA-256 (lower hex)
+    ///     of the deterministic §6.7 document string (title + tags + body, truncated per
+    ///     the §6.7 text-prep rule) that the stored vector was computed from. Skip rule:
+    ///     unchanged document + unchanged model identity ⇒ never re-embed. Added one by
+    ///     one, only when missing (idempotent) — a pre-existing v4 table keeps its rows
+    ///     (their embedding_hash stays NULL → the rebuild pass treats them as needing a
+    ///     vector).</item>
+    /// </list>
+    /// The index identity itself (model ID + revision + GGUF SHA-256 + dimensions, §6.7)
+    /// is NOT a column — it lives in the <c>settings</c> table under
+    /// <c>wiki_embeddings_identity</c> (one value per cache, not per row).
+    /// </summary>
+    private static async Task MigrateV4ToV5Async(SqliteConnection conn, CancellationToken ct)
+    {
+        await EnsureWikiV5ColumnsAsync(conn, ct);
+
+        // The FTS table is external-content over wiki_entries and its triggers only
+        // fire on FUTURE mutations — a legacy DB whose rows predate the triggers (or
+        // whose FTS table was missing entirely and got created empty by SchemaStatements
+        // above) would silently lose search. One 'rebuild' command re-derives the whole
+        // index from the content table; idempotent and cheap for a single-user corpus.
+        await using var rebuild = conn.CreateCommand();
+        rebuild.CommandText = "INSERT INTO wiki_entries_fts(wiki_entries_fts) VALUES('rebuild');";
+        await rebuild.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>
+    /// Adds the v5 wiki_entries columns one by one, only when missing (idempotent) —
+    /// called from the InitializeAsync pre-pass (existing pre-v5 tables) and from
+    /// <see cref="MigrateV4ToV5Async"/>.
+    /// </summary>
+    private static async Task EnsureWikiV5ColumnsAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        foreach (var (column, definition) in new[]
+                 {
+                     ("embedding_hash", "TEXT"),
+                 })
+        {
+            if (!await ColumnExistsAsync(conn, "wiki_entries", column, ct))
+            {
+                await using var add = conn.CreateCommand();
+                add.CommandText = $"ALTER TABLE wiki_entries ADD COLUMN {column} {definition};";
+                await add.ExecuteNonQueryAsync(ct);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds the v4 wiki_entries columns one by one, only when missing (idempotent) —
+    /// called from the InitializeAsync pre-pass (existing pre-v4 tables) and from
+    /// <see cref="MigrateV3ToV4Async"/>. A pre-existing v3 table keeps its rows.
+    /// </summary>
+    private static async Task EnsureWikiV4ColumnsAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        foreach (var (column, definition) in new[]
+                 {
+                     ("body", "TEXT"),
+                     ("context", "INTEGER NOT NULL DEFAULT 0"),
+                     ("source", "TEXT"),
+                     ("source_context", "TEXT"),
+                 })
+        {
+            if (!await ColumnExistsAsync(conn, "wiki_entries", column, ct))
+            {
+                await using var add = conn.CreateCommand();
+                add.CommandText = $"ALTER TABLE wiki_entries ADD COLUMN {column} {definition};";
+                await add.ExecuteNonQueryAsync(ct);
+            }
         }
     }
 
@@ -293,6 +428,63 @@ public sealed class EvaCache : IDisposable
         VoiceProposalsTableSql,
         VoiceProposalsStatusSql,
         VoiceProposalsCreatedAtSql,
+    ];
+
+    // -- wiki schema statements (v4, Phase 6 Unit 1) ---------------------------------
+    //    Defined ONCE and referenced from both SchemaStatements (fresh databases) and
+    //    MigrateV3ToV4Async (pre-existing v1–v3 databases, which gain the new
+    //    wiki_entries columns first). All statements are IF NOT EXISTS.
+    //
+    //    EMBEDDING DECISION (sqlite-vec spike, §15 risk 7): the `wiki_entries.embedding`
+    //    BLOB column is the vector store — sqlite-vec is NOT used. Microsoft.Data.Sqlite
+    //    10.0.x DOES expose EnableExtensions()/LoadExtension() and the bundled e_sqlite3
+    //    exports sqlite3_load_extension, so loading is mechanically possible — but only
+    //    with a per-RID native vec0 shared library shipped beside the app and loaded on
+    //    EVERY connection (every repository call opens one). For a single-user wiki
+    //    corpus, BLOB + manual cosine in managed code is dependency-free, identical on
+    //    Linux/Windows (net10.0 rule) and fast enough. Unit 2 implements the embedding
+    //    leg that way.
+    //
+    //    FTS scope: ONLY accepted entries land here. wiki_inbox has NO FTS table —
+    //    pending proposals are structurally excluded from search (§6.7/§16).
+    private const string WikiEntriesFtsSql = """
+        CREATE VIRTUAL TABLE IF NOT EXISTS wiki_entries_fts USING fts5(
+          title, tags, body, content=wiki_entries, content_rowid=rowid);
+        """;
+
+    private const string WikiEntriesAiSql = """
+        CREATE TRIGGER IF NOT EXISTS wiki_entries_ai AFTER INSERT ON wiki_entries BEGIN
+          INSERT INTO wiki_entries_fts(rowid, title, tags, body)
+          VALUES (new.rowid, new.title, new.tags, new.body);
+        END;
+        """;
+
+    private const string WikiEntriesAdSql = """
+        CREATE TRIGGER IF NOT EXISTS wiki_entries_ad AFTER DELETE ON wiki_entries BEGIN
+          INSERT INTO wiki_entries_fts(wiki_entries_fts, rowid, title, tags, body)
+          VALUES ('delete', old.rowid, old.title, old.tags, old.body);
+        END;
+        """;
+
+    private const string WikiEntriesAuSql = """
+        CREATE TRIGGER IF NOT EXISTS wiki_entries_au AFTER UPDATE ON wiki_entries BEGIN
+          INSERT INTO wiki_entries_fts(wiki_entries_fts, rowid, title, tags, body)
+          VALUES ('delete', old.rowid, old.title, old.tags, old.body);
+          INSERT INTO wiki_entries_fts(rowid, title, tags, body)
+          VALUES (new.rowid, new.title, new.tags, new.body);
+        END;
+        """;
+
+    /// <summary>
+    /// The v4 wiki FTS statement set — shared by <see cref="SchemaStatements"/> (fresh
+    /// databases) and <c>MigrateV3ToV4Async</c> (pre-existing databases).
+    /// </summary>
+    public static IReadOnlyList<string> WikiSchemaStatements { get; } =
+    [
+        WikiEntriesFtsSql,
+        WikiEntriesAiSql,
+        WikiEntriesAdSql,
+        WikiEntriesAuSql,
     ];
 
     /// <summary>
@@ -466,13 +658,25 @@ public sealed class EvaCache : IDisposable
         VoiceProposalsStatusSql,
         VoiceProposalsCreatedAtSql,
         // -- wiki -----------------------------------------------------------------
+        //    v4 (Phase 6 Unit 1): body/context/source/source_context mirror the durable
+        //    vault file so search + chat-context assembly never need a vault read per
+        //    query. v5 (Phase 6 Unit 2): embedding_hash is the SHA-256 of the document
+        //    string the stored vector came from (idempotence); the embedding columns
+        //    themselves stay NULL/'none'/0 until the embed lifecycle fills them
+        //    (BLOB + manual cosine — sqlite-vec spike verdict documented above
+        //    WikiSchemaStatements).
         """
         CREATE TABLE IF NOT EXISTS wiki_entries (
           id TEXT PRIMARY KEY, title TEXT, path TEXT NOT NULL,
           tags TEXT, created_at TEXT, updated_at TEXT,
+          body TEXT,
+          context INTEGER NOT NULL DEFAULT 0,
+          source TEXT,
+          source_context TEXT,
           embedding BLOB,
           embedding_model TEXT NOT NULL DEFAULT 'none',
-          embedding_dimensions INTEGER NOT NULL DEFAULT 0
+          embedding_dimensions INTEGER NOT NULL DEFAULT 0,
+          embedding_hash TEXT
         );
         """,
         """
@@ -482,6 +686,11 @@ public sealed class EvaCache : IDisposable
           created_at TEXT, updated_at TEXT
         );
         """,
+        // Accepted-entry FTS (v4) — shared definition with MigrateV3ToV4Async.
+        WikiEntriesFtsSql,
+        WikiEntriesAiSql,
+        WikiEntriesAdSql,
+        WikiEntriesAuSql,
         // -- counters & settings ---------------------------------------------------
         """
         CREATE TABLE IF NOT EXISTS counters (

@@ -8,6 +8,7 @@ using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Templates;
 using Eva.Backend.Services.Todos;
 using Eva.Backend.Services.Vision;
+using Eva.Backend.Services.Wiki;
 
 namespace Eva.Backend.Services.Chat;
 
@@ -78,6 +79,11 @@ public sealed class ChatService
     private readonly TodoRepository? _todoRepository;
     private readonly ActionExecutionService? _actionExecution;
 
+    // Wiki domain (Phase 6 Unit 1) — optional seams: chat-only tests build ChatService
+    // without wiki infrastructure; production DI always supplies them.
+    private readonly WikiService? _wiki;
+    private readonly WikiDraftService? _wikiDraft;
+
     public ChatService(
         ILlmProvider provider,
         ConversationStore store,
@@ -88,7 +94,9 @@ public sealed class ChatService
         // ChatService without todo infrastructure); production DI always supplies them.
         TodosOptions? todosOptions = null,
         TodoRepository? todoRepository = null,
-        ActionExecutionService? actionExecution = null)
+        ActionExecutionService? actionExecution = null,
+        WikiService? wiki = null,
+        WikiDraftService? wikiDraft = null)
     {
         _provider = provider;
         _store = store;
@@ -98,6 +106,8 @@ public sealed class ChatService
         _todosOptions = todosOptions ?? new TodosOptions();
         _todoRepository = todoRepository;
         _actionExecution = actionExecution;
+        _wiki = wiki;
+        _wikiDraft = wikiDraft;
     }
 
     public async IAsyncEnumerable<ChatStreamEvent> StreamTurnAsync(
@@ -129,6 +139,24 @@ public sealed class ChatService
         {
             await foreach (var evt in StreamConfirmationAsync(
                                conversation, _todoRepository, _actionExecution, ct))
+                yield return evt;
+            yield break;
+        }
+
+        // 3c. Wiki draft turn (§5.5 tab 4 / template 3): ANY template whose target is
+        //     "wiki" turns the turn into a wiki-draft turn — the LLM answers with a
+        //     strict-JSON draft, the inbox proposal is written durably and the client
+        //     receives ONE readable preview message (the raw JSON is never streamed to
+        //     the user). Bounded LLM leg (WikiDraftService) — the turn can never hang
+        //     and always ends with an inbox proposal. Template turns are never
+        //     confirm-eligible (IsPlainTurn above), so a wiki draft turn is never
+        //     confirm-eligible either.
+        var draftTemplate = !string.IsNullOrWhiteSpace(turn.TemplateId)
+            ? await _templates.GetAsync(turn.TemplateId, ct)
+            : null;
+        if (draftTemplate?.Target == "wiki" && _wikiDraft is not null)
+        {
+            await foreach (var evt in StreamWikiDraftAsync(conversation, turn, ct))
                 yield return evt;
             yield break;
         }
@@ -219,10 +247,24 @@ public sealed class ChatService
         }
         else
         {
+            var messages = history.Select(m => new LlmMessage(m.Role, m.Content)).ToList();
+
+            // Wiki grounding as SYSTEM context (§5.5: toggled entries are "system
+            // context for local/cloud LLM calls") — plain turns only: template turns
+            // receive the same context through the {wiki_context} placeholder inside
+            // their rendered body (no duplication). MockProvider is unaffected (its
+            // echo reads the last USER message).
+            if (string.IsNullOrWhiteSpace(turn.TemplateId) && _wiki is not null)
+            {
+                var wikiContext = await _wiki.BuildContextAsync(ct);
+                if (!string.IsNullOrWhiteSpace(wikiContext))
+                    messages.Insert(0, new LlmMessage("system", "Wiki context (grounding):\n" + wikiContext));
+            }
+
             var request = new LlmRequest(
                 Messages:
                 [
-                    ..history.Select(m => new LlmMessage(m.Role, m.Content)),
+                    ..messages,
                     new LlmMessage("user", llmContent),
                 ],
                 Attachments: llmAttachments);
@@ -354,6 +396,96 @@ public sealed class ChatService
         };
     }
 
+    // -- wiki draft turns (§5.5 tab 4 / template 3) ---------------------------------------
+
+    /// <summary>
+    /// The wiki-context string for template rendering (null when no wiki service is
+    /// wired or nothing is toggled — the renderer then emits an empty string).
+    /// </summary>
+    private async Task<string?> BuildWikiContextAsync(CancellationToken ct) =>
+        _wiki is null ? null : await _wiki.BuildContextAsync(ct);
+
+    /// <summary>
+    /// The deterministic wiki-draft turn: render the template (with {wiki_context}),
+    /// run the bounded draft pipeline (LLM → strict parse → deterministic fallback),
+    /// persist the inbox proposal durably and stream ONE readable preview message —
+    /// the raw draft JSON never reaches the client. The assistant message is persisted
+    /// once (same vault-first discipline as every turn); wiki-updated(inbox_added) is
+    /// emitted by <see cref="WikiDraftService"/> through <see cref="WikiService"/>.
+    /// </summary>
+    private async IAsyncEnumerable<ChatStreamEvent> StreamWikiDraftAsync(
+        ConversationRecord conversation,
+        ChatTurn turn,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var rendered = await RenderPromptAsync(turn, ct);
+
+        // Manual try/catch (a yield cannot live inside a catch clause — same pattern
+        // as the vision path above): a durable-write surprise surfaces as an `error`
+        // frame with nothing persisted for the turn; GenerateAsync itself swallows
+        // provider faults/parse failures by design, so this is the rare path.
+        WikiDraftOutcome? outcome = null;
+        string? draftError = null;
+        try
+        {
+            outcome = await _wikiDraft!.GenerateAsync(new WikiDraftRequest(
+                rendered.Content,
+                turn.Text,
+                BuildDraftSourceContext(conversation, turn)), ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw; // client disconnect — nothing further is persisted for the turn
+        }
+        catch (Exception ex)
+        {
+            draftError = ex.Message;
+        }
+
+        if (draftError is not null)
+        {
+            yield return new ChatStreamEvent("error", conversation.Id, Error: draftError);
+            yield break;
+        }
+
+        // ONE full assistant message with the readable preview (title + body + the
+        // inbox note) — the user must never see raw draft JSON.
+        yield return new ChatStreamEvent("token", conversation.Id, Text: outcome!.Preview);
+
+        var assistant = await _store.AppendAssistantMessageAsync(conversation, outcome!.Preview, null, ct);
+        _events.Publish(new ServerEvent(
+            "conversation-updated",
+            new { conversationId = conversation.Id, messageId = assistant.Id },
+            DateTimeOffset.UtcNow));
+
+        yield return new ChatStreamEvent("done", conversation.Id, MessageId: assistant.Id);
+    }
+
+    /// <summary>
+    /// Provenance note for the inbox proposal: the conversation id plus an attachment
+    /// summary (text excerpts capped, images as a marker — bytes are NEVER described
+    /// beyond presence, §6.1). Capped again at write time by WikiDraftService.
+    /// </summary>
+    private static string BuildDraftSourceContext(ConversationRecord conversation, ChatTurn turn)
+    {
+        var parts = new List<string> { $"conversation {conversation.Id}" };
+        foreach (var a in turn.Attachments ?? [])
+        {
+            if (a.ImageBytes is { Length: > 0 })
+                parts.Add("screenshot attached");
+            else if (!string.IsNullOrWhiteSpace(a.Text))
+                parts.Add("text attachment: " + ClipForContext(a.Text!));
+        }
+        return string.Join("\n", parts);
+    }
+
+    /// <summary>Context-excerpt clip for the inbox provenance note (500 chars).</summary>
+    private static string ClipForContext(string text)
+    {
+        var trimmed = text.Trim();
+        return trimmed.Length <= 500 ? trimmed : string.Concat(trimmed.AsSpan(0, 500), "…");
+    }
+
     // -- helpers -----------------------------------------------------------------------
 
     /// <summary>The first image attachment of a turn as RAM-only <see cref="ImageInput"/>, or null.</summary>
@@ -395,14 +527,15 @@ public sealed class ChatService
             var template = await _templates.GetAsync(turn.TemplateId, ct)
                              ?? throw new KeyNotFoundException($"template '{turn.TemplateId}' not found");
 
-            // {worklog} (Phase 4) and {wiki_context} (Phase 6) have no producers yet —
-            // the renderer turns absent context into empty strings.
+            // {wiki_context} (Phase 6 Unit 1) is produced from the ACCEPTED entries
+            // toggled as chat context (§5.5); {worklog} still has no producer — the
+            // renderer turns absent context into empty strings (§5.3 semantics).
             content = TemplateRenderer.Render(template.Body, new TemplateContext(
                 Text: string.Join("\n\n", textAttachments),
                 Screenshot: hasImage ? "[screenshot attached]" : null,
                 Prompt: turn.Text,
                 Worklog: null,
-                WikiContext: null));
+                WikiContext: await BuildWikiContextAsync(ct)));
         }
         else
         {

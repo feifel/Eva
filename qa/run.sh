@@ -46,7 +46,7 @@ rm -f "$OUT_DIR/screenshot.png" "$WIDGET_SHOT" "$OUT_DIR/chat-screenshot.png" "$
 rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-transcribed-screenshot.png"
 rm -f "$OUT_DIR/worklog-screenshot.png" "$OUT_DIR/widget-rec-screenshot.png"
 rm -f "$OUT_DIR/todo-screenshot.png" "$OUT_DIR/todo-band-screenshot.png" "$OUT_DIR/todo-german-screenshot.png"
-rm -f "$OUT_DIR/widget-audio-screenshot.png"
+rm -f "$OUT_DIR/widget-audio-screenshot.png" "$OUT_DIR/wiki-screenshot.png" "$OUT_DIR/wiki-german-screenshot.png"
 
 BACKEND_PID=""
 SHELL_PID=""
@@ -1238,7 +1238,7 @@ print("e2e folded:", ", ".join(f"{r['name']}={'pass' if r['pass'] else 'FAIL'}" 
 PY
 else
     tail -10 "$RUNTIME_DIR/e2e.log" >&2
-    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors todo-crud todo-doit chat-confirm-bound chat-confirm-unbound todo-ui todo-voice-accept todo-german; do
+    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors todo-crud todo-doit chat-confirm-bound chat-confirm-unbound todo-ui todo-voice-accept todo-german wiki-manual-create wiki-inbox-template3 wiki-inbox-approve wiki-inbox-edit-approve wiki-inbox-discard wiki-search-fts wiki-context-toggle wiki-conflict wiki-ui wiki-german; do
         add_check "$name" "false" "run.mjs produced no e2e.json (see runtime/e2e.log)"
     done
 fi

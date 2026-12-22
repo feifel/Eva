@@ -47,6 +47,33 @@ public sealed class ModelManifest
     public required string DisplayName { get; init; }
     public required IReadOnlyList<ModelFileEntry> Files { get; init; }
 
+    /// <summary>
+    /// The EXACT repository revision this manifest is pinned to (the Git commit SHA a
+    /// <c>resolve/&lt;revision&gt;/…</c> URL resolves against) — §6.7 index identity:
+    /// a revision change is a model change and forces a full embedding-index rebuild.
+    /// Optional (older manifests predate it); when absent the pinned revision lives
+    /// only in the file URLs.
+    /// </summary>
+    [JsonPropertyName("revision")]
+    public string? Revision { get; init; }
+
+    /// <summary>
+    /// Dedicated embedding model (§6.6 "Dedicated embedding runtime"): the spawned
+    /// llama-server gets <c>--embedding</c> (restricts it to the embedding use case —
+    /// never a chat/VLM server). Optional, default false.
+    /// </summary>
+    [JsonPropertyName("embeddingOnly")]
+    public bool EmbeddingOnly { get; init; }
+
+    /// <summary>
+    /// Per-model llama-server <c>-c</c> context size override (§6.6). Optional —
+    /// <c>null</c> falls back to the shared <c>models:contextSize</c> (8192). The
+    /// Nemotron embedding model pins 2048 (document strings are truncated to fit;
+    /// §6.7 text-prep rule).
+    /// </summary>
+    [JsonPropertyName("contextSize")]
+    public int? ContextSize { get; init; }
+
     /// <summary>The primary GGUF (everything that is not an mmproj file).</summary>
     public ModelFileEntry MainFile =>
         Files.FirstOrDefault(f => !f.FileName.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase))
