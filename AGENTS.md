@@ -226,7 +226,7 @@ yourself.
   default-off ×2, German backend, widget audio chip). QA PASS 54/54 on an unlocked
   session; DoD proven: voice TODO appears with suggestion + todo suggestion executes
   end-to-end. Next: **Phase 6** (Wiki maintenance).
-- **Phase 6 done** (2026-12-22): wiki maintenance —
+- **Phase 6 done** (commit `9b4b810`, 2026-12-22): wiki maintenance —
   **Domain:** accepted entries as Markdown+YAML-frontmatter files in vault
   `wiki/<slug>-<idslice>.md` (slug frozen at creation; the `context:` boolean is the
   §5.5 chat-grounding toggle; no `status` key — accepted-ness structural), pending
