@@ -30,4 +30,16 @@ public sealed class StateApiClient : IStateApiClient
         var status = await response.Content.ReadFromJsonAsync<RecordingStatusDto>(Json, ct);
         return status ?? throw new HttpRequestException("POST /api/state/recording/screen returned an empty body");
     }
+
+    public async Task<AudioTodoDto> ToggleAudioTodoAsync(bool enabled, CancellationToken ct = default)
+    {
+        using var response = await _http.PostAsync(
+            "/api/voice/todo-listen",
+            JsonContent.Create(new AudioTodoToggleDto(enabled), options: Json),
+            ct);
+        response.EnsureSuccessStatusCode();
+
+        var state = await response.Content.ReadFromJsonAsync<AudioTodoDto>(Json, ct);
+        return state ?? throw new HttpRequestException("POST /api/voice/todo-listen returned an empty body");
+    }
 }

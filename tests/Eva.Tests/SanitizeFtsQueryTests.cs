@@ -12,10 +12,10 @@ public sealed class SanitizeFtsQueryTests
 {
     [Theory]
     [InlineData("a:b", "a b")]                 // column filter colon → token split
-    [InlineData("NEAR(", "NEAR")]              // operator syntax → bare word
+    [InlineData("NEAR(", "\"NEAR\"")]           // operator keyword → quoted phrase (never a syntax error)
     [InlineData("\"x\"", "x")]                 // phrase quotes → bare word
-    [InlineData("and", "and")]                 // bare operator word passes through as a token
-    [InlineData("NOT OR", "NOT OR")]           // ditto, multi-word
+    [InlineData("and", "\"and\"")]             // operator keyword colliding with a word → quoted
+    [InlineData("NOT OR", "\"NOT\" \"OR\"")]   // ditto, multi-word (bare 'NOT OR' is a MATCH syntax error)
     [InlineData("", null)]                     // empty → null (caller answers empty set)
     [InlineData("   ", null)]                  // whitespace only → null
     [InlineData("...!!!@#$%", null)]           // no word characters → null

@@ -187,11 +187,51 @@ yourself.
   (0.65 opacity, ≥3:1). Also fixed the ModelDownloaderTests progress flake (sync
   IProgress recorder — ThreadPool delivery had no ordering guarantee).
   Next: **Phase 5** (TODO list + Audio→TODO + action handlers).
+- **Phase 5 done** (2026-12-22): todo maintenance —
+  **Domain:** todos as Markdown+YAML-frontmatter files in vault `todos/` (source of
+  truth, conflict-checked RMW w/ expectedHash), SQLite cache + FTS5 + cache-miss
+  self-heal + startup rebuild (schema v2); REST+SSE (`/api/todos`, filters
+  status/source/project/q, quick-add, PATCH/DELETE, `todo-updated` events).
+  **Actions (§6.8):** registry with the 5 platform-independent handlers
+  (`todo.create`, `todo.schedule_reminder`, `wiki.create_entry` → `wiki/inbox/` only,
+  `text.copy` wl-copy/xclip seam, `url.open` http/https-only xdg-open seam),
+  single-flight execution, outcomes logged back onto the todo record;
+  `ReminderSchedulerService` (30 s sweep, batched writes, `notification` SSE);
+  **chat confirmation:** "ok, please do this" (config-bound EN+DE phrase list)
+  intercepted before the LLM call — executes ONLY the conversation-bound pending
+  action via the same single-flight path; unbound → deterministic clarification,
+  nothing executes. **Proposals:** every todo gets ≥1 proposal guaranteed (LLM
+  strict parse → deterministic fallback due→reminder else text.copy; MockProvider
+  marker-dispatched per §13).
+  **Audio→TODO (§5.4):** toggle → rolling mic capture (fixed ~30 s chunks + RMS
+  trailing-silence trim, no VAD model — §16 deviation), audio RAM-only (§6.1 —
+  sidecar spool pinned to the endpoint cap after review M1), STT via sidecar,
+  transcripts → vault `voice/transcripts/*.jsonl` + FTS5, LLM extraction pass
+  (90 s tick, normalized-title dedupe) → voice proposals persisted in
+  `voice/proposals.json` (accept → real todo `source=voice` + ≥1 proposal;
+  reject/edit while pending), `AudioRecording` indicator + SSE events; default OFF;
+  config-gated E2E fixture seam for QA.
+  **UI:** Blazor TODO tab (list/filters/quick-add/detail-edit, per-row proposal strip
+  w/ "Do it" + outcome, voice-suggestion band accept/edit/reject, reminder toasts),
+  widget Audio→TODO chip (red ● live / violet armed; Talk disabled while listening —
+  shared mic) + tray red dot; i18n web 156/156 + shell 70/70 with machine parity
+  tests. Review: code-review FIX-THEN-SHIP — M1 (sidecar spooled >1 MB mic audio to
+  disk, §6.1 violation → `MultiPartParser.spool_max_size` pin) + M2 (unbounded inline
+  LLM on quick-add/accept/chat-confirm → 15 s bounded CTS → deterministic fallback)
+  + m3 (reminders on done todos) + m5/m6/m8/m9 fixed; ui-review **8.5/10 SHIP**
+  (TODO tab meets/beats the Work Log 8/10 bar) → Talk-disabled inversion, 900px
+  badge-crush, proposal-card dead space + detail empty state fixed.
+  663/663 xUnit + sidecar pytest 18; harness grown to 54 checks (+15: todo CRUD,
+  "Do it" w/ SSE proof, chat-confirm bound+unbound, voice roundtrip via the E2E seam,
+  default-off ×2, German backend, widget audio chip). QA PASS 54/54 on an unlocked
+  session; DoD proven: voice TODO appears with suggestion + todo suggestion executes
+  end-to-end. Next: **Phase 6** (Wiki maintenance).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
-  widget buttons Partial/Screen inert (Phase 8; Talk + Rec active since Phases 3/4);
-  Blazor TODO/Wiki tabs placeholders (Phases 5/6; Work Log live since Phase 4); image
+  widget buttons Partial/Screen inert (Phase 8; Talk + Rec active since Phases 3/4,
+  Audio→TODO active since Phase 5); Blazor Wiki tab placeholder (Phase 6; TODO live
+  since Phase 5, Work Log since Phase 4); image
   attachments metadata-only in vault + thread (SPECS §16); German TTS (`omar`)
   synthesizes but is not own-ears tested (§15 risk 5, Piper fallback ready as engine-seam
   drop-in); STT language for Talk is config-default (EN) — `de` selectable via transcribe
@@ -202,6 +242,21 @@ yourself.
   voice-contract error-shape unification deferred (pre-existing); locked desktop blocks
   the XTEST widget checks (harness skips/fails them with an actionable detail —
   verified live on an unlocked session).
+- Phase-5 limitations (deliberate): chat confirmation is API-complete and tested but
+  has NO production UI producer of conversation-bound actions yet — a typed
+  "ok, please do this" always lands in the clarification branch until a chat→action
+  flow binds proposals (code-review m7); proposal LLM leg bounded to 15 s then
+  deterministic fallback (quick-add latency is bounded, not backgrounded);
+  action single-flight is in-process only (single-process app); reminder dueAt is
+  attach-time immutable (09:00 UTC convention, no edit UI yet); vault
+  "must-not-exist" write mode for GUID-suffixed creates deferred (TOCTOU window is
+  vanishingly small, code-review m4); extraction watermark is cache-only — a cache
+  rebuild re-processes transcripts (dedupe keeps the proposal set stable, m10);
+  native date input follows the browser locale (`mm/dd/yyyy` under DE — ui-review
+  item 5); suggestion band eats ~330px on short viewports (collapse toggle exists,
+  item 6); system-audio loopback for Audio→TODO is seam-only (Phase 8, NAudio/WASAPI
+  + PipeWire monitor); Audio→TODO capture yields to Talk (409 on collision) — no
+  mixer in v1.
 - `tests/smoke.spec.ts` + `playwright.config.ts` are a placeholder seed for the QA
   harness (it grows in Phases 1–3; see the `qa` agent's contract). The substantive
   E2E verification is `bash qa/run.sh <label>` → `qa/out/<label>/report.json`.

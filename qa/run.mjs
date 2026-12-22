@@ -33,11 +33,15 @@ if (!outDirArg) {
 }
 const port = portArg || '5080';
 const base = `http://127.0.0.1:${port}`;
+// Phase-5 German spot-check backend (run.sh starts a second instance with
+// EVA_LANGUAGE=de and NO E2E env on this port; empty = skip the German check).
+const dePort = process.argv[4] || '';
+const deBase = dePort ? `http://127.0.0.1:${dePort}` : null;
 const vaultDir = path.join(outDirArg.replace(/\/+$/, ''), 'runtime', 'vault');
 const e2ePath = path.join(outDirArg.replace(/\/+$/, ''), 'e2e.json');
 
 const checks = [];
-const shots = { main: false, chat: false, worklog: false };
+const shots = { main: false, chat: false, worklog: false, todo: false, todoBand: false, todoGerman: false };
 let conversationId = null;
 
 const record = (name, pass, detail) => {
@@ -263,6 +267,192 @@ try {
     record('chat-cancel', false, err.message);
 }
 
+// -- 4b. Phase-5 todo CRUD + action execution + chat confirmation (§5.5/§6.8) -------------
+const postJson = async (url, body) => {
+    const res = await fetch(base + url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+    });
+    let parsed = null;
+    try { parsed = await res.json(); } catch { /* 204 has no body */ }
+    return { code: res.status, body: parsed };
+};
+const patchJson = async (url, body) => {
+    const res = await fetch(base + url, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body ?? {}),
+    });
+    let parsed = null;
+    try { parsed = await res.json(); } catch { /* no body */ }
+    return { code: res.status, body: parsed };
+};
+const deleteJson = async (url) =>
+    (await fetch(base + url, { method: 'DELETE' })).status;
+
+// SSE listener for /api/events — proves todo-updated really broadcasts (§5.5).
+const startEventSse = () => {
+    const frames = [];
+    const ac = new AbortController();
+    (async () => {
+        try {
+            const res = await fetch(`${base}/api/events`, { signal: ac.signal });
+            const reader = res.body.getReader();
+            const dec = new TextDecoder();
+            let buf = '';
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buf += dec.decode(value, { stream: true });
+                let sep;
+                while ((sep = buf.indexOf('\n\n')) !== -1) {
+                    const raw = buf.slice(0, sep);
+                    buf = buf.slice(sep + 2);
+                    for (const line of raw.split('\n')) {
+                        if (!line.startsWith('data: ')) continue;
+                        try { frames.push(JSON.parse(line.slice(6))); } catch { /* partial */ }
+                    }
+                }
+            }
+        } catch { /* aborted */ }
+    })();
+    return { frames, stop: () => ac.abort() };
+};
+
+// -- todo-crud: quick-add carries ≥1 pending proposal; read/edit/done/delete ----------------
+try {
+    const problems = [];
+    const created = await postJson('/api/todos', { title: `${unique}-crud`, body: 'qa crud body' });
+    if (created.code !== 201 || !created.body?.id) throw new Error(`POST /api/todos → HTTP ${created.code}`);
+    const todoId = created.body.id;
+    const pending = (created.body.actions || []).filter((a) => a.status === 'pending');
+    if (pending.length === 0) problems.push('201 body carries no pending proposal (§5.5)');
+    const got = await getJson(`/api/todos/${todoId}`);
+    if (got.id !== todoId) problems.push('GET one mismatch');
+    const patched = await patchJson(`/api/todos/${todoId}`, { title: `${unique}-crud-edited` });
+    if (patched.code !== 200) problems.push(`PATCH title → HTTP ${patched.code}`);
+    else if (patched.body?.title !== `${unique}-crud-edited`) problems.push('PATCH title not applied');
+    const donePatched = await patchJson(`/api/todos/${todoId}`, { status: 'done' });
+    if (donePatched.code !== 200 || donePatched.body?.status !== 'done') problems.push(`PATCH status done → HTTP ${donePatched.code} ${donePatched.body?.status}`);
+    const badPatch = await patchJson(`/api/todos/${todoId}`, { status: 'bogus' });
+    if (badPatch.code !== 400) problems.push(`invalid status → HTTP ${badPatch.code} (expected 400)`);
+    const miss = await fetch(`${base}/api/todos/qa-does-not-exist-000`);
+    if (miss.status !== 404) problems.push(`unknown id → HTTP ${miss.status}`);
+    const delCode = await deleteJson(`/api/todos/${todoId}`);
+    if (delCode !== 204) problems.push(`DELETE → HTTP ${delCode}`);
+    const afterDel = await fetch(`${base}/api/todos/${todoId}`);
+    if (afterDel.status !== 404) problems.push(`GET after delete → HTTP ${afterDel.status}`);
+    record('todo-crud', problems.length === 0, problems.length === 0
+        ? `quick-add 201 with ${pending.length} pending proposal → read/PATCH(title)/PATCH(done) 200, invalid status 400, unknown 404, DELETE 204, GET-after-delete 404`
+        : problems.join('; '));
+} catch (err) {
+    record('todo-crud', false, err.message);
+}
+
+// -- todo-doit: execute a headless-safe reminder proposal → outcome + todo-updated SSE ------
+try {
+    const created = await postJson('/api/todos', { title: `${unique}-doit`, due: '2027-06-01' });
+    if (created.code !== 201) throw new Error(`POST /api/todos → HTTP ${created.code}`);
+    const todoId = created.body.id;
+    const action = (created.body.actions || []).find((a) => a.handlerId === 'todo.schedule_reminder' && a.status === 'pending');
+    if (!action) throw new Error(`no pending schedule_reminder proposal on a due-dated todo (actions=${JSON.stringify(created.body.actions?.map((a) => a.handlerId))})`);
+
+    const sse = startEventSse();
+    await sleep(600);
+    const exec = await postJson(`/api/actions/${action.id}/execute`);
+    if (exec.code !== 200 || exec.body?.success !== true) throw new Error(`execute → HTTP ${exec.code} ${JSON.stringify(exec.body)?.slice(0, 120)}`);
+    if (!/Reminder set/.test(exec.body.outcomeText || '')) throw new Error(`outcome text '${exec.body.outcomeText}'`);
+    const after = await getJson(`/api/todos/${todoId}`);
+    const act = (after.actions || []).find((a) => a.id === action.id);
+    if (act?.status !== 'executed') throw new Error(`action status '${act?.status}' after execute`);
+    if (!act.executedAt) throw new Error('executedAt missing on the executed action');
+    await sleep(800);
+    const sseHit = sse.frames.find((f) => f.type === 'todo-updated' && f.payload?.id === todoId);
+    sse.stop();
+    record('todo-doit', !!sseHit, sseHit
+        ? `execute → 200 success ("${exec.body.outcomeText}"), action executed + executedAt, todo-updated SSE frame observed`
+        : 'execute succeeded but NO todo-updated SSE frame for the todo');
+    await deleteJson(`/api/todos/${todoId}`);
+} catch (err) {
+    record('todo-doit', false, err.message);
+}
+
+// -- chat-confirm-bound: "ok, please do this" executes the PENDING action bound to the conv --
+try {
+    const { frames } = await streamChat({ text: `bind probe ${unique}` });
+    const convA = frames[0]?.payload?.conversationId;
+    if (!convA) throw new Error('no conversation id from the bind probe');
+    const created = await postJson('/api/todos', { title: `${unique}-confirm` });
+    if (created.code !== 201) throw new Error(`POST /api/todos → HTTP ${created.code}`);
+    const todoId = created.body.id;
+    const attach = await postJson(`/api/todos/${todoId}/actions`, {
+        handlerId: 'todo.schedule_reminder',
+        title: 'QA bound reminder',
+        context: { dueAt: '2027-06-01T09:00:00Z' },
+        conversationId: convA,
+    });
+    if (attach.code !== 201 || !attach.body?.id) throw new Error(`attach bound action → HTTP ${attach.code}`);
+    const actionId = attach.body.id;
+
+    const conf = await streamChat({ text: 'ok, please do this', conversationId: convA });
+    const problems = [];
+    const confTokens = conf.frames.filter((f) => f.type === 'chat-token').map((f) => f.payload?.text || '').join('');
+    const confLast = conf.frames[conf.frames.length - 1];
+    if (conf.frames.some((f) => f.type === 'chat-error')) problems.push('chat-error frame');
+    if (!confLast || confLast.type !== 'chat-done') problems.push(`stream did not end with chat-done (${confLast?.type})`);
+    if (!confTokens.includes('Done')) problems.push(`confirmation answer lacks "Done": '${confTokens.slice(0, 80)}'`);
+    const after = await getJson(`/api/todos/${todoId}`);
+    const act = (after.actions || []).find((a) => a.id === actionId);
+    if (act?.status !== 'executed') problems.push(`bound action status '${act?.status}' after confirmation`);
+    if (!/Reminder set/.test(act?.outcomeText || '')) problems.push(`outcome text '${act?.outcomeText}'`);
+    const conv = await getJson(`/api/conversations/${convA}`);
+    const msgs = conv.messages || [];
+    const last = msgs[msgs.length - 1];
+    if (last?.role !== 'assistant' || !last.content.includes('Done')) problems.push('confirmation outcome not persisted in the conversation');
+    record('chat-confirm-bound', problems.length === 0, problems.length === 0
+        ? `"ok, please do this" executed the conversation-bound reminder (outcome "${act.outcomeText.slice(0, 40)}…"), persisted as the assistant turn`
+        : problems.join('; '));
+    await deleteJson(`/api/todos/${todoId}`);
+} catch (err) {
+    record('chat-confirm-bound', false, err.message);
+}
+
+// -- chat-confirm-unbound: a fresh conversation confirms NOTHING (clarification only) --------
+try {
+    const { frames } = await streamChat({ text: `fresh ${unique}` });
+    const convB = frames[0]?.payload?.conversationId;
+    if (!convB) throw new Error('no conversation id from the fresh probe');
+    const created = await postJson('/api/todos', { title: `${unique}-unbound` });
+    if (created.code !== 201) throw new Error(`POST /api/todos → HTTP ${created.code}`);
+    const todoId = created.body.id;
+    const attach = await postJson(`/api/todos/${todoId}/actions`, {
+        handlerId: 'todo.schedule_reminder',
+        title: 'QA unbound reminder',
+        context: { dueAt: '2027-06-01T09:00:00Z' },
+    });
+    if (attach.code !== 201) throw new Error(`attach unbound action → HTTP ${attach.code}`);
+    const actionId = attach.body.id;
+
+    const conf = await streamChat({ text: 'ok, please do this', conversationId: convB });
+    const problems = [];
+    const confTokens = conf.frames.filter((f) => f.type === 'chat-token').map((f) => f.payload?.text || '').join('');
+    if (!confTokens.includes('No pending action proposals')) problems.push(`clarification missing: '${confTokens.slice(0, 80)}'`);
+    const after = await getJson(`/api/todos/${todoId}`);
+    const act = (after.actions || []).find((a) => a.id === actionId);
+    if (act?.status !== 'pending') problems.push(`unbound action executed anyway? status '${act?.status}'`);
+    const conv = await getJson(`/api/conversations/${convB}`);
+    const msgs = conv.messages || [];
+    const last = msgs[msgs.length - 1];
+    if (last?.role !== 'assistant' || !last.content.includes('No pending action proposals')) problems.push('clarification not persisted');
+    record('chat-confirm-unbound', problems.length === 0, problems.length === 0
+        ? 'unbound confirmation clarified (nothing executed, action stays pending, clarification persisted)'
+        : problems.join('; '));
+    await deleteJson(`/api/todos/${todoId}`);
+} catch (err) {
+    record('chat-confirm-unbound', false, err.message);
+}
+
 writeE2e(); // API results are durable even if the browser phase fails below
 
 // -- 5. screenshots + interactivity: maximized view + Chat tab on the live conversation
@@ -407,6 +597,125 @@ try {
                     : problems.join('; ')) + rangeProbe);
         } catch (err) {
             record('worklog-ui', false, err.message);
+        }
+
+        // -- Phase-5: TODO tab (§5.5 tab 1) — quick-add, suggestion band, UI accept, "Do it" --
+        // The PENDING voice proposal (left by the bash roundtrip in qa/run.sh §5f) must
+        // render in the §5.4 suggestion band; accepting it through the UI is what turns
+        // it into the source=voice todo asserted via the API. "Do it" runs on a fresh
+        // future-dated todo (schedule_reminder — headless-safe, no side effects).
+        try {
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            const todoTabBtn = page.locator('.eva-tab-btn', { hasText: 'TODO' });
+            await todoTabBtn.click();
+            let todoActive = false;
+            for (let attempt = 0; attempt < 10 && !todoActive; attempt++) {
+                if (attempt > 0) await todoTabBtn.click({ trial: false }).catch(() => {});
+                todoActive = await page.evaluate(() => {
+                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('TODO'));
+                    return !!btn && btn.classList.contains('active');
+                });
+                if (!todoActive) await sleep(300);
+            }
+            if (!todoActive) throw new Error('TODO tab did not become active — circuit is inert');
+            await page.waitForSelector('.todo-panel', { timeout: 15000 });
+            await page.waitForSelector('.todo-toolbar', { timeout: 15000 });
+
+            // quick-add through the UI (the 201 body carries its own proposal)
+            await page.fill('.todo-quickadd', `${unique}-ui`);
+            await page.click('.todo-actions .worklog-btn.primary');
+            await page.waitForSelector(`.todo-row:has-text("${unique}-ui")`, { timeout: 15000 });
+
+            // §5.4 suggestion band — the pending voice proposal from the E2E roundtrip
+            await page.waitForSelector('.todo-suggestions', { timeout: 15000 });
+            const bandTitle = (await page.textContent('.todo-suggestions-title'))?.trim() || '';
+            const bandCards = await page.locator('.todo-suggestion').count();
+            if (bandCards < 1) throw new Error('suggestion band rendered with zero cards');
+            await page.screenshot({ path: path.join(outDirArg, 'todo-band-screenshot.png'), fullPage: true });
+            shots.todoBand = true;
+
+            // one-click accept through the UI → voice todo in the list + API shape
+            await page.click('.todo-suggestion .todo-btn.primary');
+            await page.waitForSelector('.todo-row:has-text("quarterly")', { timeout: 15000 });
+            // Poll for the pending action instead of a single immediate query: the
+            // created SSE event can surface the row before EnsureProposalsAsync has
+            // attached the proposal (the follow-up updated event converges the UI —
+            // eventual consistency by design; one immediate read just races it).
+            let vt = null;
+            for (let i = 0; i < 40; i++) {
+                const vtList = await getJson('/api/todos?q=quarterly');
+                vt = vtList.find((t) => t.source === 'voice');
+                if (vt && (vt.actions || []).some((a) => a.status === 'pending')) break;
+                await new Promise((r) => setTimeout(r, 500));
+            }
+            const vtProblems = [];
+            if (!vt) vtProblems.push('no source=voice todo after the UI accept');
+            else if (!(vt.actions || []).some((a) => a.status === 'pending')) vtProblems.push('voice todo carries no pending action');
+
+            // "Do it" through the UI on a fresh future-dated todo (reminder proposal)
+            const doit = await postJson('/api/todos', { title: `${unique}-uideit`, due: '2027-06-01' });
+            if (doit.code !== 201) throw new Error(`doit todo create → HTTP ${doit.code}`);
+            const doitId = doit.body.id;
+            await page.waitForSelector(`.todo-row:has-text("${unique}-uideit")`, { timeout: 15000 });
+            const doitRow = page.locator('.todo-row', { hasText: `${unique}-uideit` });
+            await doitRow.locator('.todo-doit').first().click();
+            await page.waitForSelector(`.todo-row:has-text("${unique}-uideit") .todo-action-strip.outcome.ok`, { timeout: 15000 });
+            await page.screenshot({ path: path.join(outDirArg, 'todo-screenshot.png'), fullPage: true });
+            shots.todo = true;
+
+            const uiProblems = vtProblems;
+            record('todo-ui', uiProblems.length === 0, uiProblems.length === 0
+                ? `quick-add row rendered, band "${bandTitle}" with ${bandCards} card(s), UI accept → source=voice todo with pending action, UI "Do it" → ✓ outcome strip → todo-screenshot.png + todo-band-screenshot.png`
+                : uiProblems.join('; '));
+            record('todo-voice-accept', vtProblems.length === 0, vtProblems.length === 0
+                ? `§5.4 one-click accept turned the pending voice proposal into a source=voice todo (≥1 pending action)`
+                : vtProblems.join('; '));
+            // cleanup (the voice todo stays — DoD evidence; the vault dir is run-isolated)
+            await deleteJson(`/api/todos/${doitId}`);
+        } catch (err) {
+            record('todo-ui', false, err.message);
+            record('todo-voice-accept', false, err.message);
+        }
+
+        // -- Phase-5: German TODO-tab render spot-check (§10) — second backend (EVA_LANGUAGE=de)
+        if (deBase) {
+            try {
+                const pageDe = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+                pageDe.on('console', (msg) => { if (msg.type() === 'error') noteBrowserError('console(de)', msg.text()); });
+                pageDe.on('pageerror', (err) => noteBrowserError('pageerror(de)', err.message));
+                await pageDe.goto(`${deBase}/`, { waitUntil: 'load', timeout: 20000 });
+                await pageDe.waitForSelector('.eva-tab-btn', { timeout: 10000 });
+                const todoBtnDe = pageDe.locator('.eva-tab-btn', { hasText: 'TODO' });
+                await todoBtnDe.click();
+                let activeDe = false;
+                for (let attempt = 0; attempt < 10 && !activeDe; attempt++) {
+                    if (attempt > 0) await todoBtnDe.click({ trial: false }).catch(() => {});
+                    activeDe = await pageDe.evaluate(() => {
+                        const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('TODO'));
+                        return !!btn && btn.classList.contains('active');
+                    });
+                    if (!activeDe) await sleep(300);
+                }
+                if (!activeDe) throw new Error('TODO tab did not become active on the German backend');
+                await pageDe.waitForSelector('.todo-panel', { timeout: 15000 });
+                const placeholder = await pageDe.getAttribute('.todo-quickadd', 'placeholder');
+                const addLabel = (await pageDe.textContent('.todo-actions .worklog-btn.primary'))?.trim() || '';
+                const seeded = await pageDe.locator('.todo-row', { hasText: 'QA Deutsch Todo' }).count();
+                const problems = [];
+                if (placeholder !== 'Neuer Todo-Titel…') problems.push(`quick-add placeholder '${placeholder}' (expected 'Neuer Todo-Titel…')`);
+                if (!addLabel.includes('Hinzufügen')) problems.push(`add button '${addLabel}' (expected to contain 'Hinzufügen')`);
+                if (seeded === 0) problems.push('seeded todo row missing');
+                await pageDe.screenshot({ path: path.join(outDirArg, 'todo-german-screenshot.png'), fullPage: true });
+                shots.todoGerman = true;
+                record('todo-german', problems.length === 0, problems.length === 0
+                    ? `German TODO tab: localized placeholder + add label, seeded row rendered → todo-german-screenshot.png`
+                    : problems.join('; '));
+                await pageDe.close();
+            } catch (err) {
+                record('todo-german', false, err.message);
+            }
+        } else {
+            record('todo-german', true, 'SKIPPED — no German backend port passed (see qa/run.sh §5g)');
         }
 
         // Browser-phase health: any console error / pageerror / failed request / 4xx-5xx

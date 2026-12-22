@@ -34,6 +34,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartParser
 
 import wavutil
 from stt import FakeSttEngine, SttEngine, WhisperSttEngine
@@ -53,6 +54,13 @@ logger = logging.getLogger("eva.voice")
 
 DEFAULT_STT_LANGUAGE = "en"
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024  # 30 s of 16-bit 48 kHz stereo ≈ 5.5 MB
+
+# §6.1 (RAM-only audio): Starlette's MultiPartParser spools file parts past a
+# 1 MB default into a REAL temp file — which would write mic audio to disk for
+# every chunk >1 MB (Audio→TODO chunks up to 300 s, Talk recordings up to 120 s).
+# Pin the spool to the endpoint's own cap so large uploads stay in RAM up to the
+# 413 threshold; the endpoint reads at most MAX_UPLOAD_BYTES + 1 regardless.
+MultiPartParser.spool_max_size = MAX_UPLOAD_BYTES
 
 
 def _error(message: str, err_type: str = "invalid_request_error",

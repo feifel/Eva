@@ -8,8 +8,16 @@ namespace Eva.Backend.Abstractions;
 /// </summary>
 public interface IAudioCaptureProvider
 {
-    /// <summary>Microphone capture (Talk button, Audio→TODO toggle).</summary>
-    IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(CancellationToken ct = default);
+    /// <summary>
+    /// Microphone capture (Talk button, Audio→TODO toggle). Yields raw PCM chunks until
+    /// the stream ends (cancellation, the options' <see cref="MicrophoneCaptureOptions.MaxDuration"/>
+    /// watchdog, or a capture-tool failure). <paramref name="options"/> tunes the session
+    /// (sample rate/channels/cap/device); <c>null</c> → provider defaults. The Audio→TODO
+    /// rolling capture passes <c>MaxDuration = null</c> so the session runs until the
+    /// toggle turns off.
+    /// </summary>
+    IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(
+        CancellationToken ct = default, MicrophoneCaptureOptions? options = null);
 
     /// <summary>System-audio loopback (optional; meeting audio).</summary>
     IAsyncEnumerable<AudioChunk> CaptureSystemAudioAsync(CancellationToken ct = default);

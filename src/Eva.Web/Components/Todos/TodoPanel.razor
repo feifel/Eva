@@ -1,0 +1,1192 @@
+@implements IAsyncDisposable
+@using System.Globalization
+@inject NavigationManager NavigationManager
+
+@* §5.5 tab 1 — TODO List: filtered list (status/source/project + FTS5 q), quick-add,
+   the §5.4 voice-suggestion review band (one-click accept/edit/reject) and the §6.8
+   action proposals with their "Do it" execution path. Style + structure mirror the
+   Work Log tab: same toolbar rhythm, chip/badge vocabulary, always-present detail
+   column, SSE-driven refresh (todo-updated / voice-proposal-updated / audio-todo-state).
+   THIN CLIENT: every rendered value comes from the backend API; the only local state is
+   UI state (filters, selection, edit drafts, toolbar messages) — no polling here. *@
+
+<div class="todo-panel">
+
+    <div class="todo-toolbar">
+        <div class="todo-filters">
+            <div class="worklog-group-toggle" role="group" aria-label="@Strings.Get("todo.status")">
+                <button type="button" class="@(_statusFilter == "all" ? "active" : "")"
+                        @onclick='() => SetStatusFilterAsync("all")'>@Strings.Get("todo.statusAll")</button>
+                <button type="button" class="@(_statusFilter == "open" ? "active" : "")"
+                        @onclick='() => SetStatusFilterAsync("open")'>@Strings.Get("todo.statusOpen")</button>
+                <button type="button" class="@(_statusFilter == "done" ? "active" : "")"
+                        @onclick='() => SetStatusFilterAsync("done")'>@Strings.Get("todo.statusDone")</button>
+            </div>
+
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.source")</span>
+                <select class="worklog-select" value="@_sourceFilter" @onchange="OnSourceFilterChanged">
+                    <option value="">@Strings.Get("todo.sourceAny")</option>
+                    @foreach (var source in Sources)
+                    {
+                        <option value="@source">@SourceLabel(source)</option>
+                    }
+                </select>
+            </label>
+
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.project")</span>
+                <select class="worklog-select" value="@_projectFilter" @onchange="OnProjectFilterChanged">
+                    <option value="">@Strings.Get("todo.projectAny")</option>
+                    @foreach (var project in ProjectOptions)
+                    {
+                        <option value="@project">@project</option>
+                    }
+                </select>
+            </label>
+
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.search")</span>
+                <input class="worklog-input" type="search"
+                       placeholder="@Strings.Get("todo.searchPlaceholder")"
+                       value="@_searchQuery" @oninput="OnSearchInputAsync" />
+            </label>
+
+            @* §5.4 Audio→TODO live chip — the same red "recording" vocabulary as the
+               Work Log toolbar chip and the widget's Rec/Talk chips. *@
+            @if (_audioCapturing)
+            {
+                <span class="worklog-rec audio on" title="@Strings.Get("todo.audioTooltip")">
+                    🎙 @Strings.Get("todo.audioOn")
+                </span>
+            }
+        </div>
+
+        <div class="todo-actions">
+            @if (_quickAddError is not null)
+            {
+                <span class="todo-op-error">@_quickAddError</span>
+            }
+            <input class="worklog-input todo-quickadd" type="text" maxlength="2048"
+                   placeholder="@Strings.Get("todo.quickAddPlaceholder")"
+                   value="@_quickAddTitle"
+                   @oninput='e => _quickAddTitle = e.Value?.ToString() ?? ""'
+                   @onkeydown="OnQuickAddKeyDown" />
+            <button type="button" class="worklog-btn primary" disabled="@_quickAddPending"
+                    @onclick="QuickAddAsync">＋ @Strings.Get("todo.quickAdd")</button>
+        </div>
+    </div>
+
+    @* §5.4 voice-suggestion review band — pending proposals are NOT todos yet; they
+       live here (distinct amber-tinted surface) until accept/edit/reject decides them.
+       Accepted proposals leave this band and appear in the main list (source=voice). *@
+    @if (PendingProposals.Count > 0)
+    {
+        <section class="todo-suggestions">
+            <div class="todo-suggestions-head">
+                <span class="todo-suggestions-title">🎙 @Strings.Get("todo.suggestions")</span>
+                <span class="todo-suggestions-count">@string.Format(CultureInfo.InvariantCulture, Strings.Get("todo.suggestionsPending"), PendingProposals.Count)</span>
+                <button type="button" class="todo-suggestions-toggle"
+                        aria-expanded="@(_suggestionsCollapsed ? "false" : "true")"
+                        title="@Strings.Get("todo.suggestionsToggle")"
+                        @onclick="ToggleSuggestions">
+                    @(_suggestionsCollapsed ? "▸" : "▾")
+                </button>
+            </div>
+            @if (!_suggestionsCollapsed)
+            {
+                @foreach (var proposal in PendingProposals)
+                {
+                    @ProposalCard(proposal)
+                }
+            }
+        </section>
+    }
+
+    <div class="worklog-body">
+        <div class="worklog-timeline">
+            @if (_loadFailed)
+            {
+                <div class="worklog-error-block">
+                    <p>@Strings.Get("chat.offline")</p>
+                    <button type="button" @onclick="ReloadAsync">@Strings.Get("todo.retry")</button>
+                </div>
+            }
+            else if (_todos.Count == 0)
+            {
+                <p class="worklog-empty">@(_hasAnyFilter ? Strings.Get("todo.emptyFiltered") : Strings.Get("todo.empty"))</p>
+            }
+            else
+            {
+                @foreach (var todo in _todos)
+                {
+                    @TodoRow(todo)
+                }
+            }
+        </div>
+
+        @* Detail column — ALWAYS rendered (Work Log ui-review P4-1 pattern): designed
+           empty state when nothing is selected, review/edit form when a todo is picked.
+           The generic detail/meta/field classes are shared with the Work Log polish. *@
+        <aside class="worklog-detail">
+            <div class="worklog-detail-head">
+                <span class="worklog-detail-caption">@Strings.Get("todo.detail")</span>
+                @if (_selected is not null)
+                {
+                    <button type="button" class="worklog-detail-close"
+                            aria-label="@Strings.Get("todo.cancel")"
+                            @onclick="CloseDetail">✕</button>
+                }
+            </div>
+
+            @if (_selected is null)
+            {
+                @* ui-review phase 5 fix 4: designed empty state (icon anchor + hint)
+                   instead of floating text in the 330px column — same pattern the
+                   Work Log detail column uses. *@
+                <div class="todo-detail-empty">
+                    <span class="todo-detail-empty-icon" aria-hidden="true">✅</span>
+                    <p class="worklog-detail-hint">@Strings.Get("todo.detailHint")</p>
+                </div>
+            }
+            else
+            {
+                <dl class="worklog-detail-meta">
+                    <div><dt>@Strings.Get("todo.created")</dt><dd>@FormatDateTime(_selected.CreatedAt)</dd></div>
+                    <div><dt>@Strings.Get("todo.updated")</dt><dd>@FormatDateTime(_selected.UpdatedAt)</dd></div>
+                    <div><dt>@Strings.Get("todo.source")</dt>
+                        <dd><span class="worklog-badge activity">@SourceLabel(_selected.Source)</span></dd></div>
+                    @if (!string.IsNullOrEmpty(_selected.Due))
+                    {
+                        <div><dt>@Strings.Get("todo.due")</dt><dd>@FormatDue(_selected.Due)</dd></div>
+                    }
+                    @if (_selected.Attachment is { } attachment)
+                    {
+                        @* §6.1: METADATA ONLY — the chip renders kind/name/size, never bytes. *@
+                        <div><dt>@Strings.Get("todo.attachment")</dt>
+                            <dd>📎 @AttachmentLabel(attachment)</dd></div>
+                    }
+                </dl>
+
+                <label class="worklog-field">
+                    <span>@Strings.Get("todo.fieldTitle")</span>
+                    <input class="worklog-input" maxlength="2048" value="@_editTitle"
+                           @oninput='e => _editTitle = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("todo.fieldBody")</span>
+                    <textarea class="worklog-textarea" rows="3" maxlength="8192" value="@_editBody"
+                              @oninput='e => _editBody = e.Value?.ToString() ?? ""'></textarea>
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("todo.fieldDue")</span>
+                    <input class="worklog-input" type="date" value="@_editDue"
+                           @onchange='e => _editDue = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("todo.project")</span>
+                    <input class="worklog-input" maxlength="1024" value="@_editProject"
+                           @oninput='e => _editProject = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("todo.status")</span>
+                    <select class="worklog-select" value="@_editStatus"
+                            @onchange='e => _editStatus = e.Value?.ToString() ?? "open"'>
+                        <option value="open">@Strings.Get("todo.statusOpen")</option>
+                        <option value="done">@Strings.Get("todo.statusDone")</option>
+                    </select>
+                </label>
+
+                <div class="todo-detail-actions-head">
+                    <span class="worklog-detail-caption">@Strings.Get("todo.actions")</span>
+                </div>
+                @foreach (var action in _selected.Actions)
+                {
+                    @ActionItem(action)
+                }
+
+                @if (_actionError is not null)
+                {
+                    <p class="worklog-save-error">@_actionError</p>
+                }
+                @if (_saveError is not null)
+                {
+                    <p class="worklog-save-error">@_saveError</p>
+                }
+
+                <div class="worklog-detail-actions">
+                    <button type="button" class="worklog-btn primary" disabled="@_savePending"
+                            @onclick="SaveEditAsync">@Strings.Get("todo.save")</button>
+                    <button type="button" class="worklog-btn" @onclick="CloseDetail">
+                        @Strings.Get("todo.cancel")
+                    </button>
+                    <button type="button" class="worklog-btn todo-delete" disabled="@_deletePending"
+                            @onclick="DeleteAsync">
+                        @(_confirmDelete ? Strings.Get("todo.deleteConfirm") : Strings.Get("todo.delete"))
+                    </button>
+                </div>
+            }
+        </aside>
+    </div>
+</div>
+
+@code
+{
+    /// <summary>The five §5.5 source values — the filter dropdown + badge labels.</summary>
+    private static readonly string[] Sources = ["manual", "voice", "worklog", "screenshot", "template"];
+
+    private const int EventReconnectMs = 2000;
+    private const int SearchDebounceMs = 300;
+
+    private EvaApiClient? _api;
+    private readonly CancellationTokenSource _disposeCts = new();
+
+    private List<TodoDto> _todos = [];
+    private List<VoiceProposalDto> _proposals = [];
+    private WebStateDto? _state;
+    private bool _audioCapturing;
+    private bool _loadFailed;
+
+    // -- UI state (filters / quick-add / selection) --------------------------------------------
+    private string _statusFilter = "all";
+    private string _sourceFilter = "";
+    private string _projectFilter = "";
+    private string _searchQuery = "";
+    private CancellationTokenSource? _searchCts;
+
+    private string _quickAddTitle = "";
+    private bool _quickAddPending;
+    private string? _quickAddError;
+
+    private string? _selectedId;
+    private string _editTitle = "";
+    private string _editBody = "";
+    private string _editDue = "";
+    private string _editProject = "";
+    private string _editStatus = "open";
+    private string? _saveError;
+    private bool _savePending;
+    private bool _confirmDelete;
+    private bool _deletePending;
+
+    // -- §6.8 action execution ("Do it") ----------------------------------------------------------
+    private string? _executingActionId;
+    private string? _actionError;
+
+    // -- §5.4 voice-suggestion band --------------------------------------------------------------
+    private bool _suggestionsCollapsed;
+    private string? _editingProposalId;
+    private string _editProposalTitle = "";
+    private string _editProposalNotes = "";
+    private string _editProposalDue = "";
+    private string? _proposalBusyId;
+    private string? _proposalError;
+
+    private static bool _stringsLoaded;
+
+    /// <summary>The selected todo re-resolved by id — every reload (SSE echo included)
+    /// refreshes the detail panel in place; a deleted todo simply closes the panel.</summary>
+    private TodoDto? _selected =>
+        _selectedId is null ? null : _todos.FirstOrDefault(t => t.Id == _selectedId);
+
+    private IReadOnlyList<VoiceProposalDto> PendingProposals =>
+        _proposals.Where(p => p.Status == "pending").ToList();
+
+    private bool _hasAnyFilter =>
+        _statusFilter != "all" || _sourceFilter.Length > 0 ||
+        _projectFilter.Length > 0 || _searchQuery.Trim().Length > 0;
+
+    /// <summary>Distinct project values across the loaded todos (dropdown source —
+    /// same pattern as the Work Log tab).</summary>
+    private IEnumerable<string> ProjectOptions =>
+        _todos.Select(t => t.Project)
+              .Where(p => !string.IsNullOrEmpty(p))
+              .Select(p => p!)
+              .Distinct(StringComparer.Ordinal)
+              .OrderBy(p => p, StringComparer.Ordinal);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!_stringsLoaded)
+        {
+            Strings.Load(Strings.ResolveLanguage());
+            _stringsLoaded = true;
+        }
+
+        _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
+        await ReloadAsync();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            // Shared SSE event stream (§5.5): todo-updated / voice-proposal-updated
+            // refresh respecting the filters, audio-todo-state keeps the §5.4 chip in
+            // sync. Same wiring as the Work Log tab — no polling here.
+            _ = Task.Run(EventLoopAsync);
+        }
+    }
+
+    // -- data loading ----------------------------------------------------------------------------
+
+    private async Task ReloadAsync()
+    {
+        if (_api is null)
+            return;
+
+        try
+        {
+            var todosTask = _api.GetTodosAsync(
+                NullIfEmpty(_statusFilter == "all" ? null : _statusFilter),
+                NullIfEmpty(_sourceFilter),
+                NullIfEmpty(_projectFilter),
+                NullIfEmpty(_searchQuery),
+                _disposeCts.Token);
+            var proposalsTask = _api.GetVoiceProposalsAsync("pending", _disposeCts.Token);
+            var stateTask = _api.GetStateAsync(_disposeCts.Token);
+
+            await Task.WhenAll(todosTask, proposalsTask, stateTask);
+
+            _todos = [.. todosTask.Result];
+            _proposals = [.. proposalsTask.Result];
+            if (stateTask.Result is { } state)
+            {
+                _state = state; // unreachable backend keeps the last known chip
+                _audioCapturing = state.AudioTodo?.Capturing ?? false;
+            }
+            _loadFailed = false;
+        }
+        catch (OperationCanceledException)
+        {
+            return; // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _loadFailed = true; // keep the last rendered data; the error block owns the view
+        }
+
+        StateHasChanged();
+    }
+
+    private async Task ReloadTodosAsync()
+    {
+        if (_api is null)
+            return;
+
+        try
+        {
+            _todos = [.. await _api.GetTodosAsync(
+                NullIfEmpty(_statusFilter == "all" ? null : _statusFilter),
+                NullIfEmpty(_sourceFilter),
+                NullIfEmpty(_projectFilter),
+                NullIfEmpty(_searchQuery),
+                _disposeCts.Token)];
+            _loadFailed = false;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            _loadFailed = true;
+        }
+    }
+
+    private async Task ReloadProposalsAsync()
+    {
+        if (_api is null)
+            return;
+
+        try
+        {
+            _proposals = [.. await _api.GetVoiceProposalsAsync("pending", _disposeCts.Token)];
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception)
+        {
+            // keep the last known proposals — the band simply shows stale state
+        }
+    }
+
+    /// <summary>Null/empty → null (an unset filter is never sent as an empty param).</summary>
+    private static string? NullIfEmpty(string? value) =>
+        string.IsNullOrEmpty(value) ? null : value;
+
+    // -- filter handlers --------------------------------------------------------------------------
+
+    private async Task SetStatusFilterAsync(string status)
+    {
+        if (_statusFilter == status)
+            return;
+
+        _statusFilter = status;
+        await ReloadTodosAsync();
+        StateHasChanged();
+    }
+
+    private async Task OnSourceFilterChanged(ChangeEventArgs e)
+    {
+        _sourceFilter = e.Value?.ToString() ?? "";
+        await ReloadTodosAsync();
+        StateHasChanged();
+    }
+
+    private async Task OnProjectFilterChanged(ChangeEventArgs e)
+    {
+        _projectFilter = e.Value?.ToString() ?? "";
+        await ReloadTodosAsync();
+        StateHasChanged();
+    }
+
+    private async Task OnSearchInputAsync(ChangeEventArgs e)
+    {
+        _searchQuery = e.Value?.ToString() ?? "";
+
+        // Debounce + supersede (the ChatPanel pattern): each keystroke cancels the
+        // pending reload; only the newest query hits the API.
+        var superseded = _searchCts;
+        _searchCts = null;
+        superseded?.Cancel();
+        superseded?.Dispose();
+
+        var cts = _searchCts = new CancellationTokenSource();
+        try
+        {
+            await Task.Delay(SearchDebounceMs, cts.Token);
+            await ReloadTodosAsync();
+            if (!cts.IsCancellationRequested)
+                StateHasChanged();
+        }
+        catch (OperationCanceledException)
+        {
+            // superseded by a newer keystroke
+        }
+        finally
+        {
+            if (ReferenceEquals(_searchCts, cts))
+                _searchCts = null;
+            cts.Dispose();
+        }
+    }
+
+    // -- quick-add (§5.5) ---------------------------------------------------------------------------
+
+    private async Task OnQuickAddKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter")
+            await QuickAddAsync();
+    }
+
+    private async Task QuickAddAsync()
+    {
+        var title = _quickAddTitle.Trim();
+        if (title.Length == 0 || _quickAddPending || _api is null)
+            return;
+
+        _quickAddPending = true;
+        _quickAddError = null;
+        try
+        {
+            var (todo, error) = await _api.CreateTodoAsync(
+                new TodoCreateDto(Title: title), _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _quickAddError = error;
+            }
+            else if (todo is not null)
+            {
+                // Render immediately — the 201 body already carries ≥1 AI-proposed
+                // action (§5.5). The todo-updated SSE echo reconciles via reload.
+                // m8 (code review phase 5): only insert when the new todo actually
+                // matches the active filters — a quick-add under "done" (or a source/
+                // project filter) must not flash into the list; the SSE reload is the
+                // honest reconciler either way.
+                var matchesFilters =
+                    (_statusFilter is "all" or "open") &&
+                    (_sourceFilter == "" || todo.Source == _sourceFilter) &&
+                    (_projectFilter == "" || todo.Project == _projectFilter);
+                if (matchesFilters && !_todos.Any(t => t.Id == todo.Id))
+                    _todos.Insert(0, todo);
+                _quickAddTitle = "";
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _quickAddError = Strings.Get("todo.opFailed");
+        }
+        finally
+        {
+            _quickAddPending = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- detail / review/edit (§5.5: reviewable, editable) -----------------------------------------
+
+    private void OpenDetail(TodoDto todo)
+    {
+        _selectedId = todo.Id;
+        _editTitle = todo.Title;
+        _editBody = todo.Body ?? "";
+        _editDue = todo.Due ?? "";
+        _editProject = todo.Project ?? "";
+        _editStatus = todo.Status == "done" ? "done" : "open";
+        _saveError = null;
+        _actionError = null;
+        _confirmDelete = false;
+        StateHasChanged();
+    }
+
+    private void CloseDetail()
+    {
+        _selectedId = null;
+        _saveError = null;
+        _actionError = null;
+        _confirmDelete = false;
+        StateHasChanged();
+    }
+
+    private async Task SaveEditAsync()
+    {
+        if (_selected is null || _savePending || _api is null)
+            return;
+
+        _savePending = true;
+        _saveError = null;
+        try
+        {
+            // Empty strings CLEAR a field (null would keep the old value server-side) —
+            // same PATCH semantics as the Work Log entry edit.
+            var (todo, error) = await _api.PatchTodoAsync(
+                _selected.Id,
+                new TodoPatchDto(
+                    Title: _editTitle.Trim(),
+                    Body: _editBody,
+                    Due: _editDue.Trim(),
+                    Status: _editStatus,
+                    Project: _editProject.Trim()),
+                _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _saveError = error;
+            }
+            else if (todo is not null)
+            {
+                CloseDetail();
+                await ReloadTodosAsync(); // the SSE echo arrives too — reload is idempotent
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _saveError = Strings.Get("todo.saveFailed");
+        }
+        finally
+        {
+            _savePending = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task DeleteAsync()
+    {
+        if (_selected is null || _deletePending || _api is null)
+            return;
+
+        if (!_confirmDelete)
+        {
+            // two-step confirm (the template-manager delete vocabulary)
+            _confirmDelete = true;
+            StateHasChanged();
+            return;
+        }
+
+        _deletePending = true;
+        try
+        {
+            var (deleted, error) = await _api.DeleteTodoAsync(_selected.Id, _disposeCts.Token);
+            if (error is not null)
+            {
+                _saveError = error;
+            }
+            else if (deleted)
+            {
+                CloseDetail();
+                await ReloadTodosAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _saveError = Strings.Get("todo.saveFailed");
+        }
+        finally
+        {
+            _deletePending = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- §6.8 action execution ("Do it" — the same path the chat confirmation uses) -----------------
+
+    private async Task ExecuteActionAsync(TodoActionDto action)
+    {
+        if (_executingActionId is not null || _api is null)
+            return; // single in-flight execution — the buttons disable meanwhile
+
+        _executingActionId = action.Id;
+        _actionError = null;
+        try
+        {
+            var (result, error) = await _api.ExecuteActionAsync(action.Id, _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _actionError = error;
+            }
+            else if (result is not null)
+            {
+                // Render the outcome onto the todo immediately; the todo-updated SSE
+                // echo reconciles via reload (the backend logs the outcome itself).
+                var index = _todos.FindIndex(t => t.Id == result.TodoId);
+                if (index >= 0)
+                {
+                    _todos[index] = _todos[index] with
+                    {
+                        Actions = [.. _todos[index].Actions.Select(a =>
+                            a.Id == result.ActionId
+                                ? a with
+                                {
+                                    Status = result.Success ? "executed" : "failed",
+                                    ExecutedAt = DateTimeOffset.UtcNow,
+                                    OutcomeText = result.OutcomeText,
+                                    Error = result.Error,
+                                }
+                                : a)],
+                    };
+                }
+
+                if (!result.Success && !string.IsNullOrWhiteSpace(result.Error))
+                    _actionError = result.Error;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _actionError = Strings.Get("todo.opFailed");
+        }
+        finally
+        {
+            _executingActionId = null;
+            StateHasChanged();
+        }
+    }
+
+    // -- §5.4 voice suggestions (accept / edit / reject) ---------------------------------------------
+
+    private void ToggleSuggestions()
+    {
+        _suggestionsCollapsed = !_suggestionsCollapsed;
+        StateHasChanged();
+    }
+
+    private async Task AcceptProposalAsync(VoiceProposalDto proposal)
+    {
+        if (_proposalBusyId is not null || _api is null)
+            return;
+
+        _proposalBusyId = proposal.Id;
+        _proposalError = null;
+        try
+        {
+            var (result, error) = await _api.AcceptVoiceProposalAsync(proposal.Id, _disposeCts.Token);
+            if (error is not null)
+            {
+                _proposalError = error;
+            }
+            else
+            {
+                // Accepted → a real todo (source=voice) + its proposals exist; the
+                // pending band loses the card, the main list gains the todo.
+                CancelProposalEdit();
+                await ReloadProposalsAsync();
+                await ReloadTodosAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _proposalError = Strings.Get("todo.opFailed");
+        }
+        finally
+        {
+            _proposalBusyId = null;
+            StateHasChanged();
+        }
+    }
+
+    private async Task RejectProposalAsync(VoiceProposalDto proposal)
+    {
+        if (_proposalBusyId is not null || _api is null)
+            return;
+
+        _proposalBusyId = proposal.Id;
+        _proposalError = null;
+        try
+        {
+            var (rejected, error) = await _api.RejectVoiceProposalAsync(proposal.Id, _disposeCts.Token);
+            if (error is not null)
+            {
+                _proposalError = error;
+            }
+            else if (rejected is not null)
+            {
+                CancelProposalEdit();
+                await ReloadProposalsAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _proposalError = Strings.Get("todo.opFailed");
+        }
+        finally
+        {
+            _proposalBusyId = null;
+            StateHasChanged();
+        }
+    }
+
+    private void BeginProposalEdit(VoiceProposalDto proposal)
+    {
+        if (_editingProposalId == proposal.Id)
+        {
+            CancelProposalEdit();
+            return;
+        }
+
+        _editingProposalId = proposal.Id;
+        _editProposalTitle = proposal.Title;
+        _editProposalNotes = proposal.Notes ?? "";
+        _editProposalDue = proposal.Due ?? "";
+        _proposalError = null;
+        StateHasChanged();
+    }
+
+    private void CancelProposalEdit()
+    {
+        _editingProposalId = null;
+        _proposalError = null;
+        StateHasChanged();
+    }
+
+    private async Task SaveProposalEditAsync()
+    {
+        if (_editingProposalId is null || _proposalBusyId is not null || _api is null)
+            return;
+
+        _proposalBusyId = _editingProposalId;
+        _proposalError = null;
+        try
+        {
+            var (proposal, error) = await _api.EditVoiceProposalAsync(
+                _editingProposalId,
+                new VoiceProposalEditDto(
+                    Title: _editProposalTitle.Trim(),
+                    Notes: _editProposalNotes,
+                    Due: _editProposalDue.Trim()),
+                _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _proposalError = error;
+            }
+            else if (proposal is not null)
+            {
+                CancelProposalEdit();
+                await ReloadProposalsAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _proposalError = Strings.Get("todo.opFailed");
+        }
+        finally
+        {
+            _proposalBusyId = null;
+            StateHasChanged();
+        }
+    }
+
+    // -- shared SSE event stream (no polling) --------------------------------------------------------
+
+    private async Task EventLoopAsync()
+    {
+        var ct = _disposeCts.Token;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await foreach (var frame in _api!.OpenEventStreamAsync(ct))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await InvokeAsync(async () => await HandleEventAsync(frame));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                // stream dropped — fall through to the reconnect delay
+            }
+
+            if (ct.IsCancellationRequested)
+                break;
+
+            try
+            {
+                await Task.Delay(EventReconnectMs, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task HandleEventAsync(ServerFrame frame)
+    {
+        switch (frame.Type)
+        {
+            case "todo-updated":
+                // created / updated / deleted / completed — refresh respecting the filters.
+                await ReloadTodosAsync();
+                break;
+
+            case "voice-proposal-updated":
+                // proposed / accepted / rejected ({action, id, todoId}) — the pending band
+                // only lists pending rows, so decided cards simply drop out and (on
+                // accept) the fresh reload of the todo list picks up the new todo.
+                await ReloadProposalsAsync();
+                if (frame.GetString("action") == "accepted")
+                    await ReloadTodosAsync();
+                break;
+
+            case "audio-todo-state":
+                // §5.4: keep the toolbar chip in sync with backend truth.
+                _audioCapturing = frame.Payload.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                                  frame.Payload.TryGetProperty("capturing", out var capturing) &&
+                                  capturing.ValueKind == System.Text.Json.JsonValueKind.True;
+                break;
+
+            case "notification":
+                // reminder toasts are owned by the maximized view shell (EvaShell.razor).
+                break;
+        }
+
+        StateHasChanged();
+    }
+
+    // -- row fragments ------------------------------------------------------------------------------
+
+    /// <summary>One todo row: status glyph + title + the AI-proposed action strip on the
+    /// second line (§5.5: "every todo shows at least one AI-proposed next action" with
+    /// its "Do it" button), then the source/project/due/attachment badge cluster and the
+    /// detail chevron. Click opens the review/edit panel.</summary>
+    private RenderFragment TodoRow(TodoDto todo) => @<div class="todo-row @(todo.Id == _selectedId ? "active" : "") @(todo.Status == "done" ? "done" : "")"
+         role="button" tabindex="0"
+         @onclick="() => OpenDetail(todo)">
+        <span class="todo-row-glyph @(todo.Status == "done" ? "done" : "open")" aria-hidden="true">@(todo.Status == "done" ? "✓" : "○")</span>
+        <span class="todo-row-main">
+            <span class="todo-row-title">@todo.Title</span>
+            @ActionStrip(todo)
+        </span>
+        <span class="todo-badge source" title="@SourceLabel(todo.Source)">@SourceGlyph(todo.Source) @SourceLabel(todo.Source)</span>
+        @if (!string.IsNullOrEmpty(todo.Project))
+        {
+            <span class="worklog-badge project">@todo.Project</span>
+        }
+        @if (!string.IsNullOrEmpty(todo.Due))
+        {
+            <span class="todo-badge due @(IsOverdue(todo) ? "overdue" : "")" title="@(IsOverdue(todo) ? Strings.Get("todo.overdue") : FormatDueLong(todo.Due))">📅 @FormatDue(todo.Due)</span>
+        }
+        @if (todo.Attachment is not null)
+        {
+            <span class="todo-badge attach" title="@AttachmentTooltip(todo.Attachment)">📎 @AttachmentLabel(todo.Attachment)</span>
+        }
+        <svg class="worklog-entry-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+            <path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+    </div>;
+
+    /// <summary>The action strip under a todo's title: the FIRST pending proposal with
+    /// its "Do it" button, or the latest executed/failed outcome. §6.8 — the button runs
+    /// the same execution path as the chat confirmation.</summary>
+    private RenderFragment ActionStrip(TodoDto todo)
+    {
+        var pending = todo.Actions.FirstOrDefault(a => a.Status == "pending");
+        if (pending is not null)
+        {
+            var executing = _executingActionId == pending.Id;
+            return @<span class="todo-action-strip">
+                <span class="todo-action-label">↳ @ActionLabel(pending)</span>
+                <button type="button" class="todo-doit" disabled="@(_executingActionId is not null)"
+                        @onclick:stopPropagation="true"
+                        @onclick="() => ExecuteActionAsync(pending)">@(_executingActionId is not null && !executing ? "…" : Strings.Get("todo.doIt"))</button>
+            </span>;
+        }
+
+        var decided = todo.Actions.LastOrDefault(a => a.Status is "executed" or "failed");
+        if (decided is not null)
+        {
+            var ok = decided.Status == "executed";
+            var text = ok ? decided.OutcomeText : decided.Error;
+            return @<span class="todo-action-strip outcome @(ok ? "ok" : "bad")" title="@(text ?? "")">@(ok ? "✓" : "✗") @Snippet(string.IsNullOrWhiteSpace(text) ? ActionLabel(decided) : text, 90)</span>;
+        }
+
+        return @<span></span>;
+    }
+
+    /// <summary>One pending voice-suggestion card: title + transcript excerpt + due,
+    /// with the §5.4 one-click accept / edit / reject controls (edit expands an inline
+    /// form — PATCH while pending).</summary>
+    private RenderFragment ProposalCard(VoiceProposalDto proposal) => @<div class="todo-suggestion">
+        <div class="todo-suggestion-main">
+            <span class="todo-suggestion-title">🎙 @proposal.Title</span>
+            @if (!string.IsNullOrWhiteSpace(proposal.TranscriptExcerpt))
+            {
+                <span class="todo-suggestion-excerpt" title="@proposal.TranscriptExcerpt">@Snippet(proposal.TranscriptExcerpt, 160)</span>
+            }
+            <span class="todo-suggestion-meta">
+                @if (!string.IsNullOrEmpty(proposal.Due))
+                {
+                    <span class="todo-badge due">📅 @FormatDue(proposal.Due)</span>
+                }
+                <span class="todo-suggestion-time">@FormatDateTime(proposal.CreatedAt)</span>
+            </span>
+        </div>
+        <div class="todo-suggestion-actions">
+            <button type="button" class="todo-btn primary" disabled="@(_proposalBusyId is not null)"
+                    @onclick="() => AcceptProposalAsync(proposal)">✓ @Strings.Get("todo.accept")</button>
+            <button type="button" class="todo-btn"
+                    @onclick="() => BeginProposalEdit(proposal)">✎ @Strings.Get("todo.edit")</button>
+            <button type="button" class="todo-btn" disabled="@(_proposalBusyId is not null)"
+                    @onclick="() => RejectProposalAsync(proposal)">✕ @Strings.Get("todo.reject")</button>
+        </div>
+        @if (_editingProposalId == proposal.Id)
+        {
+            <div class="todo-suggestion-edit">
+                <label class="worklog-field">
+                    <span>@Strings.Get("todo.fieldTitle")</span>
+                    <input class="worklog-input" maxlength="2048" value="@_editProposalTitle"
+                           @oninput='e => _editProposalTitle = e.Value?.ToString() ?? ""' />
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("todo.fieldBody")</span>
+                    <textarea class="worklog-textarea" rows="2" maxlength="8192" value="@_editProposalNotes"
+                              @oninput='e => _editProposalNotes = e.Value?.ToString() ?? ""'></textarea>
+                </label>
+                <label class="worklog-field">
+                    <span>@Strings.Get("todo.fieldDue")</span>
+                    <input class="worklog-input" type="date" value="@_editProposalDue"
+                           @onchange='e => _editProposalDue = e.Value?.ToString() ?? ""' />
+                </label>
+                @if (_proposalError is not null)
+                {
+                    <p class="worklog-save-error">@_proposalError</p>
+                }
+                <div class="todo-suggestion-edit-actions">
+                    <button type="button" class="todo-btn primary" disabled="@(_proposalBusyId is not null)"
+                            @onclick="SaveProposalEditAsync">@Strings.Get("todo.save")</button>
+                    <button type="button" class="todo-btn" @onclick="CancelProposalEdit">
+                        @Strings.Get("todo.cancel")
+                    </button>
+                </div>
+            </div>
+        }
+    </div>;
+
+    /// <summary>One action inside the detail panel: handler badge + status chip +
+    /// title + outcome/error, with "Do it" while pending.</summary>
+    private RenderFragment ActionItem(TodoActionDto action) => @<div class="todo-action">
+        <div class="todo-action-head">
+            <span class="worklog-badge activity">@HandlerLabel(action.HandlerId)</span>
+            <span class="todo-action-status @action.Status">@ActionStatusLabel(action.Status)</span>
+        </div>
+        @if (!string.IsNullOrWhiteSpace(action.Title))
+        {
+            <div class="todo-action-title">@action.Title</div>
+        }
+        @if (action.Status == "pending")
+        {
+            <button type="button" class="todo-doit" disabled="@(_executingActionId is not null)"
+                    @onclick="() => ExecuteActionAsync(action)">@Strings.Get("todo.doIt")</button>
+        }
+        else if (action.Status == "executed" && !string.IsNullOrWhiteSpace(action.OutcomeText))
+        {
+            <div class="todo-action-outcome ok">✓ @action.OutcomeText</div>
+        }
+        else if (action.Status == "failed" && !string.IsNullOrWhiteSpace(action.Error))
+        {
+            <div class="todo-action-outcome bad">✗ @action.Error</div>
+        }
+    </div>;
+
+    // -- label + formatting helpers ------------------------------------------------------------------
+
+    private static string SourceLabel(string source) => source switch
+    {
+        "manual" => Strings.Get("todo.sourceManual"),
+        "voice" => Strings.Get("todo.sourceVoice"),
+        "worklog" => Strings.Get("todo.sourceWorklog"),
+        "screenshot" => Strings.Get("todo.sourceScreenshot"),
+        "template" => Strings.Get("todo.sourceTemplate"),
+        _ => source, // unknown wire value — show it verbatim rather than blank
+    };
+
+    private static string SourceGlyph(string source) => source switch
+    {
+        "manual" => "✍",
+        "voice" => "🎙",
+        "worklog" => "🖥",
+        "screenshot" => "📷",
+        "template" => "📄",
+        _ => "•",
+    };
+
+    /// <summary>§6.8 handler registry → localized label; unknown handlers show their id.</summary>
+    private static string HandlerLabel(string handlerId) => handlerId switch
+    {
+        "text.copy" => Strings.Get("todo.actionTextCopy"),
+        "todo.schedule_reminder" => Strings.Get("todo.actionScheduleReminder"),
+        "todo.create" => Strings.Get("todo.actionTodoCreate"),
+        "wiki.create_entry" => Strings.Get("todo.actionWikiCreateEntry"),
+        "url.open" => Strings.Get("todo.actionUrlOpen"),
+        _ => handlerId,
+    };
+
+    /// <summary>Compact action label for the list strip: "Handler: title" or just the
+    /// handler when the proposal carries no title of its own.</summary>
+    private static string ActionLabel(TodoActionDto action)
+    {
+        var handler = HandlerLabel(action.HandlerId);
+        var title = action.Title?.Trim();
+        return string.IsNullOrEmpty(title) ? handler : $"{handler}: {title}";
+    }
+
+    private static string ActionStatusLabel(string status) => status switch
+    {
+        "pending" => Strings.Get("todo.actionPending"),
+        "executed" => Strings.Get("todo.actionExecuted"),
+        "failed" => Strings.Get("todo.actionFailed"),
+        "rejected" => Strings.Get("todo.actionRejected"),
+        _ => status,
+    };
+
+    /// <summary>§6.1 attachment METADATA chip text — name (or kind), never bytes.</summary>
+    private static string AttachmentLabel(TodoAttachmentDto attachment)
+    {
+        var name = attachment.Name?.Trim();
+        if (!string.IsNullOrEmpty(name))
+            return name;
+
+        return attachment.Kind == "image"
+            ? Strings.Get("todo.attachmentKindImage")
+            : attachment.Kind;
+    }
+
+    private static string AttachmentTooltip(TodoAttachmentDto attachment)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrEmpty(attachment.MimeType))
+            parts.Add(attachment.MimeType);
+        parts.Add(FormatSize(attachment.SizeBytes));
+        return string.Join(" · ", parts);
+    }
+
+    private static bool IsOverdue(TodoDto todo) =>
+        todo.Status != "done" &&
+        TryParseDue(todo.Due, out var due) &&
+        // m9 (code review phase 5): due is normalized to a UTC date (server-side) —
+        // compare calendar days in UTC on BOTH sides, never local-vs-UTC instants
+        // (that flips a day around local midnight).
+        due.UtcDateTime.Date < DateTime.UtcNow.Date;
+
+    /// <summary>Chip text "d MMM" (current culture); the full date lives in the tooltip.</summary>
+    private static string FormatDue(string? due) =>
+        TryParseDue(due, out var value)
+            ? value.ToString("d MMM", CultureInfo.CurrentCulture)
+            : due ?? "";
+
+    private static string FormatDueLong(string? due) =>
+        TryParseDue(due, out var value)
+            ? value.ToString("d MMMM yyyy", CultureInfo.CurrentCulture)
+            : due ?? "";
+
+    private static bool TryParseDue(string? due, out DateTimeOffset value) =>
+        DateTimeOffset.TryParse(
+            due,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.None,
+            out value);
+
+    private static string FormatDateTime(DateTimeOffset value) =>
+        value.ToLocalTime().ToString("d MMM yyyy, HH:mm", CultureInfo.CurrentCulture);
+
+    private static string FormatSize(long bytes) => bytes switch
+    {
+        < 1024 => $"{bytes} B",
+        < 1024 * 1024 => FormattableString.Invariant($"{bytes / 1024.0:0.#} KB"),
+        _ => FormattableString.Invariant($"{bytes / (1024.0 * 1024.0):0.#} MB"),
+    };
+
+    private static string Snippet(string text, int max)
+    {
+        var trimmed = text.Replace('\n', ' ').Trim();
+        return trimmed.Length <= max ? trimmed : trimmed[..(max - 1)] + "…";
+    }
+
+    // -- disposal ------------------------------------------------------------------------------------
+
+    public async ValueTask DisposeAsync()
+    {
+        _disposeCts.Cancel();
+        _searchCts?.Cancel();
+        _disposeCts.Dispose();
+        _searchCts?.Dispose();
+        _api?.Dispose();
+        await Task.CompletedTask;
+    }
+}

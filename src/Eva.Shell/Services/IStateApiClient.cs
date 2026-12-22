@@ -15,4 +15,13 @@ public interface IStateApiClient
     /// /api/state poll stays the reconciliation path).
     /// </summary>
     Task<RecordingStatusDto> SetScreenRecordingAsync(bool on, CancellationToken ct = default);
+
+    /// <summary>
+    /// POST /api/voice/todo-listen — the §5.4 Audio→TODO toggle; the response carries the
+    /// NEW audio-todo state (the caller applies it immediately; the /api/state poll stays
+    /// the reconciliation path). Starting Talk while capture runs yields 409 backend-side —
+    /// the widget disables the Talk chip while Audio→TODO is on, so the collision never
+    /// reaches the wire.
+    /// </summary>
+    Task<AudioTodoDto> ToggleAudioTodoAsync(bool enabled, CancellationToken ct = default);
 }

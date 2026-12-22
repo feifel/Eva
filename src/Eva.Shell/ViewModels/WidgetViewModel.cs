@@ -86,6 +86,17 @@ public partial class WidgetViewModel : ObservableObject
     [ObservableProperty]
     private bool _audioRecording;
 
+    /// <summary>Audio→TODO (§5.4, Phase 5): user intent (the toggle) — the chip shows
+    /// the violet "on" treatment while this is true.</summary>
+    [ObservableProperty]
+    private bool _audioTodoEnabled;
+
+    /// <summary>Audio→TODO (§5.4): the rolling capture loop ACTUALLY runs — the chip
+    /// shows the red ● live-recording indicator (the §5.4 visible-indicator requirement,
+    /// the same visual language as the Rec/Talk chips).</summary>
+    [ObservableProperty]
+    private bool _audioTodoCapturing;
+
     [ObservableProperty]
     private string _statusText = "";
 
@@ -159,7 +170,27 @@ public partial class WidgetViewModel : ObservableObject
 
     public string TalkTooltip => IsRecording
         ? Strings.Get("voice.stop.tooltip")
-        : Strings.Get("voice.talk.tooltip");
+        : AudioTodoActive
+            ? Strings.Get("voice.talk.audioBlocked")
+            : Strings.Get("voice.talk.tooltip");
+
+    /// <summary>🎙 Audio→TODO chip tooltip (§5.4) — explains the rolling capture while
+    /// it is live, otherwise the feature blurb.</summary>
+    public string TooltipAudioTodo => AudioTodoCapturing
+        ? Strings.Get("tooltip.audioTodo.capturing")
+        : Strings.Get("tooltip.audioTodo");
+
+    /// <summary>
+    /// Audio→TODO owns the microphone while ON (intent) or capturing: a colliding Talk
+    /// record would 409 backend-side, so the Talk chip is disabled for the whole window
+    /// — both mic surfaces are never ambiguously "on" at once (§5.4).
+    /// </summary>
+    public bool AudioTodoActive => AudioTodoEnabled || AudioTodoCapturing;
+
+    /// <summary>Talk chip gate: not transcribing, and — unless a Talk recording is
+    /// already live (stopping stays always available) — the microphone is not owned by
+    /// Audio→TODO (bound to IsEnabled in WidgetView.axaml).</summary>
+    public bool IsTalkAvailable => !IsTranscribing && (IsRecording || !AudioTodoActive);
 
     public string ToggleRecLabel => Strings.Get("toggle.rec");
     public string ToggleAudioLabel => Strings.Get("toggle.audio");
@@ -206,6 +237,18 @@ public partial class WidgetViewModel : ObservableObject
 
     partial void OnIsSpeakingChanged(bool value) => NotifyVoiceDependents();
 
+    partial void OnAudioTodoEnabledChanged(bool value) => NotifyAudioTodoDependents();
+
+    partial void OnAudioTodoCapturingChanged(bool value) => NotifyAudioTodoDependents();
+
+    private void NotifyAudioTodoDependents()
+    {
+        OnPropertyChanged(nameof(AudioTodoActive));
+        OnPropertyChanged(nameof(IsTalkAvailable));
+        OnPropertyChanged(nameof(TalkTooltip));
+        OnPropertyChanged(nameof(TooltipAudioTodo));
+    }
+
     partial void OnRecordingElapsedSecondsChanged(double value)
         => OnPropertyChanged(nameof(AttachTalkLabel));
 
@@ -238,6 +281,7 @@ public partial class WidgetViewModel : ObservableObject
         OnPropertyChanged(nameof(AttachTalkLabel));
         OnPropertyChanged(nameof(TalkTooltip));
         OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(IsTalkAvailable));
     }
 
     /// <summary>
@@ -359,6 +403,12 @@ public partial class WidgetViewModel : ObservableObject
 
         ScreenRecording = snapshot.Recording.ScreenRecording;
         AudioRecording = snapshot.Recording.AudioRecording;
+
+        // §5.4 Audio→TODO block — an older backend without the block keeps the chip off
+        // (the widget never computes capture state itself, it only displays backend truth).
+        var audioTodo = snapshot.AudioTodo;
+        AudioTodoEnabled = audioTodo?.Enabled ?? false;
+        AudioTodoCapturing = audioTodo?.Capturing ?? false;
 
         IsConnected = true;
         StatusText = "";
@@ -535,9 +585,21 @@ public partial class WidgetViewModel : ObservableObject
         if (IsTranscribing)
             return;
 
+        // STOP always wins: a live Talk recording must stay stoppable even when
+        // Audio→TODO switched on underneath it (the backend capture loop yields while
+        // Talk holds the microphone — §5.4 collision handling).
         if (IsRecording)
         {
             await StopTalkAsync();
+            return;
+        }
+
+        if (AudioTodoActive)
+        {
+            // The microphone belongs to the rolling Audio→TODO capture (§5.4 collision —
+            // a colliding Talk record 409s backend-side). The chip is disabled in the UI;
+            // this guard keeps the command honest for programmatic invocations.
+            VoiceHintText = Strings.Get("voice.talk.audioBlocked");
             return;
         }
 
@@ -790,8 +852,32 @@ public partial class WidgetViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
-    private void ToggleAudioRecording() { /* Phase 8+: audio recording toggle */ }
+    /// <summary>
+    /// 🎙 Audio→TODO (§5.4): POST /api/voice/todo-listen with the inverse of the current
+    /// state; the RETURNED snapshot is applied immediately — while capturing, the chip
+    /// carries the red ● live-recording indicator (the §5.4 visible-indicator requirement,
+    /// the same visual language as the Rec/Talk chips). Not optimistic: on failure nothing
+    /// was flipped locally and the hint explains; the /api/state poll stays the
+    /// reconciliation path. While it is ON the Talk chip is disabled — both surfaces share
+    /// the microphone and a colliding Talk record would 409 backend-side.
+    /// </summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task ToggleAudioRecordingAsync()
+    {
+        try
+        {
+            var state = await _state.ToggleAudioTodoAsync(!AudioTodoEnabled);
+            AudioTodoEnabled = state.Enabled;
+            AudioTodoCapturing = state.Capturing;
+            VoiceHintText = state.Enabled
+                ? Strings.Get("recording.audioTodo.on")
+                : Strings.Get("recording.audioTodo.off");
+        }
+        catch (Exception)
+        {
+            VoiceHintText = Strings.Get("recording.audioTodo.failed");
+        }
+    }
 
     // -- Template manager (§5.3 editable dropdown) ---------------------------------------------
 

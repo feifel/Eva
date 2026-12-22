@@ -44,4 +44,10 @@
     <ProjectReference Include="../Eva.Web/Eva.Web.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The test project drives internal pipeline seams directly (e.g. the trailing-silence
+         trim algorithm) instead of only via public APIs — keeps the trim unit tests exact. -->
+    <InternalsVisibleTo Include="Eva.Tests" />
+  </ItemGroup>
+
 </Project>

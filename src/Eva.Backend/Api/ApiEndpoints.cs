@@ -6,6 +6,7 @@ using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Templates;
+using Eva.Backend.Services.Voice;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Eva.Backend.Api;
@@ -45,9 +46,11 @@ public static class ApiEndpoints
             CountersRepository counterCache,
             EvaStateService state,
             IWorklogEnvironment worklogEnvironment,
+            AudioTodoService audioTodo,
             CancellationToken ct) =>
         {
-            var snapshot = await BuildStateAsync(templates, counterCache, state, worklogEnvironment, ct);
+            var snapshot = await BuildStateAsync(
+                templates, counterCache, state, worklogEnvironment, audioTodo, ct);
             return Results.Json(snapshot);
         });
 
@@ -319,6 +322,15 @@ public static class ApiEndpoints
         // Worklog: recording toggle, Work Log tab APIs, export, sync (§5.4/§5.5 tab 2/§6.1).
         api.MapWorklogEndpoints();
 
+        // Todos: quick-add, filters, FTS search, edit, delete + todo-updated SSE (§5.5 tab 1/§6.7/§6.8).
+        api.MapTodoEndpoints();
+
+        // Audio→TODO: listen toggle, voice-proposal lifecycle, transcript search (§5.4).
+        api.MapVoiceTodoEndpoints();
+
+        // Actions: proposal attach + the single execution path ("Do it" / chat confirm) (§6.8).
+        api.MapActionEndpoints();
+
         return app;
     }
 
@@ -332,6 +344,7 @@ public static class ApiEndpoints
         CountersRepository counterCache,
         EvaStateService state,
         IWorklogEnvironment worklogEnvironment,
+        AudioTodoService audioTodo,
         CancellationToken ct)
     {
         var cached = await counterCache.GetAllAsync(ct);
@@ -355,7 +368,14 @@ public static class ApiEndpoints
             new WorklogEnvironmentDto(
                 worklogEnvironment.CaptureAvailable,
                 worklogEnvironment.Reason,
-                worklogEnvironment.SessionType));
+                worklogEnvironment.SessionType),
+            // §5.4 Audio→TODO: toggle + capture indicator for widget/Blazor.
+            new AudioTodoDto(
+                audioTodo.Enabled,
+                audioTodo.Capturing,
+                audioTodo.LastChunkAt,
+                audioTodo.SttAvailable,
+                audioTodo.Language));
     }
 
     private static TemplateDto ToDto(Template t) =>
@@ -401,8 +421,12 @@ public static class ApiEndpoints
 
     /// <summary>
     /// Makes free-form user input safe for FTS5 MATCH: keeps word characters only and
-    /// joins them (FTS5's default AND semantics). Null when nothing usable remains —
-    /// callers then answer with an empty result set instead of a syntax error.
+    /// joins them (FTS5's default AND semantics). Words that collide with FTS5 operator
+    /// keywords (AND/OR/NOT/NEAR) are quoted as phrases — bare, they would form a
+    /// syntax error in sequence (MATCH 'AND NEAR' → "syntax error near AND"; quoted
+    /// '"AND" "NEAR"' is safe and still matches the literal words). Null when nothing
+    /// usable remains — callers then answer with an empty result set instead of a
+    /// syntax error.
     /// </summary>
     public static string? SanitizeFtsQuery(string? query)
     {
@@ -424,8 +448,15 @@ public static class ApiEndpoints
         if (current.Length > 0)
             words.Add(current.ToString());
 
-        return words.Count == 0 ? null : string.Join(' ', words);
+        return words.Count == 0
+            ? null
+            : string.Join(' ', words.Select(w => FtsKeywords.Contains(w) ? $"\"{w}\"" : w));
     }
+
+    private static readonly HashSet<string> FtsKeywords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AND", "OR", "NOT", "NEAR",
+    };
 
     private static readonly JsonSerializerOptions SseJson = new(JsonSerializerDefaults.Web);
 

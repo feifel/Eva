@@ -118,6 +118,104 @@ public sealed class WidgetRecordingToggleTests
         Assert.Equal([true], state.ToggledValues); // exactly one POST
     }
 
+    // -- Phase 5 §5.4 Audio→TODO toggle (the same contract as the Rec toggle) ---------------------
+
+    [Fact]
+    public async Task AudioTodoToggle_OffToOn_PostsInverseAndAppliesReturnedState()
+    {
+        Strings.Load("en");
+        var state = new FakeStateApi();
+        var vm = Build(state);
+
+        Assert.False(vm.AudioTodoEnabled);
+
+        await vm.ToggleAudioRecordingCommand.ExecuteAsync(null);
+
+        Assert.Equal([true], state.AudioToggledValues); // the request body carried the inverse
+        Assert.True(vm.AudioTodoEnabled);               // the returned snapshot is applied at once
+        Assert.Equal(Strings.Get("recording.audioTodo.on"), vm.VoiceHintText);
+    }
+
+    [Fact]
+    public async Task AudioTodoToggle_Capturing_ReturnDrivesTheLiveIndicator()
+    {
+        // The backend answers with capturing=true the moment the rolling loop starts —
+        // the chip's red ● indicator (§5.4 visible-indicator requirement) follows.
+        Strings.Load("en");
+        var state = new FakeStateApi
+        {
+            OnAudioToggle = _ => Task.FromResult(
+                new AudioTodoDto(true, true, DateTimeOffset.UtcNow, true, "en")),
+        };
+        var vm = Build(state);
+
+        await vm.ToggleAudioRecordingCommand.ExecuteAsync(null);
+
+        Assert.True(vm.AudioTodoEnabled);
+        Assert.True(vm.AudioTodoCapturing); // the red ● is live
+    }
+
+    [Fact]
+    public async Task AudioTodoToggle_Failure_KeepsLastKnownStateAndShowsHint()
+    {
+        Strings.Load("en");
+        var state = new FakeStateApi
+        {
+            OnAudioToggle = _ => throw new HttpRequestException("backend down"),
+        };
+        var vm = Build(state);
+
+        await vm.ToggleAudioRecordingCommand.ExecuteAsync(null);
+
+        Assert.False(vm.AudioTodoEnabled); // nothing flipped locally (not optimistic)
+        Assert.Equal(Strings.Get("recording.audioTodo.failed"), vm.VoiceHintText);
+    }
+
+    [Fact]
+    public void Apply_WithAudioTodoBlock_ReflectsBackendTruth()
+    {
+        // Older backends without the block keep the chip off (null-defensive Apply).
+        Strings.Load("en");
+        var vm = Build(new FakeStateApi());
+
+        vm.Apply(Snapshot(null));
+        Assert.False(vm.AudioTodoEnabled);
+        Assert.False(vm.AudioTodoCapturing);
+
+        vm.Apply(Snapshot(new AudioTodoDto(true, true, null, true, "de")));
+        Assert.True(vm.AudioTodoEnabled);
+        Assert.True(vm.AudioTodoCapturing);
+
+        vm.Apply(Snapshot(new AudioTodoDto(true, false, null, true, "de")));
+        Assert.True(vm.AudioTodoEnabled);
+        Assert.False(vm.AudioTodoCapturing); // enabled-but-idle: the violet "armed" state
+    }
+
+    [Fact]
+    public void TalkGate_AudioTodoOn_DisablesTalk_WithLocalizedHint()
+    {
+        // §5.4 collision: both mic surfaces share the microphone — while Audio→TODO
+        // owns it the Talk chip is gated and the tooltip explains why.
+        Strings.Load("en");
+        var vm = Build(new FakeStateApi());
+
+        Assert.True(vm.IsTalkAvailable);
+
+        vm.AudioTodoEnabled = true;
+
+        Assert.False(vm.IsTalkAvailable);
+        Assert.True(vm.AudioTodoActive);
+        Assert.Equal(Strings.Get("voice.talk.audioBlocked"), vm.TalkTooltip);
+
+        vm.AudioTodoEnabled = false;
+
+        Assert.True(vm.IsTalkAvailable);
+        Assert.Equal(Strings.Get("voice.talk.tooltip"), vm.TalkTooltip);
+    }
+
+    private static StateSnapshotDto Snapshot(AudioTodoDto? audioTodo) =>
+        new("0.0.0", DateTimeOffset.UtcNow, [], [], new RecordingStatusDto(false, false), audioTodo);
+
     // -- fixture ------------------------------------------------------------------------------
 
     private static WidgetViewModel Build(IStateApiClient state)
@@ -143,6 +241,10 @@ public sealed class WidgetRecordingToggleTests
 
         public Func<bool, Task<RecordingStatusDto>>? OnToggle { get; set; }
 
+        public List<bool> AudioToggledValues { get; } = [];
+
+        public Func<bool, Task<AudioTodoDto>>? OnAudioToggle { get; set; }
+
         public Task<StateSnapshotDto> GetStateAsync(CancellationToken ct = default) =>
             throw new NotSupportedException("these tests do not poll /api/state");
 
@@ -151,6 +253,13 @@ public sealed class WidgetRecordingToggleTests
             ToggledValues.Add(on);
             return OnToggle?.Invoke(on)
                    ?? Task.FromResult(new RecordingStatusDto(on, false)); // echo the request
+        }
+
+        public Task<AudioTodoDto> ToggleAudioTodoAsync(bool enabled, CancellationToken ct = default)
+        {
+            AudioToggledValues.Add(enabled);
+            return OnAudioToggle?.Invoke(enabled)
+                   ?? Task.FromResult(new AudioTodoDto(enabled, false, null, null, "en")); // echo
         }
     }
 

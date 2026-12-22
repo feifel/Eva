@@ -26,7 +26,9 @@ public sealed record StateSnapshotDto(
     IReadOnlyList<CounterDto> Counters,
     IReadOnlyList<TemplateDto> Templates,
     RecordingStatusDto Recording,
-    WorklogEnvironmentDto Worklog);
+    WorklogEnvironmentDto Worklog,
+    /// <summary>Audio→TODO block (§5.4, Phase 5 Unit 2) — toggle/indicator state.</summary>
+    AudioTodoDto AudioTodo);
 
 /// <summary>POST/PUT template payloads.</summary>
 public sealed record TemplateUpsertDto(

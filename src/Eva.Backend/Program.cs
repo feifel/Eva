@@ -1,5 +1,6 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Api;
+using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Audio;
 using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
@@ -9,6 +10,7 @@ using Eva.Backend.Services.Processes;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
+using Eva.Backend.Services.Todos;
 using Eva.Backend.Services.Vision;
 using Eva.Backend.Services.Voice;
 using Eva.Backend.Services.Worklog;
@@ -160,6 +162,70 @@ try
     // Chat pipeline (§5.5 tab 3): stream → assemble → persist to vault + FTS index.
     builder.Services.AddSingleton<ChatService>();
 
+    // -- Todo domain core (§5.5 tab 1, Phase 5 Unit 1a) --------------------------------------
+    //    Durable vault-first persistence (one Markdown + YAML frontmatter file per todo
+    //    under todos/, conflict-checked RMW) over the rebuildable SQLite cache; the
+    //    action-persistence seam (AddAction/SetActionOutcome) is the Unit-1b boundary
+    //    for proposals + action-handler execution.
+    builder.Services.AddSingleton<TodoVaultService>(sp => new TodoVaultService(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<TodoRepository>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoVaultService>()));
+    builder.Services.AddSingleton<ITodoService>(sp => new TodoService(
+        sp.GetRequiredService<TodoVaultService>(),
+        sp.GetRequiredService<TodoRepository>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoService>()));
+
+    // -- Todo actions, proposals, reminders (§5.5 tab 1, Phase 5 Unit 1b) -------------------
+    //    Action-handler registry (the five platform-independent v1 handlers, §6.8) + the
+    //    single execution path behind "Do it" and the chat confirmation; proposals are
+    //    generated after EVERY todo creation (LLM path → deterministic fallback, §13:
+    //    the MockProvider answers proposal requests with valid JSON — no models needed).
+    //    Platform seams (clipboard/URL opener) are OS-selected; Windows swaps behind the
+    //    same interfaces in Phase 7/8.
+    builder.Services.AddSingleton(sp => TodosOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<IClipboardProvider>(sp =>
+        ActionPlatformFactory.CreateClipboard(sp.GetRequiredService<ILoggerFactory>()));
+    builder.Services.AddSingleton<IUrlOpener>(sp =>
+        ActionPlatformFactory.CreateUrlOpener(sp.GetRequiredService<ILoggerFactory>()));
+
+    builder.Services.AddSingleton<TodoProposalService>(sp => new TodoProposalService(
+        sp.GetRequiredService<ILlmProvider>(),
+        sp.GetRequiredService<ITodoService>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoProposalService>()));
+
+    builder.Services.AddSingleton<IActionHandler>(sp => new TodoCreateActionHandler(
+        sp.GetRequiredService<ITodoService>(),
+        sp.GetRequiredService<TodoProposalService>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoCreateActionHandler>()));
+    builder.Services.AddSingleton<IActionHandler, TodoReminderActionHandler>();
+    builder.Services.AddSingleton<IActionHandler>(sp => new WikiInboxActionHandler(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiInboxActionHandler>()));
+    builder.Services.AddSingleton<IActionHandler>(sp => new TextCopyActionHandler(
+        sp.GetRequiredService<IClipboardProvider>()));
+    builder.Services.AddSingleton<IActionHandler>(sp => new UrlOpenActionHandler(
+        sp.GetRequiredService<IUrlOpener>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<UrlOpenActionHandler>()));
+
+    builder.Services.AddSingleton(sp => new ActionHandlerRegistry(
+        sp.GetRequiredService<IEnumerable<IActionHandler>>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<ActionHandlerRegistry>()));
+    builder.Services.AddSingleton<ActionExecutionService>(sp => new ActionExecutionService(
+        sp.GetRequiredService<TodoRepository>(),
+        sp.GetRequiredService<ITodoService>(),
+        sp.GetRequiredService<ActionHandlerRegistry>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<ActionExecutionService>()));
+
+    // Reminder sweep (§6.8 scheduler): BackgroundService + PeriodicTimer, host-kill-safe.
+    builder.Services.AddHostedService(sp => new ReminderSchedulerService(
+        sp.GetRequiredService<TodoRepository>(),
+        sp.GetRequiredService<ITodoService>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<TodosOptions>().ReminderTickSeconds,
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<ReminderSchedulerService>()));
+
     builder.Services.AddSingleton<ICounterProvider, MockMailCounterProvider>();
     builder.Services.AddSingleton<ICounterProvider, MockTeamsCounterProvider>();
     builder.Services.AddSingleton<ICounterProvider, MockJiraNewCounterProvider>();
@@ -212,6 +278,45 @@ try
         builder.Configuration, audioLoggerProvider.CreateLogger("Eva.Audio"));
     builder.Services.AddSingleton<IAudioCaptureProvider>(audioCapture.Capture);
     builder.Services.AddSingleton<IMicrophoneCapture>(audioCapture.Recorder);
+
+    // -- Audio→TODO pipeline (§5.4, Phase 5 Unit 2) ---------------------------------------
+    //    Toggle-ON arms a rolling mic capture (~voicetodo:chunkSeconds chunks, trailing
+    //    silence trimmed) → STT via the sidecar → transcripts persisted vault-first
+    //    (voice/transcripts/*.jsonl) + FTS-indexed cache → the extraction pass proposes
+    //    voice todos (voice/proposals.json) → one-click accept/edit/reject creates the
+    //    real todo (source=voice) with ≥1 proposed action. Default OFF; the sidecar
+    //    lazy-starts on the first enable (§6.5/§13).
+    builder.Services.AddSingleton(sp => VoiceTodoOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<VoiceTodoRepository>();
+    builder.Services.AddSingleton<TranscriptVaultService>(sp => new TranscriptVaultService(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<VoiceTodoRepository>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<TranscriptVaultService>()));
+    builder.Services.AddSingleton<VoiceTodoProposalService>(sp => new VoiceTodoProposalService(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<VoiceTodoRepository>(),
+        sp.GetRequiredService<ITodoService>(),
+        sp.GetRequiredService<TodoProposalService>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoProposalService>()));
+    builder.Services.AddSingleton(sp => new AudioTodoService(
+        sp.GetRequiredService<IAudioCaptureProvider>(),
+        sp.GetRequiredService<IMicrophoneCapture>(),
+        sp.GetRequiredService<VoiceSidecarClient>(),
+        sp.GetRequiredService<VoiceSidecarOptions>(),
+        sp.GetRequiredService<VoiceTodoOptions>(),
+        sp.GetRequiredService<TranscriptVaultService>(),
+        sp.GetRequiredService<EvaStateService>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<AudioTodoService>()));
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<AudioTodoService>());
+    builder.Services.AddHostedService(sp => new VoiceTodoExtractionService(
+        sp.GetRequiredService<VoiceTodoRepository>(),
+        sp.GetRequiredService<VoiceTodoProposalService>(),
+        sp.GetRequiredService<ILlmProvider>(),
+        sp.GetRequiredService<VoiceTodoOptions>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoExtractionService>()));
 
     // Counters are refreshed by the scheduler (§5.6); /api/state only reads the cache.
     builder.Services.AddHostedService<CounterRefreshService>();

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Eva.Backend.Services.Todos;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -35,8 +36,11 @@ public sealed class VaultCacheBuilder
         var worklogEntries = 0;
         var segments = 0;
         var todos = 0;
+        var todoActions = 0;
         var conversations = 0;
         var messages = 0;
+        var transcripts = 0;
+        var voiceProposals = 0;
         var wikiEntries = 0;
         var wikiInbox = 0;
         var settingsCount = 0;
@@ -67,8 +71,8 @@ public sealed class VaultCacheBuilder
         foreach (var table in new[]
                  {
                      "worklog_entries", "segments", "messages", "conversations",
-                     "todo_actions", "todos", "transcripts", "wiki_entries", "wiki_inbox",
-                     "templates", "record_hashes",
+                     "todo_actions", "todos", "voice_proposals", "transcripts",
+                     "wiki_entries", "wiki_inbox", "templates", "record_hashes",
                  })
         {
             await using var wipe = conn.CreateCommand();
@@ -162,17 +166,123 @@ public sealed class VaultCacheBuilder
             recordsHashed++;
         }
 
+        // -- voice/transcripts/*.jsonl (Phase 5 Unit 2, §5.4) --------------------------
+        //    One JSONL line per STT transcript (snake_case, the worklog JSONL policy).
+        //    extracted_at stays NULL — the watermark is cache-only metadata; a rebuilt
+        //    cache re-processes the transcripts and the extraction pass's title-dedupe
+        //    keeps the proposal set stable (§16).
+        foreach (var file in EnumerateVaultFiles("voice/transcripts", "*.jsonl", SearchOption.TopDirectoryOnly))
+        {
+            var relative = ToVaultRelative(file);
+            foreach (var line in await File.ReadAllLinesAsync(file, ct))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+                JsonElement entry;
+                try { entry = JsonDocument.Parse(line).RootElement; }
+                catch (JsonException) { continue; }
+
+                var id = GetString(entry, "id");
+                var started = GetString(entry, "started_at", "startedAt");
+                var text = GetString(entry, "text");
+                if (id is null || started is null || text is null)
+                    continue;
+
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT OR REPLACE INTO transcripts(id, started_at, ended_at, language, text,
+                        created_at, extracted_at, vault_path)
+                    VALUES ($id, $started, $ended, $language, $text, $created, NULL, $vault);
+                    """;
+                cmd.Parameters.AddWithValue("$id", id);
+                cmd.Parameters.AddWithValue("$started", started);
+                AddParam(cmd, "$ended", GetString(entry, "ended_at", "endedAt"));
+                AddParam(cmd, "$language", GetString(entry, "language"));
+                cmd.Parameters.AddWithValue("$text", text);
+                AddParam(cmd, "$created", GetString(entry, "ended_at", "endedAt") ?? started);
+                cmd.Parameters.AddWithValue("$vault", relative);
+                await cmd.ExecuteNonQueryAsync(ct);
+                transcripts++;
+            }
+            await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
+            recordsHashed++;
+        }
+
+        // -- voice/proposals.json (mutable proposal state, §5.4) --------------------------
+        //    The whole array is imported (status flips + edits rewrite the file).
+        //    Corrupt/unreadable files are skipped — the cache never sinks the vault (§6.7).
+        var proposalsPath = Path.Combine(_vault.RootPath, "voice", "proposals.json");
+        if (File.Exists(proposalsPath))
+        {
+            try
+            {
+                using var proposalsDoc = JsonDocument.Parse(await File.ReadAllTextAsync(proposalsPath, ct));
+                if (proposalsDoc.RootElement.ValueKind == JsonValueKind.Object &&
+                    proposalsDoc.RootElement.TryGetProperty("proposals", out var proposalsArray) &&
+                    proposalsArray.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var element in proposalsArray.EnumerateArray())
+                    {
+                        var id = GetString(element, "id");
+                        var title = GetString(element, "title");
+                        if (id is null || title is null)
+                            continue;
+
+                        // transcriptIds is a JSON array — re-serialized verbatim for the
+                        // cache column (VoiceTodoProposalService.ParseTranscriptIds reads it).
+                        string? transcriptIds = null;
+                        if (element.TryGetProperty("transcriptIds", out var idsNode) &&
+                            idsNode.ValueKind == JsonValueKind.Array)
+                            transcriptIds = idsNode.GetRawText();
+
+                        await using var cmd = conn.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = """
+                            INSERT OR REPLACE INTO voice_proposals(id, status, title, notes, due,
+                                transcript_ids, transcript_excerpt, todo_id, created_at, decided_at, vault_path)
+                            VALUES ($id, $status, $title, $notes, $due, $transcript_ids,
+                                    $excerpt, $todo, $created, $decided, $vault);
+                            """;
+                        cmd.Parameters.AddWithValue("$id", id);
+                        AddParam(cmd, "$status", GetString(element, "status"));
+                        cmd.Parameters.AddWithValue("$title", title);
+                        AddParam(cmd, "$notes", GetString(element, "notes"));
+                        AddParam(cmd, "$due", GetString(element, "due"));
+                        AddParam(cmd, "$transcript_ids", transcriptIds);
+                        AddParam(cmd, "$excerpt", GetString(element, "transcriptExcerpt", "transcript_excerpt"));
+                        AddParam(cmd, "$todo", GetString(element, "todoId", "todo_id"));
+                        AddParam(cmd, "$created", GetString(element, "createdAt", "created_at"));
+                        AddParam(cmd, "$decided", GetString(element, "decidedAt", "decided_at"));
+                        cmd.Parameters.AddWithValue("$vault", "voice/proposals.json");
+                        await cmd.ExecuteNonQueryAsync(ct);
+                        voiceProposals++;
+                    }
+                }
+            }
+            catch (JsonException ex)
+            {
+                _logger.LogWarning(ex, "voice/proposals.json is not valid JSON — skipped");
+            }
+
+            await SetHashAsync("voice/proposals.json", await File.ReadAllTextAsync(proposalsPath, ct));
+            recordsHashed++;
+        }
+
         // -- todos/*.md -----------------------------------------------------------
         foreach (var file in EnumerateVaultFiles("todos", "*.md", SearchOption.AllDirectories))
         {
-            var (fields, body) = Frontmatter.Parse(await File.ReadAllTextAsync(file, ct));
+            var text = await File.ReadAllTextAsync(file, ct);
+            var (fields, body) = Frontmatter.Parse(text);
             var id = Frontmatter.Get(fields, "id") ?? Path.GetFileNameWithoutExtension(file);
             await using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
                 INSERT OR REPLACE INTO todos(id, title, body, status, due, created_at, updated_at, source,
-                    attachment_path, wiki_path)
-                VALUES ($id, $title, $body, $status, $due, $created, $updated, $source, $attach, $wiki);
+                    project, vault_path, attachment_path, attachment_kind, attachment_mime_type,
+                    attachment_size_bytes, attachment_name, wiki_path)
+                VALUES ($id, $title, $body, $status, $due, $created, $updated, $source,
+                    $project, $vault, $attach, $attach_kind, $attach_mime, $attach_size, $attach_name, $wiki);
                 """;
             cmd.Parameters.AddWithValue("$id", id);
             AddParam(cmd, "$title", Frontmatter.Get(fields, "title"));
@@ -182,13 +292,58 @@ public sealed class VaultCacheBuilder
             AddParam(cmd, "$created", Frontmatter.Get(fields, "created_at", "created"));
             AddParam(cmd, "$updated", Frontmatter.Get(fields, "updated_at", "updated"));
             AddParam(cmd, "$source", Frontmatter.Get(fields, "source"));
+            AddParam(cmd, "$project", Frontmatter.Get(fields, "project"));
+            cmd.Parameters.AddWithValue("$vault", ToVaultRelative(file));
             AddParam(cmd, "$attach", Frontmatter.Get(fields, "attachment_path", "attachment"));
+            AddParam(cmd, "$attach_kind", Frontmatter.Get(fields, "attachment_kind"));
+            AddParam(cmd, "$attach_mime", Frontmatter.Get(fields, "attachment_mime_type"));
+            var attachmentSize = TryGetLong(fields, "attachment_size_bytes");
+            cmd.Parameters.AddWithValue("$attach_size", attachmentSize.HasValue
+                ? attachmentSize.Value
+                : DBNull.Value);
+            AddParam(cmd, "$attach_name", Frontmatter.Get(fields, "attachment_name"));
             AddParam(cmd, "$wiki", Frontmatter.Get(fields, "wiki_path", "wiki"));
             await cmd.ExecuteNonQueryAsync(ct);
             todos++;
 
+            // The durable `actions:` list (JSON flow sequence — YAML-compatible) is the
+            // source of truth for todo_actions; mirror it on every import. A corrupt
+            // list is skipped (the todo itself still imports — the cache never sinks
+            // the durable record, §6.7).
+            var actionsJson = Frontmatter.Get(fields, "actions");
+            if (!string.IsNullOrWhiteSpace(actionsJson))
+            {
+                foreach (var action in TodoFrontmatter.ParseActions(actionsJson))
+                {
+                    await using var actionCmd = conn.CreateCommand();
+                    actionCmd.Transaction = tx;
+                    actionCmd.CommandText = """
+                        INSERT OR REPLACE INTO todo_actions(id, todo_id, handler_id, title, body, context,
+                            status, created_at, executed_at, outcome_text, error, conversation_id)
+                        VALUES ($id, $todo, $handler, $title, $body, $context,
+                                $status, $created, $executed, $outcome, $error, $conversation);
+                        """;
+                    actionCmd.Parameters.AddWithValue("$id", action.Id);
+                    actionCmd.Parameters.AddWithValue("$todo", id);
+                    actionCmd.Parameters.AddWithValue("$handler", action.HandlerId);
+                    AddParam(actionCmd, "$title", action.Title);
+                    AddParam(actionCmd, "$body", action.Body);
+                    AddParam(actionCmd, "$context", action.Context);
+                    actionCmd.Parameters.AddWithValue("$status", TodoVocabulary.ToWire(action.Status));
+                    actionCmd.Parameters.AddWithValue("$created",
+                        action.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+                    AddParam(actionCmd, "$executed",
+                        action.ExecutedAt?.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+                    AddParam(actionCmd, "$outcome", action.OutcomeText);
+                    AddParam(actionCmd, "$error", action.Error);
+                    AddParam(actionCmd, "$conversation", action.ConversationId);
+                    await actionCmd.ExecuteNonQueryAsync(ct);
+                    todoActions++;
+                }
+            }
+
             var relative = ToVaultRelative(file);
-            await SetHashAsync(relative, await File.ReadAllTextAsync(file, ct));
+            await SetHashAsync(relative, text);
             recordsHashed++;
         }
 
@@ -376,11 +531,14 @@ public sealed class VaultCacheBuilder
         await tx.CommitAsync(ct);
         _logger.LogInformation(
             "Vault rebuild complete: {Worklog} worklog entries, {Segments} segments, {Todos} todos, " +
-            "{Conversations} conversations, {Messages} messages, {Wiki} wiki entries, {Inbox} inbox, {Settings} settings",
-            worklogEntries, segments, todos, conversations, messages, wikiEntries, wikiInbox, settingsCount);
+            "{TodoActions} todo actions, {Conversations} conversations, {Messages} messages, " +
+            "{Transcripts} transcripts, {VoiceProposals} voice proposals, " +
+            "{Wiki} wiki entries, {Inbox} inbox, {Settings} settings",
+            worklogEntries, segments, todos, todoActions, conversations, messages,
+            transcripts, voiceProposals, wikiEntries, wikiInbox, settingsCount);
 
-        return new RebuildResult(worklogEntries, todos, conversations, messages, wikiEntries, wikiInbox,
-            settingsCount, recordsHashed);
+        return new RebuildResult(worklogEntries, todos, todoActions, conversations, messages,
+            wikiEntries, wikiInbox, settingsCount, recordsHashed, transcripts, voiceProposals);
     }
 
     /// <summary>
@@ -441,6 +599,16 @@ public sealed class VaultCacheBuilder
             return true;
         }
         return false;
+    }
+
+    private static long? TryGetLong(IReadOnlyDictionary<string, string> fields, string key)
+    {
+        if (fields.TryGetValue(key, out var raw) &&
+            long.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+        {
+            return parsed;
+        }
+        return null;
     }
 
     private sealed record ConversationFile(

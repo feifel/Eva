@@ -60,6 +60,8 @@ public sealed class SqliteCacheTests : IDisposable
         Assert.True(fts.ContainsKey("messages_fts"));
         Assert.Contains("content=worklog_entries", fts["worklog_fts"]);
         Assert.Contains("content=messages", fts["messages_fts"]);
+        Assert.True(fts.ContainsKey("todos_fts")); // Phase 5 todo search (§6.7)
+        Assert.Contains("content=todos", fts["todos_fts"]);
     }
 
     [Fact]
@@ -78,6 +80,9 @@ public sealed class SqliteCacheTests : IDisposable
         Assert.Contains("worklog_entries_ad", triggers);
         Assert.Contains("worklog_entries_au", triggers);
         Assert.Contains("messages_ai", triggers);
+        Assert.Contains("todos_ai", triggers);
+        Assert.Contains("todos_ad", triggers);
+        Assert.Contains("todos_au", triggers);
     }
 
     [Fact]
@@ -167,6 +172,111 @@ public sealed class SqliteCacheTests : IDisposable
         var names = await IndexNamesAsync(conn);
         Assert.Contains("idx_worklog_entries_started_at", names);
         Assert.Contains("idx_segments_started_at", names);
+    }
+
+    [Fact]
+    public async Task Initialize_LegacyV1Db_MigratesTodosShape_AndResetsTodoActions()
+    {
+        // An EXISTING v1 cache DB (Phase 1–4 shape): todos without the Phase-5 columns
+        // and todo_actions in the §6.7 draft shape. InitializeAsync must bring it to v2:
+        // new columns added (idempotent), todo_actions reshaped to the durable vault
+        // record (dropped + recreated — cache data is rebuildable and no writer ever
+        // produced action rows).
+        _dbPath = Path.Combine(Path.GetTempPath(), $"eva-cache-test-{Guid.NewGuid():N}.db");
+        using (var legacy = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            legacy.Open();
+            await using var cmd = legacy.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE todos (
+                  id TEXT PRIMARY KEY, title TEXT, body TEXT,
+                  status TEXT, due TEXT, created_at TEXT, updated_at TEXT,
+                  source TEXT, attachment_path TEXT, wiki_path TEXT);
+                CREATE TABLE todo_actions (
+                  id TEXT PRIMARY KEY, todo_id TEXT REFERENCES todos(id),
+                  proposal TEXT NOT NULL, handler_id TEXT,
+                  status TEXT NOT NULL, outcome TEXT, created_at TEXT);
+                PRAGMA user_version = 1;
+                """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        using var cache = new EvaCache(_dbPath);
+        await cache.InitializeAsync();
+        await using var conn = cache.CreateConnection();
+
+        // todos gained the Phase-5 columns …
+        foreach (var column in new[]
+                 {
+                     "project", "vault_path", "attachment_kind", "attachment_mime_type",
+                     "attachment_size_bytes", "attachment_name",
+                 })
+        {
+            await using var check = conn.CreateCommand();
+            check.CommandText = "SELECT COUNT(*) FROM pragma_table_info('todos') WHERE name = $name;";
+            check.Parameters.AddWithValue("$name", column);
+            Assert.Equal(1L, (long)(await check.ExecuteScalarAsync() ?? 0L));
+        }
+
+        // … todo_actions is now the v2 shape (the draft's `proposal`/`outcome` are gone).
+        var actionColumns = new HashSet<string>();
+        await using var cols = conn.CreateCommand();
+        cols.CommandText = "SELECT name FROM pragma_table_info('todo_actions');";
+        await using (var reader = await cols.ExecuteReaderAsync())
+            while (await reader.ReadAsync())
+                actionColumns.Add(reader.GetString(0));
+        Assert.DoesNotContain("proposal", actionColumns);
+        Assert.DoesNotContain("outcome", actionColumns);
+        foreach (var column in new[]
+                 {
+                     "todo_id", "handler_id", "title", "body", "context", "status",
+                     "created_at", "executed_at", "outcome_text", "error", "conversation_id",
+                 })
+            Assert.Contains(column, actionColumns);
+
+        // The v2 table still works end-to-end (insert a todo + an action row).
+        var repo = new Eva.Backend.Services.Storage.TodoRepository(cache);
+        await repo.UpsertAsync(new Eva.Backend.Services.Storage.TodoRow(
+            "t1", "Migrated todo", null, "open", null, null, null, "manual",
+            "Eva", "todos/2026-12-22-t1.md", null, null, null, null, null, null));
+        await repo.UpsertActionsAsync("t1",
+        [
+            new Eva.Backend.Services.Storage.TodoActionRow(
+                "a1", "t1", "todo.create", null, null, null,
+                "pending", "2026-12-22T10:00:00Z", null, null, null, null),
+        ]);
+        Assert.Single(await repo.GetActionsAsync("t1"));
+
+        await using var version = conn.CreateCommand();
+        version.CommandText = "PRAGMA user_version;";
+        Assert.Equal(EvaCache.SchemaVersion, (long)(await version.ExecuteScalarAsync() ?? 0L));
+
+        // Re-initialization is a no-op (idempotent migration).
+        await cache.InitializeAsync();
+    }
+
+    [Fact]
+    public async Task Fts_TriggersKeepTodoSearchInSync()
+    {
+        using var cache = await InitAsync();
+        var repo = new Eva.Backend.Services.Storage.TodoRepository(cache);
+        await repo.UpsertAsync(new Eva.Backend.Services.Storage.TodoRow(
+            "t1", "Database migration", "tighten the schema", "open", null,
+            "2026-12-20T10:00:00Z", "2026-12-20T10:00:00Z", "manual",
+            null, null, null, null, null, null, null, null));
+
+        Assert.Single(await repo.SearchAsync("migration"));
+        Assert.Single(await repo.SearchAsync("schema")); // body is indexed too
+
+        // Update keeps FTS in sync (delete+reinsert trigger).
+        var row = (await repo.GetAllAsync())[0];
+        await repo.UpsertAsync(row with { Title = "Ganz anderes Thema", Body = null });
+        Assert.Empty(await repo.SearchAsync("migration"));
+        Assert.Single(await repo.SearchAsync("Thema"));
+
+        // Delete removes the index entry.
+        await repo.DeleteAsync("t1");
+        Assert.Empty(await repo.SearchAsync("Thema"));
     }
 
     private static async Task<HashSet<string>> IndexNamesAsync(SqliteConnection conn)

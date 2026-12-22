@@ -29,4 +29,24 @@ public sealed record StateSnapshotDto(
     DateTimeOffset UtcNow,
     IReadOnlyList<CounterDto> Counters,
     IReadOnlyList<TemplateDto> Templates,
-    RecordingStatusDto Recording);
+    RecordingStatusDto Recording,
+    /// <summary>Audio→TODO block (§5.4, Phase 5) — nullable with a default so a snapshot
+    /// from an older backend still deserializes (the chip simply stays off).</summary>
+    AudioTodoDto? AudioTodo = null);
+
+/// <summary>
+/// The Audio→TODO state block (§5.4) — part of GET /api/state (<c>audioTodo</c>), the
+/// response of POST /api/voice/todo-listen and pushed on every flip as the
+/// <c>audio-todo-state</c> SSE event. <see cref="Capturing"/> is true only while the
+/// rolling capture loop actually runs (mirrored by <see cref="RecordingStatusDto.AudioRecording"/>).
+/// </summary>
+public sealed record AudioTodoDto(
+    bool Enabled,
+    bool Capturing,
+    DateTimeOffset? LastChunkAt,
+    bool? SttAvailable,
+    string Language);
+
+/// <summary>Body of POST /api/voice/todo-listen (§5.4 toggle) — an explicit value
+/// sets the state (the widget always sends the inverse of what it displays).</summary>
+public sealed record AudioTodoToggleDto(bool? Enabled = null);

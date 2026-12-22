@@ -48,7 +48,9 @@ public partial class WidgetView : Window
     private void OnStateVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(WidgetViewModel.IsRecording)
-            or nameof(WidgetViewModel.PromptHasTranscript))
+            or nameof(WidgetViewModel.PromptHasTranscript)
+            or nameof(WidgetViewModel.AudioTodoCapturing)
+            or nameof(WidgetViewModel.AudioTodoEnabled))
             SyncStateClasses();
     }
 
@@ -60,6 +62,13 @@ public partial class WidgetView : Window
         SetStateClass(TalkButton, "recording", _stateVm.IsRecording);
         SetStateClass(VoiceHintBlock, "recording", _stateVm.IsRecording);
         SetStateClass(PromptBox, "transcribed", _stateVm.PromptHasTranscript);
+
+        // §5.4 Audio→TODO chip: red ● live treatment while capturing; the violet
+        // "armed" border while enabled but the loop is not running (never both —
+        // red means live and nothing else).
+        SetStateClass(AudioTodoButton, "recording", _stateVm.AudioTodoCapturing);
+        SetStateClass(AudioTodoButton, "audio-on",
+            _stateVm.AudioTodoEnabled && !_stateVm.AudioTodoCapturing);
     }
 
     private static void SetStateClass(Control control, string className, bool on)

@@ -691,6 +691,9 @@ public sealed class WidgetVoiceTests
 
         public Task<RecordingStatusDto> SetScreenRecordingAsync(bool on, CancellationToken ct = default) =>
             throw new NotSupportedException("the voice tests never toggle screen recording");
+
+        public Task<AudioTodoDto> ToggleAudioTodoAsync(bool enabled, CancellationToken ct = default) =>
+            throw new NotSupportedException("the voice tests never toggle Audio→TODO");
     }
 
     private sealed class UnreachableTemplateApi : ITemplateApiClient

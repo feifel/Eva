@@ -78,11 +78,14 @@ public sealed record WorklogEnvironmentDto(
 public sealed record WebRecordingStatusDto(bool ScreenRecording, bool AudioRecording);
 
 /// <summary>
-/// Minimal GET /api/state projection for the Work Log tab — only the recording chip and
-/// the §6.2 degraded-state block are consumed here (counters/templates are other
-/// surfaces' business; unknown JSON fields are ignored by the deserializer).
+/// Minimal GET /api/state projection for the Work Log / TODO tabs — the recording chip,
+/// the §6.2 degraded-state block and the §5.4 Audio→TODO block are consumed here
+/// (counters/templates are other surfaces' business; unknown JSON fields are ignored by
+/// the deserializer). <see cref="AudioTodo"/> is nullable with a default so panels built
+/// against an older backend snapshot keep deserializing (the chip simply stays hidden).
 /// </summary>
 public sealed record WebStateDto(
     string Version,
     WebRecordingStatusDto Recording,
-    WorklogEnvironmentDto Worklog);
+    WorklogEnvironmentDto Worklog,
+    AudioTodoDto? AudioTodo = null);

@@ -1,11 +1,22 @@
 using System.Runtime.CompilerServices;
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Voice;
 
 namespace Eva.Backend.Services.Llm;
 
 /// <summary>
 /// Deterministic mock LLM — echo + "mock" marker. Everything (tests, UI development,
 /// demos) runs without models or cloud services (binding rule, MockProvider-first).
+///
+/// Todo-proposal requests (the <see cref="TodoProposalPrompts.RequestMarker"/> line
+/// that <see cref="Todos.TodoProposalService"/> puts on every proposal prompt) get a
+/// VALID, todo-aware JSON proposal instead of the echo — so the whole proposal
+/// pipeline (strict parse → validate → attach) is exercised end-to-end without a
+/// model (§13). Voice transcript-extraction requests
+/// (<see cref="Voice.VoiceTodoExtractionPrompts.RequestMarker"/>, Phase 5 Unit 2) get a
+/// deterministic transcript-derived todo proposal the same way. The markers never occur
+/// in ordinary chat text, so chat behavior is byte-for-byte unchanged.
 /// </summary>
 public sealed class MockLlmProvider : ILlmProvider
 {
@@ -50,6 +61,158 @@ public sealed class MockLlmProvider : ILlmProvider
         var lastUser = request.Messages.LastOrDefault(m => m.Role == "user")?.Content
                        ?? request.Messages.LastOrDefault()?.Content
                        ?? string.Empty;
+
+        // Voice transcript-extraction requests (§5.4, Phase 5 Unit 2): deterministic,
+        // transcript-aware todo proposals — checked BEFORE the action-proposal marker so
+        // the two marker families can never cross-dispatch.
+        if (lastUser.Contains(VoiceTodoExtractionPrompts.RequestMarker, StringComparison.Ordinal))
+            return BuildVoiceTodoProposal(lastUser);
+
+        // Proposal requests: deterministic, todo-aware JSON (never the echo — the
+        // proposal parser would reject it and everything would fall back, hiding the
+        // mock path from tests).
+        if (lastUser.Contains(TodoProposalPrompts.RequestMarker, StringComparison.Ordinal))
+            return BuildTodoProposal(lastUser);
+
         return $"mock: {lastUser}".Trim();
+    }
+
+    /// <summary>
+    /// Parses the structured <c>todo.*</c> lines out of the proposal prompt and answers
+    /// with the same shape a real provider must: due date → <c>todo.schedule_reminder</c>
+    /// (09:00 UTC, mirroring the fallback convention), else <c>text.copy</c>. The "Mock:"
+    /// title prefix keeps mock-path proposals distinguishable from fallback ones in
+    /// tests. ANY parsing surprise degrades to a generic-but-VALID proposal — the mock
+    /// must never emit malformed JSON.
+    /// </summary>
+    private static string BuildTodoProposal(string prompt)
+    {
+        try
+        {
+            var title = ExtractValue(prompt, "todo.title:");
+            var due = ExtractValue(prompt, "todo.due:");
+
+            if (due is not null && due != "-" &&
+                DateOnly.TryParse(due, System.Globalization.CultureInfo.InvariantCulture, out var dueDate))
+            {
+                var dueAt = new DateTimeOffset(dueDate.ToDateTime(new TimeOnly(9, 0)), TimeSpan.Zero);
+                return System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    proposals = new[]
+                    {
+                        new
+                        {
+                            handler = ActionHandlerIds.TodoScheduleReminder,
+                            title = $"Mock: remind me about '{title ?? "the todo"}'",
+                            context = new { dueAt = dueAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture) },
+                        },
+                    },
+                });
+            }
+
+            return System.Text.Json.JsonSerializer.Serialize(new
+            {
+                proposals = new[]
+                {
+                    new
+                    {
+                        handler = ActionHandlerIds.TextCopy,
+                        title = $"Mock: copy '{title ?? "the todo"}'",
+                        context = new { text = title ?? "mock copy text" },
+                    },
+                },
+            });
+        }
+        catch (Exception)
+        {
+            // Last resort: a generic but schema-valid proposal.
+            return System.Text.Json.JsonSerializer.Serialize(new
+            {
+                proposals = new[]
+                {
+                    new
+                    {
+                        handler = ActionHandlerIds.TextCopy,
+                        title = "Mock: copy the todo",
+                        context = new { text = "mock copy text" },
+                    },
+                },
+            });
+        }
+    }
+
+    private static string? ExtractValue(string prompt, string key)
+    {
+        foreach (var line in prompt.Split('\n'))
+        {
+            if (line.StartsWith(key, StringComparison.Ordinal))
+            {
+                var value = line[key.Length..].Trim();
+                return value.Length == 0 ? null : value;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Builds the deterministic answer to a voice transcript-extraction request
+    /// (<see cref="Voice.VoiceTodoExtractionPrompts.RequestMarker"/>): the first
+    /// transcript excerpt's opening words become a "Mock:"-prefixed todo title, so the
+    /// whole extraction pipeline (parse → dedupe → propose → accept) is exercised
+    /// end-to-end without a model (§13). ANY parsing surprise degrades to a generic but
+    /// schema-valid proposal — the mock must never emit malformed JSON.
+    /// </summary>
+    private static string BuildVoiceTodoProposal(string prompt)
+    {
+        try
+        {
+            // Excerpt lines look like "[T<transcript-id>] <text>".
+            foreach (var line in prompt.Split('\n'))
+            {
+                if (!line.StartsWith("[T", StringComparison.Ordinal))
+                    continue;
+                var bracket = line.IndexOf(']');
+                if (bracket < 0 || bracket + 2 >= line.Length)
+                    continue;
+                var text = line[(bracket + 2)..].Trim();
+                if (text.Length == 0)
+                    continue;
+
+                // First ~80 chars, cut at the last space — a readable deterministic title.
+                var budget = Math.Min(80, text.Length);
+                var cut = text.AsSpan(0, budget);
+                var lastSpace = cut.LastIndexOf(' ');
+                if (lastSpace > 20)
+                    cut = cut[..lastSpace];
+                var title = "Mock: " + cut.ToString().TrimEnd(',', ';', ':');
+                return System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    proposals = new[]
+                    {
+                        new
+                        {
+                            title,
+                            notes = "Mock note — derived from the voice transcript (deterministic mock path).",
+                        },
+                    },
+                });
+            }
+        }
+        catch (Exception)
+        {
+            // fall through to the generic proposal
+        }
+
+        return System.Text.Json.JsonSerializer.Serialize(new
+        {
+            proposals = new[]
+            {
+                new
+                {
+                    title = "Mock: review the voice transcript",
+                    notes = "Mock note — no transcript excerpt found (deterministic mock path).",
+                },
+            },
+        });
     }
 }

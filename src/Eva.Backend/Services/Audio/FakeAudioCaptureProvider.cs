@@ -83,8 +83,11 @@ public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCapture
     // -- IAudioCaptureProvider (§7 streaming surface) ----------------------------------
 
     public async IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(
-        [EnumeratorCancellation] CancellationToken ct = default)
+        [EnumeratorCancellation] CancellationToken ct = default, MicrophoneCaptureOptions? options = null)
     {
+        // The fake synthesizes a fixed session regardless of options (sample rate and
+        // channels come from the constructor) — the parameter exists so the shared
+        // pipeline can request a long-running rolling session uniformly.
         await StartAsync(null, ct).ConfigureAwait(false);
         var pcm = SynthesizePcm(_sampleRateHz, _channels, _syntheticDuration);
         var chunkCount = Math.Max(1, _channels * 2);

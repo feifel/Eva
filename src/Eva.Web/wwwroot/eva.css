@@ -1248,6 +1248,25 @@ body {
     max-width: 30ch;
 }
 
+/* Designed empty state for the TODO detail column (ui-review phase 5 fix 4):
+   icon anchor + centered hint instead of floating text in a 330px column. */
+.todo-detail-empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6rem;
+    text-align: center;
+    padding: 2rem 1rem;
+}
+
+.todo-detail-empty-icon {
+    font-size: 1.6rem;
+    opacity: 0.45;
+    filter: saturate(0.6);
+}
+
 .worklog-detail-head {
     display: flex;
     align-items: center;
@@ -1368,4 +1387,513 @@ body {
     color: var(--eva-muted);
     font-size: 0.74rem;
     white-space: nowrap;
+}
+
+/* ============ TODO tab (§5.5 tab 1) ============ */
+
+/* Mirrors .worklog-panel (same height/rhythm — the TODO tab must read as the same
+   family as the Work Log surface). The form controls, buttons, badges, detail column
+   and empty/error blocks intentionally REUSE the shared Work Log polish classes:
+   worklog-field, worklog-select, worklog-input, worklog-group-toggle, worklog-btn,
+   worklog-badge, worklog-rec, the worklog-detail family, worklog-empty and
+   worklog-error-block. (No "star-slash" sequences inside this comment — they would
+   close it early and swallow the rule below.) */
+
+.todo-panel {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+    height: calc(100vh - 96px);
+    min-height: 420px;
+}
+
+/* -- toolbar -------------------------------------------------------------- */
+
+.todo-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 0.7rem 1rem;
+    padding: 0.7rem 1rem;
+    background: var(--eva-panel);
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.todo-filters,
+.todo-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.6rem;
+}
+
+.todo-actions {
+    align-items: center;
+}
+
+.todo-quickadd {
+    width: 230px;
+}
+
+.todo-op-error {
+    color: #f0b8be;
+    font-size: 0.76rem;
+    max-width: 32ch;
+    line-height: 1.35;
+}
+
+/* -- voice-suggestion band (§5.4 accept/edit/reject) ----------------------- */
+
+/* Pending voice proposals are NOT todos — they get their own amber-tinted review
+   band ABOVE the list (the app's "needs your attention" family, same palette as the
+   §6.2 degraded banner), so the main list stays "real todos only". */
+
+.todo-suggestions {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding: 0.6rem 1rem 0.75rem;
+    background: #2b2717;
+    border-bottom: 1px solid #4a4128;
+}
+
+.todo-suggestions-head {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+}
+
+.todo-suggestions-title {
+    color: #e0b568;
+    font-size: 0.85rem;
+    font-weight: 700;
+}
+
+.todo-suggestions-count {
+    color: #b8a06a;
+    background: #3a3222;
+    border: 1px solid #5a4a2a;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 0.05rem 0.55rem;
+    white-space: nowrap;
+}
+
+.todo-suggestions-toggle {
+    margin-left: auto;
+    background: transparent;
+    border: none;
+    color: #b8a06a;
+    font: inherit;
+    cursor: pointer;
+    padding: 0.1rem 0.35rem;
+}
+
+.todo-suggestions-toggle:hover {
+    color: #f0cd8a;
+}
+
+.todo-suggestion {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 0.3rem 0.9rem;
+    background: var(--eva-panel);
+    border: 1px solid #4a4128;
+    border-radius: 10px;
+    padding: 0.5rem 0.7rem;
+}
+
+.todo-suggestion-main {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+}
+
+.todo-suggestion-title {
+    color: var(--eva-text);
+    font-size: 0.88rem;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.todo-suggestion-excerpt {
+    color: var(--eva-muted);
+    font-size: 0.78rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.todo-suggestion-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+}
+
+.todo-suggestion-time {
+    font-variant-numeric: tabular-nums;
+}
+
+.todo-suggestion-actions {
+    /* ui-review phase 5 fix 3: the vertical 3-button stack set the card height and
+       left ~55px of dead space under the date. A horizontal action row keeps the
+       buttons together and lets the card hug its content. */
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.3rem;
+    align-self: center;
+}
+
+.todo-suggestion-edit {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    border-top: 1px dashed #4a4128;
+    padding-top: 0.5rem;
+}
+
+.todo-suggestion-edit .worklog-field,
+.todo-suggestion-edit .worklog-input,
+.todo-suggestion-edit .worklog-textarea {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.todo-suggestion-edit-actions {
+    display: flex;
+    gap: 0.4rem;
+}
+
+.todo-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font: inherit;
+    font-size: 0.78rem;
+    padding: 0.3rem 0.7rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.todo-btn:hover {
+    border-color: var(--eva-accent);
+}
+
+.todo-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.todo-btn.primary {
+    background: var(--eva-accent);
+    border-color: var(--eva-accent);
+    color: #ffffff;
+    font-weight: 700;
+}
+
+/* -- todo rows -------------------------------------------------------------- */
+
+.todo-row {
+    display: flex;
+    align-items: center;
+    /* ui-review phase 5 fix 2: badge-crush at ~900px with the detail column open —
+       the four flex:none badges squeezed the title to "Review th…". Wrapping lets the
+       badge cluster drop to a second line instead of starving the title. */
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: var(--eva-text);
+    font-size: 0.84rem;
+    margin: 0 0 0.3rem;
+    padding: 0.35rem 0.6rem;
+    cursor: pointer;
+}
+
+.todo-row:hover {
+    background: #21242c;
+}
+
+.todo-row.active {
+    background: #2a3140;
+    border-color: var(--eva-accent);
+}
+
+.todo-row-glyph {
+    flex: none;
+    min-width: 1.1em;
+    text-align: center;
+    color: var(--eva-muted);
+    font-size: 0.8rem;
+}
+
+.todo-row-glyph.done {
+    color: #8fbf9a;
+}
+
+.todo-row-main {
+    flex: 1 1 14ch;
+    /* floor so the title never collapses to an unreadable stub when the badge
+       cluster wraps (ui-review phase 5 fix 2) */
+    min-width: 14ch;
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
+}
+
+.todo-row-title {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.todo-row.done .todo-row-title {
+    color: var(--eva-muted);
+    text-decoration: line-through;
+}
+
+/* The AI-proposed action strip under the title (§5.5: every todo shows ≥1 proposal
+   with its "Do it" button; §6.8 outcomes render back onto the todo). */
+
+.todo-action-strip {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+}
+
+.todo-action-label {
+    color: var(--eva-accent-soft);
+    font-size: 0.74rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.todo-action-strip.outcome {
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.todo-action-strip.outcome.ok {
+    color: #8fbf9a;
+}
+
+.todo-action-strip.outcome.bad {
+    color: #f0b8be;
+}
+
+.todo-doit {
+    flex: none;
+    background: var(--eva-accent);
+    border: none;
+    border-radius: 6px;
+    color: #ffffff;
+    font: inherit;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 0.16rem 0.65rem;
+    cursor: pointer;
+}
+
+.todo-doit:hover {
+    filter: brightness(1.1);
+}
+
+.todo-doit:disabled {
+    background: #262b35;
+    color: var(--eva-muted);
+    cursor: default;
+}
+
+/* -- badges (source / due / attachment — §6.1 metadata only) ---------------- */
+
+.todo-badge {
+    flex: none;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.1rem 0.5rem;
+    white-space: nowrap;
+}
+
+.todo-badge.source {
+    background: #21242c;
+    border: 1px solid var(--eva-border);
+    color: var(--eva-muted);
+}
+
+.todo-badge.due {
+    background: transparent;
+    border: 1px solid var(--eva-border);
+    color: var(--eva-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.todo-badge.due.overdue {
+    border-color: #8a6f3e;
+    color: #e0b568;
+}
+
+.todo-badge.attach {
+    background: #2a2745;
+    border: 1px solid #453f68;
+    color: var(--eva-accent-soft);
+    max-width: 16ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* -- detail-panel action list (§6.8) ---------------------------------------- */
+
+.todo-detail-actions-head {
+    margin-top: 0.2rem;
+}
+
+.todo-action {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    padding: 0.45rem 0.55rem;
+}
+
+.todo-action-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+}
+
+.todo-action-status {
+    flex: none;
+    border: 1px solid var(--eva-border);
+    border-radius: 999px;
+    color: var(--eva-muted);
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 0.05rem 0.5rem;
+    white-space: nowrap;
+}
+
+.todo-action-status.executed {
+    border-color: #3e5c46;
+    color: #8fbf9a;
+}
+
+.todo-action-status.failed {
+    border-color: #5c3038;
+    color: #f0b8be;
+}
+
+.todo-action-status.rejected {
+    opacity: 0.6;
+}
+
+.todo-action-title {
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+}
+
+.todo-action .todo-doit {
+    align-self: flex-start;
+}
+
+.todo-action-outcome {
+    font-size: 0.76rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.todo-action-outcome.ok {
+    color: #8fbf9a;
+}
+
+.todo-action-outcome.bad {
+    color: #f0b8be;
+}
+
+/* delete rides the shared detail-actions row, pushed to the right edge */
+.todo-delete {
+    margin-left: auto;
+}
+
+/* -- reminder toasts (§6.8 notification events) -------------------------------- */
+
+/* Minimal v1 toast infra scoped to the maximized view: a bounded, dismissible
+   banner stack bottom-right. Amber "attention" family (no red — that stays reserved
+   for live recording). */
+
+.eva-toasts {
+    position: fixed;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    max-width: min(400px, 90vw);
+}
+
+.eva-toast {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    background: #3a3222;
+    border: 1px solid #5a4a2a;
+    border-radius: 10px;
+    color: #e0b568;
+    font-size: 0.84rem;
+    padding: 0.55rem 0.7rem;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    animation: eva-toast-in 0.18s ease-out;
+}
+
+@keyframes eva-toast-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+}
+
+.eva-toast-icon {
+    font-size: 0.95rem;
+    line-height: 1;
+    /* Explicit emoji chain so the glyph never degrades to tofu (worklog-degraded pattern). */
+    font-family: "Noto Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", sans-serif;
+}
+
+.eva-toast-text {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.eva-toast-close {
+    background: transparent;
+    border: none;
+    color: #b8a06a;
+    font: inherit;
+    cursor: pointer;
+    padding: 0.1rem 0.3rem;
+}
+
+.eva-toast-close:hover {
+    color: #f0cd8a;
 }

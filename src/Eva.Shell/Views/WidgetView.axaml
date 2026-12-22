@@ -110,7 +110,7 @@
           <Button x:Name="TalkButton" Classes="chip"
                   MinWidth="73"
                   Command="{Binding AttachTalkCommand}"
-                  IsEnabled="{Binding !IsTranscribing}"
+                  IsEnabled="{Binding IsTalkAvailable}"
                   ToolTip.Tip="{Binding TalkTooltip}">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <Grid Width="15" VerticalAlignment="Center">
@@ -307,10 +307,23 @@
               <TextBlock Text="{Binding ToggleRecLabel}" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
-          <Button Classes="chip" Command="{Binding ToggleAudioRecordingCommand}"
-                  ToolTip.Tip="{Binding TooltipInert}">
+          <!-- 🎙 Audio→TODO (§5.4, Phase 5) — rolling mic capture turns speech into todo
+               proposals. LIVE state reuses the Rec-chip visual language: red ● glyph +
+               the "recording" class (assigned from code-behind — WidgetView.BindStateClasses;
+               dotted class bindings did not render on 11.3.24). The glyph swaps inside a
+               fixed 15 px slot → no reflow (the Talk-chip pattern). While Audio→TODO is ON
+               the Talk chip is disabled (IsTalkAvailable — both mic surfaces share the
+               microphone, a colliding Talk record 409s backend-side). -->
+          <Button x:Name="AudioTodoButton" Classes="chip"
+                  Command="{Binding ToggleAudioRecordingCommand}"
+                  ToolTip.Tip="{Binding TooltipAudioTodo}">
             <StackPanel Orientation="Horizontal" Spacing="6">
-              <TextBlock Text="🎙" FontSize="13" VerticalAlignment="Center"/>
+              <Grid Width="15" VerticalAlignment="Center">
+                <TextBlock Text="🎙" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           IsVisible="{Binding !AudioTodoCapturing}"/>
+                <Ellipse Width="9" Height="9" Fill="#FF7A7D" HorizontalAlignment="Center" VerticalAlignment="Center"
+                         IsVisible="{Binding AudioTodoCapturing}"/>
+              </Grid>
               <TextBlock Text="{Binding ToggleAudioLabel}" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
@@ -414,6 +427,23 @@
     <Style Selector="Button.chip-inert">
       <Setter Property="Opacity" Value="0.55"/>
     </Style>
+    <!-- Disabled chips (Talk while Audio→TODO listens — §5.4 mic sharing): the default
+         Avalonia disabled fill (#4B4D54) rendered LIGHTER than the enabled chip
+         (#262A3A) — inverted emphasis, the disabled control was the brightest chip in
+         the row (ui-review phase 5, pixel-sampled ~2.1:1). Disabled state must be the
+         DARKEST and quietest: darker fill, muted label (WCAG-exempt as inactive UI,
+         but the emphasis now reads correctly). -->
+    <Style Selector="Button.chip:disabled">
+      <Setter Property="Background" Value="#1E2029"/>
+      <Setter Property="Foreground" Value="#5A5E6B"/>
+      <!-- Avalonia has no 'Default' cursor token (Cursor.Parse would throw at
+           XAML-load time — killed the whole widget); Arrow undoes the chip's Hand. -->
+      <Setter Property="Cursor" Value="Arrow"/>
+    </Style>
+    <Style Selector="Button.chip:disabled:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#1E2029"/>
+      <Setter Property="Foreground" Value="#5A5E6B"/>
+    </Style>
     <!-- 🎤 Talk while recording (§5.2/§5.4 spirit): dominant live state — bright red
          border + reddish fill + white text; the glyph swaps to a red ● with the
          backend-reported elapsed seconds. ui-review fix 3: the old 1 px #E5484D border
@@ -430,6 +460,18 @@
     <!-- keep the live tint under hover (the plain chip hover would repaint grey) -->
     <Style Selector="Button.chip.recording:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#4A2C36"/>
+    </Style>
+    <!-- §5.4 Audio→TODO while ON but the capture loop is not (yet) running: violet
+         "armed" border (the attached-chip language). The red ● stays reserved for
+         LIVE capture (ui-review fix 2: red means live and nothing else). Class is
+         assigned from code-behind like the recording class. -->
+    <Style Selector="Button.chip.audio-on">
+      <Setter Property="BorderBrush" Value="#6C5CE7"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <Style Selector="Button.chip.audio-on:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
     </Style>
     <Style Selector="Button.chip-accent">
       <Setter Property="Background" Value="#6C5CE7"/>

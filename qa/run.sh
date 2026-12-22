@@ -2,9 +2,12 @@
 # Eva QA harness — starts Eva.Backend (MockProvider) AND Eva.Shell (the Avalonia
 # widget) on isolated runtime dirs, checks the REST API (incl. the Phase-2 chat
 # contract: stream → persist → search → cancel, and the Phase-3 voice/vision
-# contract: lazy sidecar, transcribe/speak/talk, vision-disabled fallback), and the
+# contract: lazy sidecar, transcribe/speak/talk, vision-disabled fallback), the
 # Phase-4 worklog contract: recording toggle → stage-0 entries → edit → export → sync,
-# the Work Log tab (Playwright) and the widget ⏺ Rec chip (XTEST),
+# the Work Log tab (Playwright) and the widget ⏺ Rec chip (XTEST), the Phase-5 todo
+# contract: CRUD + proposal + "Do it" execution + chat confirmation + the Audio→TODO
+# E2E roundtrip (transcript → voice proposal → accept → voice todo), the TODO tab
+# (Playwright, incl. the German render spot-check) and the widget 🎙 Audio chip (XTEST),
 # screenshots the Blazor maximized view + Chat tab (Playwright), the native widget,
 # its response flyout and the Talk recording state (X11/spectacle + XTEST), and
 # writes qa/out/<label>/report.json.
@@ -42,9 +45,12 @@ rm -f "$REPORT" "$CHECKS"
 rm -f "$OUT_DIR/screenshot.png" "$WIDGET_SHOT" "$OUT_DIR/chat-screenshot.png" "$OUT_DIR/flyout-screenshot.png"
 rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-transcribed-screenshot.png"
 rm -f "$OUT_DIR/worklog-screenshot.png" "$OUT_DIR/widget-rec-screenshot.png"
+rm -f "$OUT_DIR/todo-screenshot.png" "$OUT_DIR/todo-band-screenshot.png" "$OUT_DIR/todo-german-screenshot.png"
+rm -f "$OUT_DIR/widget-audio-screenshot.png"
 
 BACKEND_PID=""
 SHELL_PID=""
+DE_PID=""
 
 # Orphan sweep (process hygiene, AGENTS.md): a sidecar/player/model-server whose parent
 # is dead — or is not an Eva.Backend at all (reparented to systemd/init) — is a leftover
@@ -81,7 +87,7 @@ cleanup() {
     # 60×0.2 s = 12 s grace so the backend's graceful dispose (sidecar host, tracked
     # players) can finish; sweep_orphans mops up anything that still survives.
     local pid
-    for pid in "$SHELL_PID" "$BACKEND_PID"; do
+    for pid in "$SHELL_PID" "$BACKEND_PID" "$DE_PID"; do
         if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
             kill "$pid" 2>/dev/null || true
             for _ in $(seq 1 60); do
@@ -142,7 +148,9 @@ except FileNotFoundError:
 shots = []
 for name in ("screenshot.png", "chat-screenshot.png", "widget-screenshot.png", "flyout-screenshot.png",
              "widget-recording-screenshot.png", "widget-transcribed-screenshot.png",
-             "worklog-screenshot.png", "widget-rec-screenshot.png"):
+             "worklog-screenshot.png", "widget-rec-screenshot.png",
+             "todo-screenshot.png", "todo-band-screenshot.png", "todo-german-screenshot.png",
+             "widget-audio-screenshot.png"):
     p = os.path.join(out_dir, name)
     if os.path.exists(p):
         shots.append(f"qa/out/{label}/{name}")
@@ -222,6 +230,21 @@ if [[ ! -f "$SHELL_DLL" ]]; then
 fi
 
 # -- 2. Start backend with MockProvider on isolated runtime dirs ---------------------
+# Phase-5 E2E fixture (§13): a 1 s 16 kHz mono tone WAV that the AudioTodoService E2E
+# seam replays IN PLACE OF the microphone (voicetodo:e2e:fixtureWavPath) — the rolling
+# capture never touches the real mic (§6.1) while the pipeline stays byte-for-byte the
+# production code path (chunk → flush → override-STT → vault → FTS → extract → propose).
+VT_FIXTURE="$RUNTIME_DIR/qa-fixture.wav"
+python3 - "$VT_FIXTURE" <<'PY'
+import math, struct, sys, wave
+rate, dur = 16000, 1.0
+with wave.open(sys.argv[1], "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+    w.writeframes(b"".join(
+        struct.pack("<h", int(0.3 * 32767 * math.sin(2 * math.pi * 440 * i / rate)))
+        for i in range(int(rate * dur))))
+PY
+
 echo "== starting backend (pid tracked)"
 (
     cd "$REPO_ROOT/src/Eva.Backend/bin/Debug/net10.0" &&
@@ -234,6 +257,11 @@ echo "== starting backend (pid tracked)"
     Worklog__IdleAfterSeconds=86400 \
     Worklog__Rules__0__Project=QAProbe \
     Worklog__Rules__0__TitleRegex='.*' \
+    VoiceTodo__E2E__Enabled=true \
+    VoiceTodo__E2E__FixtureWavPath="$VT_FIXTURE" \
+    VoiceTodo__E2E__TranscriptOverride="remind me to review the quarterly report" \
+    VoiceTodo__ChunkSeconds=1 \
+    VoiceTodo__ExtractionTickSeconds=1 \
     exec dotnet "$BACKEND_DLL"
 ) > "$RUNTIME_DIR/app.log" 2>&1 &
 BACKEND_PID=$!
@@ -923,6 +951,231 @@ fi
 curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
     -d '{"on":false}' "$BASE_URL/api/state/recording/screen" || true
 
+# -- 5f. Phase-5 Audio→TODO E2E roundtrip (§5.4 DoD): default-off → toggle → transcript →
+# voice proposal. The proposal is LEFT PENDING on purpose: the TODO-tab browser check
+# (run.mjs) screenshots the suggestion band and accepts it through the UI (§5.4
+# one-click accept) — that acceptance is what turns the proposal into the source=voice
+# todo asserted here and on the tab. AutoStart is deliberately FALSE: an AutoStart boot
+# would arm capture before the phase-3 voice-health boot checks run and break the
+# lazy-sidecar assertion; the toggle below is the only arming path, exactly like prod.
+echo "== phase-5 voice→todo API checks (E2E seam)"
+VT_OVERRIDE="remind me to review the quarterly report"
+
+vt_rec_audio() {
+    python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("recording",{}).get("audioRecording"))' "$1" 2>/dev/null || echo ""
+}
+
+# -- default-off WITH the E2E env present: the seam never arms itself (AutoStart=false) --
+curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-state-boot.json" 2>/dev/null || true
+curl -sf "$BASE_URL/api/search/transcripts?q=quarterly" -o "$RUNTIME_DIR/vt-transcripts-boot.json" 2>/dev/null || true
+vt_off_res=$(python3 - "$RUNTIME_DIR/vt-state-boot.json" "$RUNTIME_DIR/vt-transcripts-boot.json" <<'PY'
+import json, sys
+probs = []
+try:
+    st = json.load(open(sys.argv[1], encoding="utf-8"))
+    a = st.get("audioTodo") or st.get("AudioTodo") or {}
+except Exception as e:
+    probs.append(f"state unreadable: {e}"); a = {}
+if a.get("enabled") is not False: probs.append(f"audioTodo.enabled={a.get('enabled')!r} at boot (expected false)")
+if a.get("capturing") is not False: probs.append(f"audioTodo.capturing={a.get('capturing')!r} at boot (expected false)")
+try:
+    hits = json.load(open(sys.argv[2], encoding="utf-8"))
+    if not isinstance(hits, list) or len(hits) != 0:
+        probs.append(f"transcripts at boot: {len(hits) if isinstance(hits, list) else hits!r}")
+except Exception as e:
+    probs.append(f"transcripts unreadable: {e}")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$vt_off_res" == "ok" ]]; then
+    add_check "voicetodo-default-off" "true" "E2E env set but AutoStart off → audioTodo.enabled/capturing=false at boot, zero transcripts (toggle-only arming, §5.4)"
+else
+    add_check "voicetodo-default-off" "false" "$vt_off_res"
+fi
+
+# -- toggle ON → capturing + recording indicator -----------------------------------------
+vt_on_code=$(curl -s -o "$RUNTIME_DIR/vt-toggle-on.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' -d '{"enabled":true}' "$BASE_URL/api/voice/todo-listen")
+vt_tog_res=$(python3 - "$vt_on_code" "$RUNTIME_DIR/vt-toggle-on.json" <<'PY'
+import json, sys
+code, path = sys.argv[1], sys.argv[2]
+if code != "200":
+    print(f"fail:POST todo-listen → HTTP {code}"); raise SystemExit
+try:
+    b = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(f"fail:unreadable: {e}"); raise SystemExit
+probs = []
+if b.get("enabled") is not True: probs.append(f"enabled={b.get('enabled')!r}")
+if b.get("capturing") is not True: probs.append(f"capturing={b.get('capturing')!r}")
+if b.get("language") != "en": probs.append(f"language={b.get('language')!r}")
+print("ok" if not probs else "fail:" + ";".join(probs))
+PY
+)
+curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-state-on.json" 2>/dev/null || true
+vt_rec=$(vt_rec_audio "$RUNTIME_DIR/vt-state-on.json")
+if [[ "$vt_tog_res" == "ok" && "$vt_rec" == "True" ]]; then
+    add_check "voicetodo-toggle" "true" "POST todo-listen {enabled:true} → 200 enabled+capturing; state recording.audioRecording=true (indicator mirrors the loop, §5.4)"
+else
+    add_check "voicetodo-toggle" "false" "${vt_tog_res#fail:} audioRecording=$vt_rec"
+fi
+
+# -- transcript: the E2E override text must surface through FTS (1 s chunks) --------------
+vt_tr_found="false"
+for _ in $(seq 1 40); do
+    sleep 0.5
+    curl -sf "$BASE_URL/api/search/transcripts?q=quarterly" -o "$RUNTIME_DIR/vt-transcripts.json" 2>/dev/null || true
+    vt_tr_n=$(python3 - "$RUNTIME_DIR/vt-transcripts.json" <<'PY'
+import json, sys
+try:
+    print(len(json.load(open(sys.argv[1], encoding="utf-8"))))
+except Exception:
+    print(0)
+PY
+    )
+    [[ "${vt_tr_n:-0}" -ge 1 ]] && { vt_tr_found="true"; break; }
+done
+vt_tr_res=$(python3 - "$vt_tr_found" "$RUNTIME_DIR/vt-transcripts.json" "$VT_OVERRIDE" <<'PY'
+import json, sys
+found, path, override = sys.argv[1], sys.argv[2], sys.argv[3]
+if found != "true":
+    print("empty"); raise SystemExit
+try:
+    hits = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(f"fail:unreadable: {e}"); raise SystemExit
+texts = [h.get("text") for h in hits]
+if not any(t == override for t in texts):
+    print(f"fail:no hit equals the override: {texts[:2]!r}"); raise SystemExit
+print(f"ok {len(hits)} hit(s), exact override text, language={hits[0].get('language')}")
+PY
+)
+case "$vt_tr_res" in
+    ok*) add_check "voicetodo-transcript" "true" "FTS q=quarterly → ${vt_tr_res#ok } (E2E chunk→STT-override→vault→FTS path, §5.4/§6.7)" ;;
+    empty*) add_check "voicetodo-transcript" "false" "no transcript hit within 20 s of 1 s chunks with the override text set" ;;
+    *) add_check "voicetodo-transcript" "false" "${vt_tr_res#fail:}" ;;
+esac
+
+# -- voice proposal: MockProvider answers the extraction prompt deterministically --------
+vt_prop_found="false"
+for _ in $(seq 1 90); do
+    sleep 0.5
+    curl -sf "$BASE_URL/api/voice/proposals?status=pending" -o "$RUNTIME_DIR/vt-proposals.json" 2>/dev/null || true
+    vt_prop_n=$(python3 - "$RUNTIME_DIR/vt-proposals.json" <<'PY'
+import json, sys
+try:
+    print(len(json.load(open(sys.argv[1], encoding="utf-8"))))
+except Exception:
+    print(0)
+PY
+    )
+    [[ "${vt_prop_n:-0}" -ge 1 ]] && { vt_prop_found="true"; break; }
+done
+vt_prop_res=$(python3 - "$vt_prop_found" "$RUNTIME_DIR/vt-proposals.json" "$VT_OVERRIDE" <<'PY'
+import json, sys
+found, path, override = sys.argv[1], sys.argv[2], sys.argv[3]
+if found != "true":
+    print("empty"); raise SystemExit
+try:
+    props = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(f"fail:unreadable: {e}"); raise SystemExit
+p = props[0]
+probs = []
+if p.get("status") != "pending": probs.append(f"status={p.get('status')!r}")
+if "quarterly" not in (p.get("title") or ""): probs.append(f"title={p.get('title')!r} lacks 'quarterly'")
+if not p.get("transcriptIds"): probs.append("transcriptIds empty")
+if override not in (p.get("transcriptExcerpt") or ""): probs.append("excerpt lacks the override text")
+if probs:
+    print("fail:" + ";".join(probs)); raise SystemExit
+print(f"ok id={p['id'][:8]}… title='{p['title']}' (left PENDING for the TODO-tab accept check)")
+PY
+)
+case "$vt_prop_res" in
+    ok*) add_check "voicetodo-proposal" "true" "extraction pass proposed ${vt_prop_res#ok }" ;;
+    empty*) add_check "voicetodo-proposal" "false" "no pending voice proposal within 45 s of 1 s extraction ticks" ;;
+    *) add_check "voicetodo-proposal" "false" "${vt_prop_res#fail:}" ;;
+esac
+
+# -- toggle OFF → capture stops, indicator flips (partial buffer RAM-only, §6.1) ---------
+vt_off2_code=$(curl -s -o "$RUNTIME_DIR/vt-toggle-off.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE_URL/api/voice/todo-listen")
+curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-state-off.json" 2>/dev/null || true
+vt_rec2=$(vt_rec_audio "$RUNTIME_DIR/vt-state-off.json")
+if [[ "$vt_off2_code" == "200" && "$vt_rec2" == "False" ]]; then
+    add_check "voicetodo-toggle-off" "true" "POST todo-listen {enabled:false} → 200; recording.audioRecording=false (capture stopped, partial chunk discarded RAM-only)"
+else
+    add_check "voicetodo-toggle-off" "false" "toggle-off HTTP $vt_off2_code audioRecording=$vt_rec2"
+fi
+
+# -- 5g. Phase-5 German spot-check backend (§10): a SECOND backend on another port with
+# EVA_LANGUAGE=de and NO E2E env — the true production-shape default-off assertion plus
+# the German TODO-tab render check run.mjs screenshots.
+DE_PORT="${EVA_QA_DE_PORT:-5081}"
+DE_RUNTIME="$RUNTIME_DIR/de"
+DE_URL="http://127.0.0.1:$DE_PORT"
+de_up="false"
+mkdir -p "$DE_RUNTIME/config" "$DE_RUNTIME/data" "$DE_RUNTIME/vault"
+if ss -ltnH "sport = :$DE_PORT" 2>/dev/null | grep -q .; then
+    add_skip "german-backend" "port $DE_PORT busy — German render check skipped"
+    add_skip "voicetodo-default-off-noenv" "German backend port busy"
+else
+    echo "== starting German backend (pid tracked, EVA_LANGUAGE=de, no E2E env)"
+    (
+        cd "$REPO_ROOT/src/Eva.Backend/bin/Debug/net10.0" &&
+        EVA_CONFIG_DIR="$DE_RUNTIME/config" \
+        EVA_DATA_DIR="$DE_RUNTIME/data" \
+        EVA_VAULT_DIR="$DE_RUNTIME/vault" \
+        EVA_PORT="$DE_PORT" \
+        EVA_LANGUAGE=de \
+        exec dotnet "$BACKEND_DLL"
+    ) > "$RUNTIME_DIR/de.log" 2>&1 &
+    DE_PID=$!
+    echo "$DE_PID" > "$RUNTIME_DIR/de.pid"
+    for _ in $(seq 1 60); do
+        if curl -sf "$DE_URL/api/health" > /dev/null 2>&1; then de_up="true"; break; fi
+        sleep 0.5
+    done
+    if [[ "$de_up" != "true" ]]; then
+        tail -20 "$RUNTIME_DIR/de.log" >&2
+        add_check "german-backend" "false" "German backend never became healthy (see runtime/de.log)"
+        add_check "voicetodo-default-off-noenv" "false" "German backend never became healthy"
+    else
+        curl -sf "$DE_URL/api/state" -o "$DE_RUNTIME/state.json" 2>/dev/null || true
+        curl -sf "$DE_URL/api/search/transcripts?q=quarterly" -o "$DE_RUNTIME/transcripts.json" 2>/dev/null || true
+        de_off_res=$(python3 - "$DE_RUNTIME/state.json" "$DE_RUNTIME/transcripts.json" <<'PY'
+import json, sys
+probs = []
+try:
+    st = json.load(open(sys.argv[1], encoding="utf-8"))
+    a = st.get("audioTodo") or st.get("AudioTodo") or {}
+except Exception as e:
+    probs.append(f"state unreadable: {e}"); a = {}
+if a.get("enabled") is not False: probs.append(f"audioTodo.enabled={a.get('enabled')!r}")
+try:
+    hits = json.load(open(sys.argv[2], encoding="utf-8"))
+    if not isinstance(hits, list) or len(hits) != 0: probs.append(f"transcripts={hits!r}"[:80])
+except Exception as e:
+    probs.append(f"transcripts unreadable: {e}")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+        if [[ "$de_off_res" == "ok" ]]; then
+            add_check "voicetodo-default-off-noenv" "true" "no E2E env at all → audioTodo.enabled=false, zero transcripts (production-shape default-off, §5.4/§13)"
+        else
+            add_check "voicetodo-default-off-noenv" "false" "$de_off_res"
+        fi
+        de_code=$(curl -s -o "$DE_RUNTIME/todo.json" -w "%{http_code}" -X POST "$DE_URL/api/todos" \
+            -H 'Content-Type: application/json' -d '{"title":"QA Deutsch Todo","body":"German render probe"}')
+        de_id=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' < "$DE_RUNTIME/todo.json" 2>/dev/null || echo "")
+        if [[ "$de_code" == "201" && -n "$de_id" ]]; then
+            add_check "german-backend" "true" "German backend healthy (port $DE_PORT), seeded todo ${de_id:0:8}… for the TODO-tab render check"
+        else
+            add_check "german-backend" "false" "seed POST → HTTP $de_code"
+        fi
+    fi
+fi
+
 # -- 6. Shell process up --------------------------------------------------------------
 echo "== checking shell process"
 shell_alive="false"
@@ -947,7 +1200,9 @@ fi
 # the live conversation. It records everything in <OUT_DIR>/e2e.json; this block folds
 # that into the report. A node crash still yields recorded failures, never silence.
 echo "== phase-2 chat E2E + blazor screenshots"
-node "$REPO_ROOT/qa/run.mjs" "$OUT_DIR" "$PORT" > "$RUNTIME_DIR/e2e.log" 2>&1 || tail -10 "$RUNTIME_DIR/e2e.log" >&2
+DE_ARG=""
+[[ "$de_up" == "true" ]] && DE_ARG="$DE_PORT"
+node "$REPO_ROOT/qa/run.mjs" "$OUT_DIR" "$PORT" "$DE_ARG" > "$RUNTIME_DIR/e2e.log" 2>&1 || tail -10 "$RUNTIME_DIR/e2e.log" >&2
 
 if [[ -f "$OUT_DIR/e2e.json" ]]; then
     python3 - "$OUT_DIR/e2e.json" "$CHECKS" <<'PY'
@@ -983,7 +1238,7 @@ print("e2e folded:", ", ".join(f"{r['name']}={'pass' if r['pass'] else 'FAIL'}" 
 PY
 else
     tail -10 "$RUNTIME_DIR/e2e.log" >&2
-    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors; do
+    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors todo-crud todo-doit chat-confirm-bound chat-confirm-unbound todo-ui todo-voice-accept todo-german; do
         add_check "$name" "false" "run.mjs produced no e2e.json (see runtime/e2e.log)"
     done
 fi
@@ -1016,6 +1271,14 @@ import sys, time
 from Xlib import display, X
 d = display.Display()
 w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
@@ -1114,6 +1377,14 @@ from Xlib.ext import xtest
 wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
 d = display.Display()
 w = d.create_resource_object('window', wid)
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
@@ -1178,16 +1449,50 @@ import sys, time
 from Xlib import display, X
 d = display.Display()
 w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
 time.sleep(1.0)   # let the streamed answer render + the WM settle
 PY
-        if spectacle -b -n -a -e -o "$FLYOUT_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$FLYOUT_SHOT" ]]; then
+        # spectacle is a fragile tool on this box (a KCrash was observed mid-run) —
+        # re-focus the flyout + retry once before giving up.
+        flyout_shot_ok=false
+        for shot_attempt in 1 2; do
+            "$VENV_PY" - "$FID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(0.8)
+PY
+            if spectacle -b -n -a -e -o "$FLYOUT_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$FLYOUT_SHOT" ]]; then
+                flyout_shot_ok=true
+                break
+            fi
+            sleep 1
+        done
+        if [[ "$flyout_shot_ok" == "true" ]]; then
             dims=$(python3 -c "from PIL import Image;im=Image.open('$FLYOUT_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
             add_check "flyout-screenshot" "true" "flyout captured ($dims) → qa/out/$LABEL/flyout-screenshot.png"
         else
-            add_check "flyout-screenshot" "false" "spectacle capture of the flyout failed (see runtime/shell.log)"
+            add_check "flyout-screenshot" "false" "spectacle capture of the flyout failed after 2 attempts (see runtime/shell.log)"
         fi
     fi
 fi
@@ -1285,6 +1590,14 @@ from Xlib.ext import xtest
 wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
 d = display.Display()
 w = d.create_resource_object('window', wid)
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
@@ -1332,6 +1645,14 @@ import sys, time
 from Xlib import display, X
 d = display.Display()
 w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
@@ -1362,6 +1683,14 @@ import sys, time
 from Xlib import display, X
 d = display.Display()
 w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
@@ -1402,6 +1731,14 @@ from Xlib.ext import xtest
 wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
 d = display.Display()
 w = d.create_resource_object('window', wid)
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
@@ -1440,6 +1777,14 @@ import sys, time
 from Xlib import display, X
 d = display.Display()
 w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
@@ -1464,6 +1809,115 @@ PY
             curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
                 -d '{"on":false}' "$BASE_URL/api/state/recording/screen" 2>/dev/null || true
             add_check "widget-rec-toggle" "false" "second chip click did not disarm (force-stopped via API)"
+        fi
+    fi
+fi
+
+# -- 8e. Widget 🎙 Audio→TODO chip (§5.4) — XTEST click + capture -------------------------------
+# Footer WrapPanel, second chip: measured box x≈95–214 of the 380×260 widget at y≈219
+# (Rec chip 13–88, Maximized accent 222–320 — the target sits clear of both, so a miss
+# can never toggle screen recording or open the maximized view). While ON the chip shows
+# the LIVE red ● (the E2E fixture feeds the capture loop) and the Talk chip goes disabled
+# (client-side IsTalkAvailable — visual-only, judged from the screenshot).
+AUDIO_SHOT="$OUT_DIR/widget-audio-screenshot.png"
+rm -f "$AUDIO_SHOT"
+echo "== widget Audio→TODO: XTEST click on the 🎙 chip"
+vt_enabled() {
+    python3 -c 'import json,sys;s=json.load(open(sys.argv[1],encoding="utf-8"));print((s.get("audioTodo") or s.get("AudioTodo") or {}).get("enabled"))' "$1" 2>/dev/null || echo ""
+}
+
+if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+    add_skip "widget-audio-toggle" "widget not viewable or no DISPLAY"
+elif [[ "$lock_active" == "true" ]]; then
+    add_skip "widget-audio-toggle" "session locked — KWin's greeter swallows XTEST input; unlock the display and re-run"
+else
+    audio_click() {
+        "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+from Xlib.ext import xtest
+
+wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
+d = display.Display()
+w = d.create_resource_object('window', wid)
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(0.6)
+
+# 🎙 Audio→TODO chip — footer row, second chip (measured centre ≈ 154, 219).
+xtest.fake_input(d, X.MotionNotify, x=wx + 154, y=wy + 219)
+d.sync()
+time.sleep(0.15)
+xtest.fake_input(d, X.ButtonPress, 1)
+time.sleep(0.05)
+xtest.fake_input(d, X.ButtonRelease, 1)
+d.sync()
+time.sleep(0.4)
+PY
+    }
+
+    audio_on="false"
+    for attempt in 1 2 3; do
+        audio_click
+        for _ in $(seq 1 8); do
+            sleep 0.5
+            curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-widget-state.json" 2>/dev/null || true
+            [[ "$(vt_enabled "$RUNTIME_DIR/vt-widget-state.json")" == "True" ]] && { audio_on="true"; break; }
+        done
+        [[ "$audio_on" == "true" ]] && break
+        echo "audio probe attempt $attempt: chip did not arm Audio→TODO — retrying" >> "$RUNTIME_DIR/shell.log"
+    done
+
+    if [[ "$audio_on" != "true" ]]; then
+        add_check "widget-audio-toggle" "false" "🎙 chip click did not arm Audio→TODO after 3 XTEST attempts (see runtime/shell.log)"
+    else
+        sleep 1.6   # let the state poller mirror audioTodo + the chip render (live red ●)
+        "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(1.2)
+PY
+        if spectacle -b -n -a -e -o "$AUDIO_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$AUDIO_SHOT" ]]; then
+            dims=$(python3 -c "from PIL import Image;im=Image.open('$AUDIO_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+            add_check "widget-audio-toggle" "true" "🎙 chip armed Audio→TODO (live red ●; Talk chip disabled — visual, see $AUDIO_SHOT $dims); second click disarms"
+        else
+            add_check "widget-audio-toggle" "false" "spectacle capture of the Audio→TODO state failed (see runtime/shell.log)"
+        fi
+
+        # second click stops — never leave the rolling capture armed into the shutdown
+        audio_click
+        audio_off="false"
+        for _ in $(seq 1 10); do
+            sleep 0.5
+            curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-widget-state.json" 2>/dev/null || true
+            [[ "$(vt_enabled "$RUNTIME_DIR/vt-widget-state.json")" == "False" ]] && { audio_off="true"; break; }
+        done
+        if [[ "$audio_off" != "true" ]]; then
+            curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
+                -d '{"enabled":false}' "$BASE_URL/api/voice/todo-listen" 2>/dev/null || true
+            add_check "widget-audio-toggle" "false" "second chip click did not disarm Audio→TODO (force-stopped via API)"
         fi
     fi
 fi

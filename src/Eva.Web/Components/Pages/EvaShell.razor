@@ -1,5 +1,8 @@
 @page "/"
 @rendermode InteractiveServer
+@implements IAsyncDisposable
+@using System.Globalization
+@inject NavigationManager NavigationManager
 
 @* §5.5 maximized view — four tabs (TODO / Work Log / Chat / Wiki). The last tab is
    remembered in localStorage; ?chat=<conversationId> deep-links straight into the Chat
@@ -22,10 +25,7 @@
 
 <div class="eva-page">
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "todo"))">
-        <section class="eva-tab">
-            <h2>✅ @Strings.Get("tab.todo")</h2>
-            <p>@Strings.Get("todo.placeholder")</p>
-        </section>
+        <TodoPanel />
     </div>
 
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "worklog"))">
@@ -44,10 +44,34 @@
     </div>
 </div>
 
+@* §6.8 reminder toasts — the backend fires a `notification` SSE event when a
+   todo.schedule_reminder action is due; surface it as a non-blocking, dismissible
+   banner stack scoped to the maximized view (v1: no toast framework, just this). *@
+@if (_toasts.Count > 0)
+{
+    <div class="eva-toasts" role="status" aria-live="polite">
+        @foreach (var toast in _toasts)
+        {
+            <div class="eva-toast">
+                <span class="eva-toast-icon" aria-hidden="true">🔔</span>
+                <span class="eva-toast-text">@toast.Text</span>
+                <button type="button" class="eva-toast-close"
+                        aria-label="@Strings.Get("common.close")"
+                        @onclick="() => DismissToast(toast.Id)">✕</button>
+            </div>
+        }
+    </div>
+}
+
 @code
 {
     private const string LastTabKey = "eva.lastTab";
     private const string DefaultTab = "chat";
+
+    /// <summary>Reminder toasts auto-dismiss after this long (a dismiss click ends them
+    /// earlier). v1 toast infra: a bounded list, no framework.</summary>
+    private const int ToastLifetimeMs = 15_000;
+    private const int MaxToasts = 3;
 
     private static readonly (string Id, string Glyph, string LabelKey)[] _tabDefs =
     [
@@ -59,9 +83,16 @@
 
     private record Tab(string Id, string Glyph, string Label);
 
+    /// <summary>One visible reminder toast (§6.8 notification events).</summary>
+    private sealed record Toast(string Id, string Text);
+
     private Tab[] _tabs = [];
     private string _activeTab = DefaultTab;
     private string? _pendingChatId;
+
+    private readonly List<Toast> _toasts = [];
+    private EvaApiClient? _api;
+    private readonly CancellationTokenSource _disposeCts = new();
 
     /// <summary>Deep link: the widget flyout opens /?chat=&lt;id&gt; to jump into a
     /// conversation (§5.1 "response streams into the Chat tab").</summary>
@@ -124,6 +155,122 @@
 
     private static string PageStyle(string activeTab, string id) =>
         activeTab == id ? "flex" : "none";
+
+    // -- reminder notifications (§6.8 scheduler → `notification` SSE → toast) ------------------
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            // Shared SSE event stream (§5.5): the reminder scheduler fires a
+            // `notification` frame when a todo.schedule_reminder action is due — it is
+            // surfaced as a dismissible toast below. Same wiring as the Work Log / TODO
+            // panels — no polling here.
+            _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
+            _ = Task.Run(EventLoopAsync);
+        }
+    }
+
+    private async Task EventLoopAsync()
+    {
+        var ct = _disposeCts.Token;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await foreach (var frame in _api!.OpenEventStreamAsync(ct))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await InvokeAsync(async () => await HandleEventAsync(frame));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                // stream dropped — fall through to the reconnect delay
+            }
+
+            if (ct.IsCancellationRequested)
+                break;
+
+            try
+            {
+                await Task.Delay(2000, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task HandleEventAsync(ServerFrame frame)
+    {
+        if (frame.Type != "notification")
+            return;
+
+        // Payload: {todoId, todoTitle, actionId, text, dueAt}. The LOCALIZED format wins
+        // over the backend's English `text` when a title is present (§10).
+        var todoTitle = frame.GetString("todoTitle");
+        var text = !string.IsNullOrEmpty(todoTitle)
+            ? string.Format(CultureInfo.CurrentCulture, Strings.Get("notification.reminder"), todoTitle)
+            : frame.GetString("text");
+
+        AddToast(new Toast(Guid.NewGuid().ToString("N"),
+            string.IsNullOrWhiteSpace(text) ? Strings.Get("notification.reminder") : text));
+    }
+
+    private void AddToast(Toast toast)
+    {
+        _toasts.Add(toast);
+        while (_toasts.Count > MaxToasts)
+            _toasts.RemoveAt(0); // oldest first — fresh reminders take precedence
+
+        StateHasChanged();
+
+        // Auto-dismiss after ToastLifetimeMs (the ✕ button ends a toast earlier).
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(ToastLifetimeMs, _disposeCts.Token);
+            }
+            catch (Exception)
+            {
+                return; // shutdown — the component is going away anyway
+            }
+
+            try
+            {
+                await InvokeAsync(() =>
+                {
+                    _toasts.RemoveAll(t => t.Id == toast.Id);
+                    StateHasChanged();
+                });
+            }
+            catch (Exception)
+            {
+                // circuit gone — nothing to dismiss
+            }
+        });
+    }
+
+    private void DismissToast(string id)
+    {
+        _toasts.RemoveAll(t => t.Id == id);
+        StateHasChanged();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _disposeCts.Cancel();
+        _disposeCts.Dispose();
+        _api?.Dispose();
+        await Task.CompletedTask;
+    }
 
     [Inject] private IJSRuntime JSRuntime { get; set; } = default!;
 }

@@ -171,6 +171,146 @@ public sealed class EvaApiClient : IDisposable
         return await response.Content.ReadFromJsonAsync<WorklogSyncDto>(Json, ct);
     }
 
+    // -- Todos / actions / voice proposals (§5.5 tab 1, Phase 5) -----------------------------
+
+    /// <summary>GET /api/todos — filtered list, newest first. Empty filters are omitted
+    /// (the backend treats them as absent; <see cref="BuildQuery"/> drops them too).</summary>
+    public async Task<IReadOnlyList<TodoDto>> GetTodosAsync(
+        string? status,
+        string? source,
+        string? project,
+        string? q,
+        CancellationToken ct = default)
+    {
+        var url = "/api/todos?" + BuildQuery(
+            ("status", status), ("source", source), ("project", project), ("q", q));
+        var result = await _rest.GetFromJsonAsync<List<TodoDto>>(url, Json, ct);
+        return result ?? [];
+    }
+
+    /// <summary>POST /api/todos — quick-add. The 201 body already carries ≥1 AI-proposed
+    /// action (§5.5); returns the backend's error text on 400/409.</summary>
+    public async Task<(TodoDto? Todo, string? Error)> CreateTodoAsync(
+        TodoCreateDto dto,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            "/api/todos", JsonContent.Create(dto, options: Json), ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var todo = await response.Content.ReadFromJsonAsync<TodoDto>(Json, ct);
+        return (todo, null);
+    }
+
+    /// <summary>PATCH /api/todos/{id} — user review/edit (null = keep, "" = clear).</summary>
+    public async Task<(TodoDto? Todo, string? Error)> PatchTodoAsync(
+        string id,
+        TodoPatchDto patch,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PatchAsync(
+            $"/api/todos/{Uri.EscapeDataString(id)}", JsonContent.Create(patch, options: Json), ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var todo = await response.Content.ReadFromJsonAsync<TodoDto>(Json, ct);
+        return (todo, null);
+    }
+
+    /// <summary>DELETE /api/todos/{id} — false on 404; the error text rides the tuple.</summary>
+    public async Task<(bool Deleted, string? Error)> DeleteTodoAsync(
+        string id,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.DeleteAsync(
+            $"/api/todos/{Uri.EscapeDataString(id)}", ct);
+
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return (false, await ReadErrorAsync(response, ct));
+        if (!response.IsSuccessStatusCode)
+            return (false, await ReadErrorAsync(response, ct));
+
+        return (true, null);
+    }
+
+    /// <summary>
+    /// POST /api/actions/{actionId}/execute — the "Do it" path (§6.8). A 200 carries the
+    /// outcome (success OR handler failure); 400/404/409 carry the error text.
+    /// </summary>
+    public async Task<(ActionExecutionDto? Result, string? Error)> ExecuteActionAsync(
+        string actionId,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/actions/{Uri.EscapeDataString(actionId)}/execute", content: null, ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var result = await response.Content.ReadFromJsonAsync<ActionExecutionDto>(Json, ct);
+        return (result, null);
+    }
+
+    /// <summary>GET /api/voice/proposals?status= — voice todo proposals (§5.4).</summary>
+    public async Task<IReadOnlyList<VoiceProposalDto>> GetVoiceProposalsAsync(
+        string? status,
+        CancellationToken ct = default)
+    {
+        var url = "/api/voice/proposals?" + BuildQuery(("status", status));
+        var result = await _rest.GetFromJsonAsync<List<VoiceProposalDto>>(url, Json, ct);
+        return result ?? [];
+    }
+
+    /// <summary>POST /api/voice/proposals/{id}/accept — creates the real todo
+    /// (source=voice) + its proposals; 409 when the proposal is no longer pending.</summary>
+    public async Task<(VoiceProposalAcceptResultDto? Result, string? Error)> AcceptVoiceProposalAsync(
+        string id,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/voice/proposals/{Uri.EscapeDataString(id)}/accept", content: null, ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var result = await response.Content.ReadFromJsonAsync<VoiceProposalAcceptResultDto>(Json, ct);
+        return (result, null);
+    }
+
+    /// <summary>POST /api/voice/proposals/{id}/reject — drops a pending proposal.</summary>
+    public async Task<(VoiceProposalDto? Proposal, string? Error)> RejectVoiceProposalAsync(
+        string id,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/voice/proposals/{Uri.EscapeDataString(id)}/reject", content: null, ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var proposal = await response.Content.ReadFromJsonAsync<VoiceProposalDto>(Json, ct);
+        return (proposal, null);
+    }
+
+    /// <summary>PATCH /api/voice/proposals/{id} — edit a pending proposal (null keep / "" clear).</summary>
+    public async Task<(VoiceProposalDto? Proposal, string? Error)> EditVoiceProposalAsync(
+        string id,
+        VoiceProposalEditDto patch,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PatchAsync(
+            $"/api/voice/proposals/{Uri.EscapeDataString(id)}", JsonContent.Create(patch, options: Json), ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var proposal = await response.Content.ReadFromJsonAsync<VoiceProposalDto>(Json, ct);
+        return (proposal, null);
+    }
+
     /// <summary>
     /// GET /api/state — minimal projection (recording chip + §6.2 degraded-state block);
     /// null when unreachable (the banner/chip simply keep their last known values).

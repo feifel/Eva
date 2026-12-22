@@ -178,9 +178,15 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
 
     /// <inheritdoc />
     public async IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(
-        [EnumeratorCancellation] CancellationToken ct = default)
+        [EnumeratorCancellation] CancellationToken ct = default, MicrophoneCaptureOptions? options = null)
     {
-        await StartAsync(new MicrophoneCaptureOptions { Device = _defaultDevice }, ct).ConfigureAwait(false);
+        // Caller options win; only the device default is merged in. The Audio→TODO
+        // rolling capture passes MaxDuration = null so the session runs until the
+        // toggle turns off (no 120 s Talk-cap watchdog churn).
+        var effective = options ?? new MicrophoneCaptureOptions();
+        if (string.IsNullOrWhiteSpace(effective.Device))
+            effective = effective with { Device = _defaultDevice };
+        await StartAsync(effective, ct).ConfigureAwait(false);
 
         // m7 (review round): no `_session!` — a concurrent StopAsync (or a tool that
         // died during the startup grace) leaves the session null; surface that as a

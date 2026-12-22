@@ -2,9 +2,11 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Templates;
+using Eva.Backend.Services.Todos;
 using Eva.Backend.Services.Vision;
 
 namespace Eva.Backend.Services.Chat;
@@ -72,19 +74,30 @@ public sealed class ChatService
     private readonly TemplateStore _templates;
     private readonly EvaEventHub _events;
     private readonly IVisionProvider _vision;
+    private readonly TodosOptions _todosOptions;
+    private readonly TodoRepository? _todoRepository;
+    private readonly ActionExecutionService? _actionExecution;
 
     public ChatService(
         ILlmProvider provider,
         ConversationStore store,
         TemplateStore templates,
         EvaEventHub events,
-        IVisionProvider vision)
+        IVisionProvider vision,
+        // Confirmation dependencies are optional test seams (chat-only tests build
+        // ChatService without todo infrastructure); production DI always supplies them.
+        TodosOptions? todosOptions = null,
+        TodoRepository? todoRepository = null,
+        ActionExecutionService? actionExecution = null)
     {
         _provider = provider;
         _store = store;
         _templates = templates;
         _events = events;
         _vision = vision;
+        _todosOptions = todosOptions ?? new TodosOptions();
+        _todoRepository = todoRepository;
+        _actionExecution = actionExecution;
     }
 
     public async IAsyncEnumerable<ChatStreamEvent> StreamTurnAsync(
@@ -103,6 +116,22 @@ public sealed class ChatService
         //    never serialized as bytes.
         await _store.AppendUserMessageAsync(
             conversation, turn.Text, BuildAttachmentJson(turn.Attachments), ct);
+
+        // 3b. Chat confirmation (§5.5: "ok, please do this") — intercepted BEFORE any
+        //     LLM call: a plain-text turn matching a configured phrase executes the
+        //     most recent PENDING action BOUND TO THIS CONVERSATION through the same
+        //     single-flight path as the API; an unbound confirmation streams a
+        //     deterministic clarification and executes NOTHING. Templates and image
+        //     turns keep their own explicit intents and never confirm.
+        if (_todoRepository is not null && _actionExecution is not null &&
+            IsPlainTurn(turn) &&
+            ChatConfirmation.IsConfirmation(turn.Text, _todosOptions.ConfirmationPhrases))
+        {
+            await foreach (var evt in StreamConfirmationAsync(
+                               conversation, _todoRepository, _actionExecution, ct))
+                yield return evt;
+            yield break;
+        }
 
         // 4. What answers this turn?
         //    - Template #6 + image + vision available: the VLM extraction IS the answer
@@ -252,6 +281,77 @@ public sealed class ChatService
             DateTimeOffset.UtcNow));
 
         yield return new ChatStreamEvent("done", conversation.Id, MessageId: assistant.Id, Source: source);
+    }
+
+    // -- chat confirmation (§5.5 "ok, please do this") ----------------------------------
+
+    /// <summary>
+    /// A turn that can confirm a proposal: no template (templates are explicit
+    /// intents) and no attachments (image/text attachments carry their own payload).
+    /// </summary>
+    private static bool IsPlainTurn(ChatTurn turn) =>
+        string.IsNullOrWhiteSpace(turn.TemplateId) &&
+        (turn.Attachments is null || turn.Attachments.Count == 0);
+
+    /// <summary>
+    /// The deterministic confirmation turn: resolve the most recent PENDING action
+    /// bound to THIS conversation (never an unbound one — §5.5), execute it through
+    /// the shared single-flight path, stream the outcome and persist it like any
+    /// other turn (the assistant message commits the turn — the same vault-first,
+    /// one-commit-per-completed-turn discipline as the LLM path). No LLM call, ever.
+    /// </summary>
+    private async IAsyncEnumerable<ChatStreamEvent> StreamConfirmationAsync(
+        ConversationRecord conversation,
+        TodoRepository todoRepository,
+        ActionExecutionService actionExecution,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        var bound = await todoRepository.FindLatestPendingActionByConversationAsync(conversation.Id, ct);
+
+        string answer;
+        if (bound is null)
+        {
+            // Nothing is bound to this conversation — do NOT execute anything, just
+            // clarify (deterministic text, no model).
+            answer = "No pending action proposals in this conversation — add a todo (or ask me for one) " +
+                     "and I'll suggest a next action you can confirm right here.";
+        }
+        else
+        {
+            var result = await actionExecution.ExecuteAsync(bound.Id, ct);
+            answer = FormatConfirmationAnswer(result);
+        }
+
+        yield return new ChatStreamEvent("token", conversation.Id, Text: answer);
+
+        // Persist ONCE — the assistant message commits the turn (bounded batch, §6.7)
+        // and tells every listener the conversation changed.
+        var assistant = await _store.AppendAssistantMessageAsync(conversation, answer, null, ct);
+        _events.Publish(new ServerEvent(
+            "conversation-updated",
+            new { conversationId = conversation.Id, messageId = assistant.Id },
+            DateTimeOffset.UtcNow));
+
+        yield return new ChatStreamEvent("done", conversation.Id, MessageId: assistant.Id);
+    }
+
+    /// <summary>Success/failure text + action title for the confirmation answer.</summary>
+    private static string FormatConfirmationAnswer(ActionExecutionResult result)
+    {
+        var title = !string.IsNullOrWhiteSpace(result.ActionTitle) ? result.ActionTitle! : result.HandlerId;
+
+        return result.Status switch
+        {
+            ActionExecutionStatus.NotFound =>
+                "That action proposal no longer exists — it may have been deleted.",
+            ActionExecutionStatus.Conflict =>
+                $"That action proposal is already being handled — {result.ConflictReason}.",
+            _ => result.Success
+                ? $"Done — {title}." +
+                  (string.IsNullOrWhiteSpace(result.OutcomeText) ? string.Empty : "\n" + result.OutcomeText)
+                : $"I couldn't complete '{title}'." +
+                  (string.IsNullOrWhiteSpace(result.Error) ? string.Empty : " " + result.Error),
+        };
     }
 
     // -- helpers -----------------------------------------------------------------------
