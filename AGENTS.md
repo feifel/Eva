@@ -187,7 +187,7 @@ yourself.
   (0.65 opacity, ≥3:1). Also fixed the ModelDownloaderTests progress flake (sync
   IProgress recorder — ThreadPool delivery had no ordering guarantee).
   Next: **Phase 5** (TODO list + Audio→TODO + action handlers).
-- **Phase 5 done** (2026-12-22): todo maintenance —
+- **Phase 5 done** (commit `be92ec7`, 2026-12-22): todo maintenance —
   **Domain:** todos as Markdown+YAML-frontmatter files in vault `todos/` (source of
   truth, conflict-checked RMW w/ expectedHash), SQLite cache + FTS5 + cache-miss
   self-heal + startup rebuild (schema v2); REST+SSE (`/api/todos`, filters
