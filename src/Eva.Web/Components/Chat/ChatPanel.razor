@@ -622,7 +622,7 @@
             return "";
 
         return DateTimeOffset.TryParse(iso, out var date)
-            ? date.ToString("MMM d, HH:mm")
+            ? date.ToLocalTime().ToString("MMM d, HH:mm")
             : iso;
     }
 

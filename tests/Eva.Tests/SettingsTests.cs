@@ -85,7 +85,7 @@ public sealed class SettingsServiceTests : IDisposable
     public void Dispose()
     {
         EvaCache.GcTryDelete(Path.Combine(_root, "cache.db"));
-        try { Directory.Delete(_root, true); } catch (IOException) { }
+        TestDirectory.Delete(_root);
     }
 
     private SettingsService Service()

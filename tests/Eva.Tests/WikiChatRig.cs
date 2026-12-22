@@ -126,7 +126,7 @@ internal sealed class WikiChatRig : IDisposable
     public void Dispose()
     {
         EvaCache.GcTryDelete(Path.Combine(Root, "cache.db"));
-        try { Directory.Delete(Root, true); } catch (IOException) { }
+        TestDirectory.Delete(Root);
         Hub.Shutdown();
     }
 }

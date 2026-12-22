@@ -11,7 +11,7 @@ internal static class ProcessPathResolver
 
         // Absolute/relative paths resolve directly.
         if (command.Contains(Path.DirectorySeparatorChar) || command.Contains(Path.AltDirectorySeparatorChar))
-            return File.Exists(command) && IsExecutable(command) ? command : null;
+            return ResolveFile(command);
 
         var pathVar = Environment.GetEnvironmentVariable("PATH");
         if (string.IsNullOrEmpty(pathVar))
@@ -21,8 +21,7 @@ internal static class ProcessPathResolver
         {
             try
             {
-                var candidate = Path.Combine(dir, command);
-                if (File.Exists(candidate) && IsExecutable(candidate))
+                if (ResolveFile(Path.Combine(dir, command)) is { } candidate)
                     return candidate;
             }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
@@ -34,10 +33,27 @@ internal static class ProcessPathResolver
         return null;
     }
 
+    /// <summary>The runnable file for <paramref name="path"/>, or <c>null</c>. On Windows
+    /// a missing executable extension is completed with <c>.exe</c>.</summary>
+    public static string? ResolveFile(string path)
+    {
+        if (File.Exists(path) && IsExecutable(path))
+            return path;
+        if (OperatingSystem.IsWindows() && File.Exists(path + ".exe"))
+            return path + ".exe";
+        return null;
+    }
+
     public static bool IsExecutable(string path)
     {
         if (OperatingSystem.IsWindows())
-            return true; // Windows resolves executability by extension at spawn time
+        {
+            // No mode bits: the extension decides. .cmd/.bat are deliberately excluded:
+            // they run through cmd.exe, which ignores the usual argument escaping.
+            var extension = Path.GetExtension(path);
+            return extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".com", StringComparison.OrdinalIgnoreCase);
+        }
 
         try
         {

@@ -10,15 +10,16 @@ namespace Eva.Backend.Services.Llm;
 /// provider. Default (and what tests/dev/E2E use) is <c>mock</c> — everything must be
 /// runnable without models or cloud services. <c>openai-compat</c> requires
 /// `llm:openaiCompat:baseUrl`; the API key is resolved from
-/// `llm:openaiCompat:apiKeyEnv` (env var NAME, default `EVA_LLM_API_KEY`) first and the
-/// literal `llm:openaiCompat:apiKey` (user config only — never the repo's appsettings)
-/// second, so secrets never live in the repository (§9).
+/// `llm:openaiCompat:apiKeyEnv` (env var NAME, default `EVA_LLM_API_KEY`), then the
+/// platform credential store (<see cref="SecretNames.OpenAiCompatApiKey"/>), then the
+/// literal `llm:openaiCompat:apiKey` (user config only — never the repo's appsettings).
 /// </summary>
 public static class LlmProviderFactory
 {
     public const string DefaultProviderEnvVar = "EVA_LLM_API_KEY";
 
-    public static ILlmProvider Create(IConfiguration configuration, ILogger? logger = null)
+    public static ILlmProvider Create(
+        IConfiguration configuration, ILogger? logger = null, ISecretStore? secrets = null)
     {
         var log = logger ?? NullLogger.Instance;
 
@@ -41,7 +42,7 @@ public static class LlmProviderFactory
 
             var options = new OpenAiCompatOptions(
                 BaseUrl: baseUrl,
-                ApiKey: ResolveApiKey(configuration),
+                ApiKey: ResolveApiKey(configuration, secrets),
                 Model: configuration["llm:openaiCompat:model"] ?? "default",
                 Temperature: ParseDouble(configuration["llm:openaiCompat:temperature"]),
                 MaxTokens: ParseInt(configuration["llm:openaiCompat:maxTokens"]));
@@ -56,14 +57,16 @@ public static class LlmProviderFactory
         return new MockLlmProvider();
     }
 
-    /// <summary>Env var named by `llm:openaiCompat:apiKeyEnv` (default EVA_LLM_API_KEY), else the literal config value.</summary>
-    public static string? ResolveApiKey(IConfiguration configuration)
+    /// <summary>Env var named by `llm:openaiCompat:apiKeyEnv` (default EVA_LLM_API_KEY), else the
+    /// credential store, else the literal config value.</summary>
+    public static string? ResolveApiKey(IConfiguration configuration, ISecretStore? secrets = null)
     {
         var envVarName = configuration["llm:openaiCompat:apiKeyEnv"] ?? DefaultProviderEnvVar;
         var fromEnv = Environment.GetEnvironmentVariable(envVarName);
         return !string.IsNullOrWhiteSpace(fromEnv)
             ? fromEnv
-            : NullIfBlank(configuration["llm:openaiCompat:apiKey"]);
+            : NullIfBlank(secrets?.TryRead(SecretNames.OpenAiCompatApiKey))
+              ?? NullIfBlank(configuration["llm:openaiCompat:apiKey"]);
     }
 
     private static string? NullIfBlank(string? value) =>

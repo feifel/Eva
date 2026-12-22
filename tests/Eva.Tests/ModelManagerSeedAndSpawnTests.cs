@@ -37,7 +37,9 @@ public sealed class ModelManagerSeedAndSpawnTests : IDisposable
 
         _argsFile = _dir.Combine("llama-args.txt");
         _pidFile = _dir.Combine("llama.pid");
-        _fakeServerPath = MakeExecutable(
+        _fakeServerPath = OperatingSystem.IsWindows()
+            ? FakeChild.Create(_dir.Root, "fake-llama-server", _pidFile, _argsFile)
+            : MakeExecutable(
             _dir.Combine("fake-llama-server"),
             $"#!/bin/sh\necho $$ > '{_pidFile}'\nprintf '%s\\n' \"$@\" > '{_argsFile}'\nexec sleep 60\n");
 
@@ -197,9 +199,7 @@ public sealed class ModelManagerSeedAndSpawnTests : IDisposable
         await using var manager = CreateManager();
 
         var endpoint = await manager.EnsureServerAsync("test-model");
-        await TestWait.UntilAsync(() => File.Exists(_argsFile), "fake llama-server to record its arguments");
-
-        var args = (await File.ReadAllLinesAsync(_argsFile)).ToList();
+        var args = (await TestWait.ReadLinesWhenReadyAsync(_argsFile, "fake llama-server to record its arguments")).ToList();
 
         // -m <gguf> --mmproj <mmproj> --host 127.0.0.1 --port <n> -c 8192 -ngl 0 --api-key-file <0600 path>
         Assert.Equal("-m", args[0]);
@@ -232,7 +232,7 @@ public sealed class ModelManagerSeedAndSpawnTests : IDisposable
         // and the health gate passed → it is gone; the key itself never touched argv.
         Assert.False(File.Exists(keyFilePath));
 
-        var pid = int.Parse(await File.ReadAllTextAsync(_pidFile));
+        var pid = int.Parse(await TestWait.ReadWhenReadyAsync(_pidFile, "fake llama-server PID"));
         Assert.Equal(pid, endpoint.ProcessId);
 
         // Graceful stop → kill by PID confirmed, nothing left behind.
@@ -294,12 +294,10 @@ public sealed class ModelManagerSeedAndSpawnTests : IDisposable
 
         var ensureTask = manager.EnsureServerAsync("test-model");
 
-        await TestWait.UntilAsync(() => File.Exists(_argsFile), "fake llama-server to record its arguments");
-        var args = (await File.ReadAllLinesAsync(_argsFile)).ToList();
+        var args = (await TestWait.ReadLinesWhenReadyAsync(_argsFile, "fake llama-server to record its arguments")).ToList();
         var keyFilePath = args[args.IndexOf("--api-key-file") + 1];
 
-        await TestWait.UntilAsync(() => File.Exists(keyFilePath), "API key file to appear");
-        var capturedKey = await File.ReadAllTextAsync(keyFilePath);
+        var capturedKey = await TestWait.ReadWhenReadyAsync(keyFilePath, "API key file to appear");
         if (!OperatingSystem.IsWindows())
         {
             // 0600 on Unix (§9): owner read+write only — no group/other bits at all.
@@ -321,24 +319,24 @@ public sealed class ModelManagerSeedAndSpawnTests : IDisposable
         await using var manager = CreateManager();
 
         var first = await manager.EnsureServerAsync("test-model");
-        await TestWait.UntilAsync(() => File.Exists(_argsFile), "first run arguments");
+        await TestWait.ReadWhenReadyAsync(_argsFile, "first run arguments");
         await manager.StopServerAsync("test-model");
         File.Delete(_argsFile);
         File.Delete(_pidFile);
 
         var second = await manager.EnsureServerAsync("test-model");
-        await TestWait.UntilAsync(() => File.Exists(_argsFile), "second run arguments");
+        var secondArgs = await TestWait.ReadLinesWhenReadyAsync(_argsFile, "second run arguments");
 
         Assert.NotEqual(first.BaseUrl, second.BaseUrl); // dynamic port per allocation
         Assert.NotEqual(first.ApiKey, second.ApiKey);   // random key per start (§9)
 
-        var args = (await File.ReadAllLinesAsync(_argsFile)).ToList();
+        var args = secondArgs.ToList();
         Assert.Contains("-ngl", args); // still CPU-only after restart
         var nglIndex = args.IndexOf("-ngl");
         Assert.Equal("0", args[nglIndex + 1]);
         Assert.Equal(new Uri(second.BaseUrl), new Uri($"http://127.0.0.1:{args[args.IndexOf("--port") + 1]}"));
 
-        var pid = int.Parse(await File.ReadAllTextAsync(_pidFile));
+        var pid = int.Parse(await TestWait.ReadWhenReadyAsync(_pidFile, "fake llama-server PID"));
         await manager.StopServerAsync("test-model");
         await TestWait.UntilAsync(() => TestWait.IsProcessGone(pid), $"pid {pid} to exit");
     }

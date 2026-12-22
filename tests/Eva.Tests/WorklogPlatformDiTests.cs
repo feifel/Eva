@@ -14,12 +14,9 @@ namespace Eva.Tests;
 [Collection("eva-api")]
 public sealed class WorklogPlatformDiTests(EvaApiFactory factory)
 {
-    [Fact]
+    [LinuxFact("needs Linux session/process facilities (X11, qdbus, sh)")]
     public void Linux_HostResolvesRealWorklogPlatform()
     {
-        if (!OperatingSystem.IsLinux())
-            return; // Phases 0–6 are Linux-only (§14); Windows resolves the §13 fakes
-
         // The real environment — with the REAL startup session type.
         var environment = factory.Services.GetRequiredService<IWorklogEnvironment>();
         var linux = Assert.IsType<LinuxWorklogEnvironment>(environment);

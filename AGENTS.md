@@ -274,6 +274,16 @@ yourself.
   828/828 xUnit; harness grown to 64 checks (+10: 8 wiki API + wiki-ui + wiki-german).
   QA PASS 64/64 on an unlocked session; DoD proven: draft → inbox → approve →
   searchable entry end-to-end (API + UI + real model). Next: **Phase 7** (Windows).
+- **Phase 7 done** (2026-12-23): Windows switch — unit tests and harness run on Windows 11;
+  fixes for `~` paths, `.exe` lookup, sidecar venv path, vault line endings
+  (`.gitattributes`), wiki path guards; Credential Manager secret store (§6.9), Windows
+  `text.copy`/`url.open`, kill-on-close job object; no foreground window on Windows until
+  Phase 8. 847 xUnit passed / 14 Linux-only skipped; harness 71 pass / 4 skip.
+  **Open:** Linux has NOT been re-run since these changes (`dotnet test` + `qa/run.sh`);
+  real models (llama-server, voice sidecar) unverified on Windows; wiki-embeddings
+  production default still undecided (§16).
+  Harness: set `EVA_QA_SIDECAR_PYTHON`; never run it concurrently with `dotnet test`.
+  Next: **Phase 8** (Windows capture & audio).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

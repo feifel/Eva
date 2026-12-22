@@ -26,6 +26,18 @@ public sealed record EvaPaths
     /// <summary>SQLite cache/index — rebuildable from the vault, never committed (§6.7).</summary>
     public string CacheDbPath => Path.Combine(DataDir, "eva-cache.db");
 
+    /// <summary>Windows: <c>%APPDATA%\Eva</c> (roaming); Linux: <c>~/.config/Eva</c>.</summary>
+    public static string DefaultConfigDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Eva");
+
+    /// <summary>Windows: <c>%LOCALAPPDATA%\Eva</c> (logs, cache DB, models); Linux:
+    /// <c>~/.local/share/Eva</c>.</summary>
+    public static string DefaultDataDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Eva");
+
+    /// <summary>Model download cache (§6.6).</summary>
+    public string ModelsDir => Path.Combine(DataDir, "models");
+
     public static EvaPaths Resolve(IDictionary<string, string?>? overrides = null)
     {
         overrides ??= Environment.GetEnvironmentVariables()
@@ -34,10 +46,8 @@ public sealed record EvaPaths
 
         string? env(string key) => overrides.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v : null;
 
-        var configDir = env("EVA_CONFIG_DIR")
-                        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Eva");
-        var dataDir = env("EVA_DATA_DIR")
-                      ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Eva");
+        var configDir = env("EVA_CONFIG_DIR") ?? DefaultConfigDir;
+        var dataDir = env("EVA_DATA_DIR") ?? DefaultDataDir;
         var vaultDir = env("EVA_VAULT_DIR")
                        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Eva-Data");
 
@@ -62,7 +72,9 @@ public sealed record EvaPaths
         if (path.StartsWith("~", StringComparison.Ordinal))
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                path.TrimStart('~').TrimStart(Path.DirectorySeparatorChar));
+                // Both separators: "~/x" must not leave a rooted "/x" behind on Windows,
+                // which Path.Combine would resolve to the drive root.
+                path.TrimStart('~').TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         return path;
     }
 }

@@ -1,0 +1,2 @@
+# Shell scripts must stay LF even with core.autocrlf=true (bash cannot run CRLF).
+*.sh text eol=lf

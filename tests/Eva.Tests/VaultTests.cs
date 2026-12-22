@@ -17,7 +17,7 @@ public sealed class VaultTests : IDisposable
 
     public void Dispose()
     {
-        try { Directory.Delete(_root, true); } catch (IOException) { }
+        TestDirectory.Delete(_root);
     }
 
     [Fact]
@@ -162,7 +162,7 @@ public sealed class VaultTests : IDisposable
         }
         finally
         {
-            try { Directory.Delete(sibling, true); } catch (IOException) { }
+            TestDirectory.Delete(sibling);
         }
     }
 
@@ -238,7 +238,7 @@ public sealed class VaultTests : IDisposable
         }
         finally
         {
-            try { Directory.Delete(parent, true); } catch (IOException) { }
+            TestDirectory.Delete(parent);
         }
     }
 }

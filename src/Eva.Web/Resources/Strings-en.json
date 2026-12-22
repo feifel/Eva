@@ -85,6 +85,7 @@
   "worklog.empty": "No work recorded yet — switch on ⏺ Rec in the widget to start logging your work.",
   "worklog.emptyFiltered": "No entries match the current filters.",
   "worklog.degradedNotice": "Automatic screen capture is unavailable on this desktop — worklog entries are still created from window activity; screenshots require manual attachment.",
+  "worklog.noWindowCaptureNotice": "Window capture isn't available on this desktop yet — no worklog entries are created automatically.",
   "worklog.degradedDetails": "Details",
   "worklog.sessionType": "session",
   "worklog.recOn": "Screen recording on",

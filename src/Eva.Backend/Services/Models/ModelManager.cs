@@ -90,8 +90,8 @@ public static class LlamaServerPathResolver
         if (!string.IsNullOrWhiteSpace(configuredPath))
         {
             var expanded = Storage.EvaPaths.ExpandUserPath(configuredPath);
-            if (File.Exists(expanded) && ProcessPathResolver.IsExecutable(expanded))
-                return expanded;
+            if (ProcessPathResolver.ResolveFile(expanded) is { } configured)
+                return configured;
         }
 
         var fromPath = ProcessPathResolver.Find("llama-server");
@@ -101,8 +101,8 @@ public static class LlamaServerPathResolver
         if (!string.IsNullOrWhiteSpace(seedDir))
         {
             var candidate = Path.Combine(Storage.EvaPaths.ExpandUserPath(seedDir), "bin", "llama", "llama-server");
-            if (File.Exists(candidate) && ProcessPathResolver.IsExecutable(candidate))
-                return candidate;
+            if (ProcessPathResolver.ResolveFile(candidate) is { } seeded)
+                return seeded;
         }
 
         return null;

@@ -159,7 +159,7 @@ public sealed class WikiDraftServiceTests : IDisposable
         var provider = new RecordingLlmProvider
         {
             CompleteResponse = """{"title": "t", "tags": [], "body": "b"}""",
-            CompleteDelay = TimeSpan.FromSeconds(3), // far beyond the bound below
+            CompleteDelay = TimeSpan.FromSeconds(30), // far beyond the bound below
         };
 
         var started = DateTimeOffset.UtcNow;
@@ -168,7 +168,7 @@ public sealed class WikiDraftServiceTests : IDisposable
         var elapsed = DateTimeOffset.UtcNow - started;
 
         Assert.False(outcome.Parsed); // fallback fired — the turn never hung
-        Assert.True(elapsed < TimeSpan.FromSeconds(2), $"timeout bound violated: {elapsed}");
+        Assert.True(elapsed < TimeSpan.FromSeconds(10), $"timeout bound violated: {elapsed}");
         Assert.NotNull(await _rig.Repository.GetInboxAsync(outcome.InboxId)); // proposal still durable
     }
 

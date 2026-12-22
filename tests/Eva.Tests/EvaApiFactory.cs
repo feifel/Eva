@@ -1,3 +1,5 @@
+using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Secrets;
 using Eva.Backend.Services.Voice;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -56,6 +58,9 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
             services.AddSingleton<VoiceSidecarClient>(_ => new VoiceSidecarClient(
                 _ => Task.FromResult(StubVoiceSidecarHost.FixedUrl), SidecarStub));
             services.AddSingleton<IAudioPlayback>(new NoAudioPlayback());
+            services.AddSingleton<ISecretStore>(new NullSecretStore());
+            services.AddSingleton<IClipboardProvider>(new FakeClipboardProvider());
+            services.AddSingleton<IUrlOpener>(new FakeUrlOpener());
         });
     }
 
@@ -63,7 +68,7 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
     {
         foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT" })
             Environment.SetEnvironmentVariable(key, null);
-        try { Directory.Delete(Root, true); } catch (IOException) { }
+        TestDirectory.Delete(Root);
         return base.DisposeAsync();
     }
 }

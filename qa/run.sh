@@ -27,6 +27,20 @@ set -u
 
 LABEL="${1:-dev-check}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# -- Windows (Git bash) compatibility -------------------------------------------------
+# Native tools (dotnet/python/node) need C:/... paths, `python3` is a Store stub, and
+# there is no ss/pgrep/ps -o/dbus. Linux behaviour is unchanged.
+IS_WINDOWS="false"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        IS_WINDOWS="true"
+        REPO_ROOT="$(cd "$REPO_ROOT" && pwd -W)"
+        export PYTHONUTF8=1
+        # Python writes CRLF on Windows — strip it so $(...) comparisons stay exact.
+        python3() { python "$@" | tr -d ''; return "${PIPESTATUS[0]}"; }
+        ;;
+esac
 OUT_DIR="$REPO_ROOT/qa/out/$LABEL"
 RUNTIME_DIR="$OUT_DIR/runtime"
 PORT="${EVA_QA_PORT:-5080}"
@@ -38,6 +52,7 @@ VENV_PY=/tmp/opencode/venv/bin/python   # python-Xlib (system pip is PEP-668-loc
 BASE_URL="http://127.0.0.1:$PORT"
 WIDGET_SHOT="$OUT_DIR/widget-screenshot.png"
 
+rm -rf "$RUNTIME_DIR"   # a re-used label must not inherit the previous run's vault/data
 mkdir -p "$RUNTIME_DIR"
 rm -f "$REPORT" "$CHECKS"
 # C1: stale screenshots from a previous run must not be listed by a re-run whose
@@ -58,8 +73,32 @@ DE_PID=""
 # (another running instance) is left alone. Called at start (so a leftover cannot poison
 # voice-health) and at the end of cleanup (the product's graceful sidecar stop budget —
 # GracefulStopTimeout 8 s — is longer than the old 5 s kill-wait, so -9 could orphan one).
+# PIDs of processes whose command line matches the regex (never the scanner itself).
+win_procs() { # <regex> [orphans-only]
+    local filter=""
+    [[ "${2:-}" == "orphans-only" ]] && filter='| Where-Object { -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) }'
+    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and \$_.Name -notmatch '^(powershell|pwsh|bash)' -and \$_.CommandLine -match '$1' } ${filter//\$_/\$_} | ForEach-Object { \$_.ProcessId }" 2>/dev/null | tr -d ''
+}
+
+port_busy() { # <port>
+    if [[ "$IS_WINDOWS" == "true" ]]; then
+        netstat -ano -p tcp | grep -E "[:.]$1 +[^ ]+ +LISTENING" > /dev/null
+    else
+        ss -ltnH "sport = :$1" 2>/dev/null | grep -q .
+    fi
+}
+
 sweep_orphans() {
     local pat pid ppid pcmd
+    if [[ "$IS_WINDOWS" == "true" ]]; then
+        # The backend's kill-on-close job object should make this a no-op; only
+        # processes whose parent is gone are touched.
+        for pid in $(win_procs 'sidecar.voice.app\.py|llama-server' orphans-only); do
+            echo "sweep: killing orphaned pid $pid" >> "$RUNTIME_DIR/sweep.log" 2>/dev/null || true
+            taskkill //F //PID "$pid" > /dev/null 2>&1 || true
+        done
+        return 0
+    fi
     # Players (pw-play/paplay) are deliberately NOT swept: a user's own playback must
     # survive, and Eva's tracked players exit in seconds (the play=true check scans).
     # speaker-test IS swept: it is a diagnostic tone generator only — an orphaned
@@ -150,7 +189,8 @@ for name in ("screenshot.png", "chat-screenshot.png", "widget-screenshot.png", "
              "widget-recording-screenshot.png", "widget-transcribed-screenshot.png",
              "worklog-screenshot.png", "widget-rec-screenshot.png",
              "todo-screenshot.png", "todo-band-screenshot.png", "todo-german-screenshot.png",
-             "widget-audio-screenshot.png"):
+             "widget-audio-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png",
+             "tray-menu-screenshot.png"):
     p = os.path.join(out_dir, name)
     if os.path.exists(p):
         shots.append(f"qa/out/{label}/{name}")
@@ -179,7 +219,7 @@ PY
 echo "== Eva QA harness — label: $LABEL, port: $PORT"
 
 # -- 0. Port must be free (never fight another process for it) ----------------------
-if ss -ltnH "sport = :$PORT" 2>/dev/null | grep -q .; then
+if port_busy "$PORT"; then
     fail_early "port-free" "port $PORT is already in use — refuse to start"
 fi
 add_check "port-free" "true" "port $PORT available"
@@ -192,7 +232,11 @@ sweep_orphans
 # the sidecar venv python with `--engines fake` (stub STT/TTS — deterministic
 # transcripts/speech, no model downloads). The REAL engines stay covered by the
 # opt-in sidecar pytest (-m real) and the opt-in vision smoke (EVA_QA_VISION_SMOKE=1).
-SIDE_CAR_PY="$REPO_ROOT/sidecar/voice/.venv/bin/python"
+if [[ "$IS_WINDOWS" == "true" ]]; then
+    SIDE_CAR_PY="${EVA_QA_SIDECAR_PYTHON:-$REPO_ROOT/sidecar/voice/.venv/Scripts/python.exe}"
+else
+    SIDE_CAR_PY="${EVA_QA_SIDECAR_PYTHON:-$REPO_ROOT/sidecar/voice/.venv/bin/python}"
+fi
 if [[ ! -x "$SIDE_CAR_PY" ]]; then
     fail_early "voice-sidecar-venv" "sidecar venv python not found: $SIDE_CAR_PY — create sidecar/voice/.venv first"
 fi
@@ -203,14 +247,36 @@ cat > "$FAKE_SIDECAR_PY" <<EOF
 exec "$SIDE_CAR_PY" "\$@" --engines fake
 EOF
 chmod +x "$FAKE_SIDECAR_PY"
+if [[ "$IS_WINDOWS" == "true" ]]; then
+    # CreateProcess cannot exec a bash script, and Eva refuses batch files: run the real
+    # python.exe on a wrapper app that adds --engines fake (path ends in sidecar/voice/app.py
+    # so the process scans still match it).
+    FAKE_SIDECAR_PY="$(cygpath -m "$SIDE_CAR_PY")"
+    FAKE_SIDECAR_APP="$RUNTIME_DIR/sidecar/voice/app.py"
+    mkdir -p "$(dirname "$FAKE_SIDECAR_APP")"
+    cat > "$FAKE_SIDECAR_APP" <<EOF
+import runpy, sys
+sys.path.insert(0, r"$REPO_ROOT/sidecar/voice")
+sys.argv += ["--engines", "fake"]
+runpy.run_path(r"$REPO_ROOT/sidecar/voice/app.py", run_name="__main__")
+EOF
+    export EVA_VOICE_SIDECAR_APP="$FAKE_SIDECAR_APP"
+    # No window capture on Windows before Phase 8: the worklog checks use the explicit
+    # test seam (synthetic window) so toggle/edit/export/sync/UI stay covered.
+    export Worklog__E2E__Enabled=true
+    export Worklog__E2E__WindowTitle="QA synthetic window"
+    export Worklog__E2E__ProcessName="eva-qa"
+fi
 add_check "voice-sidecar-venv" "true" "sidecar venv python present; EVA_VOICE_SIDECAR_PYTHON armed with a --engines fake wrapper"
 
 # -- 1. Build the runtime projects the harness launches ------------------------------
 # Backend (pulls in Eva.Web) + Shell. Deliberately NOT the test project — see header.
+# _HotReloadBrowserToolsEnabled=false: .NET SDK 11 Debug builds inject a hot-reload
+# module that 404s without `dotnet watch` and would fail the browser-errors check.
 echo "== building runtime projects (Eva.Backend + Eva.Shell)"
 build_ok="true"
 for proj in "$REPO_ROOT/src/Eva.Backend/Eva.Backend.csproj" "$REPO_ROOT/src/Eva.Shell/Eva.Shell.csproj"; do
-    if ! dotnet build "$proj" --nologo -v q >> "$RUNTIME_DIR/build.log" 2>&1; then
+    if ! dotnet build "$proj" --nologo -v q -p:_HotReloadBrowserToolsEnabled=false >> "$RUNTIME_DIR/build.log" 2>&1; then
         build_ok="false"
         echo "build failed: $proj" >> "$RUNTIME_DIR/build.log"
     fi
@@ -408,8 +474,13 @@ fi
 # transcript/synthesis is deterministic (no model downloads, §13). Process scans use
 # the [x] bracket trick so the pattern never self-matches the scanning shell (AGENTS.md).
 echo "== phase-3 voice API checks"
-scan_procs() { pgrep -f "$1" 2>/dev/null || true; }
-SIDE_PAT='sidecar/voice/[a]pp\.py'
+if [[ "$IS_WINDOWS" == "true" ]]; then
+    scan_procs() { win_procs "$1"; }
+    SIDE_PAT='sidecar.voice.app\.py'
+else
+    scan_procs() { pgrep -f "$1" 2>/dev/null || true; }
+    SIDE_PAT='sidecar/voice/[a]pp\.py'
+fi
 PLAYER_PAT='[p]w-play|[p]aplay'
 
 # voice-health — state endpoint reachable; zero sidecars before first use
@@ -547,6 +618,13 @@ print("ok:spoken")
 PY
 )
 case "$sp2_res" in
+    ok:503*)
+        if [[ "$IS_WINDOWS" == "true" ]]; then
+            add_skip "voice-speak-playback" "audio playback is Linux-only (pw-play/paplay); Windows playback lands in Phase 8 — play=true answered 503 per contract"
+        else
+            add_check "voice-speak" "true" "$sp2_res"
+        fi
+        ;;
     ok*)
         sleep 3   # the fake TTS clip is <1 s — give a wrongly-orphaned player time to show up
         orphans=$(scan_procs "$PLAYER_PAT")
@@ -789,7 +867,11 @@ case "$wl_entry_res" in
     ok*)
         wl_id=$(printf '%s' "$wl_entry_res" | awk '{print $2}')
         wl_ctx=$(printf '%s' "$wl_entry_res" | cut -d' ' -f3-)
+        if [[ "$IS_WINDOWS" == "true" ]]; then
+            add_skip "worklog-entry" "real foreground-window capture is Linux/X11-only (Windows natives: Phase 8). Pipeline verified with the worklog:e2e synthetic window: $wl_ctx"
+        else
         add_check "worklog-entry" "true" "≥1 entry within 14 s of 2 s ticks: source=stage0, confidence=1, window='${wl_ctx%'|'*}' | proc='${wl_ctx#*| }' (id ${wl_id:0:8}…) — catch-all QAProbe rule matched the X11 foreground window"
+        fi
         ;;
     empty*)
         if [[ "$wl_lock" == "true" ]]; then
@@ -1116,7 +1198,7 @@ DE_RUNTIME="$RUNTIME_DIR/de"
 DE_URL="http://127.0.0.1:$DE_PORT"
 de_up="false"
 mkdir -p "$DE_RUNTIME/config" "$DE_RUNTIME/data" "$DE_RUNTIME/vault"
-if ss -ltnH "sport = :$DE_PORT" 2>/dev/null | grep -q .; then
+if port_busy "$DE_PORT"; then
     add_skip "german-backend" "port $DE_PORT busy — German render check skipped"
     add_skip "voicetodo-default-off-noenv" "German backend port busy"
 else
@@ -1243,6 +1325,11 @@ else
     done
 fi
 
+if [[ "$IS_WINDOWS" == "true" ]]; then
+# -- 8 (Windows). Widget, flyout, chips, Maximized button (Win32: own windows only) ------
+SHELL_WINPID=$(cat "/proc/$SHELL_PID/winpid" 2>/dev/null || echo 0)
+python "$REPO_ROOT/qa/widget_windows.py" "$SHELL_WINPID" "$OUT_DIR" "$BASE_URL" "$CHECKS"     >> "$RUNTIME_DIR/shell.log" 2>&1     || add_check "widget-driver" "false" "qa/widget_windows.py crashed (see runtime/shell.log)"
+else
 # -- 8. Widget window + screenshot (native Avalonia widget via X11/spectacle) ---------
 # The working capture pattern on this NVIDIA/KWin box (XGetImage/xwd broken, no
 # xdotool/scrot): find the window by _NET_WM_PID, focus it with Xlib (raise + input
@@ -1922,8 +2009,28 @@ PY
     fi
 fi
 
+fi
+
 # -- 9. Report + exit code --------------------------------------------------------------
+if [[ "$IS_WINDOWS" == "true" ]]; then
+    cleanup
+    left=$(win_procs 'Eva\.(Backend|Shell)\.dll|sidecar.voice.app\.py|llama-server')
+    if [[ -z "$left" ]]; then
+        add_check "no-leftover-processes" "true" "no Eva backend/shell/sidecar/llama-server process after cleanup"
+    else
+        add_check "no-leftover-processes" "false" "still running: $(echo $left)"
+    fi
+fi
 write_report
+python3 - "$REPORT" <<'PY'
+import json, sys
+rows = json.load(open(sys.argv[1], encoding="utf-8"))["checks"]
+for c in rows:
+    state = "SKIP" if c.get("skip") else ("PASS" if c["pass"] else "FAIL")
+    print(f"{state:4}  {c['name']}" + ("" if state == "PASS" else f" — {c['detail'][:300]}"))
+n = lambda f: sum(1 for c in rows if f(c))
+print(f"{n(lambda c: c['pass'] and not c.get('skip'))} passed, {n(lambda c: not c['pass'])} failed, {n(lambda c: c.get('skip'))} skipped")
+PY
 if python3 -c 'import json,sys; sys.exit(0 if all(c["pass"] for c in json.load(open(sys.argv[1]))["checks"]) else 1)' "$REPORT"; then
     echo "== QA PASS — report: qa/out/$LABEL/report.json"
     exit 0

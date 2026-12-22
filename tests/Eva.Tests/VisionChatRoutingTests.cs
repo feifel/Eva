@@ -49,7 +49,7 @@ public sealed class VisionChatRoutingTests : IDisposable
     public void Dispose()
     {
         EvaCache.GcTryDelete(_dbPath!);
-        try { Directory.Delete(_root, true); } catch (IOException) { }
+        TestDirectory.Delete(_root);
         _cache.Dispose();
     }
 

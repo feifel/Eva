@@ -42,6 +42,9 @@ public sealed class ManagedProcessHostTests : IDisposable
     /// <summary>Fake child: records its own PID, then idles in <c>sleep</c>.</summary>
     private string WriteSleepScript(string pidFile, int sleepSeconds)
     {
+        if (OperatingSystem.IsWindows())
+            return FakeChild.Create(_dir.Root, $"child-{Guid.NewGuid():N}", pidFile);
+
         var path = Path.Combine(_dir.Root, $"child-{Guid.NewGuid():N}.sh");
         File.WriteAllText(path, $"#!/bin/sh\necho $$ > '{pidFile}'\nexec sleep {sleepSeconds}\n");
         if (!OperatingSystem.IsWindows())
@@ -73,9 +76,7 @@ public sealed class ManagedProcessHostTests : IDisposable
         Assert.True(url.IsLoopback); // §9: 127.0.0.1 only
         Assert.InRange(host.Port, 1024, 65_534);
         Assert.True(handler.RequestCount >= 1); // health-gated startup
-        await TestWait.UntilAsync(() => File.Exists(pidFile), "child to record its PID");
-
-        var pid = int.Parse(await File.ReadAllTextAsync(pidFile));
+        var pid = int.Parse(await TestWait.ReadWhenReadyAsync(pidFile, "child to record its PID"));
         await host.StopAsync();
         await TestWait.UntilAsync(() => TestWait.IsProcessGone(pid), $"pid {pid} to exit after StopAsync");
         Assert.False(host.IsRunning);
@@ -96,7 +97,7 @@ public sealed class ManagedProcessHostTests : IDisposable
                 : StubHttpHandler.Ok();
         });
         await using var host = new ManagedProcessHost(Options(
-            "test-healthgate", "sleep", (_, _) => ["60"], httpHandler: handler,
+            "test-healthgate", FakeChild.Sleep, (_, _) => ["60"], httpHandler: handler,
             healthTimeout: TimeSpan.FromSeconds(15)));
 
         var url = await host.EnsureRunningAsync();
@@ -124,7 +125,7 @@ public sealed class ManagedProcessHostTests : IDisposable
             return StubHttpHandler.Ok();
         });
         await using var host = new ManagedProcessHost(Options(
-            "test-refused", "sleep", (_, _) => ["60"], httpHandler: handler,
+            "test-refused", FakeChild.Sleep, (_, _) => ["60"], httpHandler: handler,
             healthTimeout: TimeSpan.FromSeconds(15)));
 
         var url = await host.EnsureRunningAsync();
@@ -147,8 +148,7 @@ public sealed class ManagedProcessHostTests : IDisposable
         var ex = await Assert.ThrowsAsync<ManagedProcessException>(() => host.EnsureRunningAsync());
 
         Assert.Contains("timed out", ex.Message);
-        await TestWait.UntilAsync(() => File.Exists(pidFile), "child to record its PID");
-        var pid = int.Parse(await File.ReadAllTextAsync(pidFile));
+        var pid = int.Parse(await TestWait.ReadWhenReadyAsync(pidFile, "child to record its PID"));
         await TestWait.UntilAsync(() => TestWait.IsProcessGone(pid), $"failed start's pid {pid} to be killed");
         Assert.False(host.IsRunning);
     }
@@ -161,7 +161,7 @@ public sealed class ManagedProcessHostTests : IDisposable
         // Child exits after ~1 s; the 750 ms startup grace elapses while it is still
         // alive, so the first EnsureRunningAsync succeeds — then it "crashes".
         await using var host = new ManagedProcessHost(Options(
-            "test-crash", "sleep", (_, _) => ["1"], healthPath: null));
+            "test-crash", FakeChild.Sleep, (_, _) => ["1"], healthPath: null));
 
         await host.EnsureRunningAsync();
         var firstPid = host.ProcessId!.Value;
@@ -259,7 +259,7 @@ public sealed class ManagedProcessHostTests : IDisposable
     public async Task IdleTimeout_Null_Resident_NoAutoStop()
     {
         await using var host = new ManagedProcessHost(Options(
-            "test-resident", "sleep", (_, _) => ["60"], healthPath: null, idleTimeout: null));
+            "test-resident", FakeChild.Sleep, (_, _) => ["60"], healthPath: null, idleTimeout: null));
 
         await host.EnsureRunningAsync();
 
@@ -303,7 +303,7 @@ public sealed class ManagedProcessHostTests : IDisposable
             return StubHttpHandler.Ok();
         });
         await using var host = new ManagedProcessHost(Options(
-            "test-apikey", "sleep", (_, _) => ["60"],
+            "test-apikey", FakeChild.Sleep, (_, _) => ["60"],
             httpHandler: handler, useApiKey: true));
 
         await host.EnsureRunningAsync();

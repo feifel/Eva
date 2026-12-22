@@ -81,7 +81,7 @@ internal sealed class VoiceTodoTestRig : IDisposable
         try { AudioTodo.SetEnabledAsync(false, CancellationToken.None).GetAwaiter().GetResult(); }
         catch (Exception) { /* best effort */ }
         EvaCache.GcTryDelete(Path.Combine(Root, "cache.db"));
-        try { Directory.Delete(Root, true); } catch (IOException) { }
+        TestDirectory.Delete(Root);
         Hub.Shutdown();
     }
 }
@@ -143,7 +143,7 @@ public sealed class VoiceTodoTests
 
     private static void TryDeleteDir(string path)
     {
-        try { Directory.Delete(path, true); } catch (IOException) { }
+        TestDirectory.Delete(path);
     }
 
     /// <summary>Polls <paramref name="probe"/> until it yields a satisfying value (or the timeout hits).</summary>

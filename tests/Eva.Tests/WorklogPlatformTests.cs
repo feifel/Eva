@@ -160,12 +160,9 @@ public sealed class WorklogPlatformTests
         Assert.Null(source.TryGetIdleMilliseconds());
     }
 
-    [Fact]
+    [LinuxFact("needs Linux session/process facilities (X11, qdbus, sh)")]
     public void DbusSubprocess_HangingChild_KilledAndReaped_NoZombie()
     {
-        if (!OperatingSystem.IsLinux())
-            return;
-
         // m3: after the timeout the child is killed AND reaped — it must not linger as a
         // zombie until process exit. The child reports its own PID ($$; the exec into
         // sleep keeps the same PID).
@@ -233,7 +230,7 @@ public sealed class WorklogPlatformTests
         Assert.Null(X11ForegroundWindowProvider.DecodePropertyText(99, [1, 2, 3]));
     }
 
-    [Fact]
+    [LinuxFact("/proc layout with a symlink; creating symlinks needs elevation on Windows")]
     public void X11_ReadProcessName_Comm_ThenExeFallback()
     {
         var root = Path.Combine(Path.GetTempPath(), $"eva-proc-{Guid.NewGuid():N}");
@@ -258,7 +255,7 @@ public sealed class WorklogPlatformTests
         }
         finally
         {
-            try { Directory.Delete(root, true); } catch (IOException) { }
+            TestDirectory.Delete(root);
         }
     }
 
@@ -361,12 +358,9 @@ public sealed class WorklogPlatformTests
         Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning);
     }
 
-    [Fact]
+    [LinuxFact("needs Linux session/process facilities (X11, qdbus, sh)")]
     public void X11Native_IoErrorHandler_DelegatePinned_RegistrationIdempotent()
     {
-        if (!OperatingSystem.IsLinux())
-            return;
-
         try
         {
             // The handler delegate lives in a static field for the process lifetime (a GC'd
@@ -391,12 +385,9 @@ public sealed class WorklogPlatformTests
 
     // -- session-type detection (§6.2, env-injectable) ------------------------------------------
 
-    [Fact]
+    [LinuxFact("needs Linux session/process facilities (X11, qdbus, sh)")]
     public void WorklogSessionType_Detect_EnvPrecedenceAndFallbacks()
     {
-        if (!OperatingSystem.IsLinux())
-            return; // Phases 0–6 are Linux-only (§14)
-
         string Env(params (string Key, string? Value)[] pairs) =>
             WorklogSessionType.Detect(key =>
             {
@@ -461,12 +452,9 @@ public sealed class WorklogPlatformTests
 
     // -- platform factory wiring -----------------------------------------------------------------
 
-    [Fact]
+    [LinuxFact("needs Linux session/process facilities (X11, qdbus, sh)")]
     public void WorklogPlatformFactory_X11Session_RealProviders()
     {
-        if (!OperatingSystem.IsLinux())
-            return;
-
         var platform = WorklogPlatformFactory.Create(new ConfigurationBuilder().Build(), sessionType: "x11");
         try
         {
@@ -484,12 +472,9 @@ public sealed class WorklogPlatformTests
         }
     }
 
-    [Fact]
+    [LinuxFact("needs Linux session/process facilities (X11, qdbus, sh)")]
     public void WorklogPlatformFactory_WaylandAndUnknown_DegradeVisibly()
     {
-        if (!OperatingSystem.IsLinux())
-            return;
-
         var config = new ConfigurationBuilder().Build();
 
         var wayland = WorklogPlatformFactory.Create(config, sessionType: "wayland");
@@ -508,12 +493,9 @@ public sealed class WorklogPlatformTests
         Assert.IsType<LinuxWorklogEnvironment>(unknown.Environment);
     }
 
-    [Fact]
+    [LinuxFact("needs Linux session/process facilities (X11, qdbus, sh)")]
     public void WorklogPlatformFactory_Stage1Capture_FlipsX11Availability()
     {
-        if (!OperatingSystem.IsLinux())
-            return;
-
         var platform = WorklogPlatformFactory.Create(
             Config(("Worklog:Stage1Capture", "true")), sessionType: "x11");
         try

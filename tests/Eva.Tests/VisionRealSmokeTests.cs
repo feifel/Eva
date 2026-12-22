@@ -97,7 +97,7 @@ public sealed class VisionRealSmokeTests(ITestOutputHelper output)
                 await manager.DisposeAsync(); // graceful stop: SIGTERM → wait → kill by PID
                 output.WriteLine("llama-server stopped");
             }
-            try { Directory.Delete(root, true); } catch (IOException) { /* best effort */ }
+            TestDirectory.Delete(root);
         }
     }
 }

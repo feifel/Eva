@@ -261,6 +261,15 @@ public sealed class ManagedProcessHost : IAsyncDisposable
             }
         }
 
+        // CreateProcess would hand a batch file to cmd.exe, where ArgumentList escaping
+        // does not protect against metacharacters (configured paths included).
+        if (OperatingSystem.IsWindows() &&
+            Path.GetExtension(_options.FileName).ToLowerInvariant() is ".cmd" or ".bat")
+        {
+            throw new ManagedProcessException(Name,
+                $"refusing to spawn batch file '{_options.FileName}': configure an .exe");
+        }
+
         var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
         process.OutputDataReceived += (_, e) =>
         {
@@ -297,6 +306,19 @@ public sealed class ManagedProcessHost : IAsyncDisposable
         catch (Exception ex)
         {
             throw new ManagedProcessException(Name, $"failed to spawn '{_options.FileName}': {ex.Message}", ex);
+        }
+
+        // Windows: tie the child to Eva's lifetime, so a crash cannot orphan it.
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                ChildProcessJob.Shared.Assign(process);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                _log.LogWarning(ex, "{Name}: could not join the kill-on-close job object", Name);
+            }
         }
 
         process.BeginOutputReadLine();

@@ -44,7 +44,7 @@ public sealed class SseShutdownTests : IAsyncLifetime
     {
         foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT" })
             Environment.SetEnvironmentVariable(key, null);
-        try { Directory.Delete(_root, true); } catch (IOException) { }
+        TestDirectory.Delete(_root);
         return _factory.DisposeAsync().AsTask();
     }
 

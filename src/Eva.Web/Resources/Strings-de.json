@@ -85,6 +85,7 @@
   "worklog.empty": "Noch keine Arbeit erfasst — schalte ⏺ Rec im Widget ein, um deine Arbeit zu erfassen.",
   "worklog.emptyFiltered": "Keine Einträge passen zu den aktuellen Filtern.",
   "worklog.degradedNotice": "Automatische Bildschirmaufnahme ist auf diesem Desktop nicht verfügbar — Worklog-Einträge entstehen weiterhin aus der Fensteraktivität; Screenshots müssen manuell angehängt werden.",
+  "worklog.noWindowCaptureNotice": "Die Fenstererfassung ist auf diesem Desktop noch nicht verfügbar — es werden keine Worklog-Einträge automatisch erstellt.",
   "worklog.degradedDetails": "Details",
   "worklog.sessionType": "Sitzung",
   "worklog.recOn": "Bildschirmaufnahme an",

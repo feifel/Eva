@@ -104,7 +104,7 @@
            expander — visible, informative, but not shouted. *@
         <div class="worklog-degraded">
             <span class="worklog-degraded-icon" aria-hidden="true">⚠️</span>
-            <span class="worklog-degraded-text">@Strings.Get("worklog.degradedNotice")</span>
+            <span class="worklog-degraded-text">@Strings.Get(degraded.SessionType == "x11" ? "worklog.degradedNotice" : "worklog.noWindowCaptureNotice")</span>
             <details class="worklog-degraded-details">
                 <summary>@Strings.Get("worklog.degradedDetails")</summary>
                 <span class="worklog-degraded-reason">

@@ -12,7 +12,7 @@ namespace Eva.Backend.Services.Actions;
 /// <c>UseShellExecute</c> (§9: no command-injection surface). The http/https-only
 /// scheme gate lives in <see cref="UrlOpenActionHandler"/>; this opener re-checks it
 /// as defense in depth. Missing tool / launch failure / hang → clean failed outcome.
-/// Windows (Phase 7/8) swaps this implementation out behind <see cref="IUrlOpener"/>.
+/// Windows uses <see cref="WindowsUrlOpener"/> instead.
 /// </summary>
 public sealed class LinuxUrlOpener : IUrlOpener
 {
@@ -98,8 +98,8 @@ public sealed class LinuxUrlOpener : IUrlOpener
 }
 
 /// <summary>
-/// Honest placeholder for platforms without a URL-opener implementation yet
-/// (Windows lands in Phase 7/8): every open fails with a clear, logged reason.
+/// Honest placeholder for platforms without a URL-opener implementation:
+/// every open fails with a clear, logged reason.
 /// </summary>
 public sealed class UnavailableUrlOpener : IUrlOpener
 {
@@ -114,6 +114,6 @@ public sealed class UnavailableUrlOpener : IUrlOpener
     {
         _logger.LogWarning("url.open requested but no URL-opener implementation exists for this platform");
         return Task.FromResult(new ActionOutcome(false,
-            Error: "opening URLs is not implemented on this platform yet (Phase 7/8)"));
+            Error: "opening URLs is not implemented on this platform"));
     }
 }

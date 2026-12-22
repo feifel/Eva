@@ -54,6 +54,8 @@ public sealed class ModelManagerEnvTests : IDisposable
     private static string MakeExecutable(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        if (OperatingSystem.IsWindows())
+            path += ".exe"; // executability is the extension; the content is never run
         File.WriteAllText(path, "#!/bin/sh\nexit 0\n");
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);

@@ -26,6 +26,9 @@ public sealed class AudioPlaybackTests : IDisposable
     /// <summary>Fake player: idles in <c>sleep</c> so it stays trackable.</summary>
     private string WriteSleepScript(int seconds)
     {
+        if (OperatingSystem.IsWindows())
+            return FakeChild.Create(_dir.Root, $"player-{Guid.NewGuid():N}");
+
         var path = _dir.Combine($"player-{Guid.NewGuid():N}.sh");
         File.WriteAllText(path, $"#!/bin/sh\nexec sleep {seconds}\n");
         if (!OperatingSystem.IsWindows())

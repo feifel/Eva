@@ -28,6 +28,10 @@ public sealed class VaultStore
 {
     private const string GitIgnoreContent = ".eva/\n*.tmp\n";
 
+    // Records are hashed byte-for-byte: Git must never rewrite line endings on checkout
+    // (core.autocrlf=true is the Git for Windows default). Committed, so clones inherit it.
+    private const string GitAttributesContent = "* -text\n";
+
     private readonly IRecordHashStore _hashes;
 
     /// <summary>Serializes writes within this process (§6.7: one backend writer/lock).</summary>
@@ -55,11 +59,22 @@ public sealed class VaultStore
             throw new VaultException($"vault at {RootPath} has no .git after init — refusing to continue");
 
         var gitIgnore = Path.Combine(RootPath, ".gitignore");
+        var gitAttributes = Path.Combine(RootPath, ".gitattributes");
+        var bootstrap = false;
+        if (!File.Exists(gitAttributes)) // a user-provided file is left alone
+        {
+            await File.WriteAllTextAsync(gitAttributes, GitAttributesContent, ct);
+            bootstrap = true;
+        }
         if (!File.Exists(gitIgnore))
         {
             await File.WriteAllTextAsync(gitIgnore, GitIgnoreContent, ct);
+            bootstrap = true;
+        }
+        if (bootstrap)
+        {
             await Git.AddAllAsync(ct);
-            await Git.CommitAsync("chore: vault bootstrap (.gitignore)", ct);
+            await Git.CommitAsync("chore: vault bootstrap (.gitignore, .gitattributes)", ct);
         }
 
         foreach (var dir in new[] { "wiki", "wiki/inbox", "todos", "conversations", "worklog", "transcripts", "settings", "attachments" })
@@ -68,13 +83,13 @@ public sealed class VaultStore
 
     public string Resolve(string relativePath)
     {
-        var root = Path.GetFullPath(RootPath);
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(RootPath));
         var full = Path.GetFullPath(Path.Combine(root, relativePath));
 
         // The resolved path must be strictly below the vault root. A plain StartsWith(root)
         // would also accept a sibling directory whose name merely shares the prefix
         // (e.g. "<root>-secret/…"), so the separator is part of the prefix.
-        var prefix = root + Path.DirectorySeparatorChar;
+        var prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
         var comparison = OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase
             : StringComparison.Ordinal;

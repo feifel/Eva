@@ -12,7 +12,7 @@ public sealed class ConfigResolutionTests : IDisposable
 
     public void Dispose()
     {
-        try { Directory.Delete(_root, true); } catch (IOException) { }
+        TestDirectory.Delete(_root);
     }
 
     [Fact]

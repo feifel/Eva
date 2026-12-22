@@ -189,7 +189,9 @@ public sealed class DegradedForegroundWindowProvider : IForegroundWindowProvider
                 _sessionType,
                 _sessionType == WorklogSessionType.Wayland
                     ? "Wayland blocks global window enumeration by design"
-                    : "no window system to query");
+                    : _sessionType == WorklogSessionType.Windows
+                        ? "the Windows provider lands in Phase 8"
+                        : "no window system to query");
         }
 
         return false;

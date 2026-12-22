@@ -14,7 +14,7 @@ namespace Eva.Backend.Services.Actions;
 /// and killed on timeout. A missing tool is not an error condition to crash on: the
 /// candidates are tried in order and "not installed" surfaces as the next candidate;
 /// when none exists the outcome is a clean failure ("install wl-copy or xclip").
-/// Windows (Phase 7/8) swaps this implementation out behind <see cref="IClipboardProvider"/>.
+/// Windows uses <see cref="WindowsClipboardProvider"/> instead.
 /// </summary>
 public sealed class LinuxClipboardProvider : IClipboardProvider
 {
@@ -142,8 +142,8 @@ public sealed class LinuxClipboardProvider : IClipboardProvider
 }
 
 /// <summary>
-/// Honest placeholder for platforms without a clipboard implementation yet
-/// (Windows lands in Phase 7/8): every copy fails with a clear, logged reason —
+/// Honest placeholder for platforms without a clipboard implementation:
+/// every copy fails with a clear, logged reason —
 /// the MockProvider discipline (§13) says degrade visibly, never silently.
 /// </summary>
 public sealed class UnavailableClipboardProvider : IClipboardProvider
@@ -159,6 +159,6 @@ public sealed class UnavailableClipboardProvider : IClipboardProvider
     {
         _logger.LogWarning("text.copy requested but no clipboard implementation exists for this platform");
         return Task.FromResult(new ActionOutcome(false,
-            Error: "clipboard is not implemented on this platform yet (Phase 7/8)"));
+            Error: "clipboard is not implemented on this platform"));
     }
 }

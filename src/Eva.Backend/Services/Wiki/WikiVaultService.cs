@@ -93,8 +93,10 @@ public sealed class WikiVaultService
     /// </summary>
     public static string EnsureAcceptedPath(string relativePath)
     {
-        if (!relativePath.StartsWith(AcceptedDirectory + "/", StringComparison.Ordinal) ||
-            relativePath.StartsWith(InboxDirectory + "/", StringComparison.Ordinal))
+        // Inbox exclusion ignores case: NTFS would map "wiki/Inbox/x" into the inbox.
+        if (!IsPlainRelativePath(relativePath) ||
+            !relativePath.StartsWith(AcceptedDirectory + "/", StringComparison.Ordinal) ||
+            relativePath.StartsWith(InboxDirectory + "/", StringComparison.OrdinalIgnoreCase))
         {
             throw new VaultException(
                 $"accepted wiki write path '{relativePath}' is outside '{AcceptedDirectory}/' or inside '{InboxDirectory}/' — refusing");
@@ -105,13 +107,21 @@ public sealed class WikiVaultService
     /// <summary>Verifies an INBOX write/move path: must be inside <c>wiki/inbox/</c>.</summary>
     public static string EnsureInboxPath(string relativePath)
     {
-        if (!relativePath.StartsWith(InboxDirectory + "/", StringComparison.Ordinal))
+        if (!IsPlainRelativePath(relativePath) ||
+            !relativePath.StartsWith(InboxDirectory + "/", StringComparison.Ordinal))
         {
             throw new VaultException(
                 $"inbox wiki path '{relativePath}' is outside '{InboxDirectory}/' — refusing");
         }
         return relativePath;
     }
+
+    /// <summary>Forward-slash segments only: no traversal, backslashes (a separator on
+    /// Windows), drive letters or NTFS stream names, and no trailing dot/space (Windows
+    /// strips them, aliasing another name).</summary>
+    private static bool IsPlainRelativePath(string relativePath) =>
+        relativePath.IndexOfAny(['\\', ':']) < 0 &&
+        relativePath.Split('/').All(s => s.Length > 0 && s[^1] is not ('.' or ' '));
 
     // -- file naming -----------------------------------------------------------------------------
 

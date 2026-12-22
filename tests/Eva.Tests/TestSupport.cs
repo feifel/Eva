@@ -50,13 +50,42 @@ public sealed class TempDirectory : IDisposable
 
     public void Dispose()
     {
-        try { Directory.Delete(Root, true); } catch (IOException) { }
+        TestDirectory.Delete(Root);
     }
 }
 
 /// <summary>Polling helpers for async conditions (process exit, file appearance, …).</summary>
 public static class TestWait
 {
+    /// <summary>
+    /// Waits until a file written by another process has content and can be opened. Exists
+    /// followed by a read races with the writer's rename or truncate and with virus scanners.
+    /// </summary>
+    public static async Task<string> ReadWhenReadyAsync(string path, string what, TimeSpan? timeout = null)
+    {
+        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(10));
+        while (true)
+        {
+            try
+            {
+                var content = await File.ReadAllTextAsync(path);
+                if (content.Length > 0)
+                    return content;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Not there yet, or briefly locked - retry until the deadline.
+            }
+
+            if (DateTime.UtcNow >= deadline)
+                throw new TimeoutException($"File not readable in time: {what} ({path})");
+            await Task.Delay(25);
+        }
+    }
+
+    public static async Task<string[]> ReadLinesWhenReadyAsync(string path, string what) =>
+        (await ReadWhenReadyAsync(path, what)).ReplaceLineEndings("\n").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+
     public static async Task UntilAsync(Func<bool> condition, string what, TimeSpan? timeout = null)
     {
         var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(10));

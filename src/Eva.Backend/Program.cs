@@ -6,6 +6,7 @@ using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.Embeddings;
 using Eva.Backend.Services.Llm;
+using Eva.Backend.Services.Secrets;
 using Eva.Backend.Services.Models;
 using Eva.Backend.Services.Processes;
 using Eva.Backend.Services.State;
@@ -105,8 +106,11 @@ try
 
     // LLM provider — selected by config (`llm:provider`; default mock, §13). Dev/E2E on
     // the Linux box never starts a second model server: MockProvider stays the default.
-    builder.Services.AddSingleton<ILlmProvider>(sp =>
-        LlmProviderFactory.Create(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Llm")));
+    builder.Services.AddSingleton(sp => SecretStoreFactory.Create(sp.GetRequiredService<ILoggerFactory>()));
+    builder.Services.AddSingleton<ILlmProvider>(sp => LlmProviderFactory.Create(
+        sp.GetRequiredService<IConfiguration>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Llm"),
+        sp.GetRequiredService<ISecretStore>()));
 
     // -- Vision pipeline (§6.3/§5.3 templates 6+8, §6.6 local VLM) ----------------------
     //    MockProvider discipline (§13): `vision:enabled` defaults to false →
@@ -304,7 +308,7 @@ try
     builder.Services.AddSingleton(sp => ModelManagerOptions.Bind(sp.GetRequiredService<IConfiguration>()));
     builder.Services.AddSingleton(sp => new ModelManager(
         sp.GetRequiredService<ModelManagerOptions>(),
-        Path.Combine(paths.DataDir, "models"),
+        paths.ModelsDir,
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Models")));
 
     // -- Managed child processes (§6.5 sidecar lifecycle) ------------------------------

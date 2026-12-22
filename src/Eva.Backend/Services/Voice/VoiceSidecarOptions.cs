@@ -68,7 +68,10 @@ public sealed record VoiceSidecarOptions
         var python = FirstNonEmpty(
             section["pythonPath"],
             Environment.GetEnvironmentVariable("EVA_VOICE_SIDECAR_PYTHON"),
-            Path.Combine(repoRoot, "sidecar", "voice", ".venv", "bin", "python"));
+            // venv layout differs per OS.
+            OperatingSystem.IsWindows()
+                ? Path.Combine(repoRoot, "sidecar", "voice", ".venv", "Scripts", "python.exe")
+                : Path.Combine(repoRoot, "sidecar", "voice", ".venv", "bin", "python"));
 
         var app = FirstNonEmpty(
             section["appPath"],

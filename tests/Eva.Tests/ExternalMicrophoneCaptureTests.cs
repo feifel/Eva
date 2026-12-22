@@ -96,7 +96,7 @@ public sealed class ExternalMicrophoneCaptureTests : IDisposable
 
     // -- tool resolution (§6.2: pw-record preferred, arecord fallback) --------------------------
 
-    [Fact]
+    [LinuxFact("pw-record/arecord capture is Linux-only")]
     public async Task Start_PrefersPwRecord_WithExpectedArguments()
     {
         var toolDir = _dir.Combine("bin-pw");
@@ -119,7 +119,7 @@ public sealed class ExternalMicrophoneCaptureTests : IDisposable
         await TestWait.UntilAsync(() => TestWait.IsProcessGone(ReadPid(pidFile)), "pw-record killed by PID");
     }
 
-    [Fact]
+    [LinuxFact("pw-record/arecord capture is Linux-only")]
     public async Task Start_DeviceOption_AddsTargetArgument()
     {
         var toolDir = _dir.Combine("bin-dev");
@@ -137,7 +137,7 @@ public sealed class ExternalMicrophoneCaptureTests : IDisposable
         await capture.StopAsync();
     }
 
-    [Fact]
+    [LinuxFact("pw-record/arecord capture is Linux-only")]
     public async Task Start_FallsBackToArecord_WhenPwRecordAbsent()
     {
         var toolDir = _dir.Combine("bin-alsa");
@@ -156,7 +156,7 @@ public sealed class ExternalMicrophoneCaptureTests : IDisposable
         await TestWait.UntilAsync(() => TestWait.IsProcessGone(ReadPid(pidFile)), "arecord killed by PID");
     }
 
-    [Fact]
+    [LinuxFact("pw-record/arecord capture is Linux-only")]
     public async Task Start_NoCaptureTool_ThrowsActionableError()
     {
         UsePath(_dir.Combine("empty-bin")); // PATH without pw-record and arecord
@@ -179,7 +179,7 @@ public sealed class ExternalMicrophoneCaptureTests : IDisposable
 
     // -- max-duration cap (§5.2 Talk: hard per-recording limit) ------------------------------------
 
-    [Fact]
+    [LinuxFact("pw-record/arecord capture is Linux-only")]
     public async Task MaxDuration_StopsCaptureAutomatically_FinalElapsedReported()
     {
         var toolDir = _dir.Combine("bin-max");
@@ -204,7 +204,7 @@ public sealed class ExternalMicrophoneCaptureTests : IDisposable
         await TestWait.UntilAsync(() => TestWait.IsProcessGone(pid), $"watchdog-stopped tool pid {pid} gone");
     }
 
-    [Fact]
+    [LinuxFact("pw-record/arecord capture is Linux-only")]
     public async Task StopAsync_EarlyStop_CancelsWatchdog_NoOrphan()
     {
         var toolDir = _dir.Combine("bin-early");

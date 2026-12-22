@@ -30,8 +30,9 @@ public sealed record WorklogPlatform(
 ///     environment that reports the portal situation visibly.</item>
 ///   <item><b>Linux/unknown</b> — same degraded shape as Wayland (no window system to
 ///     query).</item>
-///   <item><b>Windows</b> — the §13 fakes until Phase 8 (user32 foreground +
-///     GetLastInputInfo idle + WGC capture).</item>
+///   <item><b>Windows</b> — until Phase 8 (user32 foreground + GetLastInputInfo idle +
+///     WGC capture) NO window is reported, so no rule can write made-up entries. The
+///     opt-in <c>worklog:e2e</c> seam (QA harness only) supplies a synthetic window.</item>
 /// </list>
 ///
 /// Everything stays model-free by default (§13): no platform seam spawns a model, and
@@ -40,6 +41,9 @@ public sealed record WorklogPlatform(
 /// </summary>
 public static class WorklogPlatformFactory
 {
+    public const string WindowsUnavailableReason =
+        "Window and screen capture are not available on Windows yet (Phase 8) — no worklog entries are created automatically";
+
     public static WorklogPlatform Create(
         IConfiguration configuration,
         ILogger? logger = null,
@@ -52,17 +56,27 @@ public static class WorklogPlatformFactory
         if (OperatingSystem.IsWindows())
         {
             // Phase 8: user32.dll foreground + GetLastInputInfo idle + WGC capture.
-            // Until then the fakes keep the app model-free and sidecar-free (§13).
-            log.LogInformation("Worklog platform: fakes — Windows natives (user32/WGC) land in Phase 8");
+            IForegroundWindowProvider window =
+                new DegradedForegroundWindowProvider(WorklogSessionType.Windows, log);
+            if (string.Equals(configuration["worklog:e2e:enabled"], "true", StringComparison.OrdinalIgnoreCase))
+            {
+                log.LogWarning("worklog:e2e is ON — stage 0 reports a SYNTHETIC window (test seam, not for real use)");
+                window = new FakeForegroundWindowProvider
+                {
+                    Context = (configuration["worklog:e2e:windowTitle"], configuration["worklog:e2e:processName"]),
+                };
+            }
+
+            log.LogInformation("Worklog platform: window capture not available on Windows yet (Phase 8)");
             return new WorklogPlatform(
-                new FakeForegroundWindowProvider(),
+                window,
                 new FakeIdleDetector(),
                 new FakeWorklogCaptureProbe
                 {
                     SessionType = WorklogSessionType.Windows,
-                    Reason = "Windows auto capture (WGC) lands in Phase 8 — stage 1 unavailable",
+                    Reason = WindowsUnavailableReason,
                 },
-                "windows-fakes");
+                "windows-pending");
         }
 
         var environment = new LinuxWorklogEnvironment(session, options.Stage1Capture, logger: log);

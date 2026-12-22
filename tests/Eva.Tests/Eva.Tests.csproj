@@ -20,6 +20,7 @@
     <ProjectReference Include="../../src/Eva.Backend/Eva.Backend.csproj" />
     <ProjectReference Include="../../src/Eva.Shell/Eva.Shell.csproj" />
     <ProjectReference Include="../../src/Eva.Web/Eva.Web.csproj" />
+    <ProjectReference Include="../Eva.FakeChild/Eva.FakeChild.csproj" />
   </ItemGroup>
 
   <ItemGroup>

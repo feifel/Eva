@@ -24,6 +24,24 @@ bash qa/run.sh <label>          # z. B. bash qa/run.sh shell-check
     `shell.log`, `build.log`, `e2e.log`, `backend.pid`, `shell.pid`, `find-widget`-Ausgabe
 - Exit-Code: **0** wenn alle Checks pass, **1** sonst.
 
+## Windows (Git Bash, Phase 7)
+
+`bash qa/run.sh <label>` runs unchanged. Differences:
+
+- The widget checks come from `qa/widget_windows.py` (ctypes + Pillow): `PrintWindow`
+  of the shell's own windows only, input posted to those windows (mouse, focus,
+  clipboard and microphone are not touched). Extra checks: frameless/always-on-top, DPI,
+  minimize, close-to-tray, tray click/menu/Quit, no leftover processes.
+- Coordinates are DIPs, so any display scale works.
+- Linux-only features are reported as `SKIP` with the reason (audio playback, real
+  foreground-window capture); the tray red-dot swap is skipped as well.
+- `EVA_QA_OPEN_BROWSER=1` additionally verifies the Maximized button; it opens a tab in
+  the default browser which the harness cannot close.
+- Prerequisites: Python 3 with Pillow (`python`), Node + `npm install` +
+  `npx playwright install chromium`, and a sidecar venv — `sidecar/voice/.venv`, or set
+  `EVA_QA_SIDECAR_PYTHON` to any python.exe with fastapi, uvicorn, python-multipart,
+  pydantic and numpy (enough for the fake engines).
+
 ## Checks
 
 | Check | Was geprüft wird |
