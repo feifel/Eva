@@ -155,9 +155,14 @@ public sealed class WorklogPipelineService : BackgroundService
         }
 
         // -- Stage 0: rule engine on the window context (§6.1, ~5 ms, free) ------------
-        string? title = null;
-        string? process = null;
-        if (_foreground.TryGetForeground(out title, out process))
+        // Read ONCE per tick: stage 1 is bound to exactly this window.
+        var window = _foreground.Read();
+        if (window?.IsOwn == true)
+            return; // working in Eva itself is neither logged nor captured
+
+        var title = window?.Title;
+        var process = window?.ProcessName;
+        if (window is not null)
         {
             var match = _rules.Match(title, process);
             if (match is not null)
@@ -181,9 +186,14 @@ public sealed class WorklogPipelineService : BackgroundService
 
         try
         {
-            var snapshot = await _capture.TryCaptureSnapshotAsync(ct);
+            var snapshot = await _capture.TryCaptureSnapshotAsync(window, ct);
             if (snapshot is null)
                 return; // transient capture failure — the tick records nothing
+
+            // Focus/title changed or session locked while grabbing → the pixels may not
+            // belong to this context: discard them unclassified.
+            if (_idle.IsIdle || _foreground.Read() != window)
+                return;
 
             // RAM-only: downscale → classify → the bytes die with this scope (§6.1/§9).
             var prepared = ImagePreprocessor.Prepare(snapshot, _visionOptions.MaxLongEdge);
@@ -197,7 +207,7 @@ public sealed class WorklogPipelineService : BackgroundService
                 Project: classification.Project,
                 Task: classification.Task,
                 Activity: classification.Activity,
-                Confidence: classification.Confidence), ct);
+                Confidence: classification.Confidence), ct, onlyWhileRecording: true);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

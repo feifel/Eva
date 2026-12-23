@@ -7,4 +7,14 @@ public interface IWindowActions
     void Minimize();
     void HideToTray();
     void ShowFromTray();
+
+    /// <summary>Hides Eva's own windows from screen capture until the result is disposed (§5.2).</summary>
+    Task<IDisposable> ExcludeFromCaptureAsync() => Task.FromResult<IDisposable>(NoExclusion.Instance);
+
+    private sealed class NoExclusion : IDisposable
+    {
+        public static readonly NoExclusion Instance = new();
+
+        public void Dispose() { }
+    }
 }

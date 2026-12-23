@@ -26,7 +26,16 @@ public sealed partial class TrayController : IWindowActions
     }
 
     /// <summary>Wired by App once the main window exists.</summary>
-    public void AttachWindow(Avalonia.Controls.Window window) => _window = window;
+    public void AttachWindow(Avalonia.Controls.Window window)
+    {
+        _window = window;
+        // Lets the backend recognise the foreground window as Eva's own.
+        window.Opened += (_, _) =>
+        {
+            if (OperatingSystem.IsWindows() && window.TryGetPlatformHandle()?.Handle is { } handle)
+                WindowsCaptureAffinity.MarkAsEva(handle);
+        };
+    }
 
     private static IClassicDesktopStyleApplicationLifetime? Desktop =>
         Avalonia.Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime;
@@ -56,6 +65,25 @@ public sealed partial class TrayController : IWindowActions
         _window.WindowState = Avalonia.Controls.WindowState.Normal;
         _window.Activate();
     });
+
+    public async Task<IDisposable> ExcludeFromCaptureAsync()
+    {
+        if (!OperatingSystem.IsWindows())
+            return new CaptureExclusion([]);
+
+        var handles = await Dispatcher.UIThread.InvokeAsync(WindowsCaptureAffinity.ExcludeProcessWindows);
+        await Task.Delay(150); // let the compositor drop the windows from the next frame
+        return new CaptureExclusion(handles);
+    }
+
+    private sealed class CaptureExclusion(IReadOnlyList<nint> handles) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (OperatingSystem.IsWindows())
+                WindowsCaptureAffinity.Restore(handles);
+        }
+    }
 
     // -- Tray menu commands (bound to NativeMenuItem.Command in App.axaml.cs) ------------
 

@@ -48,7 +48,8 @@ public sealed record ChatAttachmentDto(
     string Kind,
     string? Text = null,
     string? ImageBase64 = null,
-    string? MimeType = null);
+    string? MimeType = null,
+    string? AttachmentId = null);
 
 /// <summary>POST /api/chat/stream — one chat turn. Without `conversationId` a new
 /// conversation is created (title: `title` or a truncation of `text`).</summary>

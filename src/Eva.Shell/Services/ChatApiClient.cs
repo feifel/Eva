@@ -101,7 +101,9 @@ public sealed class ChatApiClient : IChatApiClient
         throw new HttpRequestException(
             string.IsNullOrWhiteSpace(detail)
                 ? $"HTTP {(int)response.StatusCode}: {response.ReasonPhrase}"
-                : detail);
+                : detail,
+            null,
+            response.StatusCode);
     }
 }
 

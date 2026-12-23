@@ -1,6 +1,8 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Capture;
 using Eva.Backend.Services.Secrets;
 using Eva.Backend.Services.Voice;
+using Eva.Backend.Services.Worklog;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -61,6 +63,11 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
             services.AddSingleton<ISecretStore>(new NullSecretStore());
             services.AddSingleton<IClipboardProvider>(new FakeClipboardProvider());
             services.AddSingleton<IUrlOpener>(new FakeUrlOpener());
+            // Tests never capture the real desktop (§6.1).
+            services.AddSingleton<IScreenCaptureProvider>(new SyntheticScreenCaptureProvider());
+            // …and never read or record the user's real window titles.
+            services.AddSingleton<IForegroundWindowProvider>(new FakeForegroundWindowProvider());
+            services.AddSingleton<IIdleDetector>(new FakeIdleDetector());
         });
     }
 

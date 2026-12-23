@@ -42,6 +42,14 @@ bash qa/run.sh <label>          # z. B. bash qa/run.sh shell-check
   `EVA_QA_SIDECAR_PYTHON` to any python.exe with fastapi, uvicorn, python-multipart,
   pydantic and numpy (enough for the fake engines).
 
+## Phase 8 (capture)
+
+The backend runs with `capture:e2e` (synthetic screenshot), so the harness never captures the
+desktop. `capture-screen-attachment` covers the Screen attachment flow on every platform.
+Windows only (SKIP on Linux): `wgc-fixture-window` (real Windows.Graphics.Capture of a test-owned
+window, via `dotnet test`), `worklog-windows-platform` (production wiring on the second, seam-free
+backend) and `widget-screen-attach` (Screen chip click; widget excluded from capture and restored).
+
 ## Checks
 
 | Check | Was geprüft wird |

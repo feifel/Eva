@@ -46,6 +46,11 @@ public static class Program
             client.BaseAddress = config.BaseUrl;
             client.Timeout = VoiceApiClient.RecommendedClientTimeout;
         });
+        services.AddHttpClient<ICaptureApiClient, CaptureApiClient>(client =>
+        {
+            client.BaseAddress = config.BaseUrl;
+            client.Timeout = TimeSpan.FromSeconds(30);
+        });
         services.AddSingleton<IBrowserLauncher, BrowserLauncher>();
         services.AddSingleton<IClipboardService, ClipboardService>();
         services.AddSingleton<TrayController>();

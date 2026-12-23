@@ -30,7 +30,7 @@ public sealed record ChatFrame(string Type, JsonElement Payload, string? At)
 }
 
 /// <summary>A chat attachment (Phase 2 widget: text attachments from the clipboard).</summary>
-public sealed record ChatAttachmentRequestDto(string Kind, string? Text = null);
+public sealed record ChatAttachmentRequestDto(string Kind, string? Text = null, string? AttachmentId = null);
 
 /// <summary>POST /api/chat/stream — one chat turn. Without conversationId a new
 /// conversation is created; the first chat-conversation frame reports the id.</summary>

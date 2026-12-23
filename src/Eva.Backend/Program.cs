@@ -2,6 +2,7 @@ using Eva.Backend.Abstractions;
 using Eva.Backend.Api;
 using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Audio;
+using Eva.Backend.Services.Capture;
 using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.Embeddings;
@@ -124,18 +125,26 @@ try
         sp.GetRequiredService<IModelManager>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Vision")));
 
+    // -- Screen capture (§6.2/§5.2): WGC on Windows; screenshots stay in RAM (§6.1).
+    builder.Services.AddSingleton<IScreenCaptureProvider>(sp => ScreenCaptureFactory.Create(
+        sp.GetRequiredService<IConfiguration>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Capture")));
+    builder.Services.AddSingleton(sp => CaptureOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<RamAttachmentStore>();
+
     // -- Worklog pipeline (§6.1, Phase 4 Units 1+3) ------------------------------------------
     //    Platform seams are selected by the OS session (WorklogPlatformFactory): on Linux
     //    the REAL stage-0 (X11 libX11 window titles), the real idle gate (ScreenSaver
-    //    D-Bus) and the honest degraded-state environment are registered; Windows keeps
-    //    the §13 fakes until Phase 8. Wayland/unknown sessions degrade stage 0 visibly
+    //    D-Bus) and the honest degraded-state environment are registered; Windows gets
+    //    user32 + WGC. Wayland/unknown sessions degrade stage 0 visibly
     //    (§6.2). Everything stays model-free: no seam spawns a model, and the degradations
     //    only ever suppress work — they never invent it. The fakes remain settable via the
     //    same DI override pattern tests use (ConfigureTestServices).
     builder.Services.AddSingleton(sp => WorklogOptions.Bind(sp.GetRequiredService<IConfiguration>()));
     builder.Services.AddSingleton(sp => WorklogPlatformFactory.Create(
         sp.GetRequiredService<IConfiguration>(),
-        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Worklog")));
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Worklog"),
+        screen: sp.GetRequiredService<IScreenCaptureProvider>()));
     builder.Services.AddSingleton<IForegroundWindowProvider>(sp => sp.GetRequiredService<WorklogPlatform>().Foreground);
     builder.Services.AddSingleton<IIdleDetector>(sp => sp.GetRequiredService<WorklogPlatform>().Idle);
     // One environment instance backs both interfaces (the probe extends the environment).
@@ -414,6 +423,7 @@ try
     app.MapStaticAssets();
 
     app.MapEvaApi();
+    app.MapCaptureApi();
 
     // Blazor maximized view (§5.5) — served at / with interactive server rendering (§16).
     app.MapRazorComponents<App>()

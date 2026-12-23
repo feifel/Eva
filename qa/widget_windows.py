@@ -235,6 +235,38 @@ else:
     record("widget-talk-recording", False, "Talk chip click did not arm recording")
     record("widget-talk-transcript", False, "recording never armed")
 
+# -- Screen attachment (§5.2): the harness backend returns a SYNTHETIC image (capture:e2e) ----
+def affinity(window):
+    value = W.DWORD()
+    user32.GetWindowDisplayAffinity(W.HWND(window), ctypes.byref(value))
+    return value.value
+
+
+def log_count():
+    with open(os.path.join(OUT, "runtime", "app.log"), encoding="utf-8", errors="replace") as f:
+        return f.read().count("Screenshot attachment captured")
+
+
+before = log_count()
+s_now = scale(hwnd)
+lp = (int(85 * s_now) << 16) | int(127 * s_now)
+for msg, wp in ((WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)):
+    user32.PostMessageW(hwnd, msg, wp, lp)
+    time.sleep(0.02)
+seen = set()
+end = time.time() + 3
+while time.time() < end:
+    seen.add(affinity(hwnd))
+    time.sleep(0.005)
+captured = wait(lambda: log_count() > before, 6)
+time.sleep(1)
+dims = capture(hwnd, "widget-screen-attached-screenshot.png")
+restored = affinity(hwnd) == 0
+record("widget-screen-attach", captured and 0x11 in seen and restored and dims,
+       f"Screen chip → backend capture={bool(captured)}, widget excluded from capture during it={0x11 in seen}, "
+       f"restored={restored} ({dims}) → widget-screen-attached-screenshot.png")
+click(hwnd, 127, 85)  # detach
+
 toggle("widget-rec-toggle", hwnd, (51, 219),
        lambda: api("/api/state").get("recording", {}).get("screenRecording"),
        "widget-rec-screenshot.png", "Rec chip armed (red dot + hint)",

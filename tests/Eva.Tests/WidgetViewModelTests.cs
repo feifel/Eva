@@ -90,9 +90,10 @@ public sealed class WidgetViewModelTests
 
     // -- fixtures ------------------------------------------------------------------------------
 
-    private static WidgetViewModel BuildViewModel(FakeFlyout flyout, IChatApiClient chat) =>
+    private static WidgetViewModel BuildViewModel(
+        FakeFlyout flyout, IChatApiClient chat, IWindowActions? window = null, ICaptureApiClient? capture = null) =>
         new(
-            new NoopWindowActions(),
+            window ?? new NoopWindowActions(),
             new NoopBrowserLauncher(),
             new ShellConfig { ConfigDir = Path.GetTempPath(), Port = ShellConfig.DefaultPort },
             new UnreachableStateApi(),
@@ -100,7 +101,8 @@ public sealed class WidgetViewModelTests
             new UnreachableTemplateApi(),
             new NullClipboard(),
             flyout,
-            new UnreachableVoiceApi());
+            new UnreachableVoiceApi(),
+            capture);
 
     private static ChatFrame Frame(string type, string payloadJson) =>
         new(type, JsonSerializer.Deserialize<JsonElement>(payloadJson), null);
@@ -148,6 +150,136 @@ public sealed class WidgetViewModelTests
             LastRequest = request;
             return stream(ct);
         }
+    }
+
+    [Fact]
+    public async Task ScreenAttachment_CapturesWithSelfExclusion_RidesOnOneTurn()
+    {
+        var log = new List<string>();
+        var chat = new FakeChatApi(_ => Frames(Frame("chat-done", "{}")));
+        Strings.Load("en");
+        var vm = BuildViewModel(new FakeFlyout(), chat, new ExcludingWindowActions(log), new FakeCaptureApi(log));
+
+        await vm.AttachScreenCommand.ExecuteAsync(null);
+        Assert.Equal(["exclude", "capture", "restore"], log);
+        Assert.True(vm.HasScreenAttachment);
+
+        vm.PromptText = "what is this?";
+        await vm.SendCommand.ExecuteAsync(null);
+
+        var attachment = Assert.Single(chat.LastRequest!.Attachments!);
+        Assert.Equal(("image", "shot-1"), (attachment.Kind, attachment.AttachmentId));
+        Assert.False(vm.HasScreenAttachment);
+    }
+
+    [Fact]
+    public async Task ScreenAttachment_SecondClickDiscards()
+    {
+        var log = new List<string>();
+        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()), capture: new FakeCaptureApi(log));
+
+        await vm.AttachScreenCommand.ExecuteAsync(null);
+        await vm.AttachScreenCommand.ExecuteAsync(null);
+
+        Assert.Equal(["capture", "discard shot-1"], log);
+        Assert.False(vm.HasScreenAttachment);
+    }
+
+    [Fact]
+    public async Task ScreenAttachment_TakenDuringAStreamingTurn_Survives()
+    {
+        Strings.Load("en");
+        var release = new TaskCompletionSource();
+        async IAsyncEnumerable<ChatFrame> Slow()
+        {
+            yield return Frame("chat-conversation", """{"conversationId":"c1"}""");
+            await release.Task;
+            yield return Frame("chat-done", "{}");
+        }
+
+        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Slow()), capture: new FakeCaptureApi([]));
+        await vm.AttachScreenCommand.ExecuteAsync(null);
+        vm.PromptText = "hi";
+        var send = vm.SendCommand.ExecuteAsync(null);
+        Assert.False(vm.HasScreenAttachment); // the sent shot is consumed
+
+        await vm.AttachScreenCommand.ExecuteAsync(null);
+        release.SetResult();
+        await send;
+
+        Assert.Equal("shot-2", vm.PendingScreenshotId);
+    }
+
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.Gone, false)]
+    [InlineData(System.Net.HttpStatusCode.InternalServerError, true)] // never consumed → kept
+    public async Task ScreenAttachment_FailedSend_ResetsOnlyWhenExpired(System.Net.HttpStatusCode status, bool kept)
+    {
+        Strings.Load("en");
+        var flyout = new FakeFlyout();
+        var vm = BuildViewModel(flyout, new FakeChatApi(_ => throw new HttpRequestException("server text", null, status)),
+            capture: new FakeCaptureApi([]));
+        await vm.AttachScreenCommand.ExecuteAsync(null);
+        vm.PromptText = "hi";
+
+        await vm.SendCommand.ExecuteAsync(null);
+
+        Assert.Equal(kept, vm.HasScreenAttachment);
+        Assert.Equal(kept ? "server text" : Strings.Get("attach.screen.expired"), Assert.Single(flyout.Failures));
+    }
+
+    [Fact]
+    public async Task Send_IsBlockedWhileACaptureIsRunning()
+    {
+        Strings.Load("en");
+        var gate = new TaskCompletionSource();
+        var chat = new FakeChatApi(_ => Frames(Frame("chat-done", "{}")));
+        var vm = BuildViewModel(new FakeFlyout(), chat, capture: new FakeCaptureApi([], gate.Task));
+        vm.PromptText = "hi";
+
+        var capture = vm.AttachScreenCommand.ExecuteAsync(null);
+        Assert.True(vm.IsBusy);
+        await vm.SendCommand.ExecuteAsync(null);
+        Assert.Null(chat.LastRequest);
+
+        gate.SetResult();
+        await capture;
+        Assert.False(vm.IsBusy);
+    }
+
+    private sealed class FakeCaptureApi(List<string> log, Task? gate = null) : ICaptureApiClient
+    {
+        private int _shots;
+
+        public async Task<ScreenCaptureDto?> CaptureScreenAsync(CancellationToken ct = default)
+        {
+            log.Add("capture");
+            if (gate is not null)
+                await gate;
+            return new ScreenCaptureDto($"shot-{++_shots}", 10, 10, 100);
+        }
+
+        public Task DiscardAsync(string attachmentId, CancellationToken ct = default)
+        {
+            log.Add("discard " + attachmentId);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class ExcludingWindowActions(List<string> log) : IWindowActions, IDisposable
+    {
+        public void Minimize() { }
+        public void HideToTray() { }
+
+        public void ShowFromTray() { }
+
+        public Task<IDisposable> ExcludeFromCaptureAsync()
+        {
+            log.Add("exclude");
+            return Task.FromResult<IDisposable>(this);
+        }
+
+        public void Dispose() => log.Add("restore");
     }
 
     private sealed class NoopWindowActions : IWindowActions

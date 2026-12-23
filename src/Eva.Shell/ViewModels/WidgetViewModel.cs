@@ -139,6 +139,30 @@ public partial class WidgetViewModel : ObservableObject
     [ObservableProperty]
     private string? _pendingClipboardText;
 
+    /// <summary>Backend-held screenshot for the next prompt (§5.2 🖥 Screen) — null when none.</summary>
+    [ObservableProperty]
+    private string? _pendingScreenshotId;
+
+    /// <summary>A screen capture is in flight — Send waits for it.</summary>
+    [ObservableProperty]
+    private bool _isCapturing;
+
+    partial void OnIsCapturingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+
+    private readonly ICaptureApiClient? _capture;
+
+    public bool HasScreenAttachment => PendingScreenshotId is not null;
+
+    public string TooltipAttachScreen => Strings.Get(
+        HasScreenAttachment ? "attach.screen.attachedTooltip" : "attach.screen.hint");
+
+    partial void OnPendingScreenshotIdChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasScreenAttachment));
+        OnPropertyChanged(nameof(AttachScreenLabel));
+        OnPropertyChanged(nameof(TooltipAttachScreen));
+    }
+
     /// <summary>Drives the template manager Popup (bound TwoWay in WidgetView.axaml).</summary>
     [ObservableProperty]
     private bool _templateManagerOpen;
@@ -154,7 +178,8 @@ public partial class WidgetViewModel : ObservableObject
     public string TemplatePlaceholder => Strings.Get("template.placeholder");
     public string SendLabel => Strings.Get("button.send");
     public string AttachPartialLabel => Strings.Get("attach.partial");
-    public string AttachScreenLabel => Strings.Get("attach.screen");
+    public string AttachScreenLabel =>
+        Strings.Get(HasScreenAttachment ? "attach.screen.attached" : "attach.screen");
     public string AttachTextLabel => string.IsNullOrEmpty(PendingClipboardText)
         ? Strings.Get("attach.text")
         : Strings.Get("attach.text.attached");
@@ -209,7 +234,7 @@ public partial class WidgetViewModel : ObservableObject
     public bool HasClipboardAttachment => !string.IsNullOrEmpty(PendingClipboardText);
 
     /// <summary>Send gate: a chat turn, a transcription or a Read-aloud is in flight.</summary>
-    public bool IsBusy => IsSending || IsTranscribing || IsSpeaking;
+    public bool IsBusy => IsSending || IsTranscribing || IsSpeaking || IsCapturing;
 
     /// <summary>Footer hint visible (§5.4 spirit: the widget shows what voice is doing).</summary>
     public bool HasVoiceHint => !string.IsNullOrEmpty(VoiceHintText);
@@ -301,8 +326,10 @@ public partial class WidgetViewModel : ObservableObject
         ITemplateApiClient templates,
         IClipboardService clipboard,
         IChatFlyout flyout,
-        IVoiceApiClient voice)
+        IVoiceApiClient voice,
+        ICaptureApiClient? capture = null)
     {
+        _capture = capture;
         _window = window;
         _browser = browser;
         _config = config;
@@ -468,12 +495,11 @@ public partial class WidgetViewModel : ObservableObject
         _flyout.StartTurn();
         _sendCts = new CancellationTokenSource();
 
+        var sentScreenshot = PendingScreenshotId;
         var request = new ChatStreamRequestDto(
             Text: text,
             ConversationId: _currentConversationId,
-            Attachments: HasClipboardAttachment
-                ? [new ChatAttachmentRequestDto("text", PendingClipboardText)]
-                : null);
+            Attachments: PendingAttachments());
 
         var completed = false;
         var terminal = false; // chat-done | chat-error seen — the flyout reached a terminal state
@@ -483,6 +509,9 @@ public partial class WidgetViewModel : ObservableObject
             // keeps every continuation (and thus the flyout updates) on the UI thread.
             await foreach (var frame in _chat.StreamChatAsync(request, _sendCts.Token))
             {
+                // The stream started, so the backend consumed the screenshot that was sent.
+                ReleaseSentScreenshot(sentScreenshot);
+
                 switch (frame.Type)
                 {
                     case "chat-conversation":
@@ -524,6 +553,11 @@ public partial class WidgetViewModel : ObservableObject
             // Stop in the flyout — the incomplete turn is not persisted (§ ChatService).
             _flyout.Fail(Strings.Get("flyout.stopped"));
         }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Gone)
+        {
+            ReleaseSentScreenshot(sentScreenshot);
+            _flyout.Fail(Strings.Get("attach.screen.expired"));
+        }
         catch (Exception ex)
         {
             _flyout.Fail(ex.Message);
@@ -543,10 +577,27 @@ public partial class WidgetViewModel : ObservableObject
         }
     }
 
+    /// <summary>Resets the chip only if it still shows the screenshot that was sent.</summary>
+    private void ReleaseSentScreenshot(string? sent)
+    {
+        if (sent is not null && PendingScreenshotId == sent)
+            PendingScreenshotId = null;
+    }
+
+    private IReadOnlyList<ChatAttachmentRequestDto>? PendingAttachments()
+    {
+        var attachments = new List<ChatAttachmentRequestDto>();
+        if (HasClipboardAttachment)
+            attachments.Add(new ChatAttachmentRequestDto("text", PendingClipboardText));
+        if (PendingScreenshotId is { } screenshot)
+            attachments.Add(new ChatAttachmentRequestDto("image", AttachmentId: screenshot));
+        return attachments.Count == 0 ? null : attachments;
+    }
+
     // -- Attachments (§5.2) -------------------------------------------------------------------
 
     /// <summary>📋 Text — toggle: attach the clipboard text to the next prompt, or
-    /// detach it. Screen/Partial stay inert until Phase 8, Talk until Phase 3.</summary>
+    /// detach it. Partial stays inert until the region overlay lands.</summary>
     [RelayCommand]
     private async Task AttachTextAsync()
     {
@@ -569,8 +620,40 @@ public partial class WidgetViewModel : ObservableObject
     [RelayCommand]
     private void AttachPartial() { /* Phase 8: region-select overlay + backend crop */ }
 
-    [RelayCommand]
-    private void AttachScreen() { /* Phase 8: backend screen capture */ }
+    /// <summary>🖥 Screen — toggle: the backend captures the screen (Eva's own windows excluded)
+    /// and holds it for the next prompt, or discards it again.</summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task AttachScreenAsync()
+    {
+        if (_capture is null)
+            return;
+
+        try
+        {
+            if (PendingScreenshotId is { } pending)
+            {
+                PendingScreenshotId = null;
+                await _capture.DiscardAsync(pending);
+                return;
+            }
+
+            ScreenCaptureDto? shot;
+            IsCapturing = true;
+            using (await _window.ExcludeFromCaptureAsync())
+                shot = await _capture.CaptureScreenAsync();
+
+            PendingScreenshotId = shot?.AttachmentId;
+            VoiceHintText = shot is null ? Strings.Get("attach.screen.unavailable") : null;
+        }
+        catch (Exception)
+        {
+            VoiceHintText = Strings.Get("attach.screen.failed");
+        }
+        finally
+        {
+            IsCapturing = false;
+        }
+    }
 
     /// <summary>
     /// 🎤 Talk (§5.2): click → POST /api/voice/record/start → the chip flips to the

@@ -22,12 +22,18 @@ public sealed record ForegroundInfo(
 /// <summary>
 /// Screen capture. Two implementations behind this interface, not one:
 /// Windows = Windows.Graphics.Capture; Linux = PipeWire ScreenCast portal / XFixes.
-/// No real implementation exists on Linux for Phases 0–6 — mock/stub only.
+/// Linux has no implementation yet (the factory registers an "unavailable" provider).
 /// </summary>
 public interface IScreenCaptureProvider
 {
     /// <summary>Snapshot, downscaled to maxLongEdge (default 1024). Image lives in RAM only.</summary>
     Task<CaptureResult> CaptureForegroundAsync(int maxLongEdge = 1024, CancellationToken ct = default);
+
+    /// <summary>One window by its opaque platform handle (from <see cref="ForegroundWindow"/>).</summary>
+    Task<CaptureResult> CaptureWindowAsync(nint window, int maxLongEdge = 1024, CancellationToken ct = default);
+
+    /// <summary>Primary monitor, or all monitors stitched by their positions (§5.2 Screen button).</summary>
+    Task<CaptureResult> CaptureScreenAsync(bool allMonitors = false, int maxLongEdge = 1024, CancellationToken ct = default);
 
     /// <summary>Region capture (overlay rectangle comes from the Avalonia shell; backend crops).</summary>
     Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default);

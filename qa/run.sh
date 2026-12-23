@@ -61,7 +61,7 @@ rm -f "$OUT_DIR/screenshot.png" "$WIDGET_SHOT" "$OUT_DIR/chat-screenshot.png" "$
 rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-transcribed-screenshot.png"
 rm -f "$OUT_DIR/worklog-screenshot.png" "$OUT_DIR/widget-rec-screenshot.png"
 rm -f "$OUT_DIR/todo-screenshot.png" "$OUT_DIR/todo-band-screenshot.png" "$OUT_DIR/todo-german-screenshot.png"
-rm -f "$OUT_DIR/widget-audio-screenshot.png" "$OUT_DIR/wiki-screenshot.png" "$OUT_DIR/wiki-german-screenshot.png"
+rm -f "$OUT_DIR/widget-screen-attached-screenshot.png" "$OUT_DIR/widget-audio-screenshot.png" "$OUT_DIR/wiki-screenshot.png" "$OUT_DIR/wiki-german-screenshot.png"
 
 BACKEND_PID=""
 SHELL_PID=""
@@ -189,7 +189,7 @@ for name in ("screenshot.png", "chat-screenshot.png", "widget-screenshot.png", "
              "widget-recording-screenshot.png", "widget-transcribed-screenshot.png",
              "worklog-screenshot.png", "widget-rec-screenshot.png",
              "todo-screenshot.png", "todo-band-screenshot.png", "todo-german-screenshot.png",
-             "widget-audio-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png",
+             "widget-audio-screenshot.png", "widget-screen-attached-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png",
              "tray-menu-screenshot.png"):
     p = os.path.join(out_dir, name)
     if os.path.exists(p):
@@ -322,7 +322,7 @@ echo "== starting backend (pid tracked)"
     Worklog__TickSeconds=2 \
     Worklog__IdleAfterSeconds=86400 \
     Worklog__Rules__0__Project=QAProbe \
-    Worklog__Rules__0__TitleRegex='.*' \
+    Worklog__Rules__0__TitleRegex='.*'     Capture__E2E__Enabled=true \
     VoiceTodo__E2E__Enabled=true \
     VoiceTodo__E2E__FixtureWavPath="$VT_FIXTURE" \
     VoiceTodo__E2E__TranscriptOverride="remind me to review the quarterly report" \
@@ -740,6 +740,37 @@ if [[ "${EVA_QA_VISION_SMOKE:-}" == "1" ]]; then
     fi
 fi
 
+# -- 5d2. Phase-8 screen attachment (§5.2/§6.1): the backend runs with capture:e2e (SYNTHETIC
+# image) so the harness never captures the user's desktop.
+cap_code=$(curl -s -o "$RUNTIME_DIR/capture.json" -w "%{http_code}" -X POST "$BASE_URL/api/capture/screen")
+cap_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" "$BASE_URL/api/capture/screen")
+cap_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("attachmentId",""))' "$RUNTIME_DIR/capture.json" 2>/dev/null || echo "")
+cap_body="{\"text\":\"qa screenshot turn\",\"attachments\":[{\"kind\":\"image\",\"attachmentId\":\"$cap_id\"}]}"
+curl -sN --max-time 10 -X POST -H 'Content-Type: application/json' -d "$cap_body"     "$BASE_URL/api/chat/stream" > "$RUNTIME_DIR/capture-chat.txt" 2>/dev/null || true
+cap_reuse=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H 'Content-Type: application/json' -d "$cap_body" "$BASE_URL/api/chat/stream")
+cap_leak="no"
+LC_ALL=C grep -rqsaF -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && cap_leak="yes"
+if [[ "$cap_code" == "200" && -n "$cap_id" && "$cap_evil" == "403" && "$cap_reuse" == "410" && "$cap_leak" == "no" ]]         && grep -q "chat-done" "$RUNTIME_DIR/capture-chat.txt" && ! grep -q "iVBOR" "$RUNTIME_DIR/capture.json"; then
+    add_check "capture-screen-attachment" "true" "POST /api/capture/screen → metadata only; chat turn consumes it (reuse → 410); foreign Origin → 403; no pixels in vault/data/config (synthetic image)"
+else
+    add_check "capture-screen-attachment" "false" "code=$cap_code id=${cap_id:0:8} evil=$cap_evil reuse=$cap_reuse leak=$cap_leak"
+fi
+
+# Real Windows.Graphics.Capture against the tests' OWN fixture window (in memory only).
+if [[ "$IS_WINDOWS" == "true" ]]; then
+    if dotnet test "$REPO_ROOT/tests/Eva.Tests" --nologo --filter FullyQualifiedName~WindowsCaptureReal -p:_HotReloadBrowserToolsEnabled=false             > "$RUNTIME_DIR/wgc.log" 2>&1; then
+        if grep -qE "Skipped: +[1-9]" "$RUNTIME_DIR/wgc.log"; then
+            add_skip "wgc-fixture-window" "no unlocked interactive desktop"
+        else
+        add_check "wgc-fixture-window" "true" "WGC captured the test's own window (pixels + downscale), monitor item sizes match physical pixels, no handle/memory leak over 300 captures"
+        fi
+    else
+        add_check "wgc-fixture-window" "false" "see runtime/wgc.log"
+    fi
+else
+    add_skip "wgc-fixture-window" "Windows.Graphics.Capture is Windows-only"
+fi
+
 # -- 5e. Phase-4 worklog API (§5.4 toggle, §6.1 stage-0 pipeline, §5.5 reads/edit/export, §6.7 sync)
 # Determinism (Phase-4 brief): the backend was started with Worklog__TickSeconds=2,
 # Worklog__IdleAfterSeconds=86400 (idle gate disarmed) and a catch-all stage-0 rule
@@ -868,7 +899,7 @@ case "$wl_entry_res" in
         wl_id=$(printf '%s' "$wl_entry_res" | awk '{print $2}')
         wl_ctx=$(printf '%s' "$wl_entry_res" | cut -d' ' -f3-)
         if [[ "$IS_WINDOWS" == "true" ]]; then
-            add_skip "worklog-entry" "real foreground-window capture is Linux/X11-only (Windows natives: Phase 8). Pipeline verified with the worklog:e2e synthetic window: $wl_ctx"
+            add_skip "worklog-entry" "the harness uses a synthetic window on Windows (the user's real window titles stay out of QA artifacts). Pipeline verified with the worklog:e2e synthetic window: $wl_ctx"
         else
         add_check "worklog-entry" "true" "≥1 entry within 14 s of 2 s ticks: source=stage0, confidence=1, window='${wl_ctx%'|'*}' | proc='${wl_ctx#*| }' (id ${wl_id:0:8}…) — catch-all QAProbe rule matched the X11 foreground window"
         fi
@@ -1204,6 +1235,7 @@ if port_busy "$DE_PORT"; then
 else
     echo "== starting German backend (pid tracked, EVA_LANGUAGE=de, no E2E env)"
     (
+        unset Worklog__E2E__Enabled Worklog__E2E__WindowTitle Worklog__E2E__ProcessName
         cd "$REPO_ROOT/src/Eva.Backend/bin/Debug/net10.0" &&
         EVA_CONFIG_DIR="$DE_RUNTIME/config" \
         EVA_DATA_DIR="$DE_RUNTIME/data" \
@@ -1225,6 +1257,24 @@ else
     else
         curl -sf "$DE_URL/api/state" -o "$DE_RUNTIME/state.json" 2>/dev/null || true
         curl -sf "$DE_URL/api/search/transcripts?q=quarterly" -o "$DE_RUNTIME/transcripts.json" 2>/dev/null || true
+        # Phase 8: this instance has no test seams — production-shape worklog platform,
+        # recording off, so nothing is read or captured.
+        if [[ "$IS_WINDOWS" == "true" ]]; then
+            wp_res=$(python3 - "$DE_RUNTIME/state.json" <<'PY'
+import json, sys
+w = json.load(open(sys.argv[1], encoding="utf-8")).get("worklog", {})
+ok = w.get("sessionType") == "windows" and w.get("captureAvailable") is False and "vision" in (w.get("reason") or "").lower()
+print("ok" if ok else str(w))
+PY
+)
+            if [[ "$wp_res" == "ok" ]] && grep -q "Windows stage 0 (user32)" "$RUNTIME_DIR/de.log"; then
+                add_check "worklog-windows-platform" "true" "production wiring: user32 stage 0 + GetLastInputInfo idle; vision off → captureAvailable=false with the reason"
+            else
+                add_check "worklog-windows-platform" "false" "$wp_res"
+            fi
+        else
+            add_skip "worklog-windows-platform" "Windows-only platform wiring"
+        fi
         de_off_res=$(python3 - "$DE_RUNTIME/state.json" "$DE_RUNTIME/transcripts.json" <<'PY'
 import json, sys
 probs = []
@@ -1792,6 +1842,8 @@ PY
         fi
     fi
 fi
+
+add_skip "widget-screen-attach" "the Screen-chip click + self-exclusion check is Windows-only (qa/widget_windows.py)"
 
 # -- 8d. Widget ⏺ Rec chip (§5.4) — XTEST click + capture -----------------------------------
 # The footer chip (row 4, first position, centre ≈ (51, 219) of the 380×260 widget — see

@@ -8,6 +8,8 @@
     <AssemblyName>Eva.Backend</AssemblyName>
     <Version>0.1.0</Version>
     <NoWarn>$(NoWarn);CA2007</NoWarn>
+    <!-- Function pointers for the Windows.Graphics.Capture ABI (Services/Capture/Windows). -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- The Blazor client bootstrap scripts (_framework/blazor.web.js etc.) ship in the
          NuGet package Microsoft.AspNetCore.App.Internal.Assets, which the SDK injects as
          an implicit package reference ONLY when RequiresAspNetWebAssets=true (set by

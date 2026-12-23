@@ -82,8 +82,9 @@
               <TextBlock Text="{Binding AttachPartialLabel}" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
-          <Button Classes="chip chip-inert" Command="{Binding AttachScreenCommand}"
-                  ToolTip.Tip="{Binding TooltipInert}">
+          <Button Classes="chip" Classes.attached="{Binding HasScreenAttachment}"
+                  Command="{Binding AttachScreenCommand}"
+                  ToolTip.Tip="{Binding TooltipAttachScreen}">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <TextBlock Text="🖥" FontSize="13" VerticalAlignment="Center"/>
               <TextBlock Text="{Binding AttachScreenLabel}" VerticalAlignment="Center"/>

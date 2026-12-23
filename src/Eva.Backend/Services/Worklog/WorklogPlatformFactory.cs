@@ -1,4 +1,6 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Capture.Windows;
+using Eva.Backend.Services.Vision;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -30,9 +32,9 @@ public sealed record WorklogPlatform(
 ///     environment that reports the portal situation visibly.</item>
 ///   <item><b>Linux/unknown</b> — same degraded shape as Wayland (no window system to
 ///     query).</item>
-///   <item><b>Windows</b> — until Phase 8 (user32 foreground + GetLastInputInfo idle +
-///     WGC capture) NO window is reported, so no rule can write made-up entries. The
-///     opt-in <c>worklog:e2e</c> seam (QA harness only) supplies a synthetic window.</item>
+///   <item><b>Windows</b> — user32 foreground window, GetLastInputInfo/session-lock idle,
+///     WGC foreground-window snapshot. The opt-in <c>worklog:e2e</c> seam (QA harness
+///     only) supplies a synthetic window and takes no screenshots.</item>
 /// </list>
 ///
 /// Everything stays model-free by default (§13): no platform seam spawns a model, and
@@ -41,13 +43,11 @@ public sealed record WorklogPlatform(
 /// </summary>
 public static class WorklogPlatformFactory
 {
-    public const string WindowsUnavailableReason =
-        "Window and screen capture are not available on Windows yet (Phase 8) — no worklog entries are created automatically";
-
     public static WorklogPlatform Create(
         IConfiguration configuration,
         ILogger? logger = null,
-        string? sessionType = null)
+        string? sessionType = null,
+        IScreenCaptureProvider? screen = null)
     {
         var log = logger ?? NullLogger.Instance;
         var options = WorklogOptions.Bind(configuration);
@@ -55,28 +55,38 @@ public static class WorklogPlatformFactory
 
         if (OperatingSystem.IsWindows())
         {
-            // Phase 8: user32.dll foreground + GetLastInputInfo idle + WGC capture.
-            IForegroundWindowProvider window =
-                new DegradedForegroundWindowProvider(WorklogSessionType.Windows, log);
             if (string.Equals(configuration["worklog:e2e:enabled"], "true", StringComparison.OrdinalIgnoreCase))
             {
                 log.LogWarning("worklog:e2e is ON — stage 0 reports a SYNTHETIC window (test seam, not for real use)");
-                window = new FakeForegroundWindowProvider
-                {
-                    Context = (configuration["worklog:e2e:windowTitle"], configuration["worklog:e2e:processName"]),
-                };
+                return new WorklogPlatform(
+                    new FakeForegroundWindowProvider
+                    {
+                        Context = (configuration["worklog:e2e:windowTitle"], configuration["worklog:e2e:processName"]),
+                    },
+                    new FakeIdleDetector(),
+                    new FakeWorklogCaptureProbe
+                    {
+                        SessionType = WorklogSessionType.Windows,
+                        Reason = "worklog:e2e test seam — no screenshots are taken",
+                    },
+                    "windows-e2e");
             }
 
-            log.LogInformation("Worklog platform: window capture not available on Windows yet (Phase 8)");
+            var vision = VisionOptions.Bind(configuration);
+            var reason =
+                !WgcCapture.IsSupported ? WindowsWorklogCaptureProbe.UnsupportedReason
+                : options.Stage1CaptureConfigured && !options.Stage1Capture ? WindowsWorklogCaptureProbe.Stage1OffReason
+                : !vision.Enabled ? WindowsWorklogCaptureProbe.VisionOffReason
+                : null;
+            log.LogInformation(
+                "Worklog platform: Windows stage 0 (user32), idle via GetLastInputInfo/session lock (threshold {Idle}s), stage 1: {Stage1}",
+                options.IdleAfterSeconds, reason ?? "WGC foreground-window snapshot");
             return new WorklogPlatform(
-                window,
-                new FakeIdleDetector(),
-                new FakeWorklogCaptureProbe
-                {
-                    SessionType = WorklogSessionType.Windows,
-                    Reason = WindowsUnavailableReason,
-                },
-                "windows-pending");
+                new WindowsForegroundWindowProvider(),
+                WindowsIdleDetector.Create(options.IdleAfterSeconds),
+                new WindowsWorklogCaptureProbe(
+                    screen ?? new WindowsScreenCaptureProvider(log), reason, vision.MaxLongEdge, log),
+                "windows");
         }
 
         var environment = new LinuxWorklogEnvironment(session, options.Stage1Capture, logger: log);

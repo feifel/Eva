@@ -27,12 +27,12 @@ public sealed class WorklogPlatformDiTests(EvaApiFactory factory)
         Assert.Same(linux, factory.Services.GetRequiredService<IWorklogCaptureProbe>());
 
         // The real idle gate (ScreenSaver D-Bus), threshold from config.
-        var idle = Assert.IsType<LinuxIdleDetector>(factory.Services.GetRequiredService<IIdleDetector>());
+        var idle = Assert.IsType<LinuxIdleDetector>(factory.Services.GetRequiredService<WorklogPlatform>().Idle);
         Assert.Equal(TimeSpan.FromSeconds(WorklogOptions.DefaultIdleAfterSeconds), idle.IdleAfter);
 
         // Stage 0: X11 sessions get the real libX11 provider; wayland/unknown degrade
         // visibly instead of faking window contexts (§6.2).
-        var foreground = factory.Services.GetRequiredService<IForegroundWindowProvider>();
+        var foreground = factory.Services.GetRequiredService<WorklogPlatform>().Foreground;
         if (WorklogSessionType.Detect() == WorklogSessionType.X11)
             Assert.IsType<X11ForegroundWindowProvider>(foreground);
         else

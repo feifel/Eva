@@ -52,15 +52,14 @@ public sealed class WindowsPlatformServicesTests
     }
 
     [WindowsFact]
-    public void Worklog_Production_ReportsNoWindow_AndSaysWhy()
+    public void Worklog_Production_UsesNativeSeams_AndVisionOffSaysWhy()
     {
         var platform = WorklogPlatformFactory.Create(new ConfigurationBuilder().Build());
 
-        Assert.False(platform.Foreground.TryGetForeground(out var title, out var process));
-        Assert.Null(title);
-        Assert.Null(process);
+        Assert.IsType<WindowsForegroundWindowProvider>(platform.Foreground);
+        Assert.IsType<WindowsIdleDetector>(platform.Idle);
         Assert.False(platform.Environment.CaptureAvailable);
-        Assert.Equal(WorklogPlatformFactory.WindowsUnavailableReason, platform.Environment.Reason);
+        Assert.Equal(WindowsWorklogCaptureProbe.VisionOffReason, platform.Environment.Reason);
     }
 
     [WindowsFact]
@@ -74,7 +73,7 @@ public sealed class WindowsPlatformServicesTests
         IForegroundWindowProvider Create() => WorklogPlatformFactory.Create(
             new ConfigurationBuilder().AddInMemoryCollection(values).Build()).Foreground;
 
-        Assert.False(Create().TryGetForeground(out _, out _));
+        Assert.IsType<WindowsForegroundWindowProvider>(Create());
         values["worklog:e2e:enabled"] = "true";
         Assert.True(Create().TryGetForeground(out var title, out var process));
         Assert.Equal(("QA window", "qa"), (title, process));

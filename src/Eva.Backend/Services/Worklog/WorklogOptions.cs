@@ -73,6 +73,9 @@ public sealed record WorklogOptions
     public int TickSeconds { get; init; } = DefaultTickSeconds;
     public int IdleAfterSeconds { get; init; } = DefaultIdleAfterSeconds;
     public bool Stage1Capture { get; init; }
+
+    /// <summary>True when <c>stage1Capture</c> was configured; Windows defaults it ON otherwise.</summary>
+    public bool Stage1CaptureConfigured { get; init; }
     public IReadOnlyList<WorklogRule> Rules { get; init; } = [];
 
     public static WorklogOptions Bind(IConfiguration configuration)
@@ -87,7 +90,7 @@ public sealed record WorklogOptions
             options = options with { IdleAfterSeconds = Math.Clamp(idleAfterSeconds, MinIdleAfterSeconds, MaxIdleAfterSeconds) };
 
         if (bool.TryParse(section["Stage1Capture"], out var stage1Capture))
-            options = options with { Stage1Capture = stage1Capture };
+            options = options with { Stage1Capture = stage1Capture, Stage1CaptureConfigured = true };
 
         var rules = new List<WorklogRule>();
         foreach (var ruleSection in section.GetSection("Rules").GetChildren())

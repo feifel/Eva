@@ -95,11 +95,17 @@ public sealed class WorklogSessionService
     /// unchanged context, otherwise close it and open a new one. Persists vault-first,
     /// mirrors the cache, publishes <c>worklog-updated</c>.
     /// </summary>
-    public async Task ObserveAsync(WorklogObservation observation, CancellationToken ct = default)
+    /// <param name="onlyWhileRecording">Drop the observation when the toggle went OFF meanwhile
+    /// (a slow stage-1 classification must not open an entry after the break started, §5.4).</param>
+    public async Task ObserveAsync(
+        WorklogObservation observation, CancellationToken ct = default, bool onlyWhileRecording = false)
     {
         await _gate.WaitAsync(ct);
         try
         {
+            if (onlyWhileRecording && !_state.ScreenRecording)
+                return;
+
             var now = _clock();
 
             if (_openEntry is not null && SameContext(_openEntry, observation))

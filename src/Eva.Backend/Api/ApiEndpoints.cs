@@ -1,3 +1,4 @@
+using Eva.Backend.Services.Capture;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Eva.Backend.Abstractions;
@@ -154,6 +155,7 @@ public static class ApiEndpoints
             ChatService chat,
             ConversationStore conversations,
             TemplateStore templates,
+            RamAttachmentStore captures,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(dto.Text))
@@ -166,9 +168,21 @@ public static class ApiEndpoints
                 return Results.NotFound(new { error = $"template '{dto.TemplateId}' not found" });
 
             var attachments = new List<ChatAttachment>();
+            var screenshotIds = new HashSet<string>(StringComparer.Ordinal);
+            IResult Expired() => Results.Json(new { error = "the screenshot expired — capture it again" },
+                statusCode: StatusCodes.Status410Gone);
             foreach (var a in dto.Attachments ?? [])
             {
                 byte[]? imageBytes = null;
+                if (a.AttachmentId is { Length: > 0 } attachmentId)
+                {
+                    // Backend-held screenshot (§5.2): consumed only once the whole turn is valid.
+                    if (!captures.TryPeek(attachmentId, out var shot))
+                        return Expired();
+                    screenshotIds.Add(attachmentId);
+                    attachments.Add(new ChatAttachment("image", null, shot.PngBytes, "image/png"));
+                    continue;
+                }
                 if (a.ImageBase64 is { Length: > 0 } b64)
                 {
                     try
@@ -185,6 +199,12 @@ public static class ApiEndpoints
                             statusCode: StatusCodes.Status413PayloadTooLarge);
                 }
                 attachments.Add(new ChatAttachment(a.Kind, a.Text, imageBytes, a.MimeType));
+            }
+
+            foreach (var screenshotId in screenshotIds)
+            {
+                if (!captures.TryTake(screenshotId, out _))
+                    return Expired(); // a concurrent turn or the sweep got there first
             }
 
             return await StreamChatAsync(context, new ChatTurn(

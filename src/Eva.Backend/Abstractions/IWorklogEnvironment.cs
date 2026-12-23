@@ -1,5 +1,9 @@
 namespace Eva.Backend.Abstractions;
 
+/// <summary>One reading of the foreground window. <see cref="Handle"/> is opaque (0 where the
+/// platform has none); <see cref="IsOwn"/> marks Eva's own windows.</summary>
+public sealed record ForegroundWindow(nint Handle, string? Title, string? ProcessName, bool IsOwn = false);
+
 /// <summary>
 /// Stage-0 window context WITHOUT a snapshot: the foreground window's title and process
 /// name (§6.1). The rule engine evaluates these strings; they ARE persisted (window
@@ -15,6 +19,10 @@ public interface IForegroundWindowProvider
     /// the pipeline then falls through to stage 1 or skips the tick.
     /// </summary>
     bool TryGetForeground(out string? windowTitle, out string? processName);
+
+    /// <summary>The same context as one value, including the handle for a bound snapshot.</summary>
+    ForegroundWindow? Read() =>
+        TryGetForeground(out var title, out var process) ? new ForegroundWindow(0, title, process) : null;
 }
 
 /// <summary>
@@ -62,4 +70,8 @@ public interface IWorklogCaptureProbe : IWorklogEnvironment
     /// failed transiently (the tick then records nothing — the loop must survive).
     /// </summary>
     Task<ImageInput?> TryCaptureSnapshotAsync(CancellationToken ct = default);
+
+    /// <summary>Snapshot bound to the window read in stage 0.</summary>
+    Task<ImageInput?> TryCaptureSnapshotAsync(ForegroundWindow? window, CancellationToken ct = default) =>
+        TryCaptureSnapshotAsync(ct);
 }
