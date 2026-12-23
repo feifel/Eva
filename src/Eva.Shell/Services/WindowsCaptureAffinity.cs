@@ -24,6 +24,8 @@ internal static class WindowsCaptureAffinity
         return windows;
     }
 
+    public static void Exclude(nint window) => SetWindowDisplayAffinity(window, ExcludeFromCapture);
+
     /// <summary>Same property name the backend reads (Win32Desktop.OwnWindowProperty).</summary>
     public static void MarkAsEva(nint window) => SetPropW(window, "Eva.OwnWindow", 1);
 

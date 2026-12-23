@@ -53,6 +53,7 @@ public static class Program
         });
         services.AddSingleton<IBrowserLauncher, BrowserLauncher>();
         services.AddSingleton<IClipboardService, ClipboardService>();
+        services.AddSingleton<IRegionSelector, Views.Overlays.RegionSelector>();
         services.AddSingleton<TrayController>();
         // TrayController implements IWindowActions — expose the SAME singleton under
         // both identities so WidgetViewModel and App share one window controller.

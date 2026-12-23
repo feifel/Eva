@@ -16,6 +16,8 @@ public sealed class WindowsScreenCaptureProvider : IScreenCaptureProvider
 
     public WindowsScreenCaptureProvider(ILogger? logger = null) => _log = logger ?? NullLogger.Instance;
 
+    public bool IsAvailable => WgcCapture.IsSupported;
+
     public Task<CaptureResult> CaptureForegroundAsync(int maxLongEdge = 1024, CancellationToken ct = default)
     {
         if (!Win32Desktop.TryGetForeground(out var window, out _, out _))
@@ -38,8 +40,13 @@ public sealed class WindowsScreenCaptureProvider : IScreenCaptureProvider
         Run(() => CaptureImage.Encode(GrabMonitors(allMonitors, ct), maxLongEdge, "screen"), ct);
 
     public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default) =>
-        Run(() => CaptureImage.Encode(
-            CaptureImage.Crop(GrabMonitors(allMonitors: true, ct), screenRegion), 1024, "region"), ct);
+        Run(() =>
+        {
+            // Grab only the monitors the region touches.
+            var frame = Grab(Win32Desktop.Monitors()
+                .Where(m => CaptureImage.Intersects(screenRegion, m.X, m.Y, m.Width, m.Height)), ct);
+            return CaptureImage.Encode(CaptureImage.Crop(frame, screenRegion), 1024, "region");
+        }, ct);
 
     public ForegroundInfo GetForegroundInfo(CancellationToken ct = default)
     {
@@ -48,12 +55,16 @@ public sealed class WindowsScreenCaptureProvider : IScreenCaptureProvider
         return new ForegroundInfo(title, process, null, Win32Desktop.IsSessionLocked(), idle);
     }
 
-    private static RawFrame GrabMonitors(bool allMonitors, CancellationToken ct)
+    private static RawFrame GrabMonitors(bool allMonitors, CancellationToken ct) =>
+        Grab(Win32Desktop.Monitors().Where(m => allMonitors || m.Primary), ct);
+
+    private static RawFrame Grab(IEnumerable<MonitorInfo> monitors, CancellationToken ct)
     {
-        var frames = Win32Desktop.Monitors()
-            .Where(m => allMonitors || m.Primary)
+        var frames = monitors
             .Select(m => WgcCapture.Grab(m.Handle, isMonitor: true, Copy, ct) with { X = m.X, Y = m.Y })
             .ToList();
+        if (frames.Count == 0)
+            throw new RegionOutsideScreenException();
         return CaptureImage.Compose(frames);
     }
 

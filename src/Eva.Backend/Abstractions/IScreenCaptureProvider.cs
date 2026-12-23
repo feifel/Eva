@@ -26,6 +26,9 @@ public sealed record ForegroundInfo(
 /// </summary>
 public interface IScreenCaptureProvider
 {
+    /// <summary>False when this platform cannot capture (UI says so before showing an overlay).</summary>
+    bool IsAvailable => true;
+
     /// <summary>Snapshot, downscaled to maxLongEdge (default 1024). Image lives in RAM only.</summary>
     Task<CaptureResult> CaptureForegroundAsync(int maxLongEdge = 1024, CancellationToken ct = default);
 

@@ -65,9 +65,7 @@
         </StackPanel>
       </Grid>
 
-      <!-- Row 1 — attachment buttons (§5.2). Partial/Screen are phase-inert (chip-inert
-           dims them to 0.55, the stale-tile TileOpacity precedent) until Phase 8; the
-           📋 Text and 🎤 Talk chips are functional (Phase 2/3) and stay at full opacity.
+      <!-- Row 1 — attachment buttons (§5.2). all four are functional.
            Chip content is a SPLIT layout (glyph TextBlock + label TextBlock, same
            pattern as the counter tiles): a single mixed "emoji + latin" string made
            Avalonia's shaper under-measure the run and hard-clip the tail ("✂ Pari").
@@ -75,8 +73,9 @@
       <StackPanel Grid.Row="1" Spacing="10" VerticalAlignment="Center">
         <Separator Classes="hsep"/>
         <WrapPanel Orientation="Horizontal">
-          <Button Classes="chip chip-inert" Command="{Binding AttachPartialCommand}"
-                  ToolTip.Tip="{Binding TooltipInert}">
+          <Button Classes="chip" Classes.attached="{Binding HasPartialAttachment}"
+                  Command="{Binding AttachPartialCommand}"
+                  ToolTip.Tip="{Binding TooltipAttachPartial}">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <TextBlock Text="✂" FontSize="13" VerticalAlignment="Center"/>
               <TextBlock Text="{Binding AttachPartialLabel}" VerticalAlignment="Center"/>
@@ -420,13 +419,6 @@
     <Style Selector="Button.chip:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#303549"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-    <!-- Phase-inert chips (Partial/Screen until Phase 8): dimmed like stale counter tiles
-         (CounterTileViewModel.TileOpacity = 0.55) so "not available yet" reads
-         unambiguously; the functional 📋 Text and 🎤 Talk chips keep full opacity.
-         Tooltips still explain on hover. -->
-    <Style Selector="Button.chip-inert">
-      <Setter Property="Opacity" Value="0.55"/>
     </Style>
     <!-- Disabled chips (Talk while Audio→TODO listens — §5.4 mic sharing): the default
          Avalonia disabled fill (#4B4D54) rendered LIGHTER than the enabled chip

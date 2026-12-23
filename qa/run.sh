@@ -61,7 +61,7 @@ rm -f "$OUT_DIR/screenshot.png" "$WIDGET_SHOT" "$OUT_DIR/chat-screenshot.png" "$
 rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-transcribed-screenshot.png"
 rm -f "$OUT_DIR/worklog-screenshot.png" "$OUT_DIR/widget-rec-screenshot.png"
 rm -f "$OUT_DIR/todo-screenshot.png" "$OUT_DIR/todo-band-screenshot.png" "$OUT_DIR/todo-german-screenshot.png"
-rm -f "$OUT_DIR/widget-screen-attached-screenshot.png" "$OUT_DIR/widget-audio-screenshot.png" "$OUT_DIR/wiki-screenshot.png" "$OUT_DIR/wiki-german-screenshot.png"
+rm -f "$OUT_DIR/region-overlay-screenshot.png" "$OUT_DIR/widget-partial-attached-screenshot.png" "$OUT_DIR/widget-screen-attached-screenshot.png" "$OUT_DIR/widget-audio-screenshot.png" "$OUT_DIR/wiki-screenshot.png" "$OUT_DIR/wiki-german-screenshot.png"
 
 BACKEND_PID=""
 SHELL_PID=""
@@ -189,7 +189,7 @@ for name in ("screenshot.png", "chat-screenshot.png", "widget-screenshot.png", "
              "widget-recording-screenshot.png", "widget-transcribed-screenshot.png",
              "worklog-screenshot.png", "widget-rec-screenshot.png",
              "todo-screenshot.png", "todo-band-screenshot.png", "todo-german-screenshot.png",
-             "widget-audio-screenshot.png", "widget-screen-attached-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png",
+             "widget-audio-screenshot.png", "widget-screen-attached-screenshot.png", "region-overlay-screenshot.png", "widget-partial-attached-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png",
              "tray-menu-screenshot.png"):
     p = os.path.join(out_dir, name)
     if os.path.exists(p):
@@ -343,6 +343,7 @@ echo "== starting shell/widget (pid tracked)"
     EVA_DATA_DIR="$RUNTIME_DIR/data" \
     EVA_VAULT_DIR="$RUNTIME_DIR/vault" \
     EVA_PORT="$PORT" \
+    EVA_SHELL_OVERLAY_BACKDROP=synthetic \
     exec dotnet "$SHELL_DLL"
 ) > "$RUNTIME_DIR/shell.log" 2>&1 &
 SHELL_PID=$!
@@ -754,6 +755,17 @@ if [[ "$cap_code" == "200" && -n "$cap_id" && "$cap_evil" == "403" && "$cap_reus
     add_check "capture-screen-attachment" "true" "POST /api/capture/screen → metadata only; chat turn consumes it (reuse → 410); foreign Origin → 403; no pixels in vault/data/config (synthetic image)"
 else
     add_check "capture-screen-attachment" "false" "code=$cap_code id=${cap_id:0:8} evil=$cap_evil reuse=$cap_reuse leak=$cap_leak"
+fi
+
+reg_res=$(curl -s -X POST -H 'Content-Type: application/json' -d '{"x":10,"y":20,"width":300,"height":200}' "$BASE_URL/api/capture/region")
+reg_tiny=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H 'Content-Type: application/json' -d '{"x":0,"y":0,"width":2,"height":2}' "$BASE_URL/api/capture/region")
+reg_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" -H 'Content-Type: application/json' -d '{"x":0,"y":0,"width":20,"height":20}' "$BASE_URL/api/capture/region")
+reg_id=$(echo "$reg_res" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["attachmentId"] if (d["width"],d["height"])==(300,200) else "")' 2>/dev/null || echo "")
+reg_del=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE_URL/api/capture/$reg_id")
+if [[ -n "$reg_id" && "$reg_tiny" == "400" && "$reg_evil" == "403" && "$reg_del" == "204" && "$reg_res" != *iVBOR* ]]; then
+    add_check "capture-region" "true" "POST /api/capture/region → 300x200 crop, metadata only; tiny → 400; foreign Origin → 403; discard → 204 (synthetic image)"
+else
+    add_check "capture-region" "false" "id=${reg_id:0:8} tiny=$reg_tiny evil=$reg_evil del=$reg_del"
 fi
 
 # Real Windows.Graphics.Capture against the tests' OWN fixture window (in memory only).
@@ -1843,6 +1855,8 @@ PY
     fi
 fi
 
+add_skip "widget-partial-overlay" "the region overlay checks are Windows-only (qa/widget_windows.py)"
+add_skip "widget-partial-attach" "the region overlay checks are Windows-only (qa/widget_windows.py)"
 add_skip "widget-screen-attach" "the Screen-chip click + self-exclusion check is Windows-only (qa/widget_windows.py)"
 
 # -- 8d. Widget ⏺ Rec chip (§5.4) — XTEST click + capture -----------------------------------

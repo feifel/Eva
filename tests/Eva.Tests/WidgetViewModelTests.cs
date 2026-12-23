@@ -91,7 +91,8 @@ public sealed class WidgetViewModelTests
     // -- fixtures ------------------------------------------------------------------------------
 
     private static WidgetViewModel BuildViewModel(
-        FakeFlyout flyout, IChatApiClient chat, IWindowActions? window = null, ICaptureApiClient? capture = null) =>
+        FakeFlyout flyout, IChatApiClient chat, IWindowActions? window = null, ICaptureApiClient? capture = null,
+        IRegionSelector? regions = null) =>
         new(
             window ?? new NoopWindowActions(),
             new NoopBrowserLauncher(),
@@ -102,7 +103,7 @@ public sealed class WidgetViewModelTests
             new NullClipboard(),
             flyout,
             new UnreachableVoiceApi(),
-            capture);
+            capture, regions);
 
     private static ChatFrame Frame(string type, string payloadJson) =>
         new(type, JsonSerializer.Deserialize<JsonElement>(payloadJson), null);
@@ -247,9 +248,108 @@ public sealed class WidgetViewModelTests
         Assert.False(vm.IsBusy);
     }
 
+    private sealed class FakeRegions(Func<Task<PixelRegion?>> select) : IRegionSelector
+    {
+        public Task<PixelRegion?> SelectAsync() => select();
+    }
+
+    [Fact]
+    public async Task Partial_CapturesTheSelection_BlocksSend_RidesOnOneTurn()
+    {
+        Strings.Load("en");
+        var log = new List<string>();
+        var selection = new TaskCompletionSource<PixelRegion?>();
+        var chat = new FakeChatApi(_ => Frames(Frame("chat-done", "{}")));
+        var vm = BuildViewModel(new FakeFlyout(), chat, new ExcludingWindowActions(log),
+            new FakeCaptureApi(log), new FakeRegions(() => selection.Task));
+        vm.PromptText = "hi";
+
+        var attach = vm.AttachPartialCommand.ExecuteAsync(null);
+        await vm.SendCommand.ExecuteAsync(null);
+        Assert.Null(chat.LastRequest);
+        selection.SetResult(new PixelRegion(-1920, 10, 300, 200));
+        await attach;
+
+        Assert.Equal(["exclude", "region -1920,10 300x200", "restore"], log);
+        Assert.True(vm.HasPartialAttachment);
+        Assert.False(vm.HasScreenAttachment);
+
+        await vm.SendCommand.ExecuteAsync(null);
+        Assert.Equal("shot-1", Assert.Single(chat.LastRequest!.Attachments!).AttachmentId);
+        Assert.False(vm.HasPartialAttachment);
+    }
+
+    [Theory]
+    [InlineData(true, null, false)]  // Esc / right-click
+    [InlineData(true, 3, true)]      // tiny → hint
+    [InlineData(false, 100, true)]   // platform cannot capture → no overlay, hint
+    public async Task Partial_CancelTinyOrUnavailable_CapturesNothing(bool available, int? size, bool hint)
+    {
+        Strings.Load("en");
+        var log = new List<string>();
+        var selected = false;
+        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()),
+            capture: new FakeCaptureApi(log) { Available = available },
+            regions: new FakeRegions(() =>
+            {
+                selected = true;
+                return Task.FromResult(size is { } n ? new PixelRegion(0, 0, n, n) : null);
+            }));
+
+        await vm.AttachPartialCommand.ExecuteAsync(null);
+
+        Assert.Empty(log);
+        Assert.Equal(available, selected);
+        Assert.Equal(hint, vm.HasVoiceHint);
+        Assert.False(vm.IsBusy);
+    }
+
+    [Fact]
+    public async Task Partial_ReplacesAScreenShot_AndTheSecondClickDiscards()
+    {
+        var log = new List<string>();
+        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()), capture: new FakeCaptureApi(log),
+            regions: new FakeRegions(() => Task.FromResult<PixelRegion?>(new PixelRegion(0, 0, 50, 50))));
+
+        await vm.AttachScreenCommand.ExecuteAsync(null);
+        await vm.AttachPartialCommand.ExecuteAsync(null);
+        await vm.AttachPartialCommand.ExecuteAsync(null);
+
+        Assert.Equal(["capture", "region 0,0 50x50", "discard shot-1", "discard shot-2"], log);
+        Assert.Null(vm.PendingScreenshotId);
+    }
+
+    [Fact]
+    public async Task Partial_SelectorThrows_ShowsFailure_AndKeepsThePendingShot()
+    {
+        Strings.Load("en");
+        var log = new List<string>();
+        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()), capture: new FakeCaptureApi(log),
+            regions: new FakeRegions(() => throw new InvalidOperationException("no overlay")));
+        await vm.AttachScreenCommand.ExecuteAsync(null);
+
+        await vm.AttachPartialCommand.ExecuteAsync(null);
+
+        Assert.Equal(Strings.Get("attach.screen.failed"), vm.VoiceHintText);
+        Assert.Equal("shot-1", vm.PendingScreenshotId);
+        Assert.False(vm.IsBusy);
+        Assert.Equal(["capture"], log);
+    }
+
     private sealed class FakeCaptureApi(List<string> log, Task? gate = null) : ICaptureApiClient
     {
         private int _shots;
+
+        public bool Available { get; init; } = true;
+
+        public Task<bool> IsAvailableAsync(CancellationToken ct = default) => Task.FromResult(Available);
+
+        public Task<ScreenCaptureDto?> CaptureRegionAsync(
+            int x, int y, int width, int height, CancellationToken ct = default)
+        {
+            log.Add($"region {x},{y} {width}x{height}");
+            return Task.FromResult<ScreenCaptureDto?>(new ScreenCaptureDto($"shot-{++_shots}", width, height, 100));
+        }
 
         public async Task<ScreenCaptureDto?> CaptureScreenAsync(CancellationToken ct = default)
         {

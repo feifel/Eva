@@ -7,6 +7,9 @@ namespace Eva.Backend.Services.Capture;
 /// <summary>Raw BGRA pixels (tightly packed) positioned in physical screen coordinates. RAM only.</summary>
 public sealed record RawFrame(byte[] Bgra, int Width, int Height, int X = 0, int Y = 0);
 
+/// <summary>The requested region does not overlap any captured screen (a caller error).</summary>
+public sealed class RegionOutsideScreenException() : Exception("region lies outside the captured screen");
+
 /// <summary>Platform-neutral pixel work for captures: stitch, crop, downscale, PNG. Nothing touches disk (§6.1).</summary>
 public static class CaptureImage
 {
@@ -35,6 +38,11 @@ public static class CaptureImage
         return new RawFrame(pixels, width, height, left, top);
     }
 
+    /// <summary>True when the region overlaps the rectangle (touching edges do not count).</summary>
+    public static bool Intersects(EvaRectangle region, int x, int y, int width, int height) =>
+        region.X < x + width && region.X + region.Width > x
+        && region.Y < y + height && region.Y + region.Height > y;
+
     /// <summary>Crops to <paramref name="region"/> (physical screen coordinates), clamped to the frame.</summary>
     public static RawFrame Crop(RawFrame frame, EvaRectangle region)
     {
@@ -44,7 +52,7 @@ public static class CaptureImage
         var y1 = Math.Clamp((int)Math.Ceiling(region.Y + region.Height) - frame.Y, 0, frame.Height);
         var (width, height) = (x1 - x0, y1 - y0);
         if (width <= 0 || height <= 0)
-            throw new ArgumentException("region lies outside the captured screen", nameof(region));
+            throw new RegionOutsideScreenException();
 
         var pixels = new byte[width * height * 4];
         for (var row = 0; row < height; row++)

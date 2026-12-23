@@ -6,6 +6,7 @@ using Eva.Backend.Services.Capture;
 using Eva.Backend.Services.Capture.Windows;
 using Eva.Backend.Services.Vision;
 using Eva.Backend.Services.Worklog;
+using Eva.Shell.ViewModels;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using SkiaSharp;
@@ -45,7 +46,34 @@ public sealed class ScreenCaptureTests
         Assert.Equal((5, 2, 3, 1), (crop.Width, crop.Height, crop.X, crop.Y));
         Assert.Equal(10, Blue(crop, 0, 0));
         Assert.Equal(20, Blue(crop, 1, 0));
-        Assert.Throws<ArgumentException>(() => CaptureImage.Crop(frame, new EvaRectangle(50, 50, 5, 5)));
+        Assert.Throws<RegionOutsideScreenException>(() => CaptureImage.Crop(frame, new EvaRectangle(50, 50, 5, 5)));
+    }
+
+    [Fact]
+    public void Region_NormalizesDrags_FlagsTiny_AndMapsToMixedDpiScreens()
+    {
+        var region = PixelRegion.FromCorners(100, 50, -200, -30);
+
+        Assert.Equal(new PixelRegion(-200, -30, 300, 80), region);
+        Assert.False(region.IsTooSmall);
+        Assert.True(PixelRegion.FromCorners(5, 5, 12, 300).IsTooSmall);
+        // a 150 % monitor left of the primary one, and the 100 % primary
+        Assert.Equal((1520 / 1.5, -30 / 1.5, 200.0, 80 / 1.5), region.ToLocal(-1720, 0, 1.5));
+        Assert.Equal((-200.0, -30.0, 300.0, 80.0), region.ToLocal(0, 0, 1));
+    }
+
+    [Fact]
+    public void Region_CropAcrossMonitors_WithNegativeOrigin()
+    {
+        var region = new EvaRectangle(-3, 0, 6, 2);
+        Assert.True(CaptureImage.Intersects(region, -10, 0, 10, 10));
+        Assert.True(CaptureImage.Intersects(region, 0, 0, 10, 10));
+        Assert.False(CaptureImage.Intersects(region, 3, 0, 10, 10)); // touching only
+
+        var crop = CaptureImage.Crop(CaptureImage.Compose([Solid(10, 10, 1), Solid(10, 10, 2, x: -10)]), region);
+
+        Assert.Equal((6, 2, -3, 0), (crop.Width, crop.Height, crop.X, crop.Y));
+        Assert.Equal((2, 1), (Blue(crop, 2, 0), Blue(crop, 3, 0)));
     }
 
     [Theory]
@@ -312,6 +340,7 @@ public sealed class CaptureApiTests(EvaApiFactory factory)
 
     [Theory]
     [InlineData("POST", "/api/capture/screen")]
+    [InlineData("POST", "/api/capture/region")]
     [InlineData("DELETE", "/api/capture/abc")] // AllowedHosts filtering answers 400 before any route
     public async Task CaptureRoutes_RejectARebindingHost(string method, string path)
     {
@@ -320,6 +349,59 @@ public sealed class CaptureApiTests(EvaApiFactory factory)
         request.Headers.Add("Origin", "http://evil.example"); // "same origin" after a rebind
 
         Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(request)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Region_CropsIntoRam_AttachesOnce_AndNeverPersistsPixels()
+    {
+        using var client = factory.CreateClient();
+        var status = await client.GetFromJsonAsync<JsonElement>("/api/capture");
+        Assert.True(status.GetProperty("available").GetBoolean());
+
+        using var response = await client.PostAsJsonAsync("/api/capture/region", new { x = 10, y = 20, width = 300, height = 200 });
+        var shot = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal((300, 200), (shot.GetProperty("width").GetInt32(), shot.GetProperty("height").GetInt32()));
+        var id = shot.GetProperty("attachmentId").GetString();
+
+        object turn = new { text = "describe the region", attachments = new[] { new { kind = "image", attachmentId = id } } };
+        using var chat = await client.PostAsJsonAsync("/api/chat/stream", turn);
+        Assert.Contains("chat-done", await chat.Content.ReadAsStringAsync());
+        using var again = await client.PostAsJsonAsync("/api/chat/stream", turn);
+        Assert.Equal(HttpStatusCode.Gone, again.StatusCode);
+        AssertNoImageBytesUnder(factory.Root);
+    }
+
+    [Theory]
+    [InlineData(0, 0, 4, 100)]          // tiny
+    [InlineData(0, 0, -50, 50)]         // negative size
+    [InlineData(50000, 50000, 100, 100)] // outside every screen
+    public async Task Region_Invalid_IsBadRequest(int x, int y, int width, int height)
+    {
+        using var client = factory.CreateClient();
+        using var response = await client.PostAsJsonAsync("/api/capture/region", new { x, y, width, height });
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not json")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"x":0,"y":0,"width":100}""")]
+    [InlineData("""{"x":0,"y":0,"width":100,"height":4}""")]
+    [InlineData("""{"x":0,"y":0,"width":100001,"height":100}""")]
+    [InlineData("""{"x":-100001,"y":0,"width":100,"height":100}""")]
+    [InlineData("""{"x":0,"y":0,"width":1e999,"height":100}""")]
+    [InlineData("""{"x":"NaN","y":0,"width":100,"height":100}""")]
+    public async Task Region_MalformedInput_IsBadRequest(string json)
+    {
+        using var client = factory.CreateClient();
+        using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+
+        using var response = await client.PostAsync("/api/capture/region", content);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }
 
     [Fact]

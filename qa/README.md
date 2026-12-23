@@ -50,6 +50,11 @@ Windows only (SKIP on Linux): `wgc-fixture-window` (real Windows.Graphics.Captur
 window, via `dotnet test`), `worklog-windows-platform` (production wiring on the second, seam-free
 backend) and `widget-screen-attach` (Screen chip click; widget excluded from capture and restored).
 
+`capture-region` covers the Partial crop API everywhere. Windows only: `widget-partial-overlay`
+(one overlay per monitor, Esc / right-click cancel) and `widget-partial-attach` (posted drag).
+The shell runs with `EVA_SHELL_OVERLAY_BACKDROP=synthetic` (opaque overlay, so its screenshot
+holds no user content); the overlays briefly cover the screen during these two checks.
+
 ## Checks
 
 | Check | Was geprüft wird |

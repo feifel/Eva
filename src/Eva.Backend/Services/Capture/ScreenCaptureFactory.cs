@@ -32,6 +32,8 @@ public sealed class UnavailableScreenCaptureProvider : IScreenCaptureProvider
 {
     private const string Reason = "screen capture is not available on this platform yet";
 
+    public bool IsAvailable => false;
+
     public Task<CaptureResult> CaptureForegroundAsync(int maxLongEdge = 1024, CancellationToken ct = default) =>
         throw new NotSupportedException(Reason);
 

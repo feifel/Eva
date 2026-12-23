@@ -151,7 +151,17 @@ public partial class WidgetViewModel : ObservableObject
 
     private readonly ICaptureApiClient? _capture;
 
-    public bool HasScreenAttachment => PendingScreenshotId is not null;
+    private readonly IRegionSelector? _regions;
+
+    /// <summary>The pending screenshot came from the region overlay (✂ Partial chip).</summary>
+    private bool _pendingIsRegion;
+
+    public bool HasScreenAttachment => PendingScreenshotId is not null && !_pendingIsRegion;
+
+    public bool HasPartialAttachment => PendingScreenshotId is not null && _pendingIsRegion;
+
+    public string TooltipAttachPartial => Strings.Get(
+        HasPartialAttachment ? "attach.partial.attachedTooltip" : "attach.partial.hint");
 
     public string TooltipAttachScreen => Strings.Get(
         HasScreenAttachment ? "attach.screen.attachedTooltip" : "attach.screen.hint");
@@ -161,6 +171,9 @@ public partial class WidgetViewModel : ObservableObject
         OnPropertyChanged(nameof(HasScreenAttachment));
         OnPropertyChanged(nameof(AttachScreenLabel));
         OnPropertyChanged(nameof(TooltipAttachScreen));
+        OnPropertyChanged(nameof(HasPartialAttachment));
+        OnPropertyChanged(nameof(AttachPartialLabel));
+        OnPropertyChanged(nameof(TooltipAttachPartial));
     }
 
     /// <summary>Drives the template manager Popup (bound TwoWay in WidgetView.axaml).</summary>
@@ -177,7 +190,8 @@ public partial class WidgetViewModel : ObservableObject
     public string PromptPlaceholder => Strings.Get("prompt.placeholder");
     public string TemplatePlaceholder => Strings.Get("template.placeholder");
     public string SendLabel => Strings.Get("button.send");
-    public string AttachPartialLabel => Strings.Get("attach.partial");
+    public string AttachPartialLabel =>
+        Strings.Get(HasPartialAttachment ? "attach.partial.attached" : "attach.partial");
     public string AttachScreenLabel =>
         Strings.Get(HasScreenAttachment ? "attach.screen.attached" : "attach.screen");
     public string AttachTextLabel => string.IsNullOrEmpty(PendingClipboardText)
@@ -223,7 +237,6 @@ public partial class WidgetViewModel : ObservableObject
     public string TooltipMinimize => Strings.Get("tooltip.minimize");
     public string TooltipClose => Strings.Get("tooltip.close");
     public string TooltipSend => Strings.Get("tooltip.send");
-    public string TooltipInert => Strings.Get("tooltip.inert");
     public string TooltipRec => Strings.Get("tooltip.rec");
     public string TooltipTemplateManager => Strings.Get("tooltip.templateManager");
 
@@ -327,9 +340,11 @@ public partial class WidgetViewModel : ObservableObject
         IClipboardService clipboard,
         IChatFlyout flyout,
         IVoiceApiClient voice,
-        ICaptureApiClient? capture = null)
+        ICaptureApiClient? capture = null,
+        IRegionSelector? regions = null)
     {
         _capture = capture;
+        _regions = regions;
         _window = window;
         _browser = browser;
         _config = config;
@@ -597,7 +612,7 @@ public partial class WidgetViewModel : ObservableObject
     // -- Attachments (§5.2) -------------------------------------------------------------------
 
     /// <summary>📋 Text — toggle: attach the clipboard text to the next prompt, or
-    /// detach it. Partial stays inert until the region overlay lands.</summary>
+    /// detach it.</summary>
     [RelayCommand]
     private async Task AttachTextAsync()
     {
@@ -617,33 +632,72 @@ public partial class WidgetViewModel : ObservableObject
         PendingClipboardText = text.Trim();
     }
 
-    [RelayCommand]
-    private void AttachPartial() { /* Phase 8: region-select overlay + backend crop */ }
+    /// <summary>✂ Partial — toggle: drag a region on the overlay, the backend crops it.</summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task AttachPartialAsync()
+    {
+        if (_capture is null || _regions is null || IsCapturing)
+            return;
+        if (HasPartialAttachment)
+        {
+            await DiscardScreenshotAsync();
+            return;
+        }
+
+        await CaptureAsync(async () =>
+        {
+            if (!await _capture.IsAvailableAsync())
+            {
+                VoiceHintText = Strings.Get("attach.screen.unavailable");
+                return;
+            }
+
+            var region = await _regions.SelectAsync();
+            if (region is null)
+                return; // cancelled
+            if (region.IsTooSmall)
+            {
+                VoiceHintText = Strings.Get("attach.partial.tooSmall");
+                return;
+            }
+
+            ScreenCaptureDto? shot;
+            using (await _window.ExcludeFromCaptureAsync())
+                shot = await _capture.CaptureRegionAsync(region.X, region.Y, region.Width, region.Height);
+            await AcceptScreenshotAsync(shot, isRegion: true);
+        });
+    }
 
     /// <summary>🖥 Screen — toggle: the backend captures the screen (Eva's own windows excluded)
     /// and holds it for the next prompt, or discards it again.</summary>
     [RelayCommand(AllowConcurrentExecutions = false)]
     private async Task AttachScreenAsync()
     {
-        if (_capture is null)
+        if (_capture is null || IsCapturing)
             return;
-
-        try
+        if (HasScreenAttachment)
         {
-            if (PendingScreenshotId is { } pending)
-            {
-                PendingScreenshotId = null;
-                await _capture.DiscardAsync(pending);
-                return;
-            }
+            await DiscardScreenshotAsync();
+            return;
+        }
 
+        await CaptureAsync(async () =>
+        {
             ScreenCaptureDto? shot;
-            IsCapturing = true;
             using (await _window.ExcludeFromCaptureAsync())
                 shot = await _capture.CaptureScreenAsync();
+            await AcceptScreenshotAsync(shot, isRegion: false);
+        });
+    }
 
-            PendingScreenshotId = shot?.AttachmentId;
-            VoiceHintText = shot is null ? Strings.Get("attach.screen.unavailable") : null;
+    /// <summary>Runs one capture with Send blocked and failures shown in the hint strip.</summary>
+    private async Task CaptureAsync(Func<Task> capture)
+    {
+        IsCapturing = true;
+        try
+        {
+            VoiceHintText = null;
+            await capture();
         }
         catch (Exception)
         {
@@ -652,6 +706,42 @@ public partial class WidgetViewModel : ObservableObject
         finally
         {
             IsCapturing = false;
+        }
+    }
+
+    /// <summary>One image per turn: a new shot replaces (and discards) the pending one.</summary>
+    private async Task AcceptScreenshotAsync(ScreenCaptureDto? shot, bool isRegion)
+    {
+        if (shot is null)
+        {
+            VoiceHintText = Strings.Get("attach.screen.unavailable");
+            return;
+        }
+
+        var replaced = PendingScreenshotId;
+        PendingScreenshotId = null;
+        _pendingIsRegion = isRegion;
+        PendingScreenshotId = shot.AttachmentId;
+        if (replaced is not null)
+            await TryDiscardAsync(replaced);
+    }
+
+    private async Task DiscardScreenshotAsync()
+    {
+        var pending = PendingScreenshotId!;
+        PendingScreenshotId = null;
+        await TryDiscardAsync(pending);
+    }
+
+    private async Task TryDiscardAsync(string attachmentId)
+    {
+        try
+        {
+            await _capture!.DiscardAsync(attachmentId);
+        }
+        catch (Exception)
+        {
+            // the backend expires it by itself
         }
     }
 

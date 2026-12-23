@@ -34,6 +34,7 @@ for fn, res, args in (
     ("PrintWindow", W.BOOL, [W.HWND, W.HDC, W.UINT]),
     ("PostMessageW", W.BOOL, [W.HWND, W.UINT, W.WPARAM, W.LPARAM]),
     ("GetDpiForWindow", W.UINT, [W.HWND]),
+    ("GetWindowTextW", ctypes.c_int, [W.HWND, W.LPWSTR, ctypes.c_int]),
     ("GetWindowLongW", W.LONG, [W.HWND, ctypes.c_int]),
     ("GetWindowDpiAwarenessContext", ctypes.c_void_p, [W.HWND]),
     ("GetAwarenessFromDpiAwarenessContext", ctypes.c_int, [ctypes.c_void_p]),
@@ -266,6 +267,79 @@ record("widget-screen-attach", captured and 0x11 in seen and restored and dims,
        f"Screen chip → backend capture={bool(captured)}, widget excluded from capture during it={0x11 in seen}, "
        f"restored={restored} ({dims}) → widget-screen-attached-screenshot.png")
 click(hwnd, 127, 85)  # detach
+
+# -- Partial screenshot (§5.2): the shell runs with a SOLID overlay backdrop, so overlay
+# captures contain no user content; the backend crops the SYNTHETIC image (capture:e2e).
+def title(window):
+    buffer = ctypes.create_unicode_buffer(64)
+    user32.GetWindowTextW(W.HWND(window), buffer, 64)
+    return buffer.value
+
+
+def overlays():
+    return [h for h in windows() if title(h) == "Eva region select"]
+
+
+def post(window, msg, wp, px=0, py=0):
+    user32.PostMessageW(window, msg, wp, (py << 16) | px)
+    time.sleep(0.1)
+
+
+def open_overlay():
+    click(hwnd, 45, 85)
+    wait(lambda: len(overlays()) == user32.GetSystemMetrics(80), 5)
+    time.sleep(0.8)
+    return next((h for h in overlays() if rect(h)[:2] == (0, 0)), None)
+
+
+def closed():
+    return bool(wait(lambda: not overlays() and user32.IsWindowVisible(W.HWND(hwnd)), 5))
+
+
+try:
+    before = log_count()
+    primary = open_overlay()
+    if not primary:
+        record("widget-partial-overlay", False, "clicking ✂ Partial opened no overlay on the primary monitor")
+    else:
+        count, monitors = len(overlays()), user32.GetSystemMetrics(80)
+        size = rect(primary)[2:]
+        screen = (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+        hidden = not user32.IsWindowVisible(W.HWND(hwnd))
+        post(primary, WM_KEYDOWN, 0x1B)
+        esc = closed()
+        primary = open_overlay()
+        if primary:
+            post(primary, 0x204, 2, 100, 100)  # WM_RBUTTONDOWN
+            post(primary, WM_RBUTTONUP, 0, 100, 100)
+        right = bool(primary) and closed()
+        record("widget-partial-overlay", count == monitors and size == screen and hidden and esc and right
+               and log_count() == before,
+               f"{count}/{monitors} overlays, primary {size} vs screen {screen}, widget hidden={hidden}, "
+               f"Esc cancels={esc}, right-click cancels={right}, nothing captured={log_count() == before}")
+
+        primary = open_overlay()
+        dims = None
+        if primary:
+            post(primary, WM_MOUSEMOVE, 0, 200, 200)
+            post(primary, WM_LBUTTONDOWN, 1, 200, 200)
+            post(primary, WM_MOUSEMOVE, 1, 500, 400)
+            time.sleep(0.5)
+            dims = capture(primary, "region-overlay-screenshot.png")
+            post(primary, WM_LBUTTONUP, 0, 500, 400)
+        gone = closed()
+        captured = wait(lambda: log_count() > before, 6)
+        time.sleep(1)
+        chip = capture(hwnd, "widget-partial-attached-screenshot.png")
+        with open(os.path.join(OUT, "runtime", "app.log"), encoding="utf-8", errors="replace") as f:
+            line = next((l for l in reversed(f.read().splitlines()) if "Screenshot attachment captured" in l), "")
+        record("widget-partial-attach", gone and captured and "(300x200" in line and dims and chip,
+               f"300x200 px drag → overlay closed={gone}, backend crop logged={'(300x200' in line}, "
+               f"overlay {dims} → region-overlay-screenshot.png, chip → widget-partial-attached-screenshot.png")
+        click(hwnd, 45, 85)  # detach
+finally:  # never leave an overlay covering the screen
+    for leftover in overlays():
+        user32.PostMessageW(leftover, 0x10, 0, 0)  # WM_CLOSE
 
 toggle("widget-rec-toggle", hwnd, (51, 219),
        lambda: api("/api/state").get("recording", {}).get("screenRecording"),
