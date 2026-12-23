@@ -272,7 +272,7 @@ public sealed class WikiApiTests : IDisposable
 
         // Pending: NOT in the accepted list, NOT searchable.
         var beforeList = await _client.GetAsync("/api/wiki");
-        Assert.DoesNotContain(await beforeList.Content.ReadFromJsonAsync<List<WikiEntryDto>>()!,
+        Assert.DoesNotContain((await beforeList.Content.ReadFromJsonAsync<List<WikiEntryDto>>())!,
             e => e.Id == id);
         var beforeSearch = await _client.GetAsync($"/api/wiki/search?q={marker}");
         Assert.Empty((await beforeSearch.Content.ReadFromJsonAsync<WikiSearchResponseDto>())!.Hits);
@@ -285,7 +285,7 @@ public sealed class WikiApiTests : IDisposable
 
         // Accepted now: listed + searchable; inbox gone.
         var afterList = await _client.GetAsync("/api/wiki");
-        Assert.Contains(await afterList.Content.ReadFromJsonAsync<List<WikiEntryDto>>()!, e => e.Id == id);
+        Assert.Contains((await afterList.Content.ReadFromJsonAsync<List<WikiEntryDto>>())!, e => e.Id == id);
         var afterSearch = await _client.GetAsync($"/api/wiki/search?q={marker}");
         Assert.NotEmpty((await afterSearch.Content.ReadFromJsonAsync<WikiSearchResponseDto>())!.Hits);
         Assert.Equal(HttpStatusCode.NotFound,
