@@ -307,9 +307,15 @@ yourself.
   category, `mail.draft`/`teams.draft` with preview + two-click confirm); counter click
   opens the filtered TODO list. Both reviewed and fixed (fixes not re-reviewed).
   990 xUnit passed / 15 skipped; harness 83 pass / 3 skip.
-  **Open:** M365 admin consent — nothing verified on a real tenant; no real Copilot
-  sign-in or turn yet; draft-confirm UI and widget counter click not tested by hand;
-  local API token (§9).
+  **Verified by the user (2026-12-24, Windows work PC):** GitHub Copilot sign-in with
+  Eva's own OAuth app (device flow) and chat in the Blazor Chat tab work on the real
+  service. Signed-in on-disk leftover check (§6.1, text only — images are rejected):
+  a marker sent in chat was found in none of the files changed that day (< 50 MB) under
+  `%LOCALAPPDATA%\Eva\copilot`, `%LOCALAPPDATA%\copilot`, `~\.copilot` and `%TEMP%`;
+  it is in the vault and Eva's SQLite cache, as intended. Killing Eva mid-turn was not
+  tested.
+  **Open:** M365 admin consent — nothing verified on a real tenant; draft-confirm UI and
+  widget counter click not tested by hand; local API token (§9).
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run
