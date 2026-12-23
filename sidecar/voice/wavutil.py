@@ -57,11 +57,14 @@ def decode_wav(data: bytes) -> tuple[np.ndarray, int]:
 
 def _ffmpeg_decode(data: bytes) -> tuple[np.ndarray, int]:
     """Fallback decode/normalize via ffmpeg to 16-bit mono PCM at 16 kHz."""
-    proc = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
-         "-f", "wav", "-acodec", "pcm_s16le", "-ac", "1", "-ar", str(STT_SAMPLE_RATE), "pipe:1"],
-        input=data, capture_output=True, timeout=120,
-    )
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-f", "wav", "-acodec", "pcm_s16le", "-ac", "1", "-ar", str(STT_SAMPLE_RATE), "pipe:1"],
+            input=data, capture_output=True, timeout=120,
+        )
+    except FileNotFoundError as exc:  # ffmpeg is optional
+        raise ValueError("could not decode audio (not 16-bit PCM WAV, and ffmpeg is not installed)") from exc
     if proc.returncode != 0:
         raise ValueError("could not decode audio (not a supported WAV/PCM file)")
     return decode_wav(proc.stdout)[0], STT_SAMPLE_RATE
