@@ -1864,13 +1864,19 @@ PY
             add_check "widget-talk-recording" "false" "spectacle capture of the recording state failed (see runtime/shell.log)"
         fi
 
-        # second click stops → transcript lands EDITABLE in the prompt (§5.2)
-        talk_click
+        # second click stops → transcript lands EDITABLE in the prompt (§5.2).
+        # Retry up to 3 times (same pattern as the arm probe): a single XTEST click
+        # can be swallowed while the WM settles (see the rec-disarm note below).
         talk_stopped="false"
-        for _ in $(seq 1 20); do   # up to ~10 s — STT through the (fake) sidecar
-            sleep 0.5
-            curl -sf "$BASE_URL/api/voice/state" -o "$RUNTIME_DIR/talk-state.json" 2>/dev/null || true
-            [[ "$(talk_state "$RUNTIME_DIR/talk-state.json")" == "False" ]] && { talk_stopped="true"; break; }
+        for talk_attempt in 1 2 3; do
+            talk_click
+            for _ in $(seq 1 20); do   # up to ~10 s — STT through the (fake) sidecar
+                sleep 0.5
+                curl -sf "$BASE_URL/api/voice/state" -o "$RUNTIME_DIR/talk-state.json" 2>/dev/null || true
+                [[ "$(talk_state "$RUNTIME_DIR/talk-state.json")" == "False" ]] && { talk_stopped="true"; break; }
+            done
+            [[ "$talk_stopped" == "true" ]] && break
+            echo "talk stop attempt $talk_attempt: chip click did not stop recording — retrying" >> "$RUNTIME_DIR/shell.log"
         done
         if [[ "$talk_stopped" != "true" ]]; then
             # safety net: never leave a recording running into the shutdown
@@ -2000,13 +2006,21 @@ PY
             add_check "widget-rec-toggle" "false" "spectacle capture of the recording state failed (see runtime/shell.log)"
         fi
 
-        # second click stops — never leave recording armed into the shutdown
-        rec_click
+        # second click stops — never leave recording armed into the shutdown.
+        # Retry up to 3 times (same pattern as the arm probe above): a single XTEST
+        # click can be swallowed while the WM settles after the spectacle grabs
+        # (observed once on 2026-12-23: click 1 armed, click 2 never delivered a
+        # POST). A genuinely broken chip still fails all three attempts.
         rec_off="false"
-        for _ in $(seq 1 10); do
-            sleep 0.5
-            curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
-            [[ "$(wl_screen_rec "$RUNTIME_DIR/rec-state.json")" == "False" ]] && { rec_off="true"; break; }
+        for attempt in 1 2 3; do
+            rec_click
+            for _ in $(seq 1 10); do
+                sleep 0.5
+                curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
+                [[ "$(wl_screen_rec "$RUNTIME_DIR/rec-state.json")" == "False" ]] && { rec_off="true"; break; }
+            done
+            [[ "$rec_off" == "true" ]] && break
+            echo "rec disarm attempt $attempt: chip click did not disarm — retrying" >> "$RUNTIME_DIR/shell.log"
         done
         if [[ "$rec_off" != "true" ]]; then
             curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \

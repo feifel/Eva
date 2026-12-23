@@ -299,8 +299,7 @@ yourself.
   14 skipped; harness 80 pass / 3 skip.
   **Open:** workday-long tick stability; real region grab, multi-monitor and popup
   exclusion; all WASAPI behaviour on real hardware (only fakes so far); VRAM policy (§8,
-  `models:ngl` still 0); real vision/voice models on Windows; Linux not re-run since
-  Phase 8 (capture rework in `ExternalMicrophoneCapture` needs its Linux tests); local
+  `models:ngl` still 0); real vision/voice models on Windows; local
   API token for capture endpoints (§9).
 - **Phase 9 implemented, DoD NOT yet met** (2026-12-23): GitHub Copilot provider
   (official SDK + installed CLI, own OAuth app device flow, images rejected, background
@@ -310,7 +309,17 @@ yourself.
   990 xUnit passed / 15 skipped; harness 83 pass / 3 skip.
   **Open:** M365 admin consent — nothing verified on a real tenant; no real Copilot
   sign-in or turn yet; draft-confirm UI and widget counter click not tested by hand;
-  Linux not re-run since Phase 8; local API token (§9).
+  local API token (§9).
+- **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
+  0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
+  sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run
+  `phase89-linux` 70/1/5 — the single FAIL was `widget-rec-toggle`'s disarm click:
+  backend log shows click 1 armed (POST) and click 2 was never delivered (no POST);
+  an isolated repro (double click, and double click with a spectacle grab between)
+  passed two full arm/disarm cycles → **WM-settling flake after consecutive spectacle
+  grabs, not a product regression**. Harness hardened: the disarm/stop clicks now retry
+  up to 3× (same pattern as the arm probes; a genuinely broken chip still fails).
+  Re-run `phase89b`: **70 pass / 0 fail / 5 skip — QA PASS**.
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
