@@ -279,9 +279,17 @@ yourself.
   (`.gitattributes`), wiki path guards; Credential Manager secret store (§6.9), Windows
   `text.copy`/`url.open`, kill-on-close job object; no foreground window on Windows until
   Phase 8. 847 xUnit passed / 14 Linux-only skipped; harness 71 pass / 4 skip.
-  **Open:** Linux has NOT been re-run since these changes (`dotnet test` + `qa/run.sh`);
-  real models (llama-server, voice sidecar) unverified on Windows; wiki-embeddings
-  production default still undecided (§16).
+  **Linux re-verification (2026-12-23, on 756f1d2):** build 0 errors / 0 warnings
+  (after fixing two PRE-EXISTING CS8604 warnings in WikiApiTests — the `!` sat on the
+  Task instead of the awaited result; confirmed present on clean 67a9f4e, not a
+  Phase-7 regression); xUnit **844 passed / 0 failed / 13 skipped** (all 13
+  Windows-only: WindowsPortabilityTests + WindowsPlatformServicesTests); harness
+  `qa/run.sh phase7-linux` **64/64 PASS — identical check set to Phase 6b, no
+  regressions**; sidecar pytest 18 passed. NOTE: the Windows run reported 861 total
+  tests vs 857 here — re-run Windows on this tree to reconcile (likely 4 uncommitted
+  test cases in the Windows working tree at run time).
+  **Open:** real models (llama-server, voice sidecar) unverified on Windows;
+  wiki-embeddings production default still undecided (§16).
   Harness: set `EVA_QA_SIDECAR_PYTHON`; never run it concurrently with `dotnet test`.
   Next: **Phase 8** (Windows capture & audio).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
