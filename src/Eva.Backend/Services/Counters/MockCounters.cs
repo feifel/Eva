@@ -15,7 +15,7 @@ public abstract class MockCounterProviderBase : ICounterProvider
     protected int Value { get; }
 
     public Task<CounterValue> GetAsync(CancellationToken ct = default) =>
-        Task.FromResult(new CounterValue(Id, Value, DateTimeOffset.UtcNow, Stale: false));
+        Task.FromResult(new CounterValue(Id, Value, DateTimeOffset.UtcNow, Stale: false, Source: "mock"));
 }
 
 /// <summary>✉ E-Mails to read — mock value 3 (widget mockup §5.1).</summary>

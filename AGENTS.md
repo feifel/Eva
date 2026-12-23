@@ -302,6 +302,15 @@ yourself.
   `models:ngl` still 0); real vision/voice models on Windows; Linux not re-run since
   Phase 8 (capture rework in `ExternalMicrophoneCapture` needs its Linux tests); local
   API token for capture endpoints (§9).
+- **Phase 9 implemented, DoD NOT yet met** (2026-12-23): GitHub Copilot provider
+  (official SDK + installed CLI, own OAuth app device flow, images rejected, background
+  calls opt-in) and M365 (MSAL, Copilot chat beta, mail/Teams counters → one todo per
+  category, `mail.draft`/`teams.draft` with preview + two-click confirm); counter click
+  opens the filtered TODO list. Both reviewed and fixed (fixes not re-reviewed).
+  990 xUnit passed / 15 skipped; harness 83 pass / 3 skip.
+  **Open:** M365 admin consent — nothing verified on a real tenant; no real Copilot
+  sign-in or turn yet; draft-confirm UI and widget counter click not tested by hand;
+  Linux not re-run since Phase 8; local API token (§9).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

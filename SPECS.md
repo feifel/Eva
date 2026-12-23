@@ -121,7 +121,7 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 | LLM (local) | **llama-server** (llama.cpp release binary) | VisionPsy2-850M Q4_K_M-imat + mmproj-q8 (~578 MB); optional local chat LLM |
 | Embeddings (local) | **Nemotron-3-Embed-1B-Q4_K_M-GGUF** via a dedicated `llama-server` embedding process | text-only, 2048D L2-normalized vectors; fixed model/version for Wiki indexing and search |
 | LLM (cloud) | **M365 Copilot Graph API** (Windows only) · **GitHub Copilot API** · **any OpenAI-compatible endpoint** | Graph API is `/beta` → see Risks; M365 unavailable on Linux → GitHub Copilot / OpenAI-compatible fallback |
-| M365 auth | MSAL.NET (Microsoft.Identity.Client), delegated permissions | interactive browser flow + refresh token; Windows only |
+| M365 auth | MSAL.NET (Microsoft.Identity.Client), delegated permissions | Windows broker or system browser, DPAPI token cache; Windows only |
 | STT | **faster-whisper** large-v3-turbo (int8) | Python, in sidecar; `language="en"` default, `de` selectable |
 | TTS | **Libra-TTS** (Ekam, Apache 2.0) | Python, in sidecar; 8 voices, `de` supported; pin revision |
 | Voice wrapper | FastAPI + uvicorn | OpenAI audio form (`/v1/audio/speech`, `/v1/audio/transcriptions`) |
@@ -249,8 +249,8 @@ Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` i
 
 | Counter | Source | Polling (default, configurable) | Click → |
 |---|---|---|---|
-| ✉ **E-Mails to read** | Graph: `GET /me/mailFolders/Inbox/messages?$filter=isRead eq false&$count=true` (`Mail.Read`) | 60 min | deep link to Outlook/M365 mail (configurable) |
-| 💬 **Teams messages to answer** | Graph Teams API: messages in chats/channels where the user has not replied yet (exact semantics configurable — see Open Questions) | 10 min | deep link to Teams |
+| ✉ **E-Mails to read** | Graph: `GET /me/mailFolders/inbox?$select=unreadItemCount` (`Mail.ReadBasic`) | 60 min | deep link to Outlook/M365 mail (configurable) |
+| 💬 **Teams messages to answer** | Graph: unread **chat** messages from others (`GET /me/chats?$expand=lastMessagePreview` + messages newer than `viewpoint.lastMessageReadDateTime`, `Chat.Read`); 50 chats × 50 messages; channel posts have no unread state in Graph | 10 min | deep link to Teams |
 | 🎫 **New Jira tickets** | JIRA REST search with configurable JQL (e.g., `assignee = currentUser() AND created >= -1d AND status != Done`) | 24 h | deep link to JIRA |
 | 🗺 **Roadmap Ready Tracker** | JIRA REST search with configurable JQL for "Ready" roadmap items (definition — see Open Questions) | 24 h | deep link to the JIRA board/roadmap |
 
@@ -320,20 +320,26 @@ Four implementations, selected by configuration (and platform):
 | `MockProvider` | — | canned responses for tests and UI development without models | all |
 
 - **Default selection:** Windows → M365 Copilot if signed in, else GitHub Copilot; Linux → GitHub Copilot or the configured OpenAI-compatible endpoint.
-- **Selection:** `llm:provider` = `mock` (default, §13) · `openai-compat` · `github-copilot` · `auto` (GitHub Copilot if a client id is configured and a secure token store exists — so not on Linux — else OpenAI-compatible, else mock; M365 joins the front of the chain with its provider).
+- **Selection:** `llm:provider` = `mock` (default, §13) · `openai-compat` · `m365-graph` · `github-copilot` · `auto` (M365 Copilot if enabled and already signed in at startup, else GitHub Copilot if a client id and a secure token store exist, else OpenAI-compatible, else mock).
 - **GitHub Copilot setup (Windows):** install the Copilot CLI (a real `copilot.exe`, SDK protocol 4, verified with 1.0.126; not bundled or downloaded by Eva). GitHub → Settings → Developer settings → OAuth Apps → New OAuth App (or under the organisation's settings); name `Eva`, homepage and callback `http://127.0.0.1:5080` (callback unused), tick **Enable Device Flow**, copy the **Client ID** (no secret). Organisations may require an owner to approve the app. Put `{"llm":{"provider":"github-copilot","githubCopilot":{"clientId":"…"}}}` into `%APPDATA%\Eva\config.json`, restart Eva, press *Sign in* in the maximized view and enter the code on github.com. Tokens go to Credential Manager (`Eva/llm/githubCopilot/tokens`). The CLI's own `copilot login` is **not** reused (§16). Optional: `model`, `cliPath`, `scope` (default `read:user`), `idleTimeoutSeconds` (120), `backgroundCalls`.
 - **What leaves the machine:** chat turns. Eva's own background calls (voice-todo extraction, todo proposals, wiki drafts) go to Copilot **only** with `llm:githubCopilot:backgroundCalls=true` (default `false`; proposals and drafts then use the deterministic fallback, transcripts stay unextracted). Images are refused.
 - **API:** `GET /api/llm/status`, `POST /api/llm/github/signin` (returns user code + URL), `POST /api/llm/github/signout`.
 - **Vision** (stage 1 classification, template 6) always goes through `OpenAiCompatProvider` pointed at the local llama-server (VisionPsy2) — identical on both platforms.
 
-### 6.4 M365 Copilot (direct via Graph)
+### 6.4 M365 Copilot (direct via Graph) — experimental
 
-- **API:** `POST https://graph.microsoft.com/beta/copilot/conversations` (create) + `.../chat` (synchronous) or `chatOverStream` (SSE streaming).
-- **Auth:** MSAL PublicClientApplication, delegated permissions, interactive browser flow on first start, refresh token in Credential Manager (`offline_access`).
-- **Required Graph permissions (admin consent):** `Sites.Read.All`, `Mail.Read`, `People.Read.All`, `OnlineMeetingTranscript.Read.All`, `Chat.Read`, `ChannelMessage.Read.All`, `ExternalItem.Read.All` + `openid`, `profile`, `offline_access`.
-- **Constraints:** `/beta` (Microsoft: not supported for production), **no tool calling**, `max_tokens` ignored, model choice is Microsoft's, M365 Copilot license per user required.
-- **Mapping to Eva:** `conversationId` ↔ Eva conversation in the Git vault; responses with `attributions` (sources) are rendered in the Chat tab.
-- **Extra context:** use `additionalContext` (e.g., worklog excerpts, wiki entries) and `contextualResources` (OneDrive/SharePoint files) to weave Eva context into Copilot answers.
+- **API:** `POST https://graph.microsoft.com/beta/copilot/conversations`, then `.../{id}/chatOverStream` (SSE). One Graph conversation per request; system context and earlier turns travel as `additionalContext`. Citations are appended to chat answers as a source list. Web grounding is off unless `m365:webGrounding=true`. No tools, no images.
+- **Constraints:** `/beta` (Microsoft: not supported for production), `max_tokens`/temperature ignored, model is Microsoft's choice, M365 Copilot licence per user required.
+- **Auth:** MSAL public client, delegated only; Windows broker (WAM) preferred, else system browser; token cache DPAPI-encrypted in Eva's data directory (`m365.tokens.bin`), no plaintext fallback, so Windows only (Linux builds, reports "unsupported"). Packages (all MIT): `Microsoft.Identity.Client`, `.Broker`, `.Extensions.Msal` 4.94.0.
+- **Config** (all default off / empty): `m365:enabled`, `tenantId`, `clientId`, `broker` (true), `features:chat` (false; must be set for the seven chat permissions, also with `auto`), `features:mailCounter` (true), `features:teamsCounter` (true), `features:mailDraft` (false), `backgroundPolling` (false: counters are not queried), `backgroundCalls` (false: proposals, voice extraction and wiki drafts are not sent to Copilot), `webGrounding` (false).
+- **Delegated permissions** (only those of enabled features are requested): chat — `Sites.Read.All`, `Mail.Read`, `People.Read.All`, `OnlineMeetingTranscript.Read.All`, `Chat.Read`, `ChannelMessage.Read.All`, `ExternalItem.Read.All` (all seven are required by the API); mail counter `Mail.ReadBasic`; Teams counter `Chat.Read`; mail draft `Mail.ReadWrite`. No application permissions, no `Mail.Send`, no Teams write permission.
+- **App registration (for IT):**
+  1. Entra admin center → App registrations → New registration: name `Eva`, *Accounts in this organizational directory only*.
+  2. Authentication → Add a platform → *Mobile and desktop applications* → redirect URIs `http://localhost` and `ms-appx-web://microsoft.aad.brokerplugin/{Application (client) ID}`. No client secret, no certificate; "Allow public client flows" stays **No**.
+  3. API permissions → Microsoft Graph → *Delegated*: the permissions above for the wanted features (plus `openid`, `profile`, `offline_access`) → **Grant admin consent**.
+  4. Optional: Enterprise applications → Eva → Properties → *Assignment required* = Yes, assign the user.
+  5. Hand over *Directory (tenant) ID* and *Application (client) ID*: `{"m365":{"enabled":true,"tenantId":"…","clientId":"…"}}` in `%APPDATA%\Eva\config.json`, restart, press *Sign in* in the maximized view.
+- **State:** `GET /api/m365/status`, `POST /api/m365/signin|signout`; the UI shows not supported / not configured / signed out / consent required.
 
 ### 6.5 Voice
 
@@ -512,7 +518,7 @@ CREATE TABLE wiki_inbox (
 );
 
 CREATE TABLE counters (
-  id TEXT PRIMARY KEY, value INTEGER, fetched_at TEXT, stale INTEGER DEFAULT 0
+  id TEXT PRIMARY KEY, value INTEGER, fetched_at TEXT, stale INTEGER DEFAULT 0, source TEXT   -- v6: who produced the value
 );
 
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
@@ -533,8 +539,8 @@ The cache also stores a per-record source hash/revision where needed to detect s
 | `wiki.create_entry` | create a pending Wiki inbox proposal from proposal text |
 | `todo.create` | add/extend a todo |
 | `todo.schedule_reminder` | set a reminder (scheduler) |
-| `mail.draft` | draft an email via Graph (drafts folder, never auto-send) |
-| `teams.draft` | draft a Teams channel/chat message via Graph |
+| `mail.draft` | create an e-mail draft via Graph (Drafts folder; Eva has no send call) |
+| `teams.draft` | open a Teams chat deep link with the text prefilled (Graph has no Teams draft); the user sends |
 | `text.copy` | put result text on the clipboard |
 | `url.open` | open a URL/path (browser/explorer) |
 
@@ -658,7 +664,7 @@ With VisionPsy2, Nemotron and Libra-TTS resident, the three model runtimes consu
 - Snapshots never persisted unless the user explicitly attaches one (§6.1); window titles/processes are the privacy-friendlier primary source.
 - Audio→TODO recording is **off by default**, user-toggled, with a visible indicator in widget + tray; transcripts stay local. Corporate meeting-recording policy should be checked before enabling in meetings (open question).
 - Tokens/keys in Credential Manager (DPAPI); config without secrets.
-- Graph permissions kept minimal (only the 7 delegated + OIDC).
+- Graph permissions kept minimal: delegated only, requested per enabled feature (§6.4).
 - **Code signing** for installer, sidecar exe (PyInstaller false-positive risk) and llama-server acquisition (official releases + hash check).
 - Model downloads verified with SHA256.
 
@@ -821,6 +827,12 @@ Eva/
 | **Feature scope: worklog, voice, M365 chat, JIRA, Wiki, Todos, scheduler, widget UI** | Confirmed v1 feature list; Wiki and Todos are separate areas |
 | **Roadmap Ready Tracker: MP sprint tickets with Epic + active OnRoadmap Initiative** | Project `MP`; current sprint via `openSprints()` on the configured board; ticket must have an Epic Link, and the Epic's Parent must be an Initiative labeled `OnRoadmap`; the Initiative must be active by its start/end dates. Board ID and date fields remain to be checked on Windows |
 | **Teams counter: unread messages** | The `Messages to answer` counter counts unread Teams messages |
+| **M365 cloud traffic is opt-in per kind (Phase 9)** | `m365:enabled` for any use, `backgroundPolling` for counter queries, `backgroundCalls` for Eva-initiated Copilot prompts; all default off |
+| **M365 chat is stateless per request (Phase 9)** | Replaces the `conversationId` ↔ Eva conversation mapping: the vault stays the only history and no Graph conversation id is stored |
+| **`teams.draft` is a deep link (Phase 9)** | Graph offers no draft for Teams messages; posting would mean sending. The text is part of the URL (visible in browser history), capped at 1000 characters |
+| **Counter todos carry numbers only, one open per category (Phase 9)** | `project` = counter id; increments update the open counter todo with the current number instead of adding more (no flooding); a new one once it is done. No sender, subject or text. No baseline across sources or accounts (`counters.source`, schema v6) |
+| **Draft actions are never confirmed blind (Phase 9, §9)** | Recipients and full text are shown and a second click is required; the chat confirmation only previews. Model-supplied recipients are kept only if written in the todo; drafts are proposed and executed only when enabled |
+| **Counter click opens the filtered TODO list** | Widget tile → `/?project=<counter id>` in the maximized view (replaces the source-app deep link for now) |
 | **Action-handler registry: all v1 handlers in scope** | `jira.create_issue`, `wiki.create_entry`, `todo.create`, `todo.schedule_reminder`, `mail.draft`, `teams.draft`, `text.copy` and `url.open` are all v1 candidates; implementation order remains phase-dependent |
 | **Provider priority: GitHub Copilot + M365 Copilot; Azure OpenAI is not primary** | Windows primarily uses GitHub Copilot and M365 Copilot; Azure OpenAI is not assumed to be available |
 | **Image attachments: metadata-only in vault + thread, thumbnails deferred (Phase 2, 2026-12-21)** | §5.5 mentions "attachment thumbnails" but §6.1 forbids persisting image data — the vault stores only kind/mimeType/sizeBytes and the thread renders a metadata chip. RAM-only thumbnails for the just-streamed turn are a possible later polish; persisting image bytes is out. |
@@ -909,7 +921,7 @@ The decisions from the 2026-12-20 clarification session are recorded in the Deci
 1. **Roadmap Ready Tracker:** verify the JIRA board ID and the Initiative start/end date fields on Windows.
 2. **JIRA:** verify Cloud vs. Server/Data Center and auth mode (PAT/API token/OAuth) on Windows.
 3. **GitHub Copilot:** decided (SDK, §16). Still open: a real signed-in chat turn with the corporate account and whether the organisation approves an own OAuth app.
-4. **M365 Copilot admin consent:** request it only after the project is proven useful (Phase-9 blocker).
+4. **M365 admin consent:** pending; Phase 9 part B is built against fakes only. After consent, verify on the real tenant: broker sign-in, streaming format of `chatOverStream`, unread counts, mail draft, Teams deep link. The Phase-9 DoD is not met until then.
 
 Resolved/removed from the open-question list:
 

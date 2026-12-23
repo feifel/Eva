@@ -1,0 +1,120 @@
+@implements IDisposable
+@inject NavigationManager NavigationManager
+
+@* §6.4 — Microsoft 365 strip; rendered only while m365:enabled. *@
+
+@if (_status is { Enabled: true } status)
+{
+    <div class="eva-llm-strip" role="status">
+        <strong>@Strings.Get("m365.title")</strong>
+        @if (!status.Supported)
+        {
+            <span>@Strings.Get("m365.unsupported")</span>
+        }
+        else if (!status.Configured)
+        {
+            <span>@Strings.Get("m365.notConfigured")</span>
+        }
+        else if (status.SigningIn)
+        {
+            <span>@Strings.Get("m365.signingIn")</span>
+            <button type="button" @onclick="() => ActAsync(false)">@Strings.Get("copilot.cancel")</button>
+        }
+        else if (status.SignedIn)
+        {
+            <span>@string.Format(Strings.Get("m365.signedinAs"), status.Account)</span>
+            @if (!status.BackgroundPolling)
+            {
+                <span>@Strings.Get("m365.pollingOff")</span>
+            }
+            <button type="button" @onclick="() => ActAsync(false)">@Strings.Get("copilot.signout")</button>
+        }
+        else
+        {
+            <span>@Strings.Get("m365.signedout")</span>
+            <button type="button" @onclick="() => ActAsync(true)">@Strings.Get("m365.signin")</button>
+        }
+        @if (status.ConsentRequired)
+        {
+            <span>@Strings.Get("m365.consent")</span>
+        }
+        else if (status.Error is not null || _failed)
+        {
+            <span>@(status.Error ?? Strings.Get("m365.failed"))</span>
+        }
+    </div>
+}
+
+@code
+{
+    private readonly CancellationTokenSource _cts = new();
+    private EvaApiClient? _api;
+    private M365StatusDto? _status;
+    private bool _failed;
+    private bool _polling;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
+            await RefreshAsync();
+        }
+    }
+
+    private async Task ActAsync(bool signIn)
+    {
+        try
+        {
+            _failed = !await _api!.M365ActionAsync(signIn ? "signin" : "signout", _cts.Token);
+        }
+        catch (Exception)
+        {
+            _failed = true;
+        }
+        await RefreshAsync();
+    }
+
+    private async Task RefreshAsync()
+    {
+        try
+        {
+            _status = await _api!.GetM365StatusAsync(_cts.Token);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+        StateHasChanged();
+        if (_status?.SigningIn == true && !_polling)
+        {
+            _ = PollAsync();
+        }
+    }
+
+    private async Task PollAsync()
+    {
+        _polling = true;
+        try
+        {
+            while (_status?.SigningIn == true)
+            {
+                await Task.Delay(2000, _cts.Token);
+                await InvokeAsync(RefreshAsync);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            _polling = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        _cts.Dispose();
+    }
+}

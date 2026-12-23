@@ -123,7 +123,7 @@ public sealed class WikiCacheSchemaTests : IDisposable
         await using var version = conn.CreateCommand();
         version.CommandText = "PRAGMA user_version;";
         Assert.Equal(EvaCache.SchemaVersion, (long)(await version.ExecuteScalarAsync() ?? 0L));
-        Assert.Equal(5, EvaCache.SchemaVersion);
+        Assert.Equal(6, EvaCache.SchemaVersion);
 
         // The migrated table works end-to-end: a fresh write is FTS-searchable immediately.
         var repo = new WikiRepository(cache);
@@ -194,7 +194,7 @@ public sealed class WikiCacheSchemaTests : IDisposable
         await using (var version = conn.CreateCommand())
         {
             version.CommandText = "PRAGMA user_version;";
-            Assert.Equal(5L, (long)(await version.ExecuteScalarAsync() ?? 0L));
+            Assert.Equal((long)EvaCache.SchemaVersion, (long)(await version.ExecuteScalarAsync() ?? 0L));
         }
 
         // The pre-existing row survived with its vector intact …

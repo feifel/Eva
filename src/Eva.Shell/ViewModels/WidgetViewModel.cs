@@ -420,6 +420,8 @@ public partial class WidgetViewModel : ObservableObject
                 {
                     Id = counter.Id,
                     Glyph = Glyphs.GetValueOrDefault(counter.Id, "•"),
+                    OpenCommand = new CommunityToolkit.Mvvm.Input.RelayCommand(
+                        () => _browser.Open(_config.MaximizedViewUrl + "?project=" + Uri.EscapeDataString(counter.Id))),
                 };
                 Counters.Add(tile);
             }

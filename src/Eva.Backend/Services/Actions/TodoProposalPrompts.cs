@@ -22,7 +22,7 @@ public static class TodoProposalPrompts
     public const string RequestMarker = "EVA-TODO-PROPOSAL-REQUEST";
 
     /// <summary>Builds the proposal request for one todo (temperature 0 on the caller side).</summary>
-    public static string Build(TodoRecord todo)
+    public static string Build(TodoRecord todo, bool mailDraft = false, bool teamsDraft = false)
     {
         var body = string.IsNullOrWhiteSpace(todo.Body) ? "-" : todo.Body.Trim();
         var due = string.IsNullOrWhiteSpace(todo.Due) ? "-" : todo.Due;
@@ -46,6 +46,8 @@ public static class TodoProposalPrompts
                "- wiki.create_entry — draft a wiki entry (title/body; context.tags comma-separated is optional)\n" +
                "- text.copy — copy text (context.text usually = the todo title or a summary)\n" +
                "- url.open — open a link (context.url REQUIRED, http/https only)\n" +
+               (mailDraft ? "- mail.draft — save an e-mail draft, never sent (title = subject; context.to only addresses written in the todo)\n" : "") +
+               (teamsDraft ? "- teams.draft — prefill a Teams chat, never sent (context.to REQUIRED, only addresses written in the todo)\n" : "") +
                "\n" +
                "Rules:\n" +
                "- context values are STRINGS only.\n" +

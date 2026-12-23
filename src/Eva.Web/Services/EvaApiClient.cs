@@ -41,6 +41,12 @@ public sealed class EvaApiClient : IDisposable
         return response.IsSuccessStatusCode;
     }
 
+    public async Task<M365StatusDto?> GetM365StatusAsync(CancellationToken ct = default) =>
+        await _rest.GetFromJsonAsync<M365StatusDto>("/api/m365/status", ct);
+
+    public async Task<bool> M365ActionAsync(string action, CancellationToken ct = default) =>
+        (await _rest.PostAsync("/api/m365/" + action, null, ct)).IsSuccessStatusCode;
+
     public async Task GitHubSignOutAsync(CancellationToken ct = default)
     {
         using var response = await _rest.PostAsync("/api/llm/github/signout", null, ct);

@@ -22,11 +22,12 @@
                 @onclick="() => SelectTabAsync(id)">@tab.Glyph @tab.Label</button>
     }
     <CopilotStatus />
+    <M365Status />
 </nav>
 
 <div class="eva-page">
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "todo"))">
-        <TodoPanel />
+        <TodoPanel InitialProject="@ProjectFilter" />
     </div>
 
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "worklog"))">
@@ -101,6 +102,10 @@
         set => _pendingChatId = value;
     }
 
+    /// <summary>Deep link from a widget counter: /?project=mail opens the filtered TODO tab.</summary>
+    [SupplyParameterFromQuery(Name = "project")]
+    public string? ProjectFilter { get; set; }
+
     private static bool _stringsLoaded;
 
     protected override async Task OnInitializedAsync()
@@ -116,7 +121,7 @@
         // §5.5: remember the last tab (localStorage); a ?chat= deep link wins.
         _activeTab = !string.IsNullOrEmpty(_pendingChatId)
             ? "chat"
-            : await LoadLastTabAsync();
+            : !string.IsNullOrEmpty(ProjectFilter) ? "todo" : await LoadLastTabAsync();
 
         if (!_tabs.Any(t => t.Id == _activeTab))
             _activeTab = DefaultTab;

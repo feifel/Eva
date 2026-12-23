@@ -314,3 +314,25 @@ public sealed class LlmApiTests(EvaApiFactory factory)
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
     }
 }
+
+[Collection("eva-api")]
+public sealed class M365ApiTests(EvaApiFactory factory)
+{
+    [Fact]
+    public async Task Status_DefaultsToOff_AndSignInIsRefused()
+    {
+        using var client = factory.CreateClient();
+
+        var status = await client.GetFromJsonAsync<M365StatusDto>("/api/m365/status", JsonSerializerOptions.Web);
+        using var signIn = await client.PostAsync("/api/m365/signin", null);
+        using var foreign = new HttpRequestMessage(HttpMethod.Post, "/api/m365/signin");
+        foreign.Headers.Add("Origin", "http://evil.example");
+        using var rejected = await client.SendAsync(foreign);
+
+        Assert.False(status!.Enabled);
+        Assert.False(status.SignedIn);
+        Assert.False(status.BackgroundPolling);
+        Assert.Equal(HttpStatusCode.Conflict, signIn.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, rejected.StatusCode);
+    }
+}

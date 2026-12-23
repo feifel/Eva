@@ -11,9 +11,9 @@ public sealed record CopilotTurn(
     string? Model,
     string? Token);
 
-/// <summary>A background call while <c>llm:githubCopilot:backgroundCalls</c> is off.</summary>
-public sealed class BackgroundLlmDisabledException()
-    : InvalidOperationException("Background calls to GitHub Copilot are off (llm:githubCopilot:backgroundCalls).");
+/// <summary>A background call while the cloud provider's <c>backgroundCalls</c> opt-in is off.</summary>
+public sealed class BackgroundLlmDisabledException(string provider, string setting)
+    : InvalidOperationException($"Background calls to {provider} are off ({setting}).");
 
 /// <summary>Seam over the Copilot SDK so the provider is testable without the CLI.</summary>
 public interface ICopilotRuntime
@@ -53,7 +53,7 @@ public sealed class GitHubCopilotProvider(
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct = default)
     {
         if (request.Background && !options.BackgroundCalls)
-            throw new BackgroundLlmDisabledException();
+            throw new BackgroundLlmDisabledException("GitHub Copilot", "llm:githubCopilot:backgroundCalls");
         // §6.1: the CLI's handling of image attachments cannot be proven RAM-only.
         if (request.Attachments?.Any(a => a.ImageBytes is { Length: > 0 }) == true)
             throw new NotSupportedException(

@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+using Eva.Backend.Services.M365;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
 using Microsoft.Extensions.Logging;
@@ -53,11 +55,54 @@ public sealed class TodoProposalService
     public TodoProposalService(
         ILlmProvider provider,
         ITodoService todos,
-        ILogger<TodoProposalService>? logger = null)
+        ILogger<TodoProposalService>? logger = null,
+        M365Options? m365 = null)
     {
+        _m365 = m365 ?? new M365Options();
         _provider = provider;
         _todos = todos;
         _logger = logger ?? NullLogger<TodoProposalService>.Instance;
+    }
+
+    private readonly M365Options _m365;
+
+    /// <summary>
+    /// Model output for draft actions: dropped unless the feature is on, and recipients
+    /// survive only if the address literally occurs in the todo's title or body.
+    /// </summary>
+    internal IReadOnlyList<ProposedAction> Vet(TodoRecord todo, IReadOnlyList<ProposedAction> proposals)
+    {
+        var text = todo.Title + "\n" + todo.Body;
+        var result = new List<ProposedAction>();
+        foreach (var proposal in proposals)
+        {
+            var teams = proposal.HandlerId.Equals(ActionHandlerIds.TeamsDraft, StringComparison.OrdinalIgnoreCase);
+            if (!teams && !proposal.HandlerId.Equals(ActionHandlerIds.MailDraft, StringComparison.OrdinalIgnoreCase))
+            {
+                result.Add(proposal);
+                continue;
+            }
+            if (!_m365.Offers(proposal.HandlerId))
+                continue;
+
+            var context = proposal.Context?.ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal)
+                          ?? new Dictionary<string, string>(StringComparer.Ordinal);
+            var to = string.Empty;
+            foreach (var key in context.Keys.Where(k => k.Equals("to", StringComparison.OrdinalIgnoreCase)).ToList())
+            {
+                to = string.Join(", ", context[key]
+                    .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(address => Regex.IsMatch(text,
+                        @"(?<![\w.+-])" + Regex.Escape(address) + @"(?![\w+-]|\.\w)", RegexOptions.IgnoreCase)));
+                context.Remove(key);
+            }
+            if (to.Length > 0)
+                context["to"] = to;
+            else if (teams)
+                continue;
+            result.Add(proposal with { Context = context });
+        }
+        return result;
     }
 
     /// <summary>
@@ -130,7 +175,8 @@ public sealed class TodoProposalService
         try
         {
             var request = new LlmRequest(
-                Messages: [new LlmMessage("user", TodoProposalPrompts.Build(todo))],
+                Messages: [new LlmMessage("user", TodoProposalPrompts.Build(todo,
+                    _m365.Offers(ActionHandlerIds.MailDraft), _m365.Offers(ActionHandlerIds.TeamsDraft)))],
                 Temperature: 0, Background: true);
 
             // M2 (code review phase 5): this runs on SYNCHRONOUS user paths
@@ -142,7 +188,8 @@ public sealed class TodoProposalService
             timeout.CancelAfter(LlmTimeout);
 
             var response = await _provider.CompleteAsync(request, timeout.Token);
-            return TodoProposalParser.Parse(response.Text);
+            var vetted = Vet(todo, TodoProposalParser.Parse(response.Text));
+            return vetted.Count > 0 ? vetted : Fallback(todo);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

@@ -72,12 +72,9 @@ public sealed class LinuxUrlOpener : IUrlOpener
 
         if (process.ExitCode != 0)
         {
-            var stderr = (await process.StandardError.ReadToEndAsync(ct)).Trim();
-            _logger.LogWarning("xdg-open exited with {ExitCode}: {Stderr}", process.ExitCode, stderr);
-            return new ActionOutcome(false,
-                Error: string.IsNullOrWhiteSpace(stderr)
-                    ? $"xdg-open exited with code {process.ExitCode}"
-                    : $"xdg-open failed: {stderr}");
+            // stderr usually quotes the URL — only the exit code is reported.
+            _logger.LogWarning("xdg-open exited with {ExitCode}", process.ExitCode);
+            return new ActionOutcome(false, Error: $"xdg-open exited with code {process.ExitCode}");
         }
 
         return new ActionOutcome(true, ResultText: $"Opened {url}");

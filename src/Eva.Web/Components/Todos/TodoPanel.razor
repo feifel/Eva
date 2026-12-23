@@ -342,6 +342,7 @@
     /// same pattern as the Work Log tab).</summary>
     private IEnumerable<string> ProjectOptions =>
         _todos.Select(t => t.Project)
+              .Append(_projectFilter) // a counter category stays selectable while it has no todos
               .Where(p => !string.IsNullOrEmpty(p))
               .Select(p => p!)
               .Distinct(StringComparer.Ordinal)
@@ -356,8 +357,13 @@
         }
 
         _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
+        _projectFilter = InitialProject ?? "";
         await ReloadAsync();
     }
+
+    /// <summary>Deep link from a widget counter: <c>/?project=&lt;category&gt;</c> (§16).</summary>
+    [Parameter]
+    public string? InitialProject { get; set; }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -582,6 +588,7 @@
     private void OpenDetail(TodoDto todo)
     {
         _selectedId = todo.Id;
+        _confirmActionId = null;
         _editTitle = todo.Title;
         _editBody = todo.Body ?? "";
         _editDue = todo.Due ?? "";
@@ -1013,11 +1020,12 @@
         if (pending is not null)
         {
             var executing = _executingActionId == pending.Id;
-            return @<span class="todo-action-strip">
+            return @<span class="todo-action-strip @(IsDraft(pending) ? "draft" : "")">
                 <span class="todo-action-label">↳ @ActionLabel(pending)</span>
                 <button type="button" class="todo-doit" disabled="@(_executingActionId is not null)"
                         @onclick:stopPropagation="true"
-                        @onclick="() => ExecuteActionAsync(pending)">@(_executingActionId is not null && !executing ? "…" : Strings.Get("todo.doIt"))</button>
+                        @onclick="() => DoItAsync(pending)">@(_executingActionId is not null && !executing ? "…" : DoItLabel(pending))</button>
+                @DraftPreview(pending)
             </span>;
         }
 
@@ -1104,8 +1112,9 @@
         }
         @if (action.Status == "pending")
         {
+            @DraftPreview(action)
             <button type="button" class="todo-doit" disabled="@(_executingActionId is not null)"
-                    @onclick="() => ExecuteActionAsync(action)">@Strings.Get("todo.doIt")</button>
+                    @onclick="() => DoItAsync(action)">@DoItLabel(action)</button>
         }
         else if (action.Status == "executed" && !string.IsNullOrWhiteSpace(action.OutcomeText))
         {
@@ -1116,6 +1125,58 @@
             <div class="todo-action-outcome bad">✗ @action.Error</div>
         }
     </div>;
+
+    // -- draft actions: everything that would be written is shown; two clicks ---------------------
+
+    private string? _confirmActionId;
+
+    private static bool IsDraft(TodoActionDto action) => action.HandlerId is "mail.draft" or "teams.draft";
+
+    private string DoItLabel(TodoActionDto action) =>
+        Strings.Get(_confirmActionId == action.Id ? "todo.confirmDraft" : "todo.doIt");
+
+    private async Task DoItAsync(TodoActionDto action)
+    {
+        if (IsDraft(action) && _confirmActionId != action.Id)
+        {
+            _confirmActionId = action.Id;
+            return;
+        }
+        _confirmActionId = null;
+        await ExecuteActionAsync(action);
+    }
+
+    /// <summary>Recipients and the full text exactly as the handler would use them.</summary>
+    private RenderFragment DraftPreview(TodoActionDto action)
+    {
+        if (!IsDraft(action))
+            return @<text></text>;
+
+        var to = Recipients(action.Context);
+        var mail = action.HandlerId == "mail.draft";
+        var body = mail || !string.IsNullOrWhiteSpace(action.Body) ? action.Body : action.Title;
+        return @<span class="todo-draft-preview">
+            <span>@string.Format(Strings.Get("todo.draftTo"), to.Length > 0 ? to : Strings.Get("todo.draftNoRecipient"))</span>
+            @if (mail)
+            {
+                <span>@string.Format(Strings.Get("todo.draftSubject"), action.Title)</span>
+            }
+            <span class="todo-draft-body">@body</span>
+        </span>;
+    }
+
+    private static string Recipients(string? context)
+    {
+        try
+        {
+            using var json = System.Text.Json.JsonDocument.Parse(context ?? "{}");
+            return json.RootElement.TryGetProperty("to", out var to) ? to.ToString() : "";
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return "";
+        }
+    }
 
     // -- label + formatting helpers ------------------------------------------------------------------
 
@@ -1147,6 +1208,8 @@
         "todo.create" => Strings.Get("todo.actionTodoCreate"),
         "wiki.create_entry" => Strings.Get("todo.actionWikiCreateEntry"),
         "url.open" => Strings.Get("todo.actionUrlOpen"),
+        "mail.draft" => Strings.Get("todo.actionMailDraft"),
+        "teams.draft" => Strings.Get("todo.actionTeamsDraft"),
         _ => handlerId,
     };
 

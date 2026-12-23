@@ -7,21 +7,35 @@ public sealed class CountersRepository : CacheRepositoryBase
 {
     public CountersRepository(EvaCache cache) : base(cache) { }
 
-    public async Task UpsertAsync(string id, int? value, DateTimeOffset fetchedAt, bool stale, CancellationToken ct = default)
+    public async Task UpsertAsync(string id, int? value, DateTimeOffset fetchedAt, bool stale, CancellationToken ct = default, string? source = null)
     {
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO counters(id, value, fetched_at, stale)
-            VALUES ($id, $value, $fetched, $stale)
+            INSERT INTO counters(id, value, fetched_at, stale, source)
+            VALUES ($id, $value, $fetched, $stale, $source)
             ON CONFLICT(id) DO UPDATE SET
-              value = excluded.value, fetched_at = excluded.fetched_at, stale = excluded.stale;
+              value = excluded.value, fetched_at = excluded.fetched_at, stale = excluded.stale, source = excluded.source;
             """;
         cmd.Parameters.AddWithValue("$id", id);
         cmd.Parameters.AddWithValue("$value", (object?)value ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$fetched", fetchedAt.ToString("O"));
         cmd.Parameters.AddWithValue("$stale", stale ? 1 : 0);
+        cmd.Parameters.AddWithValue("$source", (object?)source ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>Counter id → the source that produced its cached value.</summary>
+    public async Task<IReadOnlyDictionary<string, string>> GetSourcesAsync(CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, source FROM counters WHERE source IS NOT NULL;";
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var result = new Dictionary<string, string>();
+        while (await reader.ReadAsync(ct))
+            result[reader.GetString(0)] = reader.GetString(1);
+        return result;
     }
 
     public async Task<IReadOnlyDictionary<string, (int? Value, DateTimeOffset FetchedAt, bool Stale)>> GetAllAsync(CancellationToken ct = default)

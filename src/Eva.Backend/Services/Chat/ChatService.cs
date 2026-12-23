@@ -358,6 +358,13 @@ public sealed class ChatService
             answer = "No pending action proposals in this conversation — add a todo (or ask me for one) " +
                      "and I'll suggest a next action you can confirm right here.";
         }
+        else if (bound.HandlerId is ActionHandlerIds.MailDraft or ActionHandlerIds.TeamsDraft)
+        {
+            // Drafts need the preview and second click of the TODO tab (§6.8).
+            answer = $"I don't create drafts from chat. Nothing was done.\nTo: " +
+                     $"{(bound.Context is { } c && TodoActionContext.Parse(c) is { } values && values.TryGetValue("to", out var to) ? to : "(no recipient)")}\n" +
+                     $"Subject: {bound.Title}\n{bound.Body}\n\nCheck it on the TODO tab and confirm there.";
+        }
         else
         {
             var result = await actionExecution.ExecuteAsync(bound.Id, ct);

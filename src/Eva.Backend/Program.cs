@@ -7,6 +7,7 @@ using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.Embeddings;
 using Eva.Backend.Services.Llm;
+using Eva.Backend.Services.M365;
 using Eva.Backend.Services.Secrets;
 using Eva.Backend.Services.Models;
 using Eva.Backend.Services.Processes;
@@ -112,10 +113,22 @@ try
         sp.GetRequiredService<IConfiguration>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Llm"),
         sp.GetRequiredService<ISecretStore>(),
-        () => new GitHubCopilotProvider(
+        m365: () => new M365GraphProvider(
+            sp.GetRequiredService<M365Options>(), sp.GetRequiredService<GraphClient>()),
+        m365SignedIn: IsM365SignedIn(sp),
+        gitHubCopilot: () => new GitHubCopilotProvider(
             sp.GetRequiredService<GitHubCopilotOptions>(),
             sp.GetRequiredService<GitHubAuthService>(),
             sp.GetRequiredService<ICopilotRuntime>())));
+
+    // Microsoft 365 (§6.4): off by default; MSAL and Graph are only touched once enabled.
+    builder.Services.AddSingleton(sp => M365Options.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<IM365Auth>(sp => new MsalM365Auth(
+        sp.GetRequiredService<M365Options>(),
+        paths.DataDir,
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.M365")));
+    builder.Services.AddSingleton(sp => new GraphClient(sp.GetRequiredService<IM365Auth>()));
+    builder.Services.AddSingleton<M365SignIn>();
 
     // GitHub Copilot (§6.3): own OAuth app + device flow; the runtime is the installed Copilot CLI,
     // spawned lazily on the first chat turn.
@@ -224,7 +237,8 @@ try
     builder.Services.AddSingleton<TodoProposalService>(sp => new TodoProposalService(
         sp.GetRequiredService<ILlmProvider>(),
         sp.GetRequiredService<ITodoService>(),
-        sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoProposalService>()));
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoProposalService>(),
+        sp.GetRequiredService<M365Options>()));
 
     builder.Services.AddSingleton<IActionHandler>(sp => new TodoCreateActionHandler(
         sp.GetRequiredService<ITodoService>(),
@@ -239,6 +253,9 @@ try
     builder.Services.AddSingleton<IActionHandler>(sp => new UrlOpenActionHandler(
         sp.GetRequiredService<IUrlOpener>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<UrlOpenActionHandler>()));
+
+    builder.Services.AddSingleton<IActionHandler, MailDraftActionHandler>();
+    builder.Services.AddSingleton<IActionHandler, TeamsDraftActionHandler>();
 
     builder.Services.AddSingleton(sp => new ActionHandlerRegistry(
         sp.GetRequiredService<IEnumerable<IActionHandler>>(),
@@ -316,8 +333,13 @@ try
             sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiEmbeddingRebuildService>()));
     }
 
-    builder.Services.AddSingleton<ICounterProvider, MockMailCounterProvider>();
-    builder.Services.AddSingleton<ICounterProvider, MockTeamsCounterProvider>();
+    // Mail/Teams: live from Graph once m365:enabled, else the mocks (§13).
+    builder.Services.AddSingleton<ICounterProvider>(sp => sp.GetRequiredService<M365Options>() is { Enabled: true } m365
+        ? new M365MailCounter(m365, sp.GetRequiredService<IM365Auth>(), sp.GetRequiredService<GraphClient>())
+        : new MockMailCounterProvider());
+    builder.Services.AddSingleton<ICounterProvider>(sp => sp.GetRequiredService<M365Options>() is { Enabled: true } m365
+        ? new M365TeamsCounter(m365, sp.GetRequiredService<IM365Auth>(), sp.GetRequiredService<GraphClient>())
+        : new MockTeamsCounterProvider());
     builder.Services.AddSingleton<ICounterProvider, MockJiraNewCounterProvider>();
     builder.Services.AddSingleton<ICounterProvider, MockRoadmapReadyCounterProvider>();
 
@@ -419,7 +441,13 @@ try
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoExtractionService>()));
 
     // Counters are refreshed by the scheduler (§5.6); /api/state only reads the cache.
-    builder.Services.AddHostedService<CounterRefreshService>();
+    builder.Services.AddHostedService(sp => new CounterRefreshService(
+        sp.GetRequiredService<IEnumerable<ICounterProvider>>(),
+        sp.GetRequiredService<CountersRepository>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<CounterRefreshService>(),
+        onIncrement: new CounterTodoCreator(
+            sp.GetRequiredService<ITodoService>(), sp.GetRequiredService<TodoProposalService>(),
+            sp.GetRequiredService<SettingsRepository>()).CreateAsync));
 
     builder.Services.AddRazorComponents()
         .AddInteractiveServerComponents();
@@ -451,6 +479,7 @@ try
     app.MapEvaApi();
     app.MapCaptureApi();
     app.MapLlmApi();
+    app.MapM365Api();
 
     // Blazor maximized view (§5.5) — served at / with interactive server rendering (§16).
     app.MapRazorComponents<App>()
@@ -526,4 +555,25 @@ finally
 }
 
 /// <summary>Marker for Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory&lt;Program&gt;.</summary>
-public partial class Program { }
+public partial class Program
+{
+    /// <summary>
+    /// For <c>llm:provider=auto</c> only (§6.3): a cached account means M365 Copilot.
+    /// Reads the local token cache; no interactive sign-in, decided once at startup.
+    /// </summary>
+    private static bool IsM365SignedIn(IServiceProvider services)
+    {
+        if (!string.Equals(services.GetRequiredService<IConfiguration>()["llm:provider"], "auto",
+                StringComparison.OrdinalIgnoreCase))
+            return false;
+        try
+        {
+            return services.GetRequiredService<IM365Auth>().GetAccountAsync().GetAwaiter().GetResult() is not null;
+        }
+        catch (Exception ex)
+        {
+            Log.Warning("Microsoft 365 token cache unavailable ({Error})", ex.GetType().Name);
+            return false;
+        }
+    }
+}

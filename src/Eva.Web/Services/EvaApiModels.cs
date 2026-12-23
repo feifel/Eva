@@ -163,3 +163,8 @@ public sealed record GitHubStatusDto(
     bool SignedIn, string? Login, GitHubSignInDto? Pending, string? Error);
 
 public sealed record GitHubSignInDto(string UserCode, string VerificationUri, DateTimeOffset ExpiresAt);
+
+/// <summary>GET /api/m365/status (§6.4).</summary>
+public sealed record M365StatusDto(
+    bool Enabled, bool Configured, bool Supported, bool SignedIn, string? Account,
+    bool SigningIn, bool ConsentRequired, bool BackgroundPolling, IReadOnlyList<string> Scopes, string? Error);

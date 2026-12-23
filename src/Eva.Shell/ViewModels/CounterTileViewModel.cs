@@ -3,13 +3,15 @@ using CommunityToolkit.Mvvm.ComponentModel;
 namespace Eva.Shell.ViewModels;
 
 /// <summary>One tile of the counter strip (§5.1/§5.6). Values come from GET /api/state;
-/// clicks are inert in Phase 1 (deep-link navigation is configurable, later phase).</summary>
+/// a click opens the maximized TODO list filtered by the counter's category (§16).</summary>
 public sealed partial class CounterTileViewModel : ObservableObject
 {
     public required string Id { get; init; }
 
     /// <summary>Display glyph mapped from the counter id (presentation only).</summary>
     public required string Glyph { get; init; }
+
+    public System.Windows.Input.ICommand? OpenCommand { get; init; }
 
     [ObservableProperty]
     private string _label = "";

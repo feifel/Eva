@@ -788,6 +788,24 @@ else
     add_skip "wgc-fixture-window" "Windows.Graphics.Capture is Windows-only"
 fi
 
+# -- 5d4. Phase-9b Microsoft 365: off by default; state and sign-in refuse honestly.
+m365_status=$(curl -s "$BASE_URL/api/m365/status" | python3 -c 'import json,sys;s=json.load(sys.stdin);print(str(s["enabled"]).lower(),str(s["signedIn"]).lower(),str(s["backgroundPolling"]).lower())')
+m365_signin=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/m365/signin")
+m365_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" "$BASE_URL/api/m365/signin")
+if [[ "$m365_status" == "false false false" && "$m365_signin" == "409" && "$m365_evil" == "403" ]]; then
+    add_check "m365-default-off" "true" "enabled/signedIn/backgroundPolling false; sign-in 409; foreign Origin 403"
+else
+    add_check "m365-default-off" "false" "status='$m365_status' signin=$m365_signin evil=$m365_evil"
+fi
+
+# -- 5d5. Counter click target (§16): the filtered TODO deep link is served.
+deeplink=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/?project=mail")
+if [[ "$deeplink" == "200" ]]; then
+    add_check "counter-deeplink" "true" "GET /?project=mail → 200"
+else
+    add_check "counter-deeplink" "false" "GET /?project=mail → $deeplink"
+fi
+
 # -- 5d3. Phase-8c system audio (§5.4): default off, explicit opt-in, persisted; the
 # capture provider is the synthetic fake.
 sa_state() { curl -s "$BASE_URL/api/state" | python3 -c 'import json,sys;a=json.load(sys.stdin)["audioTodo"];print(str(a["includeSystemAudio"]).lower(),str(a["systemAudioAvailable"]).lower())'; }
@@ -1275,6 +1293,8 @@ else
         EVA_VAULT_DIR="$DE_RUNTIME/vault" \
         EVA_PORT="$DE_PORT" \
         EVA_LANGUAGE=de \
+        M365__Enabled=true \
+        M365__BackgroundPolling=true \
         exec dotnet "$BACKEND_DLL"
     ) > "$RUNTIME_DIR/de.log" 2>&1 &
     DE_PID=$!
@@ -1289,6 +1309,15 @@ else
         add_check "voicetodo-default-off-noenv" "false" "German backend never became healthy"
     else
         curl -sf "$DE_URL/api/state" -o "$DE_RUNTIME/state.json" 2>/dev/null || true
+        # Enabled without tenant/client id: honest "not configured", no mock numbers, no Graph.
+        m365_de=$(curl -s "$DE_URL/api/m365/status" | python3 -c 'import json,sys;s=json.load(sys.stdin);print(str(s["enabled"]).lower(),str(s["configured"]).lower())')
+        m365_de_signin=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$DE_URL/api/m365/signin")
+        m365_de_mail=$(python3 -c 'import json,sys;c={x["id"]:x for x in json.load(open(sys.argv[1],encoding="utf-8"))["counters"]}["mail"];print(c["value"],str(c["stale"]).lower())' "$DE_RUNTIME/state.json")
+        if [[ "$m365_de" == "true false" && "$m365_de_signin" == "409" && "$m365_de_mail" == "None true" ]]; then
+            add_check "m365-not-configured" "true" "enabled without tenant/client id → configured=false, sign-in 409, mail counter unknown+stale"
+        else
+            add_check "m365-not-configured" "false" "status='$m365_de' signin=$m365_de_signin mail='$m365_de_mail'"
+        fi
         curl -sf "$DE_URL/api/search/transcripts?q=quarterly" -o "$DE_RUNTIME/transcripts.json" 2>/dev/null || true
         # Phase 8: this instance has no test seams — production-shape worklog platform,
         # recording off, so nothing is read or captured.

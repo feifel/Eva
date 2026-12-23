@@ -1,4 +1,5 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.M365;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -20,11 +21,12 @@ public static class LlmProviderFactory
 
     public static ILlmProvider Create(
         IConfiguration configuration, ILogger? logger = null, ISecretStore? secrets = null,
-        Func<ILlmProvider>? gitHubCopilot = null)
+        Func<ILlmProvider>? gitHubCopilot = null,
+        Func<ILlmProvider>? m365 = null, bool m365SignedIn = false)
     {
         var log = logger ?? NullLogger.Instance;
 
-        var name = SelectProvider(configuration, secrets?.CanWrite ?? false);
+        var name = SelectProvider(configuration, secrets?.CanWrite ?? false, m365SignedIn);
         if (string.IsNullOrWhiteSpace(name) ||
             name.Equals("mock", StringComparison.OrdinalIgnoreCase))
         {
@@ -61,21 +63,30 @@ public static class LlmProviderFactory
             return gitHubCopilot();
         }
 
-        log.LogWarning("Unknown llm:provider '{Name}' — falling back to mock (known: mock, openai-compat, github-copilot, auto)", name);
+        if (name.Equals(M365GraphProvider.ProviderId, StringComparison.OrdinalIgnoreCase) && m365 is not null)
+        {
+            log.LogInformation("LLM provider: m365-graph (Microsoft 365 Copilot, experimental beta API)");
+            return m365();
+        }
+
+        log.LogWarning("Unknown llm:provider '{Name}' — falling back to mock (known: mock, openai-compat, m365-graph, github-copilot, auto)", name);
         return new MockLlmProvider();
     }
 
     /// <summary>
     /// The configured provider name. <c>auto</c> resolves by what is configured (§6.3):
     /// GitHub Copilot (client id and a secure token store — so not on Linux), else the OpenAI-compatible endpoint, else mock.
-    /// M365 Copilot (Windows) joins the front of this chain with its provider.
+    /// M365 Copilot comes first when it is configured and already signed in (Windows).
     /// </summary>
-    public static string? SelectProvider(IConfiguration configuration, bool secretStoreAvailable)
+    public static string? SelectProvider(
+        IConfiguration configuration, bool secretStoreAvailable, bool m365SignedIn = false)
     {
         var name = configuration["llm:provider"];
         if (name is null || !name.Equals("auto", StringComparison.OrdinalIgnoreCase))
             return name;
 
+        if (m365SignedIn)
+            return M365GraphProvider.ProviderId;
         var copilot = GitHubCopilotOptions.Bind(configuration);
         if (copilot.ClientId is not null && secretStoreAvailable)
             return GitHubCopilotProvider.ProviderId;

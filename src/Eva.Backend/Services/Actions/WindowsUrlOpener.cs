@@ -55,8 +55,8 @@ public sealed class WindowsUrlOpener : IUrlOpener
         }
         catch (Exception ex) when (ex is Win32Exception or FileNotFoundException or InvalidOperationException)
         {
-            _logger.LogWarning(ex, "no handler could open the URL");
-            return new ActionOutcome(false, Error: $"could not open the URL: {ex.Message}");
+            _logger.LogWarning("no handler could open the URL ({Error})", ex.GetType().Name);
+            return new ActionOutcome(false, Error: "could not open the URL");
         }
 
         return new ActionOutcome(true, ResultText: $"Opened {url}");

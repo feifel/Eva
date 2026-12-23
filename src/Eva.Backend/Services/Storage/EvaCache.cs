@@ -30,7 +30,7 @@ public sealed class EvaCache : IDisposable
     ///     lives in the `settings` table (`wiki_embeddings_identity`); a mismatch clears
     ///     ALL vectors so old and new never mix.
     /// </summary>
-    public const int SchemaVersion = 5;
+    public const int SchemaVersion = 6;
 
     public string ConnectionString { get; }
 
@@ -103,6 +103,12 @@ public sealed class EvaCache : IDisposable
                 await MigrateV3ToV4Async(conn, ct);
             if (current < 5)
                 await MigrateV4ToV5Async(conn, ct);
+            if (current < 6 && !await ColumnExistsAsync(conn, "counters", "source", ct))
+            {
+                await using var add = conn.CreateCommand();
+                add.CommandText = "ALTER TABLE counters ADD COLUMN source TEXT;";
+                await add.ExecuteNonQueryAsync(ct);
+            }
 
             await using var set = conn.CreateCommand();
             set.CommandText = $"PRAGMA user_version = {SchemaVersion};";
@@ -694,7 +700,7 @@ public sealed class EvaCache : IDisposable
         // -- counters & settings ---------------------------------------------------
         """
         CREATE TABLE IF NOT EXISTS counters (
-          id TEXT PRIMARY KEY, value INTEGER, fetched_at TEXT, stale INTEGER DEFAULT 0
+          id TEXT PRIMARY KEY, value INTEGER, fetched_at TEXT, stale INTEGER DEFAULT 0, source TEXT
         );
         """,
         """

@@ -1,4 +1,5 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.M365;
 using Eva.Backend.Services.Storage;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -10,7 +11,7 @@ namespace Eva.Backend.Services.Counters;
 /// Refreshes the status counters (§5.6) on a schedule — the API only READS the cache.
 /// BackgroundService + PeriodicTimer per §6.8; per-counter intervals (mock-bar values,
 /// configurable later via settings):
-/// mail/teams 10 min, jira_new 60 min, roadmap_ready 4 h.
+/// mail 60 min, teams 10 min, jira_new 60 min, roadmap_ready 4 h.
 /// A failing provider leaves the cached value in place and marks it stale.
 /// </summary>
 public sealed class CounterRefreshService : BackgroundService
@@ -19,7 +20,7 @@ public sealed class CounterRefreshService : BackgroundService
     public static readonly IReadOnlyDictionary<string, TimeSpan> Intervals =
         new Dictionary<string, TimeSpan>(StringComparer.OrdinalIgnoreCase)
         {
-            ["mail"] = TimeSpan.FromMinutes(10),
+            ["mail"] = TimeSpan.FromMinutes(60), // §5.6
             ["teams"] = TimeSpan.FromMinutes(10),
             ["jira_new"] = TimeSpan.FromMinutes(60),
             ["roadmap_ready"] = TimeSpan.FromHours(4),
@@ -28,6 +29,8 @@ public sealed class CounterRefreshService : BackgroundService
     private static readonly TimeSpan MasterTick = TimeSpan.FromSeconds(60);
 
     private readonly IEnumerable<ICounterProvider> _providers;
+    private readonly Func<string, int, int, CancellationToken, Task>? _onIncrement;
+    private readonly HashSet<string> _failing = new(StringComparer.Ordinal);
     private readonly CountersRepository _repository;
     private readonly Func<DateTimeOffset> _clock;
     private readonly ILogger<CounterRefreshService> _logger;
@@ -36,8 +39,10 @@ public sealed class CounterRefreshService : BackgroundService
         IEnumerable<ICounterProvider> providers,
         CountersRepository repository,
         Func<DateTimeOffset>? clock = null,
-        ILogger<CounterRefreshService>? logger = null)
+        ILogger<CounterRefreshService>? logger = null,
+        Func<string, int, int, CancellationToken, Task>? onIncrement = null)
     {
+        _onIncrement = onIncrement;
         _providers = providers;
         _repository = repository;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
@@ -49,6 +54,7 @@ public sealed class CounterRefreshService : BackgroundService
     {
         var now = _clock();
         var cached = await _repository.GetAllAsync(ct);
+        var sources = await _repository.GetSourcesAsync(ct);
 
         foreach (var provider in _providers)
         {
@@ -56,24 +62,34 @@ public sealed class CounterRefreshService : BackgroundService
                 ? configured
                 : TimeSpan.FromMinutes(10);
 
-            if (cached.TryGetValue(provider.Id, out var entry) && now - entry.FetchedAt < interval)
+            // A cached number of a live counter counts only if a live source produced it;
+            // an unknown or mock value is re-checked on every tick.
+            var live = sources.GetValueOrDefault(provider.Id)?.StartsWith("m365:", StringComparison.Ordinal) == true;
+            if (cached.TryGetValue(provider.Id, out var entry) && now - entry.FetchedAt < interval &&
+                (provider is not ICategorisedCounter || (entry.Value is not null && live)))
                 continue;
 
+            CounterValue value;
             try
             {
-                var value = await provider.GetAsync(ct);
+                value = await provider.GetAsync(ct);
                 // Stamp with the SERVICE clock (single time source; in production
                 // identical to DateTimeOffset.UtcNow, testable with an injected clock).
-                await _repository.UpsertAsync(provider.Id, value.Value, _clock(), value.Stale, ct);
+                await _repository.UpsertAsync(provider.Id, value.Value, _clock(), value.Stale, ct, value.Source);
+                _failing.Remove(provider.Id);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Counter provider '{Id}' failed — keeping cached value", provider.Id);
+                if (_failing.Add(provider.Id)) // once per outage, not on every retry
+                    _logger.LogWarning(ex, "Counter provider '{Id}' failed — keeping cached value", provider.Id);
                 if (cached.TryGetValue(provider.Id, out var previous))
                 {
                     try
                     {
-                        await _repository.UpsertAsync(provider.Id, previous.Value, previous.FetchedAt, stale: true, ct);
+                        // A mock number is never shown as a stale live one.
+                        var keep = provider is not ICategorisedCounter || live ? previous.Value : null;
+                        await _repository.UpsertAsync(provider.Id, keep, previous.FetchedAt, stale: true, ct,
+                            sources.GetValueOrDefault(provider.Id));
                     }
                     catch (Exception fallbackEx)
                     {
@@ -81,6 +97,25 @@ public sealed class CounterRefreshService : BackgroundService
                         // the remaining providers and, from ExecuteAsync, the host.
                         _logger.LogError(fallbackEx, "Could not persist stale fallback for counter '{Id}'", provider.Id);
                     }
+                }
+                continue;
+            }
+
+            // §16: every increment of a live counter becomes todo input. No baseline across
+            // sources (first value, mock values, another account).
+            if (_onIncrement is not null && provider is ICategorisedCounter &&
+                value.Source is not null && sources.GetValueOrDefault(provider.Id) == value.Source &&
+                cached.TryGetValue(provider.Id, out var before) &&
+                before.Value is { } old && value.Value is { } current && current > old)
+            {
+                try
+                {
+                    await _onIncrement(provider.Id, current - old, current, ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // The counter stays updated: rolling it back would repeat the todo.
+                    _logger.LogError(ex, "Counter todo for '{Id}' failed", provider.Id);
                 }
             }
         }

@@ -43,6 +43,7 @@
             <DataTemplate DataType="vm:CounterTileViewModel">
               <Button Classes="counter-tile"
                       ToolTip.Tip="{Binding Label}"
+                      Command="{Binding OpenCommand}"
                       Opacity="{Binding TileOpacity}"
                       Padding="8,4" CornerRadius="6">
                 <StackPanel Orientation="Horizontal" Spacing="6">

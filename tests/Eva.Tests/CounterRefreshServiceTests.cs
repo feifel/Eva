@@ -89,15 +89,16 @@ public sealed class CounterRefreshServiceTests : IDisposable
         await service.RefreshDueAsync();
         Assert.All(providers.Values, p => Assert.Equal(1, p.Calls));
 
-        clock.Now = clock.Now.AddMinutes(11); // mail/teams due (10 min), jira/roadmap not
+        clock.Now = clock.Now.AddMinutes(11); // teams due (10 min), mail/jira/roadmap not
         await service.RefreshDueAsync();
-        Assert.Equal(2, providers["mail"].Calls);
+        Assert.Equal(1, providers["mail"].Calls);
         Assert.Equal(2, providers["teams"].Calls);
         Assert.Equal(1, providers["jira_new"].Calls);
         Assert.Equal(1, providers["roadmap_ready"].Calls);
 
-        clock.Now = clock.Now.AddMinutes(50); // t=61 min: jira due (60 min), roadmap (4 h) not
+        clock.Now = clock.Now.AddMinutes(50); // t=61 min: mail/jira due (60 min), roadmap (4 h) not
         await service.RefreshDueAsync();
+        Assert.Equal(2, providers["mail"].Calls);
         Assert.Equal(2, providers["jira_new"].Calls);
         Assert.Equal(1, providers["roadmap_ready"].Calls);
 
@@ -115,7 +116,7 @@ public sealed class CounterRefreshServiceTests : IDisposable
 
         var failing = new FailingCounter("mail");
         var retry = new CounterRefreshService([failing], _repository, clock: () => clock.Now);
-        clock.Now = clock.Now.AddMinutes(11);
+        clock.Now = clock.Now.AddMinutes(61);
         await retry.RefreshDueAsync();
 
         var cached = await _repository.GetAllAsync();
