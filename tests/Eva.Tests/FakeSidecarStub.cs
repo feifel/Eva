@@ -155,8 +155,8 @@ public sealed class StubVoiceSidecarHost : IVoiceSidecarHost
 /// <summary>Playback stub reporting "no player available" (drives the 503 path).</summary>
 public sealed class NoAudioPlayback : IAudioPlayback
 {
-    public Task<System.Diagnostics.Process?> PlayTrackedAsync(string wavPath, CancellationToken ct = default) =>
-        Task.FromResult<System.Diagnostics.Process?>(null);
+    public Task<bool> PlayAsync(byte[] wav, CancellationToken ct = default) =>
+        Task.FromResult(false);
 
     public ValueTask StopAllAsync() => ValueTask.CompletedTask;
 }

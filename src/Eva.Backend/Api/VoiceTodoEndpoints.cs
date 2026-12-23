@@ -27,6 +27,24 @@ public static class VoiceTodoEndpoints
             return Results.Json(ToDto(snapshot));
         });
 
+        // -- §5.4 "Include system audio" opt-in (persisted, default off) -----------------------
+        api.MapPost("/voice/system-audio", async (
+            [FromBody] VoiceTodoListenRequestDto? dto,
+            AudioTodoService audioTodo,
+            CancellationToken ct) =>
+        {
+            if (dto?.Enabled is not { } include)
+                return Results.BadRequest(new { error = "'enabled' (true/false) is required" });
+            try
+            {
+                return Results.Json(ToDto(await audioTodo.SetIncludeSystemAudioAsync(include, ct)));
+            }
+            catch (NotSupportedException ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status501NotImplemented);
+            }
+        });
+
         // -- voice proposals (§5.4 one-click accept/edit/reject) ------------------------------
         api.MapGet("/voice/proposals", async (
             string? status,
@@ -138,7 +156,9 @@ public static class VoiceTodoEndpoints
 
     private static AudioTodoDto ToDto(AudioTodoStateSnapshot snapshot) =>
         new(snapshot.Enabled, snapshot.Capturing, snapshot.LastChunkAt,
-            snapshot.SttAvailable, snapshot.Language);
+            snapshot.SttAvailable, snapshot.Language,
+            snapshot.IncludeSystemAudio, snapshot.SystemAudioAvailable,
+            snapshot.CaptureError, snapshot.SystemAudioError);
 
     private static VoiceProposalDto ToDto(VoiceProposal proposal) =>
         new(proposal.Id, proposal.Status, proposal.Title, proposal.Notes, proposal.Due,

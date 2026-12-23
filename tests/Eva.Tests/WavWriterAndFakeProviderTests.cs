@@ -152,16 +152,6 @@ public sealed class WavWriterAndFakeProviderTests
         Assert.False(capture.IsRecording); // finalized after the stream ends
     }
 
-    [Fact]
-    public async Task CaptureSystemAudioAsync_NotImplementedOnLinux()
-    {
-        await using var capture = new FakeAudioCaptureProvider();
-        Assert.Throws<NotSupportedException>(() =>
-        {
-            // The throw happens at enumeration start (synchronous method surface).
-            var _ = capture.CaptureSystemAudioAsync();
-        });
-    }
 
     // -- helpers ---------------------------------------------------------------------------------
 

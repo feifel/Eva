@@ -114,4 +114,8 @@ public sealed record AudioTodoDto(
     bool Capturing,
     DateTimeOffset? LastChunkAt,
     bool? SttAvailable,
-    string Language);
+    string Language,
+    bool IncludeSystemAudio = false,
+    bool SystemAudioAvailable = false,
+    string? CaptureError = null,
+    string? SystemAudioError = null);

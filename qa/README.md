@@ -55,6 +55,12 @@ backend) and `widget-screen-attach` (Screen chip click; widget excluded from cap
 The shell runs with `EVA_SHELL_OVERLAY_BACKDROP=synthetic` (opaque overlay, so its screenshot
 holds no user content); the overlays briefly cover the screen during these two checks.
 
+## Audio (Phase 8c)
+
+The harness exports `Audio__Provider=fake` (and on Windows `Audio__Playback=silent`): it never
+opens the microphone or system audio. `audio-system-setting` covers the opt-in. Real WASAPI
+capture and playback are manual checks.
+
 ## Checks
 
 | Check | Was geprüft wird |

@@ -75,13 +75,13 @@ public sealed class VoiceService
 
     // -- state (§5.1/§5.4 UI indicators) ------------------------------------------
 
-    public bool IsRecording => _capture.IsRecording;
+    public bool IsRecording => _recordingActive && _capture.IsRecording;
 
     public bool SidecarRunning => _sidecar.IsRunning;
 
-    public TimeSpan Elapsed => _capture.Elapsed;
+    public TimeSpan Elapsed => _recordingActive ? _capture.Elapsed : TimeSpan.Zero;
 
-    public float PeakLevel => _capture.PeakLevel;
+    public float PeakLevel => _recordingActive ? _capture.PeakLevel : 0f;
 
     public string DefaultVoice => _options.DefaultVoice;
 
@@ -203,24 +203,19 @@ public sealed class VoiceService
             return new SpeakOutcome(false, resolvedVoice, resolvedLanguage,
                 speech.SampleRateHz, EstimateWavDurationSeconds(speech.Wav), speech.Wav);
 
-        // Transient temp file — deleted by the playback service when the player exits (§9).
-        string tempPath;
+        bool played;
         try
         {
-            tempPath = await WriteTransientWavAsync(speech.Wav, ct).ConfigureAwait(false);
+            played = await _playback.PlayAsync(speech.Wav, ct).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (IOException ex)
         {
             throw new VoiceSidecarException(500, $"failed to stage audio for playback: {ex.Message}");
         }
 
-        var process = await _playback.PlayTrackedAsync(tempPath, ct).ConfigureAwait(false);
-        if (process is null)
-        {
-            TryDelete(tempPath);
+        if (!played)
             throw new VoiceSidecarException(503,
-                "no audio playback tool found (pw-play or paplay) — cannot play the spoken text");
-        }
+                "no audio output available (player or output device) — cannot play the spoken text");
 
         return new SpeakOutcome(true, resolvedVoice, resolvedLanguage,
             speech.SampleRateHz, EstimateWavDurationSeconds(speech.Wav), null);

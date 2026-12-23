@@ -215,8 +215,18 @@ public partial class WidgetViewModel : ObservableObject
 
     /// <summary>🎙 Audio→TODO chip tooltip (§5.4) — explains the rolling capture while
     /// it is live, otherwise the feature blurb.</summary>
+    /// <summary>System audio is part of the Audio→TODO capture — shown on the chip (§5.4).</summary>
+    [ObservableProperty]
+    private bool _audioIncludesSystem;
+
+    partial void OnAudioIncludesSystemChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ToggleAudioLabel));
+        OnPropertyChanged(nameof(TooltipAudioTodo));
+    }
+
     public string TooltipAudioTodo => AudioTodoCapturing
-        ? Strings.Get("tooltip.audioTodo.capturing")
+        ? Strings.Get(AudioIncludesSystem ? "tooltip.audioTodo.capturingSystem" : "tooltip.audioTodo.capturing")
         : Strings.Get("tooltip.audioTodo");
 
     /// <summary>
@@ -232,7 +242,8 @@ public partial class WidgetViewModel : ObservableObject
     public bool IsTalkAvailable => !IsTranscribing && (IsRecording || !AudioTodoActive);
 
     public string ToggleRecLabel => Strings.Get("toggle.rec");
-    public string ToggleAudioLabel => Strings.Get("toggle.audio");
+    public string ToggleAudioLabel =>
+        Strings.Get(AudioIncludesSystem ? "toggle.audio.system" : "toggle.audio");
     public string ToggleMaximizedLabel => Strings.Get("toggle.maximized");
     public string TooltipMinimize => Strings.Get("tooltip.minimize");
     public string TooltipClose => Strings.Get("tooltip.close");
@@ -451,10 +462,28 @@ public partial class WidgetViewModel : ObservableObject
         var audioTodo = snapshot.AudioTodo;
         AudioTodoEnabled = audioTodo?.Enabled ?? false;
         AudioTodoCapturing = audioTodo?.Capturing ?? false;
+        AudioIncludesSystem = audioTodo is { IncludeSystemAudio: true, SystemAudioError: null };
+        ShowCaptureError(audioTodo is { Enabled: true } ? audioTodo.CaptureError : null);
 
         IsConnected = true;
         StatusText = "";
         VersionText = snapshot.Version;
+    }
+
+    private string? _captureErrorHint;
+
+    /// <summary>Touches the hint strip only when the error changes, so polling does not
+    /// overwrite newer hints; a resolved error removes its own message.</summary>
+    private void ShowCaptureError(string? code)
+    {
+        var hint = code is null ? null : Strings.Get("audio.error." + code);
+        if (hint == _captureErrorHint)
+            return;
+        if (hint is not null)
+            VoiceHintText = hint;
+        else if (VoiceHintText == _captureErrorHint)
+            VoiceHintText = null;
+        _captureErrorHint = hint;
     }
 
     /// <summary>Backend unreachable — keep last known state, show the subtle hint.</summary>

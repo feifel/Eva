@@ -32,6 +32,8 @@ public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCapture
         _channels = channels;
     }
 
+    public bool SupportsSystemAudio => true; // synthetic: nothing is ever captured
+
     // -- IMicrophoneCapture ----------------------------------------------------------
 
     public bool IsRecording => _session is { } session && !session.Finished;
@@ -103,9 +105,6 @@ public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCapture
 
         _ = await StopAsync(CancellationToken.None).ConfigureAwait(false);
     }
-
-    public IAsyncEnumerable<AudioChunk> CaptureSystemAudioAsync(CancellationToken ct = default) =>
-        throw new NotSupportedException("System-audio loopback is not implemented in Phases 0–6 (§6.2).");
 
     // -- synthesis ---------------------------------------------------------------------
 

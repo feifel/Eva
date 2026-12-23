@@ -36,13 +36,20 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
 
     // -- IMicrophoneCapture ----------------------------------------------------------
 
-    public bool IsRecording => _session is { } session && !session.Finished;
+    /// <summary>A Talk recording is live (the rolling stream does not count).</summary>
+    public bool IsRecording => _session is { Finished: false, Sink.IsStream: false };
+
+    /// <summary>An expired Talk recording that a rolling stream displaced.</summary>
+    private MicrophoneCaptureResult? _heldTalk;
 
     public TimeSpan Elapsed => _session is { } session ? session.GetElapsed() : TimeSpan.Zero;
 
     public float PeakLevel => _session?.Peak ?? 0f;
 
-    public async Task StartAsync(MicrophoneCaptureOptions? options = null, CancellationToken ct = default)
+    public Task StartAsync(MicrophoneCaptureOptions? options = null, CancellationToken ct = default) =>
+        StartCoreAsync(options, stream: false, ct);
+
+    private async Task StartCoreAsync(MicrophoneCaptureOptions? options, bool stream, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         await _sessionGate.WaitAsync(ct).ConfigureAwait(false);
@@ -68,8 +75,16 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
             foreach (var argument in arguments)
                 psi.ArgumentList.Add(argument);
 
+            if (stream && _session is { Sink.IsStream: false } expired)
+            {
+                if (expired.ReaderTask is not null)
+                    await expired.ReaderTask.ConfigureAwait(false);
+                _heldTalk = BuildResult(expired);
+                _session = null;
+            }
+
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
-            var session = new RecordingSession(capture, process, _log);
+            var session = new RecordingSession(capture, process, _log, new PcmSink(stream));
             process.ErrorDataReceived += (_, e) =>
             {
                 if (e.Data is not null)
@@ -123,6 +138,14 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
         try
         {
             var session = _session;
+            if (_heldTalk is { } held && session is null or { Sink.IsStream: true })
+            {
+                _heldTalk = null;
+                return held;
+            }
+
+            if (session is { Sink.IsStream: true })
+                throw new InvalidOperationException("No microphone recording in progress");
             if (session is null)
                 return _lastResult ?? throw new InvalidOperationException("No microphone recording in progress");
 
@@ -186,7 +209,7 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
         var effective = options ?? new MicrophoneCaptureOptions();
         if (string.IsNullOrWhiteSpace(effective.Device))
             effective = effective with { Device = _defaultDevice };
-        await StartAsync(effective, ct).ConfigureAwait(false);
+        await StartCoreAsync(effective, stream: true, ct).ConfigureAwait(false);
 
         // m7 (review round): no `_session!` — a concurrent StopAsync (or a tool that
         // died during the startup grace) leaves the session null; surface that as a
@@ -195,12 +218,7 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
             ?? throw new InvalidOperationException(
                 "microphone capture session ended before streaming could start (concurrent stop?)");
 
-        // m7: the chunk channel is created LAZILY, only for this streaming surface —
-        // Talk sessions (IMicrophoneCapture) never allocate one (it used to be an
-        // unbounded channel every Talk recording fed into, growing without bound).
-        var channel = session.EnsureChunkChannel();
-        if (session.Finished)
-            channel.Writer.TryComplete(); // the reader already ended before we subscribed
+        var channel = session.Sink.Chunks!;
 
         var format = $"audio/x-pcm;rate={session.Options.SampleRateHz};channels={session.Options.Channels};bits=16";
         try
@@ -211,16 +229,28 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
         finally
         {
             // Caller stopped enumerating (or cancelled) — finalize the recording.
-            try { _ = await StopAsync(CancellationToken.None).ConfigureAwait(false); }
+            try { await StopStreamAsync(session).ConfigureAwait(false); }
             catch (Exception ex) { _log.LogWarning(ex, "Microphone capture finalize failed"); }
         }
     }
 
-    /// <inheritdoc />
-    public IAsyncEnumerable<AudioChunk> CaptureSystemAudioAsync(CancellationToken ct = default) =>
-        throw new NotSupportedException(
-            "System-audio loopback is not implemented on Linux in Phases 0–6 (§6.2: PipeWire " +
-            "monitor source lands with the Windows capture work); microphone only for now.");
+    private async Task StopStreamAsync(RecordingSession session)
+    {
+        await _sessionGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            session.StopSignal.Cancel();
+            await TerminateAsync(session.Process).ConfigureAwait(false);
+            if (session.ReaderTask is not null)
+                await session.ReaderTask.ConfigureAwait(false);
+            if (ReferenceEquals(_session, session))
+                _session = null;
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
 
     // -- internals ---------------------------------------------------------------------
 
@@ -282,7 +312,6 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
         {
             var stream = session.Process.StandardOutput.BaseStream;
             var buffer = new byte[ReadBufferSize];
-            var pcm = new List<byte[]>();
 
             while (true)
             {
@@ -302,25 +331,18 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
                 var chunk = buffer.AsMemory(0, read);
                 session.UpdatePeak(chunk.Span);
                 var copy = chunk.ToArray();
-                pcm.Add(copy);
-                session.ChunkChannel?.Writer.TryWrite(copy);
-            }
-
-            lock (session.PcmLock)
-            {
-                foreach (var part in pcm)
-                    session.Buffer.Write(part, 0, part.Length);
+                session.Sink.Add(copy);
             }
 
             session.FinalElapsed = session.Stopwatch.Elapsed;
             session.Finished = true;
-            session.ChunkChannel?.Writer.Complete();
+            session.Sink.Complete();
         }
         catch (Exception ex)
         {
             session.FinalElapsed = session.Stopwatch.Elapsed;
             session.Finished = true;
-            session.ChunkChannel?.Writer.Complete();
+            session.Sink.Complete();
             _log.LogWarning(ex, "Capture reader ended unexpectedly");
         }
     }
@@ -372,7 +394,7 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
 
     private MicrophoneCaptureResult BuildResult(RecordingSession session)
     {
-        var pcm = session.Buffer.ToArray();
+        var pcm = session.Sink.Retained();
         var bytesPerSecond = session.Options.SampleRateHz * session.Options.Channels * WavWriter.BytesPerSample;
         var duration = session.FinalElapsed > TimeSpan.Zero
             ? session.FinalElapsed
@@ -382,28 +404,53 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
         return new MicrophoneCaptureResult(wav, session.Options.SampleRateHz, session.Options.Channels, duration);
     }
 
+    /// <summary>Where captured PCM goes. A Talk recording retains it; a rolling stream
+    /// retains NOTHING and only feeds a bounded channel (§6.1, §8).</summary>
+    internal sealed class PcmSink(bool stream)
+    {
+        internal const int Capacity = 2000;
+        private readonly System.IO.MemoryStream _buffer = new();
+
+        public bool IsStream => stream;
+        public long RetainedBytes => _buffer.Length;
+
+        public Channel<byte[]>? Chunks { get; } = stream
+            ? Channel.CreateBounded<byte[]>(new BoundedChannelOptions(Capacity)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+            })
+            : null;
+
+        public void Add(byte[] pcm)
+        {
+            if (Chunks is not null)
+                Chunks.Writer.TryWrite(pcm);
+            else
+                lock (_buffer)
+                    _buffer.Write(pcm);
+        }
+
+        public void Complete() => Chunks?.Writer.TryComplete();
+
+        public byte[] Retained()
+        {
+            lock (_buffer)
+                return _buffer.ToArray();
+        }
+    }
+
     private sealed class RecordingSession(
         MicrophoneCaptureOptions options,
         Process process,
-        ILogger log)
+        ILogger log,
+        PcmSink sink)
     {
         public MicrophoneCaptureOptions Options { get; } = options;
         public Process Process { get; } = process;
         public Stopwatch Stopwatch { get; } = Stopwatch.StartNew();
-        public System.IO.MemoryStream Buffer { get; } = new();
-        public object PcmLock { get; } = new();
+        public PcmSink Sink { get; } = sink;
         public CancellationTokenSource StopSignal { get; } = new();
 
-        /// <summary>
-        /// Rolling-chunk tee for the streaming surface (§7) — LAZY (m7, review round):
-        /// only <see cref="EnsureChunkChannel"/> creates it, and only the streaming
-        /// caller does. Talk sessions (IMicrophoneCapture) never allocate one, so an
-        /// unbounded channel can no longer grow behind a recording nobody streams.
-        /// </summary>
-        public Channel<byte[]>? ChunkChannel { get; private set; }
-
-        public Channel<byte[]> EnsureChunkChannel() =>
-            ChunkChannel ??= Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
         public Task? ReaderTask { get; set; }
         public Task? WatchdogTask { get; set; }
         public volatile bool Finished;

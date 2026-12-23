@@ -17,7 +17,11 @@ public sealed record AudioTodoDto(
     bool Capturing,
     DateTimeOffset? LastChunkAt,
     bool? SttAvailable,
-    string Language);
+    string Language,
+    bool IncludeSystemAudio = false,
+    bool SystemAudioAvailable = false,
+    string? CaptureError = null,
+    string? SystemAudioError = null);
 
 /// <summary>
 /// Body of <c>POST /api/voice/todo-listen</c> (§5.4 toggle). Absent body (or absent

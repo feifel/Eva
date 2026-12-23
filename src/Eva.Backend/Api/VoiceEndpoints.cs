@@ -1,3 +1,4 @@
+using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Processes;
 using Eva.Backend.Services.Voice;
 using Microsoft.AspNetCore.Mvc;
@@ -43,6 +44,10 @@ public static class VoiceEndpoints
             {
                 return ServiceUnavailable(ex);
             }
+            catch (AudioCaptureException ex)
+            {
+                return Error(StatusCodes.Status503ServiceUnavailable, ex.Message, "service_unavailable_error");
+            }
         });
 
         api.MapPost("/voice/record/stop", async (VoiceService voice, CancellationToken ct) =>
@@ -53,6 +58,10 @@ public static class VoiceEndpoints
                 // few seconds (model load) — the client timeout is generous by design.
                 var transcript = await voice.StopRecordingAsync(ct);
                 return Results.Json(transcript); // {text, language, duration_s}
+            }
+            catch (AudioCaptureException ex)
+            {
+                return Error(StatusCodes.Status503ServiceUnavailable, ex.Message, "service_unavailable_error");
             }
             catch (InvalidOperationException ex)
             {

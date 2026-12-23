@@ -45,7 +45,11 @@ public sealed record AudioTodoDto(
     bool Capturing,
     DateTimeOffset? LastChunkAt,
     bool? SttAvailable,
-    string Language);
+    string Language,
+    bool IncludeSystemAudio = false,
+    bool SystemAudioAvailable = false,
+    string? CaptureError = null,
+    string? SystemAudioError = null);
 
 /// <summary>Body of POST /api/voice/todo-listen (§5.4 toggle) — an explicit value
 /// sets the state (the widget always sends the inverse of what it displays).</summary>

@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Audio;
 using Eva.Backend.Services.State;
 using Microsoft.Extensions.Hosting;
@@ -26,7 +27,11 @@ public sealed record AudioTodoStateSnapshot(
     bool Capturing,
     DateTimeOffset? LastChunkAt,
     bool? SttAvailable,
-    string Language);
+    string Language,
+    bool IncludeSystemAudio = false,
+    bool SystemAudioAvailable = false,
+    string? CaptureError = null,
+    string? SystemAudioError = null);
 
 /// <summary>
 /// The Audio→TODO pipeline driver (§5.4, Phase 5 Unit 2): the toggle arms a rolling
@@ -105,8 +110,11 @@ public sealed class AudioTodoService : BackgroundService
         TranscriptVaultService transcripts,
         EvaStateService state,
         EvaEventHub events,
-        ILogger<AudioTodoService>? logger = null)
+        ILogger<AudioTodoService>? logger = null,
+        SystemAudioOptIn? optIn = null)
     {
+        _optIn = optIn;
+        _includeSystemAudio = capture.SupportsSystemAudio && optIn?.Load() == true;
         _capture = capture;
         _microphone = microphone;
         _client = client;
@@ -116,6 +124,53 @@ public sealed class AudioTodoService : BackgroundService
         _state = state;
         _events = events;
         _logger = logger ?? NullLogger<AudioTodoService>.Instance;
+    }
+
+    private readonly SystemAudioOptIn? _optIn;
+    private volatile bool _includeSystemAudio;
+    private volatile string? _captureError;
+    private volatile string? _systemAudioError;
+
+    public bool SystemAudioAvailable => _capture.SupportsSystemAudio;
+
+    /// <summary>Stores the opt-in. A running capture restarts so it applies at once; the
+    /// partial chunk is dropped. One gate hold: a concurrent "off" cannot be undone.</summary>
+    public async Task<AudioTodoStateSnapshot> SetIncludeSystemAudioAsync(bool include, CancellationToken ct = default)
+    {
+        if (include && !SystemAudioAvailable)
+            throw new NotSupportedException("system audio capture is not available on this platform yet");
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var changed = _includeSystemAudio != include;
+            if (!include)
+                _includeSystemAudio = false; // revoking applies even if persisting fails
+            var restart = changed && _enabled;
+            try
+            {
+                _optIn?.Save(include);
+                _includeSystemAudio = include;
+            }
+            finally
+            {
+                if (restart)
+                {
+                    await StopLoopAsync().ConfigureAwait(false); // not cancellable from here on
+                    _systemAudioError = null;
+                    StartLoop();
+                    SyncRecordingIndicator();
+                }
+
+                PublishState();
+            }
+
+            return Snapshot();
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     // -- state ----------------------------------------------------------------------------
@@ -139,7 +194,8 @@ public sealed class AudioTodoService : BackgroundService
     public AudioTodoStateSnapshot Snapshot()
     {
         lock (_chunkStateLock)
-            return new AudioTodoStateSnapshot(_enabled, _capturing, _lastChunkAt, _sttAvailable, Language);
+            return new AudioTodoStateSnapshot(_enabled, _capturing, _lastChunkAt, _sttAvailable, Language,
+                _includeSystemAudio, SystemAudioAvailable, _captureError, _systemAudioError);
     }
 
     // -- toggle (§5.4) -------------------------------------------------------------------------
@@ -159,46 +215,29 @@ public sealed class AudioTodoService : BackgroundService
             if (_enabled == enabled)
                 return Snapshot();
 
-            _enabled = enabled;
             if (enabled)
             {
                 // Health probe first: the resolver lazy-starts the sidecar on first use
                 // (§6.5). A failed probe does NOT block capture — chunks flush with
-                // sttAvailable=false until the sidecar recovers.
+                // sttAvailable=false until the sidecar recovers. A cancelled probe leaves
+                // the feature off.
                 var stt = await ProbeSttAsync(ct).ConfigureAwait(false);
                 lock (_chunkStateLock)
                     _sttAvailable = stt;
-                _loopCts = new CancellationTokenSource();
-                _loopTask = Task.Run(() => RunCaptureLoopAsync(_loopCts.Token));
-                _capturing = true;
+                _captureError = null;
+                _systemAudioError = null;
+                _enabled = true;
+                StartLoop();
                 _logger.LogInformation(
                     "Audio→TODO enabled (chunk {ChunkSeconds}s, STT language {Language}, sttAvailable {Stt})",
                     _options.ChunkSeconds, Language, stt);
             }
             else
             {
-                _capturing = false;
-                var cts = _loopCts;
-                var task = _loopTask;
-                _loopCts = null;
-                _loopTask = null;
-                cts?.Cancel();
-                if (task is not null)
-                {
-                    // Bounded drain — the loop's exit drops the partial chunk (RAM-only).
-                    var deadline = DateTime.UtcNow + DrainTimeout;
-                    while (!task.IsCompleted && DateTime.UtcNow < deadline)
-                        await Task.Delay(100, CancellationToken.None).ConfigureAwait(false);
-                    if (!task.IsCompleted)
-                        _logger.LogWarning(
-                            "capture loop outlived the {Seconds}s drain — a wedged call may outlive the toggle; torn down at shutdown",
-                            DrainTimeout.TotalSeconds);
-                }
-                // m6 (code review phase 5): dispose the CTS once drained. If the loop
-                // is wedged past the deadline, defer disposal (disposing a token while
-                // registrations are in flight is unsafe) — the process teardown owns it.
-                if (cts is not null && (task is null || task.IsCompleted))
-                    cts.Dispose();
+                _enabled = false;
+                await StopLoopAsync().ConfigureAwait(false);
+                _captureError = null;
+                _systemAudioError = null;
                 _logger.LogInformation("Audio→TODO disabled — capture stopped, partial chunk discarded");
             }
 
@@ -210,6 +249,40 @@ public sealed class AudioTodoService : BackgroundService
         {
             _gate.Release();
         }
+    }
+
+    private void StartLoop()
+    {
+        var cts = _loopCts = new CancellationTokenSource();
+        _capturing = true;
+        _loopTask = Task.Run(() => RunCaptureLoopAsync(cts.Token));
+    }
+
+    private async Task StopLoopAsync()
+    {
+        _capturing = false;
+        var cts = _loopCts;
+        var task = _loopTask;
+        _loopCts = null;
+        _loopTask = null;
+        cts?.Cancel();
+        if (task is not null)
+        {
+            // Bounded drain — the loop's exit drops the partial chunk (RAM-only).
+            var deadline = DateTime.UtcNow + DrainTimeout;
+            while (!task.IsCompleted && DateTime.UtcNow < deadline)
+                await Task.Delay(100, CancellationToken.None).ConfigureAwait(false);
+            if (!task.IsCompleted)
+                _logger.LogWarning(
+                    "capture loop outlived the {Seconds}s drain — a wedged call may outlive the toggle; torn down at shutdown",
+                    DrainTimeout.TotalSeconds);
+        }
+        // m6 (code review phase 5): dispose the CTS once drained. If the loop
+        // is wedged past the deadline, defer disposal (disposing a token while
+        // registrations are in flight is unsafe) — the process teardown owns it.
+        if (cts is not null && (task is null || task.IsCompleted))
+            cts.Dispose();
+        _capturing = false; // a late first chunk must not leave the indicator on
     }
 
     /// <summary>
@@ -245,6 +318,10 @@ public sealed class AudioTodoService : BackgroundService
                 lastChunkAt,
                 sttAvailable,
                 language = Language,
+                includeSystemAudio = _includeSystemAudio,
+                systemAudioAvailable = SystemAudioAvailable,
+                captureError = _captureError,
+                systemAudioError = _systemAudioError,
             },
             DateTimeOffset.UtcNow));
     }
@@ -343,6 +420,8 @@ public sealed class AudioTodoService : BackgroundService
             {
                 await foreach (var chunk in GetChunkSourceAsync(ct))
                 {
+                    if (!_capturing && !ct.IsCancellationRequested)
+                        SetCapturing(true, error: null); // the device is back
                     chunkStartedAt ??= DateTimeOffset.UtcNow;
                     pcm.Write(chunk.Data.Span);
 
@@ -359,10 +438,19 @@ public sealed class AudioTodoService : BackgroundService
             {
                 break; // toggle-off / shutdown — the finally-equivalent below drops the buffer
             }
+            catch (AudioCaptureException ex) when (!ct.IsCancellationRequested)
+            {
+                // Honest state: the indicator goes off until audio flows again.
+                if (_captureError != Code(ex))
+                    _logger.LogWarning("audio capture unavailable ({Kind}): {Message}", ex.Kind, ex.Message);
+                SetCapturing(false, Code(ex));
+            }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex,
                     "rolling capture enumeration ended unexpectedly — restarting in {Delay}", RestartDelay);
+                if (!ct.IsCancellationRequested)
+                    SetCapturing(false, "failed");
             }
 
             if (ct.IsCancellationRequested || !_enabled)
@@ -377,6 +465,25 @@ public sealed class AudioTodoService : BackgroundService
         pcm.SetLength(0);
     }
 
+    private void SetCapturing(bool capturing, string? error)
+    {
+        var changed = _capturing != capturing || _captureError != error;
+        _capturing = capturing;
+        _captureError = error;
+        if (!changed)
+            return;
+        SyncRecordingIndicator();
+        PublishState();
+    }
+
+    private static string Code(AudioCaptureException ex) => ex.Kind switch
+    {
+        AudioErrorKind.NoDevice => "noDevice",
+        AudioErrorKind.AccessDenied => "accessDenied",
+        AudioErrorKind.DeviceLost => "deviceLost",
+        _ => "failed",
+    };
+
     /// <summary>
     /// The chunk source: the E2E fixture when the seam is enabled (QA only — §13),
     /// otherwise the live microphone with a long-running session (no max-duration cap).
@@ -390,11 +497,33 @@ public sealed class AudioTodoService : BackgroundService
             yield break;
         }
 
+        // A fresh session reopens the loopback: forget the previous session's failure.
+        if (_systemAudioError is not null)
+        {
+            _systemAudioError = null;
+            PublishState();
+        }
+
         await foreach (var chunk in _capture.CaptureMicrophoneAsync(ct, new MicrophoneCaptureOptions
         {
             SampleRateHz = CaptureSampleRateHz,
             Channels = CaptureChannels,
             MaxDuration = null, // rolling session: runs until the toggle turns off
+            IncludeSystemAudio = _includeSystemAudio,
+            SystemAudioFailed = ex =>
+            {
+                if (ct.IsCancellationRequested)
+                    return;
+                _systemAudioError = Code(ex);
+                PublishState();
+            },
+            SystemAudioRestored = () =>
+            {
+                if (ct.IsCancellationRequested)
+                    return;
+                _systemAudioError = null;
+                PublishState();
+            },
         }))
             yield return chunk;
     }

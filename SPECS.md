@@ -600,9 +600,10 @@ public interface IAudioCaptureProvider
 {
     // Microphone capture (Talk button, Audio→TODO toggle)
     IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(CancellationToken ct = default);
-    // System-audio loopback (optional; meeting audio). Windows: WASAPI loopback,
-    // Linux: PipeWire monitor source.
-    IAsyncEnumerable<AudioChunk> CaptureSystemAudioAsync(CancellationToken ct = default);
+    // True when MicrophoneCaptureOptions.IncludeSystemAudio (mixed into the mic stream) works
+    bool SupportsSystemAudio { get; }
+    // No separate loopback stream: system audio is only ever mixed into the microphone
+    // stream, so it cannot bypass the opt-in (Windows: WASAPI; Linux: PipeWire monitor later).
 }
 
 public interface ICounterProvider
@@ -871,6 +872,9 @@ Eva/
 | **WGC through the raw WinRT ABI, no Windows target framework (Phase 8)** | CsWinRT needs `net10.0-windows10.0.19041.0`, which would split TFMs/output paths or add a Windows-only project that `dotnet build/test Eva.slnx` on Linux cannot use unchanged. The one-shot grab needs a handful of vtable calls, so it lives in `Services/Capture/Windows/` behind `IScreenCaptureProvider`, compiles in plain `net10.0` and is only constructed on Windows (10 2004+). Revisit if streaming capture or more WinRT APIs are needed |
 | **What is captured (Phase 8, §5.2/§6.1)** | The 60 s stage-1 tick captures only the FOREGROUND WINDOW (less data than the screen, same context as stage 0). The 🖥 Screen button captures the primary monitor (`capture:allMonitors=true` stitches all), hence `CaptureScreenAsync` on `IScreenCaptureProvider`. Eva's widget/flyout are excluded from that shot with `WDA_EXCLUDEFROMCAPTURE`, set only for the duration of the capture so users can still screenshot or share Eva |
 | **Region select: one overlay window per screen (Phase 8, §5.2/§6.2)** | A single window spanning monitors renders wrongly with mixed DPI. Each drag corner is converted to physical virtual-desktop pixels (`PointToScreen`), so cross-monitor and negative coordinates work; the backend grabs only the monitors the rectangle touches. Eva's windows are hidden while selecting, overlays are closed (and excluded from capture) before the grab. Selections under 8 px are ignored |
+| **Windows audio through `NAudio.Wasapi` 2.2.1 in plain `net10.0` (Phase 8)** | It is netstandard2.0, so the Linux build is unchanged; WASAPI objects are only constructed on Windows. Device formats are converted by our own managed downmix + windowed-sinc resampler (unit-tested everywhere) instead of Media Foundation. `audio:provider` defaults to `wasapi` on Windows and `fake` elsewhere; tests and QA force `fake` |
+| **System audio is mixed into the microphone stream (Phase 8, §5.4)** | One 16 kHz mono stream feeds the existing STT path. The microphone drives the clock (loopback is silent-less when nothing plays; backlog capped at 1 s). A failing loopback degrades to microphone-only and says so. Talk never includes system audio. The opt-in is the persisted `includeSystemAudio` setting, controlled in the TODO tab; the widget chip reads `Audio+Sys→TODO`. No echo cancellation: speakers are also heard by the mic, and Read-aloud is part of system audio |
+| **Read-aloud on Windows plays from RAM (Phase 8, §5.3)** | WASAPI default output; no temp WAV and no player process. `audio:playback=silent` for tests/QA |
 | **Screenshot attachments stay in the backend (Phase 8)** | `POST /api/capture/screen` returns metadata and an id; pixels sit in a RAM store (max 4, 10 min) and are consumed by the one chat turn that references the id. Clients never receive the image; the vault gets metadata only |
 | **`worklog:stage1Capture` default is per platform (Phase 8)** | Unset = on for Windows (WGC), off on Linux (XGetImage broken). No screenshot is taken while `vision:enabled=false` (default); `/api/state` then reports `captureAvailable=false` with that reason. Idle on Windows = no input for `idleAfterSeconds` or a locked/disconnected session |
 

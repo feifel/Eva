@@ -2206,3 +2206,5 @@ body {
     display: flex;
     gap: 0.4rem;
 }
+
+.todo-system-audio { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; opacity: .85; white-space: nowrap; }

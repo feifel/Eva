@@ -88,6 +88,11 @@ port_busy() { # <port>
     fi
 }
 
+# PRIVACY: the harness never opens the real microphone or system audio, and on Windows
+# never plays sound (Linux keeps its player check).
+export Audio__Provider=fake
+if [[ "$IS_WINDOWS" == "true" ]]; then export Audio__Playback=silent; fi
+
 sweep_orphans() {
     local pat pid ppid pcmd
     if [[ "$IS_WINDOWS" == "true" ]]; then
@@ -621,7 +626,7 @@ PY
 case "$sp2_res" in
     ok:503*)
         if [[ "$IS_WINDOWS" == "true" ]]; then
-            add_skip "voice-speak-playback" "audio playback is Linux-only (pw-play/paplay); Windows playback lands in Phase 8 — play=true answered 503 per contract"
+            add_check "voice-speak" "false" "play=true answered 503 although audio:playback=silent"
         else
             add_check "voice-speak" "true" "$sp2_res"
         fi
@@ -632,7 +637,7 @@ case "$sp2_res" in
         if [[ -n "$orphans" ]]; then
             add_check "voice-speak" "false" "play=true orphaned player process(es): $orphans"
         else
-            add_check "voice-speak" "true" "$sp2_res; no orphan pw-play/paplay after playback (tracked subprocess killed/exited, §9)"
+            add_check "voice-speak" "true" "$sp2_res; no orphan pw-play/paplay after playback (Windows: silent sink)"
         fi
         ;;
     *)
@@ -781,6 +786,22 @@ if [[ "$IS_WINDOWS" == "true" ]]; then
     fi
 else
     add_skip "wgc-fixture-window" "Windows.Graphics.Capture is Windows-only"
+fi
+
+# -- 5d3. Phase-8c system audio (§5.4): default off, explicit opt-in, persisted; the
+# capture provider is the synthetic fake.
+sa_state() { curl -s "$BASE_URL/api/state" | python3 -c 'import json,sys;a=json.load(sys.stdin)["audioTodo"];print(str(a["includeSystemAudio"]).lower(),str(a["systemAudioAvailable"]).lower())'; }
+sa_default=$(sa_state)
+sa_on=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H 'Content-Type: application/json' -d '{"enabled":true}' "$BASE_URL/api/voice/system-audio")
+sa_after=$(sa_state)
+sa_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" -H 'Content-Type: application/json' -d '{"enabled":true}' "$BASE_URL/api/voice/system-audio")
+curl -s -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE_URL/api/voice/system-audio"
+sa_off=$(sa_state)
+if [[ "$sa_default" == "false true" && "$sa_on" == "200" && "$sa_after" == "true true" && "$sa_evil" == "403" && "$sa_off" == "false true" ]] \
+        && grep -q "Audio capture: fake" "$RUNTIME_DIR/app.log" && ! grep -q "Audio capture: WASAPI" "$RUNTIME_DIR/app.log"; then
+    add_check "audio-system-setting" "true" "include-system-audio default off → on → off; foreign Origin → 403; backend used the synthetic audio provider"
+else
+    add_check "audio-system-setting" "false" "default='$sa_default' on=$sa_on after='$sa_after' evil=$sa_evil off='$sa_off'"
 fi
 
 # -- 5e. Phase-4 worklog API (§5.4 toggle, §6.1 stage-0 pipeline, §5.5 reads/edit/export, §6.7 sync)

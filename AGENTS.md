@@ -293,6 +293,15 @@ yourself.
   wiki-embeddings production default still undecided (§16).
   Harness: set `EVA_QA_SIDECAR_PYTHON`; never run it concurrently with `dotnet test`.
   Next: **Phase 8** (Windows capture & audio).
+- **Phase 8 implemented, DoD NOT yet met** (2026-12-23): window titles + idle, WGC capture,
+  60 s tick, Screen button, Partial overlay, WASAPI mic + opt-in system audio, Windows
+  playback; three review rounds fixed (part C fixes not re-reviewed). 938 xUnit passed /
+  14 skipped; harness 80 pass / 3 skip.
+  **Open:** workday-long tick stability; real region grab, multi-monitor and popup
+  exclusion; all WASAPI behaviour on real hardware (only fakes so far); VRAM policy (§8,
+  `models:ngl` still 0); real vision/voice models on Windows; Linux not re-run since
+  Phase 8 (capture rework in `ExternalMicrophoneCapture` needs its Linux tests); local
+  API token for capture endpoints (§9).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

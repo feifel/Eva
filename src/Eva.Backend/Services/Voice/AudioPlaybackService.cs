@@ -13,12 +13,9 @@ namespace Eva.Backend.Services.Voice;
 /// </summary>
 public interface IAudioPlayback
 {
-    /// <summary>
-    /// Plays a WAV file out loud, fire-and-forget but tracked: returns once the
-    /// player has been spawned; the file is deleted when playback finishes.
-    /// </summary>
-    /// <returns>The tracked player process, or <c>null</c> when no player tool exists.</returns>
-    Task<Process?> PlayTrackedAsync(string wavPath, CancellationToken ct = default);
+    /// <summary>Plays a WAV buffer out loud; returns once playback has started.</summary>
+    /// <returns><c>false</c> when there is no player or output device.</returns>
+    Task<bool> PlayAsync(byte[] wav, CancellationToken ct = default);
 
     /// <summary>Kills every tracked player (app shutdown).</summary>
     ValueTask StopAllAsync();
@@ -50,6 +47,16 @@ public sealed class AudioPlaybackService : IAudioPlayback, IAsyncDisposable
     {
         _options = options;
         _log = logger ?? NullLogger<AudioPlaybackService>.Instance;
+    }
+
+    /// <summary>External players need a file: stage it transiently (0600), deleted on exit (§9).</summary>
+    public async Task<bool> PlayAsync(byte[] wav, CancellationToken ct = default)
+    {
+        var path = await VoiceService.WriteTransientWavAsync(wav, ct).ConfigureAwait(false);
+        if (await PlayTrackedAsync(path, ct).ConfigureAwait(false) is not null)
+            return true;
+        TryDelete(path);
+        return false;
     }
 
     public async Task<Process?> PlayTrackedAsync(string wavPath, CancellationToken ct = default)

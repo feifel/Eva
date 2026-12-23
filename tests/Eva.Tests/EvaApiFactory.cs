@@ -1,4 +1,5 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Audio;
 using Eva.Backend.Services.Capture;
 using Eva.Backend.Services.Secrets;
 using Eva.Backend.Services.Voice;
@@ -65,6 +66,10 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
             services.AddSingleton<IUrlOpener>(new FakeUrlOpener());
             // Tests never capture the real desktop (§6.1).
             services.AddSingleton<IScreenCaptureProvider>(new SyntheticScreenCaptureProvider());
+            // Never open the real microphone or speakers, whatever the OS default is.
+            var audio = new FakeAudioCaptureProvider();
+            services.AddSingleton<IAudioCaptureProvider>(audio);
+            services.AddSingleton<IMicrophoneCapture>(audio);
             // …and never read or record the user's real window titles.
             services.AddSingleton<IForegroundWindowProvider>(new FakeForegroundWindowProvider());
             services.AddSingleton<IIdleDetector>(new FakeIdleDetector());

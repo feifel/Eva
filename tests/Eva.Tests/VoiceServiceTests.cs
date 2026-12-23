@@ -57,6 +57,15 @@ public sealed class VoiceServiceTests
     }
 
     [Fact]
+    public async Task Talk_NeverIncludesSystemAudio()
+    {
+        var capture = new SpyMicrophoneCapture();
+        await MakeService(capture, new FakeSidecarStub()).StartRecordingAsync();
+
+        Assert.False(capture.LastOptions!.IncludeSystemAudio);
+    }
+
+    [Fact]
     public async Task Start_Passes120sCapAnd16kMonoOptions()
     {
         var capture = new SpyMicrophoneCapture();

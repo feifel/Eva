@@ -408,7 +408,11 @@ public static class ApiEndpoints
                 audioTodo.Capturing,
                 audioTodo.LastChunkAt,
                 audioTodo.SttAvailable,
-                audioTodo.Language));
+                audioTodo.Language,
+                audioTodo.Snapshot().IncludeSystemAudio,
+                audioTodo.SystemAudioAvailable,
+                audioTodo.Snapshot().CaptureError,
+                audioTodo.Snapshot().SystemAudioError));
     }
 
     private static TemplateDto ToDto(Template t) =>

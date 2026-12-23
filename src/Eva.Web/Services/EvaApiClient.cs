@@ -480,6 +480,20 @@ public sealed class EvaApiClient : IDisposable
     /// GET /api/state — minimal projection (recording chip + §6.2 degraded-state block);
     /// null when unreachable (the banner/chip simply keep their last known values).
     /// </summary>
+    /// <summary>§5.4 "Include system audio". False when the backend refused or is unreachable.</summary>
+    public async Task<bool> SetSystemAudioAsync(bool include, CancellationToken ct = default)
+    {
+        try
+        {
+            using var response = await _rest.PostAsJsonAsync("/api/voice/system-audio", new { enabled = include }, Json, ct);
+            return response.IsSuccessStatusCode;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     public async Task<WebStateDto?> GetStateAsync(CancellationToken ct = default)
     {
         try

@@ -8,6 +8,9 @@ namespace Eva.Backend.Abstractions;
 /// </summary>
 public interface IAudioCaptureProvider
 {
+    /// <summary>Whether <see cref="MicrophoneCaptureOptions.IncludeSystemAudio"/> works here.</summary>
+    bool SupportsSystemAudio => false;
+
     /// <summary>
     /// Microphone capture (Talk button, Audio→TODO toggle). Yields raw PCM chunks until
     /// the stream ends (cancellation, the options' <see cref="MicrophoneCaptureOptions.MaxDuration"/>
@@ -18,9 +21,6 @@ public interface IAudioCaptureProvider
     /// </summary>
     IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(
         CancellationToken ct = default, MicrophoneCaptureOptions? options = null);
-
-    /// <summary>System-audio loopback (optional; meeting audio).</summary>
-    IAsyncEnumerable<AudioChunk> CaptureSystemAudioAsync(CancellationToken ct = default);
 }
 
 /// <summary>Options for one microphone recording (Talk button, §5.2).</summary>
@@ -40,6 +40,45 @@ public sealed record MicrophoneCaptureOptions
     /// (Linux: <c>pw-record</c> node target / <c>arecord</c> ALSA device). <c>null</c> = default source.
     /// </summary>
     public string? Device { get; init; }
+
+    /// <summary>§5.4 opt-in: mix the default render device's loopback into the microphone.</summary>
+    public bool IncludeSystemAudio { get; init; }
+
+    /// <summary>System audio could not be captured; the stream continues with the microphone only.</summary>
+    public Action<AudioCaptureException>? SystemAudioFailed { get; init; }
+
+    /// <summary>System audio is back after a <see cref="SystemAudioFailed"/>.</summary>
+    public Action? SystemAudioRestored { get; init; }
+}
+
+public enum AudioErrorKind { Failed, NoDevice, AccessDenied, DeviceLost }
+
+/// <summary>A capture device error with a cause the UI can name (§5.4 honest state).</summary>
+public sealed class AudioCaptureException(AudioErrorKind kind, string message, Exception? inner = null)
+    : Exception(message, inner)
+{
+    public AudioErrorKind Kind { get; } = kind;
+
+    public static AudioCaptureException From(Exception ex, bool lost = false)
+    {
+        var kind = (uint)ex.HResult switch
+        {
+            0x80070005 => AudioErrorKind.AccessDenied,
+            0x80070490 => AudioErrorKind.NoDevice,
+            0x88890004 => AudioErrorKind.DeviceLost,
+            _ => ex is UnauthorizedAccessException ? AudioErrorKind.AccessDenied
+                : lost ? AudioErrorKind.DeviceLost : AudioErrorKind.Failed,
+        };
+        var message = kind switch
+        {
+            AudioErrorKind.AccessDenied =>
+                "microphone access is blocked — check Windows Settings › Privacy & security › Microphone",
+            AudioErrorKind.NoDevice => "no audio device found",
+            AudioErrorKind.DeviceLost => "the audio device was disconnected or changed",
+            _ => "audio capture failed: " + ex.Message,
+        };
+        return new AudioCaptureException(kind, message, ex);
+    }
 }
 
 /// <summary>

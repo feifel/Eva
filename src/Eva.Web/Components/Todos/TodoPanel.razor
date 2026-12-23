@@ -57,8 +57,28 @@
             @if (_audioCapturing)
             {
                 <span class="worklog-rec audio on" title="@Strings.Get("todo.audioTooltip")">
-                    🎙 @Strings.Get("todo.audioOn")
+                    🎙 @Strings.Get(_systemAudioOn && _systemAudioError is null ? "todo.audioOnSystem" : "todo.audioOn")
                 </span>
+            }
+
+            @* §5.4 opt-in, default off; other participants' consent may be required. *@
+            <label class="todo-system-audio"
+                   title="@Strings.Get(_systemAudioAvailable ? "todo.systemAudioHint" : "todo.systemAudioUnavailable")">
+                <input type="checkbox" id="include-system-audio" disabled="@(!_systemAudioAvailable)"
+                       @bind:get="_systemAudioOn" @bind:set="SetSystemAudioAsync" />
+                @Strings.Get("todo.systemAudio")
+            </label>
+            @if (_systemAudioSaveFailed)
+            {
+                <span class="todo-op-error">@Strings.Get("todo.systemAudioSaveFailed")</span>
+            }
+            @if (_captureError is not null)
+            {
+                <span class="todo-op-error">@Strings.Get("audio.error." + _captureError)</span>
+            }
+            @if (_systemAudioError is not null)
+            {
+                <span class="todo-op-error">@Strings.Get("todo.systemAudioFailed")</span>
             }
         </div>
 
@@ -245,6 +265,28 @@
     private List<VoiceProposalDto> _proposals = [];
     private WebStateDto? _state;
     private bool _audioCapturing;
+    private bool _systemAudioOn;
+    private bool _systemAudioAvailable;
+    private string? _captureError;
+    private string? _systemAudioError;
+
+    private static bool Flag(System.Text.Json.JsonElement payload, string name) =>
+        payload.TryGetProperty(name, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.True;
+
+    private static string? Text(System.Text.Json.JsonElement payload, string name) =>
+        payload.TryGetProperty(name, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    private bool _systemAudioSaveFailed;
+
+    private async Task SetSystemAudioAsync(bool include)
+    {
+        var saved = _api is not null && await _api.SetSystemAudioAsync(include, _disposeCts.Token);
+        _systemAudioSaveFailed = !saved;
+        if (saved)
+            _systemAudioOn = include;
+    }
     private bool _loadFailed;
 
     // -- UI state (filters / quick-add / selection) --------------------------------------------
@@ -354,6 +396,10 @@
             {
                 _state = state; // unreachable backend keeps the last known chip
                 _audioCapturing = state.AudioTodo?.Capturing ?? false;
+                _systemAudioOn = state.AudioTodo?.IncludeSystemAudio ?? false;
+                _systemAudioAvailable = state.AudioTodo?.SystemAudioAvailable ?? false;
+                _captureError = state.AudioTodo?.CaptureError;
+                _systemAudioError = state.AudioTodo?.SystemAudioError;
             }
             _loadFailed = false;
         }
@@ -909,6 +955,13 @@
                 _audioCapturing = frame.Payload.ValueKind == System.Text.Json.JsonValueKind.Object &&
                                   frame.Payload.TryGetProperty("capturing", out var capturing) &&
                                   capturing.ValueKind == System.Text.Json.JsonValueKind.True;
+                if (frame.Payload.ValueKind == System.Text.Json.JsonValueKind.Object)
+                {
+                    _systemAudioOn = Flag(frame.Payload, "includeSystemAudio");
+                    _systemAudioAvailable = Flag(frame.Payload, "systemAudioAvailable");
+                    _captureError = Text(frame.Payload, "captureError");
+                    _systemAudioError = Text(frame.Payload, "systemAudioError");
+                }
                 break;
 
             case "notification":

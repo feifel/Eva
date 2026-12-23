@@ -338,9 +338,18 @@ try
         handler: null,
         timeout: sp.GetRequiredService<VoiceSidecarOptions>().RequestTimeout));
     // IAsyncDisposable: on app shutdown every tracked player is killed by PID (§9).
-    builder.Services.AddSingleton<IAudioPlayback>(sp => new AudioPlaybackService(
-        sp.GetRequiredService<VoiceSidecarOptions>(),
-        sp.GetRequiredService<ILoggerFactory>().CreateLogger<AudioPlaybackService>()));
+    //    audio:playback=silent discards (tests/QA); Windows plays from RAM via WASAPI.
+    builder.Services.AddSingleton<IAudioPlayback>(sp =>
+    {
+        if (string.Equals(sp.GetRequiredService<IConfiguration>()["audio:playback"], "silent",
+                StringComparison.OrdinalIgnoreCase))
+            return new SilentAudioPlayback();
+        var loggers = sp.GetRequiredService<ILoggerFactory>();
+        return OperatingSystem.IsWindows()
+            ? new WasapiAudioPlayback(loggers.CreateLogger<WasapiAudioPlayback>())
+            : new AudioPlaybackService(
+                sp.GetRequiredService<VoiceSidecarOptions>(), loggers.CreateLogger<AudioPlaybackService>());
+    });
     builder.Services.AddSingleton<VoiceService>();
 
     // -- Microphone capture (§6.2/§6.5/§5.2 Talk) -------------------------------------
@@ -382,7 +391,8 @@ try
         sp.GetRequiredService<TranscriptVaultService>(),
         sp.GetRequiredService<EvaStateService>(),
         sp.GetRequiredService<EvaEventHub>(),
-        sp.GetRequiredService<ILoggerFactory>().CreateLogger<AudioTodoService>()));
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<AudioTodoService>(),
+        new SystemAudioOptIn(Path.Combine(paths.DataDir, "system-audio-optin"))));
     builder.Services.AddHostedService(sp => sp.GetRequiredService<AudioTodoService>());
     builder.Services.AddHostedService(sp => new VoiceTodoExtractionService(
         sp.GetRequiredService<VoiceTodoRepository>(),
