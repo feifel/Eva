@@ -131,7 +131,7 @@ public sealed class TodoProposalService
         {
             var request = new LlmRequest(
                 Messages: [new LlmMessage("user", TodoProposalPrompts.Build(todo))],
-                Temperature: 0);
+                Temperature: 0, Background: true);
 
             // M2 (code review phase 5): this runs on SYNCHRONOUS user paths
             // (quick-add awaits it, accept holds the gate, chat-confirm executes

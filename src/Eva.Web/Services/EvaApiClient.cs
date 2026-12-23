@@ -29,6 +29,24 @@ public sealed class EvaApiClient : IDisposable
         _stream = new HttpClient { BaseAddress = baseAddress, Timeout = Timeout.InfiniteTimeSpan };
     }
 
+    // -- LLM provider / GitHub sign-in (§6.3) ----------------------------------------------
+
+    public Task<LlmStatusDto?> GetLlmStatusAsync(CancellationToken ct = default) =>
+        _rest.GetFromJsonAsync<LlmStatusDto>("/api/llm/status", Json, ct);
+
+    /// <summary>Starts the device flow; false when the backend refused (status carries why).</summary>
+    public async Task<bool> GitHubSignInAsync(CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync("/api/llm/github/signin", null, ct);
+        return response.IsSuccessStatusCode;
+    }
+
+    public async Task GitHubSignOutAsync(CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync("/api/llm/github/signout", null, ct);
+        response.EnsureSuccessStatusCode();
+    }
+
     // -- Conversations (§5.5 tab 3) ----------------------------------------------------
 
     /// <summary>GET /api/conversations — newest first.</summary>

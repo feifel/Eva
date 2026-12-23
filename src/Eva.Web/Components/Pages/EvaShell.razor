@@ -21,6 +21,7 @@
                 aria-selected="@(id == _activeTab ? "true" : "false")"
                 @onclick="() => SelectTabAsync(id)">@tab.Glyph @tab.Label</button>
     }
+    <CopilotStatus />
 </nav>
 
 <div class="eva-page">

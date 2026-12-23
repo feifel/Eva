@@ -1,0 +1,120 @@
+@implements IDisposable
+@inject NavigationManager NavigationManager
+
+@* §6.3 — GitHub Copilot sign-in strip; rendered only while that provider is active. *@
+
+@if (_status is { Provider: "github-copilot" } status)
+{
+    var gitHub = status.GitHub;
+    <div class="eva-llm-strip" role="status">
+        <strong>@Strings.Get("copilot.title")</strong>
+        @if (!gitHub.CliAvailable)
+        {
+            <span>@Strings.Get("copilot.noCli")</span>
+        }
+        @if (gitHub.Pending is { } pending)
+        {
+            <span>@string.Format(Strings.Get("copilot.code"), pending.UserCode)</span>
+            <a href="@pending.VerificationUri" target="_blank" rel="noopener noreferrer">@pending.VerificationUri</a>
+            <button type="button" @onclick="SignOutAsync">@Strings.Get("copilot.cancel")</button>
+        }
+        else if (gitHub.SignedIn)
+        {
+            <span>@(gitHub.Login is null ? Strings.Get("copilot.signedin") : string.Format(Strings.Get("copilot.signedinAs"), gitHub.Login))</span>
+            <button type="button" @onclick="SignOutAsync">@Strings.Get("copilot.signout")</button>
+        }
+        else if (!gitHub.ClientIdConfigured)
+        {
+            <span>@Strings.Get("copilot.noClientId")</span>
+        }
+        else if (!gitHub.SecretStoreAvailable)
+        {
+            <span>@Strings.Get("copilot.noStore")</span>
+        }
+        else
+        {
+            <span>@Strings.Get("copilot.signedout")</span>
+            <button type="button" @onclick="SignInAsync">@Strings.Get("copilot.signin")</button>
+        }
+        @if (gitHub.Error is not null || _failed)
+        {
+            <span>@(gitHub.Error ?? Strings.Get("copilot.failed"))</span>
+        }
+    </div>
+}
+
+@code
+{
+    private readonly CancellationTokenSource _cts = new();
+    private EvaApiClient? _api;
+    private LlmStatusDto? _status;
+    private bool _failed;
+    private bool _polling;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender)
+        {
+            _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
+            await RefreshAsync();
+        }
+    }
+
+    private async Task SignInAsync()
+    {
+        try
+        {
+            _failed = !await _api!.GitHubSignInAsync(_cts.Token);
+        }
+        catch (Exception)
+        {
+            _failed = true;
+        }
+        await RefreshAsync();
+    }
+
+    private async Task SignOutAsync()
+    {
+        try
+        {
+            await _api!.GitHubSignOutAsync(_cts.Token);
+            _failed = false;
+        }
+        catch (Exception)
+        {
+            _failed = true;
+        }
+        await RefreshAsync();
+    }
+
+    /// <summary>Loads the status and keeps polling only while a sign-in is pending.</summary>
+    private async Task RefreshAsync()
+    {
+        try
+        {
+            _status = await _api!.GetLlmStatusAsync(_cts.Token);
+            StateHasChanged();
+            if (_polling)
+                return;
+            _polling = true;
+            while (_status?.GitHub.Pending is not null)
+            {
+                await Task.Delay(2000, _cts.Token);
+                _status = await _api!.GetLlmStatusAsync(_cts.Token);
+                StateHasChanged();
+            }
+            _polling = false;
+        }
+        catch (Exception)
+        {
+            _polling = false; // backend unreachable or circuit closing — the strip stays as is
+        }
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        _cts.Dispose();
+        _api?.Dispose();
+    }
+}

@@ -230,5 +230,17 @@
   "chat.offline": "Backend nicht erreichbar — neuer Versuch…",
   "chat.reload": "Wiederholen",
   "chat.openInBrowser": "In maximierte Ansicht öffnen",
-  "common.close": "Schließen"
+  "common.close": "Schließen",
+  "copilot.title": "GitHub Copilot",
+  "copilot.signin": "Anmelden",
+  "copilot.signout": "Abmelden",
+  "copilot.cancel": "Abbrechen",
+  "copilot.signedin": "Angemeldet",
+  "copilot.signedinAs": "Angemeldet als {0}",
+  "copilot.signedout": "Nicht angemeldet",
+  "copilot.code": "Code {0} eingeben auf",
+  "copilot.noClientId": "llm:githubCopilot:clientId in config.json setzen (siehe SPECS §6.3).",
+  "copilot.noStore": "Kein sicherer Anmeldeinformationsspeicher auf dieser Plattform – Anmeldung nicht möglich.",
+  "copilot.noCli": "Copilot CLI nicht gefunden – installieren oder llm:githubCopilot:cliPath setzen.",
+  "copilot.failed": "Anmeldung konnte nicht gestartet werden."
 }

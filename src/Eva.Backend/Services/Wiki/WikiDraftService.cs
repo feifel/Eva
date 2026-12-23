@@ -76,7 +76,7 @@ public sealed class WikiDraftService
             var prompt = WikiDraftPrompts.Build(request.RenderedTemplate, request.UserText);
             var llmRequest = new LlmRequest(
                 Messages: [new LlmMessage("user", prompt)],
-                Temperature: 0);
+                Temperature: 0, Background: true);
 
             // M2 discipline: bound the inline LLM leg — on timeout (linked CTS fires,
             // caller token NOT cancelled) the deterministic fallback preserves the

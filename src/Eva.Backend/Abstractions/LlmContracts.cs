@@ -6,13 +6,15 @@ public sealed record LlmMessage(string Role, string Content);
 /// <summary>An attachment riding along with a prompt (RAM-only unless explicitly persisted, §6.1/§9).</summary>
 public sealed record LlmAttachment(string Kind, string? Text = null, byte[]? ImageBytes = null, string? MimeType = null);
 
-/// <summary>Request for <see cref="ILlmProvider.CompleteAsync"/>.</summary>
+/// <summary>Request for <see cref="ILlmProvider.CompleteAsync"/>. <c>Background</c> marks calls Eva
+/// makes on its own (voice extraction, todo proposals, wiki drafts) rather than as a chat turn.</summary>
 public sealed record LlmRequest(
     IReadOnlyList<LlmMessage> Messages,
     IReadOnlyList<LlmAttachment>? Attachments = null,
     string? TemplateId = null,
     int? MaxTokens = null,
-    double? Temperature = null);
+    double? Temperature = null,
+    bool Background = false);
 
 /// <summary>Non-streaming LLM answer.</summary>
 public sealed record LlmResponse(

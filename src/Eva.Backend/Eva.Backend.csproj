@@ -10,6 +10,7 @@
     <NoWarn>$(NoWarn);CA2007</NoWarn>
     <!-- Function pointers for the Windows.Graphics.Capture ABI (Services/Capture/Windows). -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <CopilotSkipCliDownload>true</CopilotSkipCliDownload>
     <!-- The Blazor client bootstrap scripts (_framework/blazor.web.js etc.) ship in the
          NuGet package Microsoft.AspNetCore.App.Internal.Assets, which the SDK injects as
          an implicit package reference ONLY when RequiresAspNetWebAssets=true (set by
@@ -23,6 +24,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Official GitHub Copilot SDK (MIT). Its build would download the proprietary CLI
+         runtime; Eva neither downloads nor ships it and drives the user's installed CLI. -->
+    <PackageReference Include="Microsoft.Copilot.SDK" Version="2.0.16" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
     <!-- WASAPI capture/loopback/playback (§6.2). netstandard2.0: builds on Linux too. -->
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />

@@ -154,3 +154,12 @@ public sealed record MessageAttachment(string Kind, string? Text, string? MimeTy
         return result;
     }
 }
+
+/// <summary>GET /api/llm/status (§6.3).</summary>
+public sealed record LlmStatusDto(string Provider, string DisplayName, GitHubStatusDto GitHub);
+
+public sealed record GitHubStatusDto(
+    bool ClientIdConfigured, bool SecretStoreAvailable, bool CliAvailable,
+    bool SignedIn, string? Login, GitHubSignInDto? Pending, string? Error);
+
+public sealed record GitHubSignInDto(string UserCode, string VerificationUri, DateTimeOffset ExpiresAt);

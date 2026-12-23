@@ -1,0 +1,259 @@
+// The SDK marks session filesystem, permission, plugin and MCP APIs as experimental.
+#pragma warning disable GHCP001, MCPSDK001
+using System.Net;
+using System.Text;
+using System.Threading.Channels;
+using Eva.Backend.Services.Llm;
+using Eva.Backend.Services.Processes;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace Eva.Tests;
+
+/// <summary>Needs the installed Copilot CLI; opt in with EVA_TEST_COPILOT_CLI=1.</summary>
+internal sealed class CopilotCliFactAttribute : FactAttribute
+{
+    public CopilotCliFactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("EVA_TEST_COPILOT_CLI") != "1")
+            Skip = "Set EVA_TEST_COPILOT_CLI=1 (needs the Copilot CLI; no sign-in, no real model)";
+    }
+}
+
+public sealed class CopilotRuntimeTests
+{
+    private static readonly CopilotTurn Turn = new("system", "prompt", null, "token");
+
+    [Fact]
+    public async Task SessionOptions_AreLockedDown()
+    {
+        var options = SdkCopilotRuntime.SessionOptions(Turn, "work", "eva-1");
+
+        Assert.Equal("eva-1", options.SessionId);
+        Assert.Empty(options.Tools!.AvailableTools!);
+        Assert.Empty(options.Mcp!.Servers!);
+        Assert.Contains("github-mcp-server", options.Mcp.DisabledServers!);
+        Assert.Empty(options.Plugins!.Directories!);
+        Assert.False(options.Extensions!.Enabled);
+        Assert.False(options.Skills!.Enabled);
+        Assert.False(options.Hooks!.EnableHostHooks);
+        Assert.False(options.Hooks.EnableRepositoryHooks);
+        Assert.False(options.EnableConfigDiscovery);
+        Assert.True(options.Instructions!.SkipCustomInstructions);
+        Assert.False(options.State!.EnableCrossSessionStore);
+        Assert.False(options.GitHub!.TelemetryEnabled);
+#pragma warning disable GHCP001, MCPSDK001
+        var decision = await options.Permissions!.OnRequest!(null!, null!);
+        Assert.Contains("Reject", decision.GetType().Name);
+    }
+
+    [Fact]
+    public void ChildEnvironment_DropsRedirectsAndTokens_KeepsProxy()
+    {
+        var parent = new[]
+        {
+            "COPILOT_HOME", "COPILOT_PROVIDER_BASE_URL", "COPILOT_ALLOW_ALL", "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "GH_HOST", "GH_TOKEN", "GITHUB_TOKEN", "NODE_OPTIONS", "HTTPS_PROXY", "NO_PROXY", "PATH",
+        }.Select(k => KeyValuePair.Create(k, "x"));
+
+        var environment = SdkCopilotRuntime.ChildEnvironment(parent, "tmpdir");
+
+        Assert.Equal(
+            ["COPILOT_AUTO_UPDATE", "COPILOT_TELEMETRY_DISABLED", "HTTPS_PROXY", "NO_PROXY", "PATH", "TEMP", "TMP", "TMPDIR"],
+            environment.Keys.Order(StringComparer.Ordinal));
+        Assert.Equal("tmpdir", environment["TEMP"]);
+    }
+
+    [Fact]
+    public async Task Cleanup_RunsEveryStep_WhenOneFailsOrHangs()
+    {
+        var ran = new List<int>();
+
+        await SdkCopilotRuntime.RunCleanupAsync(NullLogger.Instance, TimeSpan.FromMilliseconds(100),
+            _ => throw new IOException("lost"),
+            _ => Task.Delay(Timeout.Infinite, CancellationToken.None),
+            _ => { ran.Add(3); return Task.CompletedTask; });
+
+        Assert.Equal([3], ran);
+    }
+
+    [Fact]
+    public async Task Deltas_FailOnSilence_AndOnLostConnection()
+    {
+        var channel = Channel.CreateUnbounded<string?>();
+        async Task Drain(Func<CancellationToken, Task> ping, TimeSpan idle)
+        {
+            await foreach (var _ in SdkCopilotRuntime.ReadDeltasAsync(
+                channel.Reader, ping, idle, default, TimeSpan.FromMilliseconds(20)))
+            {
+            }
+        }
+
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => Drain(_ => Task.CompletedTask, TimeSpan.FromMilliseconds(100)));
+        await Assert.ThrowsAsync<IOException>(
+            () => Drain(_ => throw new IOException("gone"), TimeSpan.FromMinutes(1)));
+    }
+
+    [Fact]
+    public void Sweep_EmptiesOnlyEvasCopilotDirectories()
+    {
+        var dir = Directory.CreateTempSubdirectory("eva-sweep-").FullName;
+        try
+        {
+            var leftover = Path.Combine(dir, "copilot", "home", "session-state", "x", "events.jsonl");
+            Directory.CreateDirectory(Path.GetDirectoryName(leftover)!);
+            File.WriteAllText(leftover, "chat");
+            File.WriteAllText(Path.Combine(dir, "keep.txt"), "keep");
+
+            new SdkCopilotRuntime(new GitHubCopilotOptions(), dir, NullLogger.Instance).SweepLeftovers();
+
+            Assert.False(File.Exists(leftover));
+            Assert.True(File.Exists(Path.Combine(dir, "keep.txt")));
+        }
+        finally
+        {
+            TestDirectory.Delete(dir);
+        }
+    }
+
+    /// <summary>
+    /// The real CLI against a loopback fake model (BYOK, Copilot API disabled): no account,
+    /// no real model. Proves what reaches the model and what reaches the disk.
+    /// </summary>
+    [CopilotCliFact]
+    public async Task InstalledCli_WritesNoChatText_AndExposesNothing()
+    {
+        const string canary = "EVACANARY7f3a9c";
+        var dir = Directory.CreateTempSubdirectory("eva-copilot-").FullName;
+        using var model = new FakeModel(() => FilesContaining(dir, canary));
+        try
+        {
+            await using var runtime = new SdkCopilotRuntime(
+                new GitHubCopilotOptions(IdleTimeoutSeconds: 60), dir, NullLogger.Instance);
+            runtime.ConfigureSession = options => UseFakeModel(options, model.Url);
+
+            // A user-level hook in Eva's Copilot home must not run.
+            var marker = Path.Combine(dir, "hook-ran");
+            var hooks = Directory.CreateDirectory(Path.Combine(dir, "copilot", "home", "hooks")).FullName;
+            var command = OperatingSystem.IsWindows()
+                ? $"Set-Content -Path '{marker}' -Value 1" : $"touch '{marker}'";
+            File.WriteAllText(Path.Combine(hooks, "eva.json"), System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version = 1,
+                hooks = new
+                {
+                    sessionStart = new[] { new { type = "command", bash = command, powershell = command } },
+                    userPromptSubmitted = new[] { new { type = "command", bash = command, powershell = command } },
+                },
+            }));
+
+            var answer = new StringBuilder();
+            await foreach (var delta in runtime.StreamAsync(
+                new CopilotTurn($"system {canary}", $"prompt {canary}", null, null), default))
+                answer.Append(delta);
+
+            Assert.Equal("fake answer", answer.ToString());
+            Assert.Contains(canary, model.LastBody);
+            Assert.DoesNotContain("\"tools\":[{", model.LastBody);
+            Assert.True(model.OnDiskDuringTurn.Count == 0, "during turn: " + string.Join("; ", model.OnDiskDuringTurn));
+            Assert.Empty(FilesContaining(dir, canary));
+            Assert.False(File.Exists(marker), "a user hook ran");
+
+            var client = await runtime.GetClientAsync(default);
+            Assert.False((await client.GetAuthStatusAsync()).IsAuthenticated);
+            if (OperatingSystem.IsWindows())
+                Assert.Contains(System.Diagnostics.Process.GetProcessesByName("copilot"),
+                    ChildProcessJob.Shared.Contains);
+
+#pragma warning disable GHCP001, MCPSDK001
+            var options = SdkCopilotRuntime.SessionOptions(
+                new CopilotTurn("s", "p", null, null), dir, "eva-inspect");
+            options.State!.CreateSessionFsProvider = _ => new RamSessionFs(dir);
+            UseFakeModel(options, model.Url);
+            await using var session = await client.CreateSessionAsync(options);
+            await session.Rpc.Tools.InitializeAndValidateAsync();
+            Assert.Empty((await session.Rpc.Tools.GetCurrentMetadataAsync()).Tools ?? []);
+            Assert.All((await session.Rpc.Mcp.ListAsync()).Servers,
+                s => Assert.True(s.Status.ToString() is "disabled" or "not_configured", $"MCP {s.Name}: {s.Status}"));
+            Assert.Empty((await session.Rpc.Skills.ListAsync()).Skills);
+            Assert.Empty((await session.Rpc.Plugins.ListAsync()).Plugins);
+            await SdkCopilotRuntime.DeleteSessionAsync(client, "eva-inspect", default);
+        }
+        finally
+        {
+            TestDirectory.Delete(dir);
+        }
+    }
+
+    private static void UseFakeModel(Microsoft.Copilot.CreateSessionOptions options, string url)
+    {
+#pragma warning disable GHCP001, MCPSDK001
+        options.GitHub!.Capi = new() { Enabled = false };
+        options.Inference = new()
+        {
+            Providers = [new() { Name = "fake", Type = "openai", BaseUrl = url, ApiKey = "none" }],
+            Models = [new() { Id = "m", Provider = "fake" }],
+            DefaultProvider = "fake",
+        };
+        options.Model = "fake/m";
+    }
+
+    private static List<string> FilesContaining(string root, string text)
+    {
+        var needles = new[] { Encoding.UTF8.GetBytes(text), Encoding.Unicode.GetBytes(text) };
+        var found = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Where(f => !f.EndsWith(".hold", StringComparison.Ordinal))) // exclusive lock markers
+        {
+            try
+            {
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var copy = new MemoryStream();
+                stream.CopyTo(copy);
+                if (needles.Any(n => copy.ToArray().AsSpan().IndexOf(n) >= 0))
+                    found.Add(Path.GetRelativePath(root, file));
+            }
+            catch (IOException)
+            {
+                found.Add("unreadable: " + Path.GetRelativePath(root, file)); // never pass silently
+            }
+        }
+        return found;
+    }
+
+    /// <summary>Minimal OpenAI-compatible streaming endpoint on 127.0.0.1.</summary>
+    private sealed class FakeModel : IDisposable
+    {
+        private readonly HttpListener _listener = new();
+
+        public string Url { get; }
+        public string LastBody { get; private set; } = "";
+        public List<string> OnDiskDuringTurn { get; } = [];
+
+        public FakeModel(Func<List<string>> scan)
+        {
+            var port = PortAllocator.FindFreePort();
+            Url = $"http://127.0.0.1:{port}/v1";
+            _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            _listener.Start();
+            _ = Task.Run(async () =>
+            {
+                while (_listener.IsListening)
+                {
+                    var context = await _listener.GetContextAsync();
+                    LastBody = await new StreamReader(context.Request.InputStream).ReadToEndAsync();
+                    OnDiskDuringTurn.AddRange(scan());
+                    context.Response.ContentType = "text/event-stream";
+                    var frames =
+                        "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fake answer\"},\"finish_reason\":null}]}\n\n" +
+                        "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                        "data: [DONE]\n\n";
+                    await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(frames));
+                    context.Response.Close();
+                }
+            });
+        }
+
+        public void Dispose() => _listener.Close();
+    }
+}

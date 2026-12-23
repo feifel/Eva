@@ -230,5 +230,17 @@
   "chat.offline": "Backend unreachable — retrying…",
   "chat.reload": "Retry",
   "chat.openInBrowser": "Open in maximized view",
-  "common.close": "Close"
+  "common.close": "Close",
+  "copilot.title": "GitHub Copilot",
+  "copilot.signin": "Sign in",
+  "copilot.signout": "Sign out",
+  "copilot.cancel": "Cancel",
+  "copilot.signedin": "Signed in",
+  "copilot.signedinAs": "Signed in as {0}",
+  "copilot.signedout": "Not signed in",
+  "copilot.code": "Enter code {0} at",
+  "copilot.noClientId": "Set llm:githubCopilot:clientId in config.json (see SPECS §6.3).",
+  "copilot.noStore": "No secure credential store on this platform — sign-in is unavailable.",
+  "copilot.noCli": "Copilot CLI not found — install it or set llm:githubCopilot:cliPath.",
+  "copilot.failed": "Sign-in could not be started."
 }

@@ -1,4 +1,5 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Microsoft.Extensions.Hosting;
@@ -121,12 +122,16 @@ public sealed class VoiceTodoExtractionService : BackgroundService
         {
             var response = await _llm.CompleteAsync(new LlmRequest(
                 Messages: [new LlmMessage("user", VoiceTodoExtractionPrompts.Build(excerpts))],
-                Temperature: 0), ct);
+                Temperature: 0, Background: true), ct);
             responseText = response.Text;
         }
         catch (OperationCanceledException)
         {
             throw;
+        }
+        catch (BackgroundLlmDisabledException)
+        {
+            return 0; // opted out: transcripts stay unextracted, nothing leaves the machine
         }
         catch (Exception ex)
         {

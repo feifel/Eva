@@ -19,11 +19,12 @@ public static class LlmProviderFactory
     public const string DefaultProviderEnvVar = "EVA_LLM_API_KEY";
 
     public static ILlmProvider Create(
-        IConfiguration configuration, ILogger? logger = null, ISecretStore? secrets = null)
+        IConfiguration configuration, ILogger? logger = null, ISecretStore? secrets = null,
+        Func<ILlmProvider>? gitHubCopilot = null)
     {
         var log = logger ?? NullLogger.Instance;
 
-        var name = configuration["llm:provider"];
+        var name = SelectProvider(configuration, secrets?.CanWrite ?? false);
         if (string.IsNullOrWhiteSpace(name) ||
             name.Equals("mock", StringComparison.OrdinalIgnoreCase))
         {
@@ -53,8 +54,32 @@ public static class LlmProviderFactory
             return new OpenAiCompatProvider(options);
         }
 
-        log.LogWarning("Unknown llm:provider '{Name}' — falling back to mock (known: mock, openai-compat)", name);
+        if (name.Equals(GitHubCopilotProvider.ProviderId, StringComparison.OrdinalIgnoreCase) &&
+            gitHubCopilot is not null)
+        {
+            log.LogInformation("LLM provider: github-copilot (GitHub Copilot SDK)");
+            return gitHubCopilot();
+        }
+
+        log.LogWarning("Unknown llm:provider '{Name}' — falling back to mock (known: mock, openai-compat, github-copilot, auto)", name);
         return new MockLlmProvider();
+    }
+
+    /// <summary>
+    /// The configured provider name. <c>auto</c> resolves by what is configured (§6.3):
+    /// GitHub Copilot (client id and a secure token store — so not on Linux), else the OpenAI-compatible endpoint, else mock.
+    /// M365 Copilot (Windows) joins the front of this chain with its provider.
+    /// </summary>
+    public static string? SelectProvider(IConfiguration configuration, bool secretStoreAvailable)
+    {
+        var name = configuration["llm:provider"];
+        if (name is null || !name.Equals("auto", StringComparison.OrdinalIgnoreCase))
+            return name;
+
+        var copilot = GitHubCopilotOptions.Bind(configuration);
+        if (copilot.ClientId is not null && secretStoreAvailable)
+            return GitHubCopilotProvider.ProviderId;
+        return string.IsNullOrWhiteSpace(configuration["llm:openaiCompat:baseUrl"]) ? "mock" : "openai-compat";
     }
 
     /// <summary>Env var named by `llm:openaiCompat:apiKeyEnv` (default EVA_LLM_API_KEY), else the

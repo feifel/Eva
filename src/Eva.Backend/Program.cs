@@ -111,7 +111,23 @@ try
     builder.Services.AddSingleton<ILlmProvider>(sp => LlmProviderFactory.Create(
         sp.GetRequiredService<IConfiguration>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Llm"),
-        sp.GetRequiredService<ISecretStore>()));
+        sp.GetRequiredService<ISecretStore>(),
+        () => new GitHubCopilotProvider(
+            sp.GetRequiredService<GitHubCopilotOptions>(),
+            sp.GetRequiredService<GitHubAuthService>(),
+            sp.GetRequiredService<ICopilotRuntime>())));
+
+    // GitHub Copilot (§6.3): own OAuth app + device flow; the runtime is the installed Copilot CLI,
+    // spawned lazily on the first chat turn.
+    builder.Services.AddSingleton(sp => GitHubCopilotOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton(sp => new GitHubAuthService(
+        sp.GetRequiredService<GitHubCopilotOptions>(),
+        sp.GetRequiredService<ISecretStore>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<GitHubAuthService>()));
+    builder.Services.AddSingleton<ICopilotRuntime>(sp => new SdkCopilotRuntime(
+        sp.GetRequiredService<GitHubCopilotOptions>(),
+        paths.DataDir,
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Copilot")));
 
     // -- Vision pipeline (§6.3/§5.3 templates 6+8, §6.6 local VLM) ----------------------
     //    MockProvider discipline (§13): `vision:enabled` defaults to false →
@@ -434,10 +450,14 @@ try
 
     app.MapEvaApi();
     app.MapCaptureApi();
+    app.MapLlmApi();
 
     // Blazor maximized view (§5.5) — served at / with interactive server rendering (§16).
     app.MapRazorComponents<App>()
         .AddInteractiveServerRenderMode();
+
+    // §6.1: nothing an earlier Copilot run left behind survives a start.
+    (app.Services.GetRequiredService<ICopilotRuntime>() as SdkCopilotRuntime)?.SweepLeftovers();
 
     // -- Startup (synchronous, fast): cache schema → vault repo → template seed.
     //    Deterministic for API consumers and tests; the vault must exist before the
