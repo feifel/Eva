@@ -285,9 +285,10 @@ yourself.
   Phase-7 regression); xUnit **844 passed / 0 failed / 13 skipped** (all 13
   Windows-only: WindowsPortabilityTests + WindowsPlatformServicesTests); harness
   `qa/run.sh phase7-linux` **64/64 PASS — identical check set to Phase 6b, no
-  regressions**; sidecar pytest 18 passed. NOTE: the Windows run reported 861 total
-  tests vs 857 here — re-run Windows on this tree to reconcile (likely 4 uncommitted
-  test cases in the Windows working tree at run time).
+  regressions**; sidecar pytest 18 passed. Windows re-run on 1dc84c9 (clean tree):
+  847 passed / 0 failed / 14 skipped. The totals (861 Windows vs 857 Linux) differ as
+  expected, no tests are missing: a skipped `[WindowsTheory]` counts once instead of
+  once per `InlineData` row (two theories with 4 + 2 rows in WindowsPortabilityTests).
   **Open:** real models (llama-server, voice sidecar) unverified on Windows;
   wiki-embeddings production default still undecided (§16).
   Harness: set `EVA_QA_SIDECAR_PYTHON`; never run it concurrently with `dotnet test`.
