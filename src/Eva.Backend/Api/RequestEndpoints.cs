@@ -80,9 +80,13 @@ public static class RequestEndpoints
             RequestRecord record;
             try
             {
+                // Manual intake is a HUMAN action — the log trail's request.created
+                // line carries actor "user" (§6.10 actor list; lead decision 10E-a
+                // review). The collector path (RequestCollectorService) passes
+                // "collector" explicitly.
                 record = await requests.CreateAsync(new CreateRequestInput(
                     dto.TaskType, dto.Subject, dto.Body, dto.Priority,
-                    dto.ExternalId, dto.Participants), ct);
+                    dto.ExternalId, dto.Participants), ct, RequestLogEvent.ActorUser);
             }
             catch (ArgumentException ex)
             {

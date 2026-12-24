@@ -158,6 +158,64 @@ public sealed class VaultStore
     }
 
     /// <summary>
+    /// Writes a BINARY record atomically (temp file + rename, same discipline as
+    /// <see cref="WriteRecordAsync"/>) — Phase 10E-b attachments (§6.10: the request
+    /// data folder's <c>attachments/</c> subfolder is the one place the vault holds
+    /// raw bytes). Differences from the text path, both deliberate:
+    /// <list type="bullet">
+    ///   <item>NO row in the record-hash store: <see cref="DetectExternalChangesAsync"/>
+    ///     and <see cref="ReconcileAsync"/> read every tracked path as TEXT — a binary
+    ///     record would surface as a phantom "external change" on every startup.
+    ///     Attachments are written once and never modified afterwards (§6.10), so they
+    ///     need no external-change detection.</item>
+    ///   <item>The returned <c>CurrentHash</c> is the SHA-256 of the RAW BYTES (not
+    ///     <see cref="RecordHashing"/>, which hashes UTF-8 text) — diagnostics only,
+    ///     never stored anywhere.</item>
+    ///   <item>No conflict path: attachments are create-only (never modified after
+    ///     write — §6.10), and the collision-avoiding writer (RequestAttachments)
+    ///     resolves name clashes before calling this.</item>
+    /// </list>
+    /// With <paramref name="commit"/> = false the durable file is written but NOT
+    /// committed to Git — callers batch one commit per request's attachments
+    /// ("requests: attachments for &lt;id&gt;"; the startup flush covers the rest).
+    /// </summary>
+    public async Task<VaultWriteResult> WriteRecordBinaryAsync(
+        string relativePath, ReadOnlyMemory<byte> content, string commitMessage,
+        bool commit = true, CancellationToken ct = default)
+    {
+        await _writeLock.WaitAsync(ct);
+        try
+        {
+            var fullPath = Resolve(relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+
+            var hash = System.Security.Cryptography.SHA256.HashData(content.Span);
+            var hashHex = Convert.ToHexString(hash).ToLowerInvariant();
+
+            // Atomic write: unique temp file + rename (the *.tmp pattern is gitignored,
+            // so a half-written temp is never committed — same as the text path).
+            var tmp = Path.Combine(
+                Path.GetDirectoryName(fullPath)!,
+                $"{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            await File.WriteAllBytesAsync(tmp, content, ct);
+            File.Move(tmp, fullPath, overwrite: true);
+
+            if (!commit)
+                return new VaultWriteResult(VaultWriteStatus.Written, relativePath, hashHex);
+
+            await Git.AddAllAsync(ct);
+            var committed = await Git.CommitAsync(commitMessage, ct);
+
+            return new VaultWriteResult(VaultWriteStatus.Written, relativePath, hashHex,
+                committed ? await LastCommitAsync(ct) : null);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>
     /// Commits any uncommitted durable changes left in the working tree (§6.7: "Git
     /// commits are batched… startup … commits any previously uncommitted durable
     /// changes"). Returns the new commit id, or null when the tree was already clean.

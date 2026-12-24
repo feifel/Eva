@@ -130,4 +130,51 @@ public sealed class CounterRefreshServiceTests : IDisposable
         public Task<CounterValue> GetAsync(CancellationToken ct = default) =>
             throw new InvalidOperationException("provider down");
     }
+
+    // -- Phase 10E-c: pipeline backlog ownership + the unwired counter-todo bridge -------------------------
+
+    [Fact]
+    public async Task RefreshDue_PipelineOwnedIds_ProvidersNeverOverwriteBacklogTile()
+    {
+        // §5.6 "one number, one source": the mail tile is owned by the backlog counter
+        // (RequestBacklogCounterService). Even a REGISTERED mock provider must never be
+        // invoked and never touch the row — defense-in-depth for re-registrations.
+        await _repository.UpsertAsync("mail", 5, DateTimeOffset.UtcNow, stale: false,
+            source: "pipeline:Mails");
+        var before = (await _repository.GetAllAsync())["mail"];
+
+        var mockMail = new CountingCounterProvider("mail", 99);
+        var jira = new CountingCounterProvider("jira_new", 2);
+        var service = new CounterRefreshService([mockMail, jira], _repository,
+            pipelineOwnedIds: RequestBacklogCounterService.OwnedTileIds);
+
+        await service.RefreshDueAsync();
+
+        Assert.Equal(0, mockMail.Calls); // the owned provider is never invoked
+        Assert.Equal(1, jira.Calls);     // unowned providers refresh as usual
+        var after = (await _repository.GetAllAsync())["mail"];
+        Assert.Equal(before.Value, after.Value);
+        Assert.Equal(before.FetchedAt, after.FetchedAt);
+        Assert.False(after.Stale);
+        Assert.Equal("pipeline:Mails", (await _repository.GetSourcesAsync())["mail"]);
+    }
+
+    [Fact]
+    public async Task RefreshDue_WithoutOnIncrementBridge_RunsCleanly()
+    {
+        // Phase 10E-c: production wiring no longer passes onIncrement (the counter-todo
+        // bridge is unwired — §16 superseded rows). The default-null construction must
+        // refresh every provider cleanly, without any todo side effect.
+        var clock = new FakeClock();
+        var (service, providers) = Build(_repository, clock);
+
+        await service.RefreshDueAsync();
+
+        Assert.All(providers.Values, p => Assert.Equal(1, p.Calls));
+        var cached = await _repository.GetAllAsync();
+        Assert.Equal(4, cached.Count);
+        Assert.Equal(3, cached["mail"].Value);
+        Assert.Equal(7, cached["teams"].Value);
+        Assert.All(cached.Values, entry => Assert.False(entry.Stale));
+    }
 }

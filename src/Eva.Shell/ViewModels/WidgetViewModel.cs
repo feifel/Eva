@@ -32,6 +32,20 @@ public partial class WidgetViewModel : ObservableObject
         ["roadmap_ready"] = "🗺",
     };
 
+    /// <summary>
+    /// Counter id → request task type for tiles whose value is a pipeline backlog count
+    /// (§5.6 / §16 row "Counter tiles = pipeline backlog", Phase 10E-c/d): those tiles
+    /// deep-link to the Requests tab filtered to the task type (<c>?taskType=…</c>), every
+    /// other tile keeps the TODO deep link (<c>?project=…</c>). Presentation-only mapping —
+    /// the API shape is unchanged, so a future pipeline tile must be added HERE (the widget
+    /// stays logic-free; a data-driven variant would need a backend field it doesn't have).
+    /// </summary>
+    private static readonly IReadOnlyDictionary<string, string> PipelineTaskTypes = new Dictionary<string, string>
+    {
+        ["mail"] = "Mails",
+        ["teams"] = "Teams",
+    };
+
     private readonly IWindowActions _window;
     private readonly IBrowserLauncher _browser;
     private readonly ShellConfig _config;
@@ -407,6 +421,16 @@ public partial class WidgetViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// Deep-link URL for a counter tile click (§5.6, Phase 10E-d): pipeline-backlog tiles
+    /// (<see cref="PipelineTaskTypes"/>) open the Requests tab filtered to their task type;
+    /// all other tiles keep the TODO deep link. EvaShell.razor routes both query shapes.
+    /// </summary>
+    private string DeepLinkFor(string counterId) =>
+        PipelineTaskTypes.TryGetValue(counterId, out var taskType)
+            ? _config.MaximizedViewUrl + "?taskType=" + Uri.EscapeDataString(taskType)
+            : _config.MaximizedViewUrl + "?project=" + Uri.EscapeDataString(counterId);
+
     /// <summary>Applies a GET /api/state snapshot (called on the UI thread).</summary>
     public void Apply(StateSnapshotDto snapshot)
     {
@@ -421,7 +445,7 @@ public partial class WidgetViewModel : ObservableObject
                     Id = counter.Id,
                     Glyph = Glyphs.GetValueOrDefault(counter.Id, "•"),
                     OpenCommand = new CommunityToolkit.Mvvm.Input.RelayCommand(
-                        () => _browser.Open(_config.MaximizedViewUrl + "?project=" + Uri.EscapeDataString(counter.Id))),
+                        () => _browser.Open(DeepLinkFor(counter.Id))),
                 };
                 Counters.Add(tile);
             }

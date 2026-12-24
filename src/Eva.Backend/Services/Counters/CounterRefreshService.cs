@@ -13,6 +13,14 @@ namespace Eva.Backend.Services.Counters;
 /// configurable later via settings):
 /// mail 60 min, teams 10 min, jira_new 60 min, roadmap_ready 4 h.
 /// A failing provider leaves the cached value in place and marks it stale.
+///
+/// Phase 10E-c (§5.6/§16): the mail/teams tiles are PIPELINE BACKLOG counts —
+/// <see cref="RequestBacklogCounterService"/> is their single writer and the production
+/// provider list no longer contains them. The <c>pipelineOwnedIds</c> skip below is the
+/// defense-in-depth: even a re-registered mail/teams provider (mock or live) is never
+/// invoked and can never overwrite a backlog tile. The counter-todo bridge
+/// (<c>onIncrement</c> → CounterTodoCreator) is UNWIRED in production — increments no
+/// longer create todos (§16 superseded rows).
 /// </summary>
 public sealed class CounterRefreshService : BackgroundService
 {
@@ -32,6 +40,7 @@ public sealed class CounterRefreshService : BackgroundService
     private readonly Func<string, int, int, CancellationToken, Task>? _onIncrement;
     private readonly HashSet<string> _failing = new(StringComparer.Ordinal);
     private readonly CountersRepository _repository;
+    private readonly IReadOnlySet<string>? _pipelineOwnedIds; // Phase 10E-c: tile ids owned by the backlog counter — their providers are skipped
     private readonly bool _recheckStale; // temporary M365 token mode: a new token counts at once
     private readonly Func<DateTimeOffset> _clock;
     private readonly ILogger<CounterRefreshService> _logger;
@@ -42,12 +51,14 @@ public sealed class CounterRefreshService : BackgroundService
         Func<DateTimeOffset>? clock = null,
         ILogger<CounterRefreshService>? logger = null,
         Func<string, int, int, CancellationToken, Task>? onIncrement = null,
-        bool recheckStale = false)
+        bool recheckStale = false,
+        IReadOnlySet<string>? pipelineOwnedIds = null)
     {
         _recheckStale = recheckStale;
         _onIncrement = onIncrement;
         _providers = providers;
         _repository = repository;
+        _pipelineOwnedIds = pipelineOwnedIds;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _logger = logger ?? NullLogger<CounterRefreshService>.Instance;
     }
@@ -61,6 +72,12 @@ public sealed class CounterRefreshService : BackgroundService
 
         foreach (var provider in _providers)
         {
+            // Phase 10E-c: a tile owned by the pipeline backlog counter is NEVER
+            // provider-refreshed — one number, one source (§5.6). The provider stays
+            // untouched (not invoked, not written); the backlog service owns the row.
+            if (_pipelineOwnedIds?.Contains(provider.Id) == true)
+                continue;
+
             var interval = Intervals.TryGetValue(provider.Id, out var configured)
                 ? configured
                 : TimeSpan.FromMinutes(10);

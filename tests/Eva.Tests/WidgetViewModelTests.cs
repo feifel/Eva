@@ -88,14 +88,43 @@ public sealed class WidgetViewModelTests
         Assert.False(vm.IsSending);
     }
 
+    // -- Phase 10E-d: counter-tile deep links (SPECS §5.6 + §16 pipeline-backlog row) --------
+
+    [Fact]
+    public void Apply_CounterTiles_PipelineTilesDeepLinkRequestsTab_OtherTilesKeepProjectDeepLink()
+    {
+        Strings.Load("en");
+        var browser = new RecordingBrowserLauncher();
+        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()), browser: browser);
+
+        vm.Apply(new StateSnapshotDto(
+            "test", DateTimeOffset.UnixEpoch,
+            [
+                new CounterDto("mail", "Mail", 3, false, DateTimeOffset.UnixEpoch),
+                new CounterDto("teams", "Teams", 1, false, DateTimeOffset.UnixEpoch),
+                new CounterDto("jira_new", "JIRA new", 0, false, DateTimeOffset.UnixEpoch),
+            ],
+            [],
+            new RecordingStatusDto(false, false)));
+
+        var root = $"http://127.0.0.1:{ShellConfig.DefaultPort}/";
+        foreach (var tile in vm.Counters)
+            tile.OpenCommand!.Execute(null);
+
+        Assert.Equal(3, vm.Counters.Count);
+        Assert.Equal(root + "?taskType=Mails", browser.Urls[0]);   // mail  → Requests tab
+        Assert.Equal(root + "?taskType=Teams", browser.Urls[1]);   // teams → Requests tab
+        Assert.Equal(root + "?project=jira_new", browser.Urls[2]); // non-pipeline → TODO list
+    }
+
     // -- fixtures ------------------------------------------------------------------------------
 
     private static WidgetViewModel BuildViewModel(
         FakeFlyout flyout, IChatApiClient chat, IWindowActions? window = null, ICaptureApiClient? capture = null,
-        IRegionSelector? regions = null) =>
+        IRegionSelector? regions = null, IBrowserLauncher? browser = null) =>
         new(
             window ?? new NoopWindowActions(),
-            new NoopBrowserLauncher(),
+            browser ?? new NoopBrowserLauncher(),
             new ShellConfig { ConfigDir = Path.GetTempPath(), Port = ShellConfig.DefaultPort },
             new UnreachableStateApi(),
             chat,
@@ -392,6 +421,14 @@ public sealed class WidgetViewModelTests
     private sealed class NoopBrowserLauncher : IBrowserLauncher
     {
         public void Open(string url) { }
+    }
+
+    /// <summary>Records every opened URL (Phase 10E-d counter-tile deep-link test).</summary>
+    private sealed class RecordingBrowserLauncher : IBrowserLauncher
+    {
+        public List<string> Urls { get; } = [];
+
+        public void Open(string url) => Urls.Add(url);
     }
 
     private sealed class UnreachableStateApi : IStateApiClient

@@ -66,6 +66,14 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         // seedable and unfrozen. The migration is covered at the service level
         // (LegacyProposalMigrationTests), so the API host skips it.
         Environment.SetEnvironmentVariable("REQUESTS__LEGACYMIGRATION__ENABLED", "false");
+        // Same reasoning for the collector scan loop (10E-a, live by default): a
+        // background collection pass must never race request-state assertions.
+        Environment.SetEnvironmentVariable("REQUESTS__COLLECTORS__ENABLED", "false");
+        // NOTE — the backlog counter service (10E-c, requests:backlogLoop:enabled,
+        // default TRUE) is deliberately NOT disabled here: the mail/teams counter
+        // cache rows are part of the /api/state shape API tests assert, and the
+        // service only ever READS the request vault + writes the counter cache — it
+        // can never race request-state assertions.
     }
 
     /// <summary>Replaces the voice services with in-memory test doubles (last-write-wins DI).</summary>
@@ -97,7 +105,8 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT",
                                      "REQUESTS__PROPOSELOOP__ENABLED",
                                      "REQUESTS__EXECUTELOOP__ENABLED",
-                                     "REQUESTS__LEGACYMIGRATION__ENABLED" })
+                                     "REQUESTS__LEGACYMIGRATION__ENABLED",
+                                     "REQUESTS__COLLECTORS__ENABLED" })
             Environment.SetEnvironmentVariable(key, null);
         TestDirectory.Delete(Root);
         return base.DisposeAsync();

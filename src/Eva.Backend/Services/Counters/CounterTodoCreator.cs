@@ -8,6 +8,13 @@ namespace Eva.Backend.Services.Counters;
 /// Counter increments as a todo (§16): the category is the counter id (<c>project</c>), and
 /// there is at most one open counter todo per category, updated with the current number.
 /// It carries the number only — no sender, subject or message text.
+///
+/// UNWIRED since Phase 10E-c (§16 superseded rows): the counter tiles are pipeline
+/// backlog counts now (RequestBacklogCounterService) — no provider increment can reach
+/// this creator in production, and counter increments no longer create todos. Kept for
+/// the counter-todo tests and as the historical reference; the <c>m365.todo.*</c> i18n
+/// keys stay (this class reads them). Counter todos already in a user's vault are USER
+/// DATA and are never touched by the switch-over.
 /// </summary>
 public sealed class CounterTodoCreator(ITodoService todos, TodoProposalService proposals, SettingsRepository settings)
 {

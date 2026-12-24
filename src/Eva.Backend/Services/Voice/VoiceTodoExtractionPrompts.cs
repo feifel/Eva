@@ -110,8 +110,12 @@ public static class VoiceTodoExtractionParser
             string.IsNullOrWhiteSpace(titleRaw))
             throw new VoiceExtractionException("an extraction entry is missing a non-empty title");
         titleRaw = titleRaw.Trim();
+        // Review10E: cap instead of reject — one oversized title must not discard the
+        // WHOLE batch (the service's batch-level strict parse would otherwise skip every
+        // good draft of the tick). Same defect class as the collector capping fix: cap
+        // and file, never fail forever; the ellipsis fits INSIDE the limit.
         if (titleRaw.Length > TodoLimits.MaxTitleLength)
-            throw new VoiceExtractionException("an extraction title exceeds the size limit");
+            titleRaw = string.Concat(titleRaw.AsSpan(0, TodoLimits.MaxTitleLength - 1), "…");
 
         // -- notes (optional, string or null, capped) ---------------------------------------
         string? notes = null;

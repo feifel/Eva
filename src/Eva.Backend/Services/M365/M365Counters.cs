@@ -4,7 +4,10 @@ using Eva.Backend.Abstractions;
 
 namespace Eva.Backend.Services.M365;
 
-/// <summary>A counter whose increments become todos of the category <see cref="ICounterProvider.Id"/> (§16).</summary>
+/// <summary>A counter whose increments became todos of the category <see cref="ICounterProvider.Id"/> (§16).
+/// SUPERSEDED (Phase 10E-c): the counter-todo bridge is unwired in production — the mail/teams
+/// tiles are pipeline backlog counts (<see cref="Counters.RequestBacklogCounterService"/>) and
+/// increments no longer create todos. Kept for the counter tests and the historical semantics.</summary>
 public interface ICategorisedCounter : ICounterProvider;
 
 /// <summary>
@@ -57,7 +60,14 @@ public abstract class M365CounterBase(
     protected abstract Task<int> CountAsync(M365Account account, CancellationToken ct);
 }
 
-/// <summary>Unread e-mails in the Inbox: the folder's <c>unreadItemCount</c> (Mail.ReadBasic).</summary>
+/// <summary>
+/// Unread e-mails in the Inbox: the folder's <c>unreadItemCount</c> (Mail.ReadBasic).
+///
+/// SUPERSEDED as a TILE source (Phase 10E-c, §5.6/§16): the <c>mail</c> tile counts the
+/// Mails task type's <c>01-Requests</c> backlog — this class is no longer registered as
+/// an <c>ICounterProvider</c>. The Graph query stays the proven basis of the graph
+/// collector's mail adapter (10E-b) and of the counter tests.
+/// </summary>
 public sealed class M365MailCounter(
     M365Options options, IM365Auth auth, GraphClient graph, Func<DateTimeOffset>? clock = null)
     : M365CounterBase("mail", options, auth, options.MailCounter, clock)
@@ -75,6 +85,11 @@ public sealed class M365MailCounter(
 /// Unread Teams <em>chat</em> messages from others (§16). Only the 50 most recent chats and
 /// 50 messages per chat are examined; Graph offers no unread state for channel posts.
 /// Message content is read into memory for the comparison and dropped.
+///
+/// SUPERSEDED as a TILE source (Phase 10E-c, §5.6/§16): the <c>teams</c> tile counts the
+/// Teams task type's <c>01-Requests</c> backlog — this class is no longer registered as
+/// an <c>ICounterProvider</c>. The query stays the proven basis of the graph collector's
+/// Teams adapter (10E-b) and of the counter tests.
 /// </summary>
 public sealed class M365TeamsCounter(
     M365Options options, IM365Auth auth, GraphClient graph, Func<DateTimeOffset>? clock = null)

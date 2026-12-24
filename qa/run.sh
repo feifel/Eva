@@ -340,6 +340,8 @@ echo "== starting backend (pid tracked)"
     VoiceTodo__ExtractionTickSeconds=1 \
     requests__proposeScanSeconds=3 \
     requests__executeScanSeconds=2 \
+    requests__collectors__graphFake__enabled=true \
+    requests__collectors__scanSeconds=3 \
     exec dotnet "$BACKEND_DLL"
 ) > "$RUNTIME_DIR/app.log" 2>&1 &
 BACKEND_PID=$!
@@ -403,15 +405,28 @@ else
 fi
 
 curl -sf "$BASE_URL/api/state" > "$RUNTIME_DIR/state.json" 2>/dev/null || true
-state_result=$(python3 - "$RUNTIME_DIR/state.json" <<'PY'
+state_check_py() {
+    python3 - "$RUNTIME_DIR/state.json" <<'PY'
 import json, sys
 try:
     s = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception as e:
     print(f"state-unreadable:{e}"); raise SystemExit
 values = {c["id"]: c["value"] for c in s.get("counters", [])}
-expected = {"mail": 3, "teams": 7, "jira_new": 2, "roadmap_ready": 4}
-problems = [f"{k}={values.get(k)}!={v}" for k, v in expected.items() if values.get(k) != v]
+stale = {c["id"]: c.get("stale") for c in s.get("counters", [])}
+# mail/teams are PIPELINE BACKLOG tiles (§5.6, Phase 10E-c): any non-negative int,
+# never stale — the collector may or may not have filed yet, the proposer may have
+# moved the pointers on already; the dedicated counter-backlog check proves
+# consistency against the vault. jira_new/roadmap_ready stay mock values (Phase 11).
+problems = []
+for k in ("mail", "teams"):
+    v = values.get(k)
+    if not isinstance(v, int) or v < 0:
+        problems.append(f"{k}={v!r} (expected non-negative int backlog)")
+    if stale.get(k):
+        problems.append(f"{k}=stale")
+expected = {"jira_new": 2, "roadmap_ready": 4}
+problems += [f"{k}={values.get(k)}!={v}" for k, v in expected.items() if values.get(k) != v]
 if len(s.get("templates", [])) != 8:
     problems.append(f"templates={len(s.get('templates', []))}!=8")
 rec = s.get("Recording", s.get("recording", {}))
@@ -420,9 +435,18 @@ if rec.get("screenRecording", rec.get("ScreenRecording", True)) or \
     problems.append("recording-not-off")
 print("ok" if not problems else ";".join(problems))
 PY
-)
+}
+# Startup-refresh race tolerance: the backlog/mock counters populate the cache in the
+# services' first ExecuteAsync pass — on a loaded machine the first /api/state read can
+# precede it. Retry a few seconds before failing the check.
+for _attempt in 1 2 3 4 5 6 7 8; do
+    state_result=$(state_check_py)
+    [[ "$state_result" == "ok" ]] && break
+    curl -sf "$BASE_URL/api/state" > "$RUNTIME_DIR/state.json" 2>/dev/null || true
+    sleep 1
+done
 if [[ "$state_result" == "ok" ]]; then
-    add_check "state" "true" "GET /api/state → counters 3/7/2/4, 8 templates, recording off"
+    add_check "state" "true" "GET /api/state → mail/teams = pipeline backlog ints (not stale), jira_new=2/roadmap_ready=4, 8 templates, recording off"
 else
     add_check "state" "false" "GET /api/state → $state_result"
 fi
@@ -805,12 +829,13 @@ else
     add_check "m365-default-off" "false" "status='$m365_status' signin=$m365_signin evil=$m365_evil"
 fi
 
-# -- 5d5. Counter click target (§16): the filtered TODO deep link is served.
-deeplink=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/?project=mail")
+# -- 5d5. Counter click target (§5.6/§16 Phase 10E-c/d): pipeline tiles deep-link to
+# the Requests tab filtered to the task type; non-pipeline tiles keep ?project=.
+deeplink=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/?taskType=Mails")
 if [[ "$deeplink" == "200" ]]; then
-    add_check "counter-deeplink" "true" "GET /?project=mail → 200"
+    add_check "counter-deeplink" "true" "GET /?taskType=Mails → 200 (Requests tab deep link)"
 else
-    add_check "counter-deeplink" "false" "GET /?project=mail → $deeplink"
+    add_check "counter-deeplink" "false" "GET /?taskType=Mails → $deeplink"
 fi
 
 # -- 5d3. Phase-8c system audio (§5.4): default off, explicit opt-in, persisted; the
@@ -1337,8 +1362,11 @@ else
         m365_de=$(curl -s "$DE_URL/api/m365/status" | python3 -c 'import json,sys;s=json.load(sys.stdin);print(str(s["enabled"]).lower(),str(s["configured"]).lower())')
         m365_de_signin=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$DE_URL/api/m365/signin")
         m365_de_mail=$(python3 -c 'import json,sys;c={x["id"]:x for x in json.load(open(sys.argv[1],encoding="utf-8"))["counters"]}["mail"];print(c["value"],str(c["stale"]).lower())' "$DE_RUNTIME/state.json")
-        if [[ "$m365_de" == "true false" && "$m365_de_signin" == "409" && "$m365_de_mail" == "None true" ]]; then
-            add_check "m365-not-configured" "true" "enabled without tenant/client id → configured=false, sign-in 409, mail counter unknown+stale"
+        # Phase 10E-c: the mail tile is a PIPELINE BACKLOG count now (local vault,
+        # independent of M365 configuration) — 0 requests filed → 0, never stale,
+        # and still no mock numbers ("not configured" stays honest via configured=false).
+        if [[ "$m365_de" == "true false" && "$m365_de_signin" == "409" && "$m365_de_mail" == "0 false" ]]; then
+            add_check "m365-not-configured" "true" "enabled without tenant/client id → configured=false, sign-in 409, mail counter = pipeline backlog (0, not stale — no mock numbers)"
         else
             add_check "m365-not-configured" "false" "status='$m365_de' signin=$m365_de_signin mail='$m365_de_mail'"
         fi

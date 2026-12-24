@@ -167,9 +167,11 @@ public sealed class RequestApiTests
         Assert.StartsWith("manual:", response.ExternalId, StringComparison.Ordinal);
         Assert.Empty(response.Actions);
 
-        // The durable trail starts with request.created (actor collector).
+        // The durable trail starts with request.created — actor "user": manual intake
+        // is a HUMAN action (§6.10 actor list; lead decision 10E-a review; the
+        // collector path logs "collector").
         var createdEvent = Assert.Single(response.Log, e => e.Event == "request.created");
-        Assert.Equal("collector", createdEvent.Actor);
+        Assert.Equal("user", createdEvent.Actor);
 
         // The description carries the submitted body.
         Assert.Contains("The detailed body text.", response.Body, StringComparison.Ordinal);

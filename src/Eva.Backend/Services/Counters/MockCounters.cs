@@ -18,13 +18,18 @@ public abstract class MockCounterProviderBase : ICounterProvider
         Task.FromResult(new CounterValue(Id, Value, DateTimeOffset.UtcNow, Stale: false, Source: "mock"));
 }
 
-/// <summary>✉ E-Mails to read — mock value 3 (widget mockup §5.1).</summary>
+/// <summary>✉ E-Mails to read — mock value 3 (widget mockup §5.1).
+/// SUPERSEDED (Phase 10E-c): the <c>mail</c> tile is a pipeline backlog count
+/// (RequestBacklogCounterService) — no longer registered as an ICounterProvider.
+/// The value stays as the §5.1 widget-mockup reference.</summary>
 public sealed class MockMailCounterProvider : MockCounterProviderBase
 {
     public MockMailCounterProvider() : base("mail", 3) { }
 }
 
-/// <summary>💬 Teams messages to answer — mock value 7.</summary>
+/// <summary>💬 Teams messages to answer — mock value 7.
+/// SUPERSEDED (Phase 10E-c): the <c>teams</c> tile is a pipeline backlog count
+/// (RequestBacklogCounterService) — no longer registered as an ICounterProvider.</summary>
 public sealed class MockTeamsCounterProvider : MockCounterProviderBase
 {
     public MockTeamsCounterProvider() : base("teams", 7) { }

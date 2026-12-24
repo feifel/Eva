@@ -134,6 +134,17 @@ public sealed record RequestLogEvent(
         new(at, ActorExecutor, "request.completed");
 
     /// <summary>
+    /// An inbound attachment of a collector-filed request could NOT be written
+    /// (review 10E-MINOR-3): the request is already filed and the event stays SEEN
+    /// (.seen.json), so <c>log.jsonl</c> is the only durable trace of the lost
+    /// attachment. The detail carries sanitized attachment NAMES + sizes + the error
+    /// (NEVER contents). The append is best-effort on the collector side — a failing
+    /// append is logged there, never fatal.
+    /// </summary>
+    public static RequestLogEvent CollectorAttachmentFailed(DateTimeOffset at, string detail) =>
+        new(at, ActorCollector, "collector.attachment_failed", Detail: detail);
+
+    /// <summary>
     /// Proposer failure (§6.10: "on LLM/parse failure the pointer stays in 01 with a
     /// retry counter; after N attempts it moves to 01-Requests/_failed/"). The failure
     /// EVENTS are the sidecar-free retry counter — <c>metadata.json</c> stays verbatim
@@ -251,8 +262,24 @@ public sealed record TaskTypeConfig(
                 settingsNode.ValueKind == JsonValueKind.Object)
             {
                 foreach (var prop in settingsNode.EnumerateObject())
+                {
                     if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
                         settings[prop.Name] = prop.Value.GetString()!;
+                    }
+                    else if (prop.Value.ValueKind == JsonValueKind.Number)
+                    {
+                        // Review 10E-NIT-2: a NUMERIC settings value (hand-written
+                        // configs naturally write "maxAttachmentMb": 25 as a number)
+                        // is accepted as its raw JSON text. TaskTypeConfig only keeps
+                        // STRINGS — silently dropping the number would apply the
+                        // DEFAULT limit instead of the configured one (the config's
+                        // whole point is honoring the user's value). Non-integer
+                        // numbers fall through to the consumer's honest default
+                        // (ParseMaxAttachmentMb rejects non-ints).
+                        settings[prop.Name] = prop.Value.GetRawText();
+                    }
+                }
             }
 
             return new TaskTypeConfig(taskType, adapter, poll, settings);
@@ -1005,6 +1032,53 @@ public sealed record RequestOptions
     /// </summary>
     public bool LegacyMigrationEnabled { get; init; } = true;
 
+    /// <summary>
+    /// Collector scan-loop interval (<c>requests:collectors:scanSeconds</c>, default
+    /// 60, clamped 1..3600 by the loop service) — the trigger cadence of §6.10's
+    /// in-process collector (BackgroundService + PeriodicTimer). The PER-TYPE poll
+    /// cadence is the config's <c>pollIntervalMinutes</c> (default 60 min) — the scan
+    /// tick only decides how OFTEN due types are checked, not how often they poll.
+    /// </summary>
+    public int CollectorsScanSeconds { get; init; } = 60;
+
+    /// <summary>
+    /// Kill-switch for the collector scan loop (<c>requests:collectors:enabled</c>,
+    /// DEFAULT TRUE — same live-by-default reasoning as the proposer/executor loops).
+    /// An explicit <c>false</c> stops the loop entirely — the test factory uses it so
+    /// the background pass never races request-state assertions inside API tests.
+    /// </summary>
+    public bool CollectorsEnabled { get; init; } = true;
+
+    /// <summary>
+    /// Config-gated Graph fake for the collector adapter (Phase 10E-b; §13 E2E-gate
+    /// discipline like <c>requests:e2e</c>/<c>voicetodo:e2e</c>): when true, the
+    /// <c>graph</c> collector is constructed with a deterministic canned-data fake
+    /// (fake <c>IM365Auth</c> + fake <see cref="Eva.Backend.Services.M365.GraphClient"/>
+    /// handler) instead of the real MSAL/Graph client — the QA harness and API tests
+    /// drive the whole collector path without models, cloud or sign-in. Config key:
+    /// <c>requests:collectors:graphFake:enabled</c>. DEFAULT FALSE — production config
+    /// never enables it; the real adapter requires M365 sign-in.
+    /// </summary>
+    public bool GraphFakeEnabled { get; init; }
+
+    /// <summary>
+    /// Backlog counter safety-net tick (<c>requests:backlogScanSeconds</c>, default 60,
+    /// clamped 1..3600 by the service) — §5.6/Phase 10E-c: the mail/teams tiles count
+    /// the <c>01-Requests</c> pointers; the PRIMARY trigger is event-driven (every
+    /// <c>request-updated</c> transition), this tick only catches external vault edits
+    /// and missed writes.
+    /// </summary>
+    public int BacklogScanSeconds { get; init; } = 60;
+
+    /// <summary>
+    /// Kill-switch for the backlog counter service (<c>requests:backlogLoop:enabled</c>,
+    /// DEFAULT TRUE — the tiles must count). An explicit <c>false</c> keeps the service
+    /// registered but inert (the tiles keep their last cached values). EvaApiFactory
+    /// deliberately does NOT disable it: the counter cache is needed for the /api/state
+    /// shape and writing it is harmless (no request-state race).
+    /// </summary>
+    public bool BacklogLoopEnabled { get; init; } = true;
+
     public static RequestOptions Bind(IConfiguration configuration)
     {
         var options = new RequestOptions();
@@ -1035,6 +1109,27 @@ public sealed record RequestOptions
         // (production runs it; the API test factory disables it via the env override).
         if (bool.TryParse(configuration["requests:legacyMigration:enabled"], out var migration) && !migration)
             options = options with { LegacyMigrationEnabled = false };
+
+        if (int.TryParse(configuration["requests:collectors:scanSeconds"], out var collectScan) &&
+            collectScan is > 0 and <= 3600)
+            options = options with { CollectorsScanSeconds = collectScan };
+
+        // Only an explicit "false" disables the collector loop — absent/invalid stays live.
+        if (bool.TryParse(configuration["requests:collectors:enabled"], out var collectors) && !collectors)
+            options = options with { CollectorsEnabled = false };
+
+        // Config-gated graph fake for the collector (10E-b) — only an explicit "true"
+        // enables it (default off; the production adapter never fakes).
+        if (bool.TryParse(configuration["requests:collectors:graphFake:enabled"], out var graphFake) && graphFake)
+            options = options with { GraphFakeEnabled = true };
+
+        if (int.TryParse(configuration["requests:backlogScanSeconds"], out var backlogScan) &&
+            backlogScan is > 0 and <= 3600)
+            options = options with { BacklogScanSeconds = backlogScan };
+
+        // Only an explicit "false" disables the backlog counter service — absent/invalid stays live.
+        if (bool.TryParse(configuration["requests:backlogLoop:enabled"], out var backlogLoop) && !backlogLoop)
+            options = options with { BacklogLoopEnabled = false };
         return options;
     }
 }

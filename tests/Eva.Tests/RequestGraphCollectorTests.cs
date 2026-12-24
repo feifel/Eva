@@ -1,0 +1,595 @@
+using System.Net;
+using System.Text;
+using Eva.Backend.Services.M365;
+using Eva.Backend.Services.Requests;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Xunit;
+
+namespace Eva.Tests;
+
+/// <summary>
+/// Phase 10E-b — the graph collector adapter + the attachment write-out of the
+/// collector service: the config-gated canned fake maps every field (mail + Teams),
+/// the REQUIRED <c>settings.kind</c> gate (missing/invalid → logged skip), the
+/// availability discipline (<see cref="GraphCollectorUnavailableException"/> → the
+/// service's hourly/state-based log throttle — never poll-cadence spam, never a crash),
+/// and the fake-seam END-TO-END through the real <see cref="RequestCollectorService"/>
+/// (01-Requests pointers, .seen.json dedup, the inbound attachment landing in the
+/// data folder + the request.md reference + the batched commit). Production code
+/// paths (real vault, real pipeline) with the canned Graph seam — no models, no cloud
+/// (§13 MockProvider discipline).
+/// </summary>
+public sealed class RequestGraphCollectorTests : IDisposable
+{
+    private readonly RequestTestRig _rig = new();
+
+    public void Dispose() => _rig.Dispose();
+
+    private static TaskTypeConfig MailConfig => new("Mails", "graph", null,
+        new Dictionary<string, string> { ["kind"] = "mail" });
+
+    private static TaskTypeConfig TeamsConfig => new("Teams", "graph", null,
+        new Dictionary<string, string> { ["kind"] = "teams" });
+
+    private static GraphRequestCollector NewFakeGraphCollector(ILogger<GraphRequestCollector>? logger = null) =>
+        new(GraphCollectorFake.FakeM365Options(), new GraphCollectorFake.Auth(),
+            GraphCollectorFake.CreateFakeGraphClient(new GraphCollectorFake.Handler()), logger);
+
+    // -- settings.kind parsing (REQUIRED discriminator, §6.10) ----------------------------------------
+
+    [Theory]
+    [InlineData("mail", true)]
+    [InlineData("teams", true)]
+    [InlineData(" MAIL ", true)] // trimmed + case-insensitive
+    [InlineData("Teams", true)]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("   ", false)]
+    [InlineData("calendar", false)]
+    [InlineData("mail-attachment", false)]
+    public void TryParseKind(string? raw, bool expectedParsed)
+    {
+        Assert.Equal(expectedParsed, GraphCollectorSettings.TryParseKind(raw, out _));
+    }
+
+    // -- canned mapping: mail (field-for-field) ----------------------------------------------------------
+
+    [Fact]
+    public async Task MailKind_MapsEveryCannedField()
+    {
+        var handler = new GraphCollectorFake.Handler();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(), GraphCollectorFake.CreateFakeGraphClient(handler));
+
+        var result = await collector.CollectAsync(MailConfig);
+
+        Assert.Equal(3, result.Items.Count);
+
+        var first = result.Items.Single(i => i.ExternalId == GraphCollectorFake.MailFirstExternalId);
+        Assert.Equal("Quarterly review prep", first.Subject);
+        Assert.Equal("Please review the Q1 numbers before Friday.", first.Body);
+        Assert.Equal("Alice Manager <alice@contoso.example>", first.SenderName);
+        Assert.Equal("https://localhost/mail/msg-1001", first.SourceUrl);
+        Assert.Equal(new DateTimeOffset(2026, 12, 23, 8, 15, 0, TimeSpan.Zero), first.Timestamp);
+        Assert.Equal("graph:mail", first.SourceKind);
+        Assert.Null(first.Attachments); // no attachment on this message
+
+        var withAttachment = result.Items.Single(
+            i => i.ExternalId == GraphCollectorFake.MailWithAttachmentExternalId);
+        Assert.Equal("Invoice 4711 received", withAttachment.Subject);
+        var attachment = Assert.Single(withAttachment.Attachments!);
+        Assert.Equal(GraphCollectorFake.AttachmentName, attachment.OriginalName);
+        Assert.Equal(GraphCollectorFake.AttachmentContent, attachment.Content.ToArray());
+
+        var third = result.Items.Single(i => i.ExternalId == GraphCollectorFake.MailThirdExternalId);
+        Assert.Equal("Carol Colleague <carol@contoso.example>", third.SenderName);
+        Assert.Equal(new DateTimeOffset(2026, 12, 24, 7, 45, 0, TimeSpan.Zero), third.Timestamp);
+
+        // The unread-inbox query ran once + the attachments endpoint per message.
+        Assert.Single(handler.Calls, c => c.Contains("mailFolders/inbox/messages", StringComparison.Ordinal));
+        Assert.Equal(3, handler.Calls.Count(c => c.Contains("/attachments", StringComparison.Ordinal)));
+    }
+
+    // -- canned mapping: Teams (self/old/system filtered) ---------------------------------------------------
+
+    [Fact]
+    public async Task TeamsKind_MapsTheCannedMessage_AndFiltersSelfOldAndSystem()
+    {
+        var collector = NewFakeGraphCollector();
+
+        var result = await collector.CollectAsync(TeamsConfig);
+
+        // The canned chat carries 4 messages — exactly ONE may collect (the unread
+        // message from another user; self/pre-read/system-event are filtered).
+        var item = Assert.Single(result.Items);
+        Assert.Equal(GraphCollectorFake.TeamsMessageExternalId, item.ExternalId);
+        Assert.Equal("Hey — can you review the pipeline bug when you get a chance?", item.Subject);
+        Assert.Equal("Hey — can you review the pipeline bug when you get a chance?", item.Body);
+        Assert.Equal("Dana Dev", item.SenderName);
+        Assert.Null(item.SourceUrl); // Graph exposes no web link for chat messages (v1)
+        Assert.Equal(new DateTimeOffset(2026, 12, 24, 8, 5, 0, TimeSpan.Zero), item.Timestamp);
+        Assert.Equal("graph:chat", item.SourceKind);
+        Assert.Null(item.Attachments); // Teams attachments: v1 skips (documented)
+    }
+
+    // -- the kind gate (missing/invalid → logged skip, system keeps running) -----------------------------
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("calendar")]
+    [InlineData("mail-attachment")]
+    public async Task Kind_MissingOrInvalid_LogsWarningAndSkips(string? kind)
+    {
+        var spy = new LogSpy();
+        var collector = NewFakeGraphCollector(spy);
+        var settings = kind is null
+            ? new Dictionary<string, string>()
+            : new Dictionary<string, string> { ["kind"] = kind };
+
+        var result = await collector.CollectAsync(
+            new TaskTypeConfig("Mails", "graph", null, settings));
+
+        Assert.Empty(result.Items);
+        Assert.Contains(spy.Warnings,
+            w => w.Contains("settings.kind", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Kind_IsValidatedBeforeAvailability_TheGateOrderIsDocumented()
+    {
+        // An INVALID kind is a config problem (skip); a VALID kind with M365 off is an
+        // availability problem (throw) — the order matters for the harness's
+        // expectations (a misconfigured type never even reaches the M365 check).
+        var disabled = new M365Options(Enabled: false);
+        var collector = new GraphRequestCollector(disabled, new GraphCollectorFake.Auth(),
+            GraphCollectorFake.CreateFakeGraphClient(new GraphCollectorFake.Handler()));
+
+        var invalidKind = await collector.CollectAsync(new TaskTypeConfig(
+            "Mails", "graph", null, new Dictionary<string, string> { ["kind"] = "nope" }));
+        Assert.Empty(invalidKind.Items); // skip, no throw
+
+        await Assert.ThrowsAsync<GraphCollectorUnavailableException>(
+            () => collector.CollectAsync(MailConfig)); // valid kind → availability throw
+    }
+
+    // -- availability: the distinguishable exception --------------------------------------------------------
+
+    [Fact]
+    public async Task M365Disabled_ThrowsUnavailable()
+    {
+        var collector = new GraphRequestCollector(new M365Options(Enabled: false),
+            new GraphCollectorFake.Auth(),
+            GraphCollectorFake.CreateFakeGraphClient(new GraphCollectorFake.Handler()));
+
+        var ex = await Assert.ThrowsAsync<GraphCollectorUnavailableException>(
+            () => collector.CollectAsync(MailConfig));
+        Assert.Contains("disabled", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task NotSignedIn_ThrowsUnavailable()
+    {
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new SignedOutAuth(),
+            GraphCollectorFake.CreateFakeGraphClient(new GraphCollectorFake.Handler()));
+
+        var ex = await Assert.ThrowsAsync<GraphCollectorUnavailableException>(
+            () => collector.CollectAsync(MailConfig));
+        Assert.Contains("not signed in", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AuthRefusalMidCall_WrapsAsUnavailable()
+    {
+        // Sign-in/consent lost DURING a call (401) — GraphClient throws M365AuthException;
+        // the adapter must wrap it (the service throttles that class, not raw exceptions).
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(),
+            new GraphClient(new GraphCollectorFake.Auth(), new RefusingHandler()));
+
+        await Assert.ThrowsAsync<GraphCollectorUnavailableException>(
+            () => collector.CollectAsync(MailConfig));
+    }
+
+    [Fact]
+    public async Task AttachmentListFailure_IsBestEffort_TheMailStillCollects()
+    {
+        // A broken attachments endpoint (5xx) must NOT strand the mail: it files
+        // WITHOUT the attachments + a warning (contents never logged). An AUTH failure
+        // is the exception — that propagates (tested above).
+        var spy = new LogSpy();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(),
+            GraphCollectorFake.CreateFakeGraphClient(new BrokenAttachmentHandler()), spy);
+
+        var result = await collector.CollectAsync(MailConfig);
+
+        Assert.Equal(3, result.Items.Count);
+        Assert.All(result.Items, i => Assert.Null(i.Attachments));
+        Assert.Contains(spy.Warnings,
+            w => w.Contains("could not be listed", StringComparison.Ordinal));
+        Assert.DoesNotContain("contentBytes", string.Join('\n', spy.Warnings), StringComparison.Ordinal);
+    }
+
+    // -- the service's unavailable-log throttle (injected clock + logger spy) ------------------------------
+
+    [Fact]
+    public async Task Unavailable_ThrottledToHourlyPerType_NeverAtPollCadence_NeverCrashes()
+    {
+        await WriteConfigAsync("Mails",
+            """{"taskType":"Mails","adapter":"graph","pollIntervalMinutes":10,"settings":{"kind":"mail"}}""");
+        var spy = new LogSpy();
+        var collector = new GraphRequestCollector(new M365Options(Enabled: false),
+            new GraphCollectorFake.Auth(),
+            GraphCollectorFake.CreateFakeGraphClient(new GraphCollectorFake.Handler()), spy);
+        var service = new RequestCollectorService(_rig.Vault, _rig.Service,
+            new RequestCollectorRegistry([collector]), _rig.Store, clock: () => _rig.Now, logger: spy);
+
+        // First unavailability logs at once…
+        var first = await service.CollectScanAsync();
+        Assert.Equal(1, first.TypesPolled);
+        Assert.Equal(0, first.Created);
+        Assert.Single(spy.Warnings, w => w.Contains("unavailable", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(spy.Warnings,
+            w => w.Contains("Microsoft 365 is disabled", StringComparison.Ordinal));
+
+        // …every poll until an hour passes adds NOTHING (a 10-min cadence would spam
+        // 6×/hour — the throttle is the 10E-b discipline).
+        for (var tick = 0; tick < 5; tick++)
+        {
+            _rig.Now = _rig.Now.AddMinutes(10);
+            var scan = await service.CollectScanAsync();
+            Assert.Equal(1, scan.TypesPolled); // retried at the poll cadence…
+            Assert.Equal(0, scan.Created);     // …nothing filed, nothing crashed
+        }
+        Assert.Single(spy.Warnings); // only the first unavailable warning so far
+
+        // After the hour the state is re-announced (still no crash, nothing filed).
+        _rig.Now = _rig.Now.AddMinutes(11); // 61 min since the first log
+        var later = await service.CollectScanAsync();
+        Assert.Equal(1, later.TypesPolled);
+        Assert.Equal(0, later.Created);
+        Assert.Equal(2, spy.Warnings.Count);
+    }
+
+    [Fact]
+    public async Task Unavailable_RecoveryClearsTheThrottle_NextUnavailableLogsAtOnce()
+    {
+        await WriteConfigAsync("Mails",
+            """{"taskType":"Mails","adapter":"graph","pollIntervalMinutes":10}""");
+        var spy = new LogSpy();
+        var adapter = new SwitchableGraphAdapter();
+        var service = new RequestCollectorService(_rig.Vault, _rig.Service,
+            new RequestCollectorRegistry([adapter]), _rig.Store, clock: () => _rig.Now, logger: spy);
+
+        await service.CollectScanAsync(); // T0 — unavailable → log #1
+        _rig.Now = _rig.Now.AddMinutes(10);
+        await service.CollectScanAsync(); // unavailable — throttled, NO log
+        Assert.Equal(1, CountUnavailableLogs(spy));
+
+        adapter.Unavailable = false;
+        _rig.Now = _rig.Now.AddMinutes(10); // past the poll interval — due again
+        var recovered = await service.CollectScanAsync(); // success — state cleared
+        Assert.Equal(1, recovered.Created);
+
+        adapter.Unavailable = true;
+        _rig.Now = _rig.Now.AddMinutes(10); // 30 min after log #1 — inside the hour…
+        await service.CollectScanAsync();   // …but the recovery CLEARED it → logs at once
+        Assert.Equal(2, CountUnavailableLogs(spy));
+    }
+
+    [Fact]
+    public async Task Scan_UnavailableGraphType_DoesNotSinkTheOtherTypes()
+    {
+        await WriteConfigAsync("Mails",
+            """{"taskType":"Mails","adapter":"graph","settings":{"kind":"mail"}}""");
+        await WriteConfigAsync("Notes", """{"taskType":"Notes","adapter":"custom"}""");
+        var graph = new GraphRequestCollector(new M365Options(Enabled: false),
+            new GraphCollectorFake.Auth(),
+            GraphCollectorFake.CreateFakeGraphClient(new GraphCollectorFake.Handler()));
+        var custom = new InlineCollector("custom",
+            _ => new CollectedRequests { Items = [new CollectedRequest("custom:evt:1", "Notes work")] });
+        var service = new RequestCollectorService(_rig.Vault, _rig.Service,
+            new RequestCollectorRegistry([graph, custom]), _rig.Store, clock: () => _rig.Now);
+
+        var summary = await service.CollectScanAsync();
+
+        Assert.Equal(2, summary.TypesScanned);
+        Assert.Equal(2, summary.TypesPolled);
+        Assert.Equal(1, summary.Created); // the healthy type still files
+        Assert.Equal(1, await CountRequestsAsync("Notes"));
+        Assert.Equal(0, await CountRequestsAsync("Mails"));
+    }
+
+    // -- fake-seam END-TO-END through the real RequestCollectorService ------------------------------------
+
+    [Fact]
+    public async Task FakeSeam_EndToEnd_MailsFiled_PointersSeenIndexAttachmentAndBatchedCommit()
+    {
+        await WriteConfigAsync("Mails",
+            """{"taskType":"Mails","adapter":"graph","pollIntervalMinutes":60,"settings":{"kind":"mail","maxAttachmentMb":"25"}}""");
+        var service = new RequestCollectorService(_rig.Vault, _rig.Service,
+            new RequestCollectorRegistry([NewFakeGraphCollector()]), _rig.Store, clock: () => _rig.Now);
+
+        // -- first pass: everything files -----------------------------------------------------------------
+        var first = await service.CollectScanAsync();
+        Assert.Equal(1, first.TypesScanned);
+        Assert.Equal(1, first.TypesPolled);
+        Assert.Equal(3, first.ItemsCollected);
+        Assert.Equal(3, first.Created);
+
+        // 01-Requests pointers: one per filed request (the collector's backlog —
+        // the pointer workflow lives under requests/<Type>/Workflow/<stage>/).
+        var pointers = Directory.GetFiles(Path.Combine(
+            _rig.Root, "requests", "Mails", "Workflow", RequestVaultStore.RequestedFolder));
+        Assert.Equal(3, pointers.Length);
+
+        // .seen.json: all three externalIds → valid request ids.
+        var seen = await ReadSeenAsync("Mails");
+        Assert.Equal(3, seen.Count);
+        foreach (var externalId in new[]
+                 {
+                     GraphCollectorFake.MailFirstExternalId,
+                     GraphCollectorFake.MailWithAttachmentExternalId,
+                     GraphCollectorFake.MailThirdExternalId,
+                 })
+        {
+            Assert.True(seen.ContainsKey(externalId));
+            Assert.True(RequestIds.IsValid(seen[externalId].RequestId));
+        }
+
+        // The attachment request: the file lands in the data folder, byte-identical…
+        var attachmentRequestId = seen[GraphCollectorFake.MailWithAttachmentExternalId].RequestId;
+        var detail = await _rig.Service.GetAsync("Mails", attachmentRequestId, CancellationToken.None);
+        Assert.NotNull(detail);
+        var dataPath = detail!.Request.DataPath;
+        var attachmentFile = Path.Combine(_rig.Root, dataPath, "attachments",
+            GraphCollectorFake.AttachmentName);
+        Assert.True(File.Exists(attachmentFile));
+        Assert.Equal(GraphCollectorFake.AttachmentContent, await File.ReadAllBytesAsync(attachmentFile));
+
+        // …and request.md references it relatively (self-contained folder, §6.10).
+        var markdown = await File.ReadAllTextAsync(Path.Combine(_rig.Root, dataPath, "request.md"));
+        Assert.Contains("## Attachments", markdown, StringComparison.Ordinal);
+        Assert.Contains("- file: invoice-4711.txt — attachments/invoice-4711.txt",
+            markdown, StringComparison.Ordinal);
+
+        // ONE batched commit per request — "requests: attachments for <id>", never per file.
+        var log = await _rig.Vault.Git.LogOnelineAsync(50);
+        Assert.Contains(log, line => line.Contains(
+            $"requests: attachments for {attachmentRequestId}", StringComparison.Ordinal));
+
+        // -- second pass (past the poll interval): the SAME events — dedup, zero new ---------------------
+        _rig.Now = _rig.Now.AddMinutes(61);
+        var second = await service.CollectScanAsync();
+        Assert.Equal(3, second.ItemsCollected); // the adapter reports them again…
+        Assert.Equal(0, second.Created);        // …but dedup filters every one
+        Assert.Equal(3, await CountRequestsAsync("Mails"));
+        Assert.Equal(3, (await ReadSeenAsync("Mails")).Count);
+    }
+
+    [Fact]
+    public async Task FakeSeam_TeamsKind_FilesTheCannedChatMessage()
+    {
+        await WriteConfigAsync("Teams",
+            """{"taskType":"Teams","adapter":"graph","pollIntervalMinutes":10,"settings":{"kind":"teams","maxAttachmentMb":"25"}}""");
+        var service = new RequestCollectorService(_rig.Vault, _rig.Service,
+            new RequestCollectorRegistry([NewFakeGraphCollector()]), _rig.Store, clock: () => _rig.Now);
+
+        var scan = await service.CollectScanAsync();
+
+        Assert.Equal(1, scan.ItemsCollected); // self/old/system filtered by the adapter
+        Assert.Equal(1, scan.Created);
+        var row = Assert.Single(
+            await _rig.Service.ListAsync("Teams", null, null, 0, 10, CancellationToken.None));
+        Assert.Equal(GraphCollectorFake.TeamsMessageExternalId, row.ExternalId);
+
+        var detail = await _rig.Service.GetAsync("Teams", row.Id, CancellationToken.None);
+        Assert.NotNull(detail);
+        Assert.Equal("Hey — can you review the pipeline bug when you get a chance?",
+            detail!.Request.Subject);
+        Assert.Equal(new[] { "Dana Dev" }, detail.Request.Participants); // sender → participants
+        Assert.Equal("graph:chat", detail.Request.Source.Kind);
+        Assert.Null(detail.Request.Source.Url);
+    }
+
+    // -- the config gate (RequestOptions bind) -----------------------------------------------------------------
+
+    [Fact]
+    public void GraphFake_BindsTheConfigGate()
+    {
+        var enabled = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["requests:collectors:graphFake:enabled"] = "true",
+            })
+            .Build();
+        Assert.True(RequestOptions.Bind(enabled).GraphFakeEnabled);
+
+        // DEFAULT OFF — an absent key never fakes (production stays real).
+        Assert.False(RequestOptions.Bind(new ConfigurationBuilder().Build()).GraphFakeEnabled);
+
+        // Only an explicit "true" enables it — "false"/garbage stay off.
+        var disabled = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["requests:collectors:graphFake:enabled"] = "false",
+            })
+            .Build();
+        Assert.False(RequestOptions.Bind(disabled).GraphFakeEnabled);
+
+        var garbage = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["requests:collectors:graphFake:enabled"] = "yes-please",
+            })
+            .Build();
+        Assert.False(RequestOptions.Bind(garbage).GraphFakeEnabled);
+    }
+
+    // -- helpers ------------------------------------------------------------------------------------------------
+
+    private async Task WriteConfigAsync(string taskType, string json) =>
+        await _rig.Vault.WriteRecordAsync(
+            $"requests/{taskType}/config.json", json + "\n",
+            commitMessage: "test: write collector config",
+            expectedHash: null, commit: false, CancellationToken.None);
+
+    private async Task<Dictionary<string, SeenEntry>> ReadSeenAsync(string taskType)
+    {
+        var raw = await _rig.Vault.ReadRecordAsync(RequestSeenIndex.FilePath(taskType), CancellationToken.None);
+        Assert.NotNull(raw);
+        var parsed = RequestSeenIndex.Parse(raw!);
+        Assert.NotNull(parsed);
+        return parsed!.ToDictionary(e => e.Key, e => e.Value, StringComparer.Ordinal);
+    }
+
+    private async Task<int> CountRequestsAsync(string taskType) =>
+        (await _rig.Service.ListAsync(taskType, null, null, 0, 200, CancellationToken.None)).Count;
+
+    private static int CountUnavailableLogs(LogSpy spy) =>
+        spy.Warnings.Count(w => w.Contains("unavailable", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Collects warning-level log lines for the throttle assertions.</summary>
+    private sealed class LogSpy : ILogger<GraphRequestCollector>, ILogger<RequestCollectorService>
+    {
+        public List<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel >= LogLevel.Warning)
+                Warnings.Add(formatter(state, exception));
+        }
+    }
+
+    /// <summary>An auth that reports "no signed-in account" (the not-signed-in path).</summary>
+    private sealed class SignedOutAuth : IM365Auth
+    {
+        public bool Supported => true;
+        public Task<M365Account?> GetAccountAsync(CancellationToken ct = default) =>
+            Task.FromResult<M365Account?>(null);
+        public Task<string> GetTokenAsync(IReadOnlyList<string> scopes, CancellationToken ct = default) =>
+            throw new M365AuthException("not signed in");
+        public Task SignInAsync(IReadOnlyList<string> scopes, CancellationToken ct = default) =>
+            Task.CompletedTask;
+        public Task SignOutAsync(CancellationToken ct = default) => Task.CompletedTask;
+    }
+
+    /// <summary>Refuses EVERY call with 401 — sign-in/consent lost mid-call.</summary>
+    private sealed class RefusingHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent("""{"error":{"message":"sign-in lost"}}""",
+                    Encoding.UTF8, "application/json"),
+            });
+    }
+
+    /// <summary>Canned answers, but the attachments endpoint 500s (best-effort path).</summary>
+    private sealed class BrokenAttachmentHandler : GraphCollectorFake.Handler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var url = Uri.UnescapeDataString(request.RequestUri!.PathAndQuery);
+            if (url.Contains("/attachments", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                {
+                    Content = new StringContent("""{"error":{"message":"boom"}}""",
+                        Encoding.UTF8, "application/json"),
+                });
+            return base.SendAsync(request, ct);
+        }
+    }
+
+    /// <summary>Graph adapter whose availability the test flips (throttle-recovery test).</summary>
+    private sealed class SwitchableGraphAdapter : IRequestCollector
+    {
+        public string AdapterId => "graph";
+        public bool Unavailable { get; set; } = true;
+        public int Polls { get; private set; }
+
+        public Task<CollectedRequests> CollectAsync(TaskTypeConfig config, CancellationToken ct = default)
+        {
+            Polls++;
+            if (Unavailable)
+                return Task.FromException<CollectedRequests>(
+                    new GraphCollectorUnavailableException("fake: consent lost"));
+            return Task.FromResult(new CollectedRequests
+            {
+                Items = [new CollectedRequest($"graph:inbox:evt-{Polls}", "Recovered")],
+            });
+        }
+    }
+
+    /// <summary>Trivial fixed-output adapter (the "rest keeps running" test).</summary>
+    private sealed class InlineCollector(string adapterId, Func<TaskTypeConfig, CollectedRequests> provider)
+        : IRequestCollector
+    {
+        public string AdapterId { get; } = adapterId;
+
+        public Task<CollectedRequests> CollectAsync(TaskTypeConfig config, CancellationToken ct = default) =>
+            Task.FromResult(provider(config));
+    }
+}
+
+/// <summary>
+/// The graph fake's DI seam (Program.cs) through the REAL host fixture: with
+/// <c>requests:collectors:graphFake:enabled=true</c> the host's <c>graph</c> collector
+/// is the canned seam (xUnit/harness can drive the whole collector path without sign-in);
+/// without it the REAL adapter stays wired (no canned data ever leaks into production
+/// config). Shared hermetic host — collection "eva-api".
+/// </summary>
+[Collection("eva-api")]
+public sealed class RequestGraphFakeDiTests(EvaApiFactory factory)
+{
+    [Fact]
+    public async Task GraphFakeEnabled_DiWiresTheCannedCollector()
+    {
+        await using var host = factory.WithWebHostBuilder(b =>
+            b.ConfigureAppConfiguration((_, cfg) => cfg.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["requests:collectors:graphFake:enabled"] = "true",
+                })));
+
+        var graph = Assert.Single(host.Services.GetServices<IRequestCollector>(),
+            c => c.AdapterId == "graph");
+
+        // The DI-built adapter answers through the canned seam — no sign-in, no
+        // network, stable externalIds (the harness's assertion surface).
+        var items = await graph.CollectAsync(new TaskTypeConfig("Mails", "graph", null,
+            new Dictionary<string, string> { ["kind"] = "mail" }));
+
+        Assert.Equal(3, items.Items.Count);
+        Assert.Contains(items.Items,
+            i => i.ExternalId == GraphCollectorFake.MailWithAttachmentExternalId);
+        Assert.NotNull(items.Items
+            .Single(i => i.ExternalId == GraphCollectorFake.MailWithAttachmentExternalId).Attachments);
+    }
+
+    [Fact]
+    public async Task GraphFake_Disabled_KeepsTheRealAdapter_NoCannedDataLeaks()
+    {
+        await using var host = factory.WithWebHostBuilder(_ => { });
+
+        var graph = Assert.Single(host.Services.GetServices<IRequestCollector>(),
+            c => c.AdapterId == "graph");
+
+        // Real adapter: M365 is OFF in the test env → the availability exception,
+        // NEVER the canned data.
+        await Assert.ThrowsAsync<GraphCollectorUnavailableException>(
+            () => graph.CollectAsync(new TaskTypeConfig("Mails", "graph", null,
+                new Dictionary<string, string> { ["kind"] = "mail" })));
+    }
+}

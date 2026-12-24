@@ -490,6 +490,96 @@ try {
     record('requests-lifecycle', false, err.message);
 }
 
+// -- collector-e2e (Phase 10E): the config-driven graph collector (fake adapter,
+//    REQUESTS__COLLECTORS__GRAPHFAKE__ENABLED=true) files the pipeline from
+//    requests/<Type>/config.json seeds — stable canned externalIds, attachment
+//    round-trip into the data folder (§6.10). Dedup/re-report is covered in xUnit
+//    (the 60-min due gate cannot re-fire inside a harness run). --------------------
+try {
+    const problems = [];
+    const pollList = async (taskType, tries = 60) => {
+        for (let i = 0; i < tries; i++) {
+            const list = await getJson(`/api/requests?taskType=${taskType}&limit=50`);
+            if (Array.isArray(list) && list.length) return list;
+            await sleep(500);
+        }
+        return [];
+    };
+    const mails = await pollList('Mails');
+    const byExt = (list, ext) => (list || []).find((r) => r.externalId === ext);
+    const mailIds = [
+        'graph:inbox:msg-1001', 'graph:inbox:msg-1002', 'graph:inbox:msg-1003',
+    ];
+    for (const ext of mailIds) {
+        const hit = byExt(mails, ext);
+        if (!hit) problems.push(`no Mails request with externalId ${ext} (collector did not file)`);
+        else if (!['requested', 'proposed'].includes(hit.status)) {
+            problems.push(`${ext} status=${JSON.stringify(hit.status)} (expected requested|proposed)`);
+        }
+    }
+    const teams = await pollList('Teams');
+    const teamsHit = byExt(teams, 'graph:chat:19:fakechat1@thread.tacv2:19:msg_fake_1');
+    if (!teamsHit) problems.push('no Teams request with the canned externalId');
+    // Attachment round-trip: msg-1002 carries invoice-4711.txt → the data folder holds
+    // the file + the `## Attachments` reference in request.md (self-contained folder).
+    const withAttachment = byExt(mails, 'graph:inbox:msg-1002');
+    if (withAttachment) {
+        const [y, m, d, seq] = withAttachment.id.split('-');
+        const dataDir = path.join(vaultDir, 'requests', 'Mails', 'Data', y, m, d, seq);
+        const attFile = path.join(dataDir, 'attachments', 'invoice-4711.txt');
+        let attOk = false;
+        let reqMdRef = false;
+        try {
+            const stat = readdirSync(dataDir + '/attachments').includes('invoice-4711.txt');
+            attOk = stat;
+            const md = readFileSync(path.join(dataDir, 'request.md'), 'utf8');
+            reqMdRef = md.includes('## Attachments') && md.includes('invoice-4711.txt');
+        } catch { /* missing folder — reported below */ }
+        if (!attOk) problems.push('attachment invoice-4711.txt missing from the data folder');
+        if (!reqMdRef) problems.push('request.md lacks the ## Attachments reference');
+    } else if (!problems.length) {
+        problems.push('cannot verify the attachment without the msg-1002 request');
+    }
+    record('collector-e2e', problems.length === 0, problems.length === 0
+        ? `graph-fake collector filed 3 Mails + 1 Teams (config-driven, .seen.json dedup); attachment invoice-4711.txt in the data folder + request.md reference`
+        : problems.join('; '));
+} catch (err) {
+    record('collector-e2e', false, err.message);
+}
+
+// -- counter-backlog (Phase 10E-c, §5.6): the mail/teams tiles count the 01-Requests
+//    backlog — API value must equal the top-level .ptr count in the vault (event-driven
+//    refresh converges; the proposer may move pointers meanwhile, so the comparison
+//    retries until both sides agree). ----------------------------------------------------------------
+try {
+    const countPtrs = (taskType) => {
+        const dir = path.join(vaultDir, 'requests', taskType, 'Workflow', '01-Requests');
+        try { return readdirSync(dir).filter((f) => f.endsWith('.ptr')).length; }
+        catch { return 0; }
+    };
+    let consistent = false;
+    let detail = '';
+    for (let i = 0; i < 40 && !consistent; i++) {
+        const state = await getJson('/api/state');
+        const tiles = Object.fromEntries((state?.counters || []).map((c) => [c.id, c]));
+        const mailVault = countPtrs('Mails');
+        const teamsVault = countPtrs('Teams');
+        const mailApi = tiles.mail?.value;
+        const teamsApi = tiles.teams?.value;
+        detail = `api mail=${JSON.stringify(mailApi)}/teams=${JSON.stringify(teamsApi)} vs vault ${mailVault}/${teamsVault}`;
+        if (mailApi === mailVault && teamsApi === teamsVault && !tiles.mail?.stale && !tiles.teams?.stale) {
+            consistent = true;
+            break;
+        }
+        await sleep(500);
+    }
+    record('counter-backlog', consistent, consistent
+        ? `mail/teams tiles = 01-Requests backlog (${detail}); event-driven cache refresh consistent with the vault`
+        : `tiles never matched the vault backlog: ${detail}`);
+} catch (err) {
+    record('counter-backlog', false, err.message);
+}
+
 // -- chat-confirm-bound: "ok, please do this" executes the PENDING action bound to the conv --
 try {
     const { frames } = await streamChat({ text: `bind probe ${unique}` });

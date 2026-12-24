@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using Eva.Backend.Api;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.Storage;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -32,9 +33,9 @@ public sealed class ApiSmokeTests
     }
 
     [Fact]
-    public async Task State_ReturnsMockCountersAndEightTemplates()
+    public async Task State_ReturnsPipelineBacklogCountersAndEightTemplates()
     {
-        // Counters are refreshed by the CounterRefreshService on startup; give it a moment.
+        // Counters are refreshed by the scheduler on startup; give it a moment.
         StateSnapshotDto? state = null;
         for (var attempt = 0; attempt < 50; attempt++)
         {
@@ -46,10 +47,17 @@ public sealed class ApiSmokeTests
 
         Assert.NotNull(state);
 
-        // Mock counter values per §5.1 widget mockup: 3 / 7 / 2 / 4.
+        // Phase 10E-c (§5.6/§16): mail/teams are PIPELINE BACKLOG counts — the number
+        // of top-level *.ptr pointers in the factory vault's 01-Requests folders
+        // (RequestBacklogCounterService is their single writer; the M365 unread counters
+        // and their mocks are deregistered). No test in the collection creates
+        // Mails/Teams requests through the API, so the backlog is empty — the expected
+        // value is DERIVED from the vault so the assertion stays honest regardless.
         var byId = state!.Counters.ToDictionary(c => c.Id);
-        Assert.Equal(3, byId["mail"].Value);
-        Assert.Equal(7, byId["teams"].Value);
+        Assert.Equal(CountBacklogPointers("Mails"), byId["mail"].Value);
+        Assert.Equal(CountBacklogPointers("Teams"), byId["teams"].Value);
+
+        // jira_new/roadmap_ready stay provider-driven (mock-bar values, Phase 11).
         Assert.Equal(2, byId["jira_new"].Value);
         Assert.Equal(4, byId["roadmap_ready"].Value);
         Assert.All(state.Counters, c => Assert.False(c.Stale));
@@ -61,6 +69,19 @@ public sealed class ApiSmokeTests
         // Phase 1: both recording toggles off.
         Assert.False(state.Recording.ScreenRecording);
         Assert.False(state.Recording.AudioRecording);
+    }
+
+    /// <summary>The backlog of a task type in the factory vault — the SAME shape the
+    /// RequestBacklogCounterService counts (top-level *.ptr in 01-Requests).</summary>
+    private int CountBacklogPointers(string taskType)
+    {
+        var folder = Path.Combine(
+            _factory.Root, "vault", RequestVaultStore.RootDirectory, taskType,
+            "Workflow", RequestVaultStore.RequestedFolder);
+        return Directory.Exists(folder)
+            ? Directory.EnumerateFiles(folder, "*" + RequestVaultStore.PointerExtension,
+                  SearchOption.TopDirectoryOnly).Count()
+            : 0;
     }
 
     [Fact]

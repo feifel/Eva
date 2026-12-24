@@ -427,6 +427,57 @@ try
         enabled: sp.GetRequiredService<RequestOptions>().ExecuteLoopEnabled,
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestExecutorLoopService>()));
 
+    // -- Collector engine (§6.10/SPECS2 §5, Phase 10E-a + 10E-b) -------------------------------------------
+    //    Adapter registry (resolved by AdapterId) + the scan service: config.json per
+    //    task type drives the poll (re-read every tick — user edits need no restart);
+    //    due types are collected through their adapter, .seen.json-deduped and filed
+    //    via RequestPipelineService.CreateAsync (ONE commit each, SSE included).
+    //    Inbound attachments (10E-b) are written AFTER the request exists — one
+    //    batched commit per request ("requests: attachments for <id>").
+    //    Adapters: manual (no-op poller) + graph (10E-b: settings.kind mail/teams —
+    //    REQUIRED; unread inbox mails / unread Teams chat messages; no sign-in →
+    //    GraphCollectorUnavailableException, whose log the service throttles).
+    //    Unregistered adapters (jira/gitlab) are logged + skipped, never a crash.
+    //    Kill-switch: requests:collectors:enabled=false (the test factory uses it).
+    builder.Services.AddSingleton<IRequestCollector, ManualRequestCollector>();
+    //    Graph adapter — REAL client by default (MSAL auth + GraphClient, sign-in
+    //    required). Config-gated FAKE (§13 E2E-gate discipline, DEFAULT OFF):
+    //    requests:collectors:graphFake:enabled=true swaps in deterministic canned
+    //    data (fake auth + fake handler — no cloud, no sign-in) for xUnit/EvaApiFactory/
+    //    the QA harness. Real Graph traffic is verified on Windows (Phase 10/11).
+    builder.Services.AddSingleton<IRequestCollector>(sp =>
+    {
+        var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger<GraphRequestCollector>();
+        return sp.GetRequiredService<RequestOptions>().GraphFakeEnabled
+            ? new GraphRequestCollector(
+                GraphCollectorFake.FakeM365Options(),
+                new GraphCollectorFake.Auth(),
+                GraphCollectorFake.CreateFakeGraphClient(new GraphCollectorFake.Handler()),
+                logger)
+            : new GraphRequestCollector(
+                sp.GetRequiredService<M365Options>(),
+                sp.GetRequiredService<IM365Auth>(),
+                sp.GetRequiredService<GraphClient>(),
+                logger);
+    });
+    builder.Services.AddSingleton(sp => new RequestCollectorRegistry(
+        sp.GetRequiredService<IEnumerable<IRequestCollector>>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestCollectorRegistry>()));
+    builder.Services.AddSingleton(sp => new RequestCollectorService(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<RequestCollectorRegistry>(),
+        sp.GetRequiredService<RequestVaultStore>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestCollectorService>()));
+    builder.Services.AddHostedService(sp => new RequestCollectorLoopService(
+        sp.GetRequiredService<RequestCollectorService>(),
+        sp.GetRequiredService<RequestOptions>().CollectorsScanSeconds,
+        enabled: sp.GetRequiredService<RequestOptions>().CollectorsEnabled,
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestCollectorLoopService>()));
+    builder.Services.AddSingleton(sp => new RequestCollectorConfigSeeder(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestCollectorConfigSeeder>()));
+
     // -- Legacy proposal migration + freeze (§6.10, Phase 10D-2a) ---------------------------------
     //    One-time, idempotent migration of the PENDING legacy proposals (voice/proposals.json,
     //    wiki/inbox/, todo actions: frontmatter) into the request pipeline, then FREEZE of the
@@ -479,13 +530,13 @@ try
             sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiEmbeddingRebuildService>()));
     }
 
-    // Mail/Teams: live from Graph once m365:enabled, else the mocks (§13).
-    builder.Services.AddSingleton<ICounterProvider>(sp => sp.GetRequiredService<M365Options>() is { Enabled: true } m365
-        ? new M365MailCounter(m365, sp.GetRequiredService<IM365Auth>(), sp.GetRequiredService<GraphClient>())
-        : new MockMailCounterProvider());
-    builder.Services.AddSingleton<ICounterProvider>(sp => sp.GetRequiredService<M365Options>() is { Enabled: true } m365
-        ? new M365TeamsCounter(m365, sp.GetRequiredService<IM365Auth>(), sp.GetRequiredService<GraphClient>())
-        : new MockTeamsCounterProvider());
+    // Phase 10E-c (§5.6/§16): the mail/teams tiles are PIPELINE BACKLOG counts —
+    // RequestBacklogCounterService (below) is their SINGLE writer (it counts the
+    // 01-Requests pointers). The M365 unread counters (M365MailCounter/M365TeamsCounter)
+    // and their mock stand-ins are therefore NO LONGER registered as ICounterProvider —
+    // the classes stay (tests + the graph collector's query reference them; see the
+    // superseded notes there). jira_new/roadmap_ready stay provider-driven until
+    // Phase 11 (JIRA adapters).
     builder.Services.AddSingleton<ICounterProvider, MockJiraNewCounterProvider>();
     builder.Services.AddSingleton<ICounterProvider, MockRoadmapReadyCounterProvider>();
 
@@ -593,14 +644,30 @@ try
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoExtractionService>()));
 
     // Counters are refreshed by the scheduler (§5.6); /api/state only reads the cache.
+    // Phase 10E-c: the mail/teams tiles are pipeline BACKLOG counts (RequestBacklogCounterService
+    // below) — the provider list no longer contains them and the owned-id skip is
+    // defense-in-depth. The counter-todo bridge (onIncrement → CounterTodoCreator) is
+    // UNWIRED: a counter increment no longer creates a todo (§16 superseded rows).
     builder.Services.AddHostedService(sp => new CounterRefreshService(
         sp.GetRequiredService<IEnumerable<ICounterProvider>>(),
         sp.GetRequiredService<CountersRepository>(),
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<CounterRefreshService>(),
-        onIncrement: new CounterTodoCreator(
-            sp.GetRequiredService<ITodoService>(), sp.GetRequiredService<TodoProposalService>(),
-            sp.GetRequiredService<SettingsRepository>()).CreateAsync,
-        recheckStale: sp.GetRequiredService<M365Options>().TokenMode));
+        recheckStale: sp.GetRequiredService<M365Options>().TokenMode,
+        pipelineOwnedIds: RequestBacklogCounterService.OwnedTileIds));
+
+    // -- Pipeline backlog counters (§5.6, Phase 10E-c) ------------------------------------------------
+    //    The mail/teams tiles count their task type's 01-Requests pointers (top-level
+    //    *.ptr only — the _failed/ quarantine is EXCLUDED): one number, one source,
+    //    derived from the vault, cached in SQLite for the widget strip. Triggers:
+    //    startup + EVERY request-updated transition (event-driven, single-flight) + a
+    //    ~60 s safety-net tick. Kill-switch: requests:backlogLoop:enabled=false.
+    builder.Services.AddHostedService(sp => new RequestBacklogCounterService(
+        sp.GetRequiredService<CountersRepository>(),
+        sp.GetRequiredService<RequestVaultStore>(),
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<RequestOptions>().BacklogScanSeconds,
+        enabled: sp.GetRequiredService<RequestOptions>().BacklogLoopEnabled,
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestBacklogCounterService>()));
 
     builder.Services.AddRazorComponents()
         .AddInteractiveServerComponents();
@@ -668,6 +735,14 @@ try
         // touched.
         var skillSeeder = app.Services.GetRequiredService<Eva.Backend.Services.Skills.SkillVaultSeeder>();
         await skillSeeder.SeedDefaultsAsync();
+
+        // §6.10 (Phase 10E-a/b): seed the default collector configs (Mails/Teams —
+        // incl. the graph adapter's kind + attachment-limit settings) when missing —
+        // user-edited configs are never touched. Idempotent; the graph adapter polls
+        // only with M365 sign-in (otherwise GraphCollectorUnavailableException → the
+        // service's throttled log, nothing crashes).
+        var collectorSeeder = app.Services.GetRequiredService<RequestCollectorConfigSeeder>();
+        await collectorSeeder.SeedDefaultsAsync();
     }
     catch (Exception ex)
     {

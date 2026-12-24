@@ -300,10 +300,19 @@ public sealed class RequestVaultStore
     /// for the whole transition. The durable writes use the uncommitted mode; the single
     /// commit at the end is the transition boundary.
     /// </summary>
+    /// <param name="actor">
+    /// The <c>log.jsonl</c> actor of the <c>request.created</c> line (§6.10 actor list:
+    /// collector | proposer | user | executor). Null → <c>collector</c> (the historical
+    /// default). The manual-intake ENDPOINT passes <see cref="RequestLogEvent.ActorUser"/>
+    /// explicitly (a human action), the Phase 10E-a collector passes
+    /// <see cref="RequestLogEvent.ActorCollector"/> explicitly — the trail always names
+    /// its producer, whatever the default evolves into.
+    /// </param>
     public async Task<(RequestRecord Record, string DataPath, string PointerPath)> CreateRequestAsync(
         RequestRecord record,
         string? body,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? actor = null)
     {
         await _gate.WaitAsync(ct);
         try
@@ -319,7 +328,8 @@ public sealed class RequestVaultStore
                 $"{dataPath}/request.md", RequestDescriptionFile.Serialize(record, body), ct);
             await WriteUncommittedAsync(
                 $"{dataPath}/log.jsonl",
-                RequestLogLine.Serialize(RequestLogEvent.Created(record.CreatedAt)) + "\n",
+                RequestLogLine.Serialize(
+                    RequestLogEvent.Created(record.CreatedAt, actor ?? RequestLogEvent.ActorCollector)) + "\n",
                 ct);
             Directory.CreateDirectory(_vault.Resolve($"{dataPath}/attachments"));
 
@@ -1085,25 +1095,31 @@ public sealed class RequestVaultStore
     /// </summary>
     private void EnsureDataPath(string dataPath)
     {
+        if (!IsCanonicalDataPath(dataPath))
+            throw new VaultException(
+                $"data path '{dataPath}' is not a canonical requests/<Type>/Data/yyyy/MM/dd/##### folder");
+    }
+
+    /// <summary>
+    /// True when <paramref name="dataPath"/> is the canonical
+    /// <c>requests/&lt;Type&gt;/Data/yyyy/MM/dd/#####</c> folder shape (the same rules
+    /// <see cref="EnsureDataPath"/> enforces — shared with the attachment writer,
+    /// Phase 10E-b, so the path rule has one source). The task-type segment must be
+    /// identifier-safe: it becomes a path component (§9).
+    /// </summary>
+    public static bool IsCanonicalDataPath(string? dataPath)
+    {
         if (dataPath is null ||
             !dataPath.StartsWith(RootDirectory + "/", StringComparison.Ordinal) ||
             dataPath.Contains('\\') || dataPath.Contains(':') ||
             dataPath.Split('/').Length != 7 ||
             dataPath.Split('/')[^1].Length != 5 ||
             !int.TryParse(dataPath.Split('/')[^1], out _))
-        {
-            throw new VaultException(
-                $"data path '{dataPath}' is not a canonical requests/<Type>/Data/yyyy/MM/dd/##### folder");
-        }
+            return false;
 
-        // The task-type segment becomes a path component — keep it identifier-safe.
         var taskType = dataPath.Split('/')[1];
-        if (taskType.Length == 0 ||
-            !char.IsAsciiLetterUpper(taskType[0]) ||
-            !taskType.All(char.IsAsciiLetterOrDigit))
-        {
-            throw new VaultException(
-                $"data path '{dataPath}' has an invalid task-type segment — refusing");
-        }
+        return taskType.Length > 0 &&
+               char.IsAsciiLetterUpper(taskType[0]) &&
+               taskType.All(char.IsAsciiLetterOrDigit);
     }
 }

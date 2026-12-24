@@ -57,7 +57,10 @@ yourself.
   here — only defined behind interfaces (`IScreenCaptureProvider`, `IAudioCaptureProvider`,
   `ILlmProvider`).
 - **Phase 7:** switch to the Windows work machine and verify nothing broke.
-- **Phases 8–11: Windows only** (WGC capture, NAudio/WASAPI, MSAL/M365, Inno Setup).
+- **Phases 8–9, 11–12: Windows work machine** (WGC capture, NAudio/WASAPI, MSAL/M365,
+  JIRA, Inno Setup). **Phase 10 is cross-platform** (renumbered; SPECS.md §14 + §16):
+  developed + verified on Linux with mock/graph-fake adapters — real Graph traffic is
+  verified on Windows at the Phase 10/11 boundary.
 
 ## Environment & tooling
 
@@ -510,6 +513,72 @@ yourself.
   invariant DE dates, empty-state glyph) — deliberately deferred, see
   limitations. Next:
   **10E adapters + attachments + counters**.
+- **Phase 10E implemented (2026-12-24): collectors + attachments + counter backlog**
+  (10F harness/QA included; real Graph traffic still verifies on Windows at the
+  10E/11 boundary per §14). **Collector engine (10E-a):** `IRequestCollector` +
+  adapter registry (§7 contract), `RequestCollectorService` (per-type `config.json`
+  scan + Due-Gate via `pollIntervalMinutes`, single-flight, never-throw, log-throttle
+  for unavailable adapters), `RequestSeenIndex` (`.seen.json` externalId→id, 90-day
+  retention prune, missing/corrupt→rebuild from `metadata.json`, **stale-index merge**
+  from recent metadata after the review MAJOR-adjacent MINOR — closes the crash window
+  where request-commit and seen-save are separate commits), idempotent config seeder
+  (`Mails`/`Teams` graph configs), `manual` adapter = no-op (intake stays
+  `POST /api/requests`), request log actor now `user` on manual intake / `collector`
+  on collected items. **graph adapter + attachments (10E-b):** `GraphRequestCollector`
+  (`settings.kind` mail|teams; unread inbox per item `graph:inbox:<msgId>` with
+  attachment download, unread chats `graph:chat:<chat>:<msg>` with self/pre-read/system
+  filters; one page per poll — `@odata.nextLink` pagination a documented follow-up;
+  `GraphCollectorUnavailableException` + state-based hourly log throttle);
+  config-gated **fake seam** `requests:collectors:graphFake:enabled` (default off;
+  deterministic canned items + attachment — the Linux/harness proof path, xUnit- and
+  DI-tested both branches). `RequestAttachments`: sanitize (path separators/control
+  chars/leading dots, `..`-run collapse, 120-char cap), `-1`/`-2` collision suffixes
+  (never overwrite), per-type size cap (`maxAttachmentMb`, default 25) →
+  `<name>.skipped.txt` placeholder note (metadata only, never contents), relative
+  `## Attachments` references (line-anchored idempotency after review), inbound
+  (collector) + outbound (executor seam) writers via `VaultStore.WriteRecordBinaryAsync`
+  (no hash-store rows — reconciliation stays clean), batched commits, executor path
+  validation gate (no traversal/absolute/`..`). Attachment-write failure now appends
+  `collector.attachment_failed` to the request's `log.jsonl` (review MINOR-3).
+  Known trade-off (documented): attachments download before the service's dedup filter
+  (adapter can't know seen ids pre-call) — bounded by page size × poll cadence.
+  **Counter backlog (10E-c):** §5.6/10A policy implemented — `mail`/`teams` tiles count
+  the task type's `01-Requests` **top-level `*.ptr`** (`_failed/` excluded, missing
+  folder = 0), cached in SQLite (`counters.source=pipeline:<Typ>`, stale-on-count-error
+  semantics), refresh EVENT-DRIVEN via the new `RequestPipelineService.Updated` seam +
+  startup + ~60 s safety net (`requests:backlogScanSeconds`, kill-switch
+  `requests:backlogLoop:enabled`). M365 unread counters + mock stand-ins DEREGISTERED
+  as `ICounterProvider` (one number, one source; classes stay, documented),
+  `CounterRefreshService` skips pipeline-owned ids as defense-in-depth; the Phase-9
+  counter→todo bridge is UNWIRED (`CounterTodoCreator` + `m365.todo.*` keys kept as
+  historical; existing counter todos are user data, untouched). SPECS.md §16: new row
+  "Counter tiles = pipeline backlog, implemented (Phase 10E-c)" + three supersede
+  knicks (no deletions). **Widget (10E-d):** tile click deep-links pipeline tiles to
+  the Requests tab (`?taskType=Mails|Teams`, static `PipelineTaskTypes` map —
+  presentation logic, no API change); other tiles keep `?project=`. i18n: no changes
+  needed (tooltip = backend label). **Review round:** FIX-THEN-SHIP (1 MAJOR + 3 MINOR
+  + NITs, no BLOCKER) — MAJOR: collector never enforced domain limits (oversized body
+  = permanent filing failure + endless retry) → honest capping in `CreateFromItemAsync`
+  (subject/body/sender, `RequestLimits` single source, ellipsis inside the limit) +
+  tests; MINORs: seen-index stale merge (fix), attachment-before-dedup (documented
+  trade-off), attachment-failure audit trail (fix); NITs: line-anchored heading
+  check, numeric `maxAttachmentMb` accepted, retention comments sharpened. Lead fix
+  outside the review scope (same defect class, found while implementing the MAJOR):
+  the voice extraction parser REJECTED the whole batch on one oversized title — now
+  caps the title instead (cap-and-file, never fail-forever) + regression test; the
+  service-side subject cap stays as defense-in-depth. **10F harness:** graph-fake
+  enabled in the main run (`requests__collectors__graphFake__enabled=true`,
+  scan 3 s); `state` check rewritten (mail/teams = non-negative int backlog +
+  not-stale, startup-race retries; jira_new/roadmap_ready stay mock 2/4);
+  `counter-deeplink` → `?taskType=Mails`; new `collector-e2e` (3 canned Mails + 1
+  Teams via stable externalIds, attachment round-trip `invoice-4711.txt` +
+  request.md reference) and `counter-backlog` (API tile == vault `01-Requests`
+  pointer count, convergent retry). xUnit **1258 passed / 0 failed / 22 skipped**;
+  harness phase10e-linux **74 pass / 0 fail / 5 skip (Windows-only) — QA PASS**
+  (run 1: 73/1 — the only fail was the stale `m365-not-configured` expectation
+  "mail unknown+stale", since superseded by the backlog counter `0 false`;
+  expectation + message fixed, clean re-run). Next: **Phase 11 (JIRA)** — or the
+  Windows verification step for real Graph traffic at the 10E/11 boundary.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run

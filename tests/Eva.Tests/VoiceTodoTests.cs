@@ -466,6 +466,24 @@ public sealed class VoiceTodoTests
     }
 
     [Fact]
+    public async Task Extraction_OversizedTitle_IsCapped_StillFilesTheRequest()
+    {
+        using var rig = new VoiceTodoTestRig();
+        // Review-10E observation (same defect class as the collector capping fix): an
+        // over-limit title must NOT silently fail every draft — it is capped (ellipsis
+        // INSIDE the limit) and the request is filed.
+        var longTitle = new string('x', RequestLimits.MaxSubjectLength + 500);
+        rig.Llm.ResponseText = $$"""{"proposals":[{"title":"{{longTitle}}","notes":"long"}]}""";
+        await rig.Transcripts.AppendAsync(SeedTranscript(rig, "t1", "an over-long request"));
+        Assert.Equal(1, await rig.Extraction.TickOnceAsync());
+        var hit = Assert.Single(await rig.Requests.ListAsync("Voice", null, null, 0, 50));
+        Assert.NotNull(hit.Subject);
+        Assert.True(hit.Subject.Length <= RequestLimits.MaxSubjectLength,
+            $"subject length {hit.Subject.Length} exceeds the limit");
+        Assert.EndsWith("…", hit.Subject);
+    }
+
+    [Fact]
     public async Task Extraction_MalformedAnswer_SkipsBatchAndMarksExtracted()
     {
         using var rig = new VoiceTodoTestRig();

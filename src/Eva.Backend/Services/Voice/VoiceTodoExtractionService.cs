@@ -218,7 +218,10 @@ public sealed class VoiceTodoExtractionService : BackgroundService
             var subjectLine = RequestText.OneLine(draft.Title);
             var subject = subjectLine.Length <= RequestLimits.MaxSubjectLength
                 ? subjectLine
-                : string.Concat(subjectLine.AsSpan(0, RequestLimits.MaxSubjectLength), "…");
+                // -1: the ellipsis itself counts toward the cap (review10E observation —
+                // an over-cap title must still fit ValidateCreateInput, same defect class
+                // as the collector capping fix).
+                : string.Concat(subjectLine.AsSpan(0, RequestLimits.MaxSubjectLength - 1), "…");
             var payload = RequestActionPayload.Build(
             [
                 new KeyValuePair<string, string?>("title", subject),

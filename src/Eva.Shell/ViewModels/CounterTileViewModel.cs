@@ -3,7 +3,9 @@ using CommunityToolkit.Mvvm.ComponentModel;
 namespace Eva.Shell.ViewModels;
 
 /// <summary>One tile of the counter strip (§5.1/§5.6). Values come from GET /api/state;
-/// a click opens the maximized TODO list filtered by the counter's category (§16).</summary>
+/// a click deep-links to the maximized view — pipeline-backlog tiles (§16, Phase 10E-c/d)
+/// open the Requests tab filtered to their task type, all other tiles open the TODO list
+/// filtered by the counter's category.</summary>
 public sealed partial class CounterTileViewModel : ObservableObject
 {
     public required string Id { get; init; }

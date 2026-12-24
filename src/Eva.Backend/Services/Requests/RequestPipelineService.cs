@@ -13,6 +13,10 @@ namespace Eva.Backend.Services.Requests;
 /// pre-10D-2a default) → <c>source.kind = "manual"</c>, <c>reference = externalId</c>.
 /// The 10D-2a producers (voice extraction, wiki drafts, todo follow-ups) pass their
 /// own kind/reference so the <c>sourceRef</c> list filter can address them.</param>
+/// <param name="CreatedAt">Received/created time override (Phase 10E-a collector: an
+/// adapter that knows the event time — e.g. the graph adapter's message receive time —
+/// passes it so the request lands under the RECEIVED day's id sequence (§6.10
+/// per-task-type-per-day). Null → the pipeline's clock ("now").</param>
 public sealed record CreateRequestInput(
     string TaskType,
     string Subject,
@@ -20,7 +24,8 @@ public sealed record CreateRequestInput(
     string? Priority,
     string? ExternalId,
     IReadOnlyList<string>? Participants,
-    RequestSource? Source = null);
+    RequestSource? Source = null,
+    DateTimeOffset? CreatedAt = null);
 
 /// <summary>One proposed action (the deterministic proposal core — the LLM proposer of
 /// Phase 10C fills this from the model; 10B ships the transition itself).</summary>
@@ -79,6 +84,17 @@ public sealed class RequestPipelineService
     private readonly ILogger<RequestPipelineService> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    /// <summary>
+    /// In-process transition observers (Phase 10E-c seam — the SSE hub is client-facing
+    /// only, so a transition had NO server-side consumer hook). Fired SYNCHRONOUSLY
+    /// inside the transition gate, right after the SSE publish — a subscriber must stay
+    /// cheap and never throw (the invocation is catch-all protected: a failing observer
+    /// can never break a committed transition). Heavy work is TRIGGERED from here and
+    /// awaited elsewhere (see RequestBacklogCounterService, which fire-and-forgets a
+    /// single-flight counter refresh).
+    /// </summary>
+    public event Action<RequestUpdatedPayload>? Updated;
+
     public RequestPipelineService(
         RequestVaultStore store,
         RequestRepository repository,
@@ -125,14 +141,24 @@ public sealed class RequestPipelineService
     /// (the §6.10 namespaced dedup key — the collector-side .seen.json dedup lands in
     /// 10E).
     /// </summary>
-    public async Task<RequestRecord> CreateAsync(CreateRequestInput input, CancellationToken ct = default)
+    /// <param name="actor">
+    /// The <c>log.jsonl</c> actor of the <c>request.created</c> line (§6.10 actor list).
+    /// Null → the store's default (<c>collector</c>). The manual-intake ENDPOINT passes
+    /// <see cref="RequestLogEvent.ActorUser"/> explicitly (a human action — lead decision
+    /// 10E-a review); the Phase 10E-a collector passes
+    /// <see cref="RequestLogEvent.ActorCollector"/> explicitly.
+    /// </param>
+    public async Task<RequestRecord> CreateAsync(
+        CreateRequestInput input,
+        CancellationToken ct = default,
+        string? actor = null)
     {
         var (taskType, priority, participants, externalId) = ValidateCreateInput(input);
 
         await _gate.WaitAsync(ct);
         try
         {
-            var now = _clock();
+            var now = input.CreatedAt ?? _clock();
             var record = new RequestRecord(
                 Id: string.Empty, // the store allocates yyyy-MM-dd-#####
                 TaskType: taskType,
@@ -147,7 +173,7 @@ public sealed class RequestPipelineService
                 Participants: participants,
                 DataPath: string.Empty);
 
-            var (created, dataPath, _) = await _store.CreateRequestAsync(record, input.Body, ct);
+            var (created, dataPath, _) = await _store.CreateRequestAsync(record, input.Body, ct, actor);
             _logger.LogInformation(
                 "request {Id} created ({TaskType}, priority {Priority})", created.Id, taskType, priority);
 
@@ -1284,11 +1310,23 @@ public sealed class RequestPipelineService
         }
     }
 
-    private void Publish(string kind, RequestRecord record) =>
-        _events.Publish(new ServerEvent(
-            "request-updated",
-            new RequestUpdatedPayload(kind, record.Id, record.TaskType),
-            DateTimeOffset.UtcNow));
+    private void Publish(string kind, RequestRecord record)
+    {
+        var payload = new RequestUpdatedPayload(kind, record.Id, record.TaskType);
+        _events.Publish(new ServerEvent("request-updated", payload, DateTimeOffset.UtcNow));
+        try
+        {
+            Updated?.Invoke(payload);
+        }
+        catch (Exception ex)
+        {
+            // An observer must never break a committed transition (the durable write +
+            // the SSE publish above already happened).
+            _logger.LogWarning(ex,
+                "request-updated observer failed for '{Kind}' {Id} — the transition is already committed",
+                kind, record.Id);
+        }
+    }
 
     private static IReadOnlyList<string> NormalizeParticipants(IReadOnlyList<string>? participants)
     {
