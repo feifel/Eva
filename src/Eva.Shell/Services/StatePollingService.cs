@@ -18,8 +18,14 @@ public sealed class StatePollingService : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private Task? _loop;
 
-    public StatePollingService(IStateApiClient api, ViewModels.WidgetViewModel viewModel)
+    private readonly ViewModels.TokenPromptViewModel? _tokenPrompt;
+    private readonly M365TokenEvents? _tokenEvents;
+
+    public StatePollingService(IStateApiClient api, ViewModels.WidgetViewModel viewModel,
+        ViewModels.TokenPromptViewModel? tokenPrompt = null, M365TokenEvents? tokenEvents = null)
     {
+        _tokenPrompt = tokenPrompt;
+        _tokenEvents = tokenEvents;
         _api = api;
         _viewModel = viewModel;
     }
@@ -38,7 +44,13 @@ public sealed class StatePollingService : IDisposable
             {
                 var snapshot = await _api.GetStateAsync(ct);
                 ct.ThrowIfCancellationRequested();
-                await Dispatcher.UIThread.InvokeAsync(() => _viewModel.Apply(snapshot));
+                if (snapshot.M365Token is not null)
+                    _tokenEvents?.Start();
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    _viewModel.Apply(snapshot);
+                    _tokenPrompt?.Apply(snapshot.M365Token);
+                });
             }
             catch (OperationCanceledException)
             {

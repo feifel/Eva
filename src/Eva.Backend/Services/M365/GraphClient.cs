@@ -31,13 +31,14 @@ public sealed class GraphClient : IDisposable
 
     public void ClearAuthErrors() => _authErrors.Clear();
 
-    public GraphClient(IM365Auth auth, HttpMessageHandler? handler = null, TimeSpan? bodyTimeout = null)
+    public GraphClient(
+        IM365Auth auth, HttpMessageHandler? handler = null, TimeSpan? bodyTimeout = null, Uri? baseAddress = null)
     {
         _bodyTimeout = bodyTimeout ?? TimeSpan.FromSeconds(60);
         _auth = auth;
         _http = new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false })
         {
-            BaseAddress = new Uri("https://graph.microsoft.com/"),
+            BaseAddress = baseAddress ?? new Uri("https://graph.microsoft.com/"),
             Timeout = TimeSpan.FromSeconds(60),
         };
     }
@@ -55,6 +56,7 @@ public sealed class GraphClient : IDisposable
         HttpMethod method, string path, object? body, IReadOnlyList<string> scopes, CancellationToken ct)
     {
         var key = string.Join(' ', scopes);
+        var generation = _auth.Generation;
         string token;
         try
         {
@@ -62,7 +64,8 @@ public sealed class GraphClient : IDisposable
         }
         catch (M365AuthException ex)
         {
-            _authErrors[key] = ex;
+            if (generation == _auth.Generation)
+                _authErrors[key] = ex;
             throw;
         }
         using var request = new HttpRequestMessage(method, path);
@@ -72,18 +75,25 @@ public sealed class GraphClient : IDisposable
 
         var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
             .ConfigureAwait(false);
+        _auth.ReportStatus(token, (int)response.StatusCode);
         if (response.IsSuccessStatusCode)
         {
-            _authErrors.TryRemove(key, out _);
+            if (generation == _auth.Generation)
+                _authErrors.TryRemove(key, out _);
             return response;
         }
 
         using (response)
         {
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                throw _authErrors[key] = new M365AuthException(
+            {
+                var refused = new M365AuthException(
                     "Microsoft Graph refused the request: sign-in, admin consent or licence is missing.",
                     consentRequired: response.StatusCode == HttpStatusCode.Forbidden);
+                if (generation == _auth.Generation) // a late answer for a replaced token is not news
+                    _authErrors[key] = refused;
+                throw refused;
+            }
             var wait = response.Headers.RetryAfter is { } retry
                 ? retry.Delta ?? retry.Date - DateTimeOffset.UtcNow
                 : null;

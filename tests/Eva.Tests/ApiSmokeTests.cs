@@ -39,7 +39,7 @@ public sealed class ApiSmokeTests
         for (var attempt = 0; attempt < 50; attempt++)
         {
             state = await _client.GetFromJsonAsync<StateSnapshotDto>("/api/state");
-            if (state is not null && state.Counters.Any(c => c.Value is not null))
+            if (state is not null && state.Counters.All(c => c.Value is not null))
                 break;
             await Task.Delay(100);
         }

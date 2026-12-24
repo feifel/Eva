@@ -18,7 +18,8 @@ public sealed record M365Options(
     bool MailDraft = false,
     bool BackgroundPolling = false,
     bool BackgroundCalls = false,
-    bool WebGrounding = false)
+    bool WebGrounding = false,
+    bool TestTokenMode = false)
 {
     /// <summary>The Copilot Chat API needs all seven (Microsoft docs: no smaller set works).</summary>
     public static readonly IReadOnlyList<string> ChatScopes =
@@ -31,8 +32,12 @@ public sealed record M365Options(
     public const string TeamsCounterScope = "Chat.Read";
     public const string MailDraftScope = "Mail.ReadWrite";
 
-    /// <summary>Tenant and client id are set and plausible (never "common").</summary>
-    public bool Configured =>
+    /// <summary>TEMPORARY Graph Explorer token mode (§6.4, §16): no app registration.</summary>
+    public bool TokenMode => Enabled && TestTokenMode;
+
+    /// <summary>Tenant and client id are set and plausible (never "common"), or the temporary
+    /// token mode, which needs neither.</summary>
+    public bool Configured => TokenMode ||
         Guid.TryParse(ClientId, out _) && !string.IsNullOrWhiteSpace(TenantId) &&
         TenantId is not ("common" or "organizations" or "consumers") &&
         TenantId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.');
@@ -59,7 +64,7 @@ public sealed record M365Options(
         }
     }
 
-    public static M365Options Bind(IConfiguration configuration)
+    public static M365Options Bind(IConfiguration configuration, bool? windows = null)
     {
         string? Value(string key) =>
             configuration["m365:" + key] is { } v && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
@@ -76,6 +81,8 @@ public sealed record M365Options(
             MailDraft: Flag("features:mailDraft", false),
             BackgroundPolling: Flag("backgroundPolling", false),
             BackgroundCalls: Flag("backgroundCalls", false),
-            WebGrounding: Flag("webGrounding", false));
+            WebGrounding: Flag("webGrounding", false),
+            // Windows only: the token is copied from the Windows work machine.
+            TestTokenMode: (windows ?? OperatingSystem.IsWindows()) && Flag("testTokenMode", false));
     }
 }

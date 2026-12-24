@@ -32,7 +32,8 @@ public sealed record StateSnapshotDto(
     RecordingStatusDto Recording,
     /// <summary>Audio→TODO block (§5.4, Phase 5) — nullable with a default so a snapshot
     /// from an older backend still deserializes (the chip simply stays off).</summary>
-    AudioTodoDto? AudioTodo = null);
+    AudioTodoDto? AudioTodo = null,
+    M365TokenDto? M365Token = null);
 
 /// <summary>
 /// The Audio→TODO state block (§5.4) — part of GET /api/state (<c>audioTodo</c>), the

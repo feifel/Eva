@@ -898,6 +898,7 @@ Eva/
 | **Read-aloud on Windows plays from RAM (Phase 8, §5.3)** | WASAPI default output; no temp WAV and no player process. `audio:playback=silent` for tests/QA |
 | **Screenshot attachments stay in the backend (Phase 8)** | `POST /api/capture/screen` returns metadata and an id; pixels sit in a RAM store (max 4, 10 min) and are consumed by the one chat turn that references the id. Clients never receive the image; the vault gets metadata only |
 | **`worklog:stage1Capture` default is per platform (Phase 8)** | Unset = on for Windows (WGC), off on Linux (XGetImage broken). No screenshot is taken while `vision:enabled=false` (default); `/api/state` then reports `captureAvailable=false` with that reason. Idle on Windows = no input for `idleAfterSeconds` or a locked/disconnected session |
+| **Temporary M365 test-token mode (2026-12-24, §6.4/§9)** | `m365:testTokenMode` (default off, Windows only, needs `m365:enabled`) replaces MSAL with a pasted Graph Explorer access token, held in RAM only, entered in a widget dialog (`POST /api/m365/test-token`, write-only; optional start value `EVA_M365_ACCESS_TOKEN`). Only a 401 invalidates it. A test seam, not the production flow. Limitations: short-lived token, no refresh, no local API token (another local process could set one), no broker/MSAL or app-registration validation |
 
 ---
 

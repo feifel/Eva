@@ -7,8 +7,9 @@
 ## Mission
 
 Add a temporary, explicitly opt-in authentication mode for Microsoft 365 Graph
-testing. It must accept a Graph Explorer access token from the environment variable
-`EVA_M365_ACCESS_TOKEN` and pass that token to the existing `GraphClient`.
+testing. It uses a Graph Explorer access token and passes it to the existing
+`GraphClient`. When the token is missing, expired or rejected, Eva shows a popup
+asking for a new one, and the new token takes effect without a restart.
 
 This is a test seam for the current corporate tenant. It is **not** a replacement for
 the production MSAL flow and must not become the default.
@@ -18,20 +19,71 @@ client secret, certificate or interactive login is needed in this mode.
 
 ## Required behavior
 
-1. The test mode is selected only on Windows when `EVA_M365_ACCESS_TOKEN` is present
-   and non-empty.
+1. The test mode is selected only on Windows when the user config sets
+   `m365:testTokenMode=true` (default `false`).
 2. `m365:enabled=true` remains mandatory.
 3. The test mode bypasses the normal `tenantId` / `clientId` configuration check.
-4. The existing `GraphClient` still performs all Graph calls unchanged.
-5. `IM365Auth.GetTokenAsync(...)` returns the environment token in this mode.
-6. The token is never returned by an API, shown in the UI, written to config, written
-   to a cache, committed to Git or logged.
-7. The token is not refreshed. When it expires, the Graph call fails honestly and the
-   user must replace `EVA_M365_ACCESS_TOKEN` and restart Eva.
-8. The normal MSAL flow remains unchanged when the environment variable is absent.
-9. The test mode must not affect Linux behavior. It is Windows-only because the
-   Graph Explorer token is copied from the Windows work machine.
-10. The test mode must be clearly identifiable as temporary in code and status text.
+4. The existing `GraphClient` still performs all Graph calls.
+5. `IM365Auth.GetTokenAsync(...)` returns the current test token, which is held in
+   RAM only.
+6. The token comes from the popup. `EVA_M365_ACCESS_TOKEN` is an optional initial
+   value, read once at startup. A token from the popup replaces it.
+7. The token is never returned by an API, prefilled or shown in the UI, written to
+   config, written to a cache or secret store, committed to Git or logged.
+8. The token is not refreshed. After a backend restart it is gone (unless the
+   environment variable is set) and the popup asks again.
+9. The normal MSAL flow remains unchanged when the test mode is off. The popup and
+   the token endpoint do not exist in that case.
+10. The test mode must not affect Linux behavior. It is Windows-only because the
+    Graph Explorer token is copied from the Windows work machine.
+11. The test mode must be clearly identifiable as temporary in code and status text.
+
+## Token states and popup
+
+The backend keeps one token state and publishes changes over SSE:
+
+| State | Cause | Popup |
+|---|---|---|
+| `missing` | no token yet | yes |
+| `expired` / `rejected` | Graph answers 401 | yes |
+| `ok` | a Graph call succeeded | no, close it if open |
+
+- A 403 (missing permission or licence) does **not** mark the token invalid and does
+  not open the popup, because a new token alone would not fix it. Show the safe error
+  in the M365 status, with a button to open the popup manually.
+- Network errors, timeouts, 429 and 5xx do not open the popup.
+- After a 401, stop M365 calls (including counter polling) until a new token arrives.
+
+The popup:
+
+- is a dialog of the Avalonia widget (`src/Eva.Shell`), so it appears even when the
+  browser view is closed. The Blazor M365 status strip shows the same state and tells
+  the user to use the widget; it has no token field.
+- explains why it appeared (missing / no longer accepted)
+- has a masked input field, an **Open Graph Explorer** button, **Save** and **Cancel**
+- is always marked "temporary test mode", with EN and DE strings
+- opens once per state change. After **Cancel** it does not reopen by itself; the
+  M365 status offers a button to open it again. Parallel failing calls must never
+  open more than one popup.
+- clears the input field on Save, Cancel and close
+- does not use the clipboard by itself; the user pastes the token
+
+On Save, the backend checks the token with one harmless Graph call (`GET /me`, only
+the status code is used). A 401 keeps the popup open with a safe error message. If
+the check cannot run (network error), keep the token and report that it is unverified.
+
+## Endpoint
+
+Add `POST /api/m365/test-token` (body: the token):
+
+- registered only when the test mode is active
+- behind the existing loopback, origin and host protection
+- write-only: the response holds the state only, never the token
+- bounded body size; blank values are rejected
+- request bodies are never logged
+
+Known limitation: there is no local API token yet (§9), so another local process
+could set a different token. Document this; do not treat the mode as production-safe.
 
 ## Existing code to use
 
@@ -44,6 +96,8 @@ client secret, certificate or interactive login is needed in this mode.
 - `src/Eva.Backend/Services/M365/GraphClient.cs`
 - `src/Eva.Backend/Api/M365Endpoints.cs`
 - `src/Eva.Backend/Program.cs`
+- `src/Eva.Shell` (widget view model, windows, string resources)
+- `src/Eva.Web/Components/Llm/M365Status.razor`
 - `tests/Eva.Tests/M365Tests.cs`
 - `tests/Eva.Tests/M365ReviewTests.cs`
 
@@ -51,62 +105,48 @@ Keep `GraphClient` as the only Graph HTTP transport. Do not duplicate Graph call
 
 ## Suggested implementation
 
-Add a small `IM365Auth` implementation, for example
-`GraphExplorerTokenAuth`, that:
+Add a small `IM365Auth` implementation, for example `GraphExplorerTokenAuth`, that:
 
-- reads `EVA_M365_ACCESS_TOKEN` at construction or on first use
+- holds the token in memory, thread-safe, seeded from `EVA_M365_ACCESS_TOKEN`
 - has `Supported == true`
-- returns a generic account from `GetAccountAsync(...)`, without exposing the token
+- returns a generic account from `GetAccountAsync(...)` while a usable token exists,
+  such as `Graph Explorer token (temporary)`
 - returns the token from `GetTokenAsync(...)`
-- throws `M365AuthException` if the environment value is missing or blank
-- implements `SignInAsync(...)` as a no-op or re-read, because the token is already
-  supplied by the user
+- throws `M365AuthException` if the token is missing or marked invalid
+- implements `SignInAsync(...)` as a request to open the popup
 - implements `SignOutAsync(...)` by clearing only the in-memory test token
+- lets `GraphClient` report a 401 so the state changes in one place
 
-Do not parse or log the token. A generic account name such as
-`Graph Explorer token (temporary)` is acceptable for status display.
+Do not parse the token.
 
-Select this implementation in `Program.cs` only when the environment token is present.
-The normal `MsalM365Auth` registration remains the fallback.
-
-The configuration check must distinguish:
-
-- normal mode: tenant ID + client ID are required
-- temporary token mode: the environment token is sufficient
+Select this implementation in `Program.cs` only when the test mode is active. The
+normal `MsalM365Auth` registration remains the fallback.
 
 Do not put the token in `M365Options`, `config.json`, `appsettings.json`, a secret
 store, or the MSAL cache.
 
-## Status and UI
-
-The existing `/api/m365/status` must remain safe:
-
-- no token in the response
-- no token in error text
-- no token in logs
-- test mode is visible as a temporary mode
-- an absent or blank token does not accidentally enable test mode
-
-The existing UI should show the temporary account as signed in. It may show a
-temporary-mode label. Do not add a token input field.
-
-If the token is expired or rejected, preserve the existing Graph error behavior:
-an explicit safe error is acceptable; do not print the token or response details.
+A new token may belong to a different account. Treat the counter baseline like an
+account switch, so that no false "new unread" todos appear.
 
 ## Tests
 
 Add focused unit tests that cover:
 
-1. `EVA_M365_ACCESS_TOKEN` selects the temporary auth implementation.
-2. No environment token means normal MSAL mode remains selected.
-3. A blank environment token does not enable test mode.
+1. `testTokenMode=true` selects the temporary auth implementation.
+2. Test mode off means MSAL mode, even if the environment variable is set.
+3. A blank environment token leaves the state `missing`.
 4. `GetTokenAsync(...)` returns the exact test token to `GraphClient`.
 5. `GetAccountAsync(...)` returns a generic account without exposing the token.
 6. `SignOutAsync(...)` clears the temporary in-memory token.
 7. Normal M365 configuration still requires tenant ID + client ID.
 8. Temporary mode bypasses tenant/client validation.
 9. Graph calls use the test token as `Authorization: Bearer ...`.
-10. Token values never appear in status JSON or error text.
+10. Token values never appear in status JSON, SSE events, logs or error text.
+11. 401 sets `rejected` and stops further calls; 403, 429, 5xx and timeouts do not.
+12. A new token restores calls without a restart.
+13. The endpoint is absent when the mode is off, and rejects foreign origins.
+14. Widget view model: the popup opens once per state change, stays closed after
+    Cancel, can be reopened, and clears its field.
 
 Use fake `IM365Auth` / fake HTTP handlers. Do not make network calls in unit tests.
 Do not create fixtures containing a real token.
@@ -118,43 +158,29 @@ dotnet test .\tests\Eva.Tests\Eva.Tests.csproj --filter M365
 dotnet test .\tests\Eva.Tests\Eva.Tests.csproj
 ```
 
-If the test project uses a solution-level command, use the repository's existing
-runner and keep the test output.
+Then run `bash qa/run.sh <label>` with checks for the popup states using a fake token
+and fake Graph, and look at a screenshot of the popup.
 
 ## Windows live smoke test
 
-The user will provide a Graph Explorer access token. The agent must not ask for the
-token in chat and must not echo it in command output.
+The user enters the token in the popup. The agent must not ask for the token in chat,
+must not echo it and must not take a screenshot while it is being entered.
 
-Use this pattern in PowerShell so the token is not copied into command history:
-
-```powershell
-$env:EVA_M365_ACCESS_TOKEN = Read-Host "Graph Explorer access token"
-dotnet run --project .\src\Eva.Backend\Eva.Backend.csproj
-```
-
-The token must be set only in the current PowerShell process. Do not write it to
-`config.json`, `appsettings.json`, `.env`, PowerShell history, a script or a file.
-
-For the live test, use the existing user config:
+User config for the counter test (keep the current `llm` section):
 
 ```json
 {
-  "llm": {
-    "provider": "m365-graph"
-  },
   "m365": {
     "enabled": true,
-    "features": {
-      "chat": true
-    }
+    "testTokenMode": true,
+    "backgroundPolling": true
   }
 }
 ```
 
-Use only the feature flags needed for the test. If mail/Teams counters are tested,
-enable the corresponding feature and `backgroundPolling`. If mail draft is tested,
-enable `mailDraft`.
+Use only the feature flags needed for the test. For Copilot chat, set
+`llm:provider=m365-graph` and `m365:features:chat=true`. For mail drafts, set
+`m365:features:mailDraft=true`.
 
 The Graph Explorer token must contain the required delegated scopes. If a call fails:
 
@@ -165,11 +191,14 @@ The Graph Explorer token must contain the required delegated scopes. If a call f
 
 Live smoke targets, only with the user's consent:
 
-1. `GET /api/m365/status` shows signed in in temporary mode.
-2. A simple Copilot chat turn succeeds if the token has the seven Copilot scopes.
-3. Mail counter succeeds if `Mail.ReadBasic` is present.
-4. Teams counter succeeds if `Chat.Read` is present.
-5. Mail draft creates a draft only if `Mail.ReadWrite` is present.
+1. Starting without a token opens the popup.
+2. An invalid value keeps the popup open with a safe error.
+3. A valid token closes it and `GET /api/m365/status` shows temporary mode.
+4. Mail counter succeeds if `Mail.ReadBasic` (or a higher mail scope) is present.
+5. Teams counter succeeds if `Chat.Read` is present.
+6. After the token expires, the popup opens again and a new token restores the
+   counters without a restart.
+7. Optional: Copilot chat (seven Copilot scopes), mail draft (`Mail.ReadWrite`).
 
 Do not send a real mail. Do not post a Teams message. Do not execute a background
 Copilot call unless the user explicitly enables `backgroundCalls`.
@@ -178,15 +207,17 @@ Stop Eva after verification. Never leave a backend process running.
 
 ## Definition of Done
 
-- Temporary token mode is implemented and tested.
+- Temporary token mode with popup is implemented and tested.
 - Normal MSAL mode is unchanged.
 - No app registration, tenant ID or client ID is needed for the temporary mode.
 - The token is never exposed or persisted.
+- A missing or rejected token leads to the popup; a new token works without restart.
 - Unit tests pass.
 - Windows live smoke test is reported with exact pass/fail per feature.
-- The token has been removed from the process environment after the test.
-- Known limitations are documented: short-lived token, no refresh, no broker/MSAL
-  validation, no app-registration validation.
+- `testTokenMode` is switched off again after the test.
+- Known limitations are documented: short-lived token, no refresh, no local API
+  token, no broker/MSAL validation, no app-registration validation.
+- `SPECS.md` §16 records the temporary mode.
 
 ## Report
 

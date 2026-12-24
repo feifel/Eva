@@ -29,6 +29,12 @@ public interface IM365Auth
     Task SignInAsync(IReadOnlyList<string> scopes, CancellationToken ct = default);
 
     Task SignOutAsync(CancellationToken ct = default);
+
+    /// <summary>Graph's HTTP status for a call made with <paramref name="token"/>.</summary>
+    void ReportStatus(string token, int status) { }
+
+    /// <summary>Grows when the token is replaced; answers for an older one are not recorded.</summary>
+    int Generation => 0;
 }
 
 /// <summary>

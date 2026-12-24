@@ -84,5 +84,20 @@
   "template.preview": "Vorschau",
   "template.previewNew": "Template zuerst speichern, um die Vorschau zu aktivieren.",
   "template.previewKnown": "Bekannte Platzhalter: {0} — gerendert vom Backend.",
-  "template.error": "Template-Vorgang fehlgeschlagen"
+  "template.error": "Template-Vorgang fehlgeschlagen",
+  "m365token.title": "Eva — Microsoft-365-Token (temporärer Testmodus)",
+  "m365token.temporary": "Temporärer Testmodus: Access-Token aus dem Graph Explorer einfügen. Er bleibt nur im Arbeitsspeicher.",
+  "m365token.reason.missing": "Noch kein Token.",
+  "m365token.reason.rejected": "Der Token wird nicht mehr akzeptiert (abgelaufen oder ungültig).",
+  "m365token.reason.ok": "Aktuellen Token ersetzen.",
+  "m365token.reason.unverified": "Aktuellen Token ersetzen.",
+  "m365token.watermark": "Access-Token",
+  "m365token.explorer": "Graph Explorer öffnen",
+  "m365token.save": "Speichern",
+  "m365token.cancel": "Abbrechen",
+  "m365token.checking": "Wird geprüft…",
+  "m365token.invalid": "Das ist kein brauchbarer Token.",
+  "m365token.rejected": "Microsoft Graph hat diesen Token nicht akzeptiert.",
+  "m365token.unverified": "Token gespeichert, konnte aber nicht geprüft werden.",
+  "m365token.unreachable": "Das Eva-Backend ist nicht erreichbar."
 }

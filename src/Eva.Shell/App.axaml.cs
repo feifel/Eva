@@ -72,11 +72,34 @@ public partial class App : Application
             // -- Response flyout (§5.1) — anchored next to the widget ----------------------
             _services.GetRequiredService<FlyoutController>().AttachWindow(window);
 
+            ShowTokenDialogWhenAsked(_services.GetRequiredService<TokenPromptViewModel>());
+
             // -- State polling (GET /api/state, ~5 s; offline-safe) ----------------------
             _services.GetRequiredService<StatePollingService>().Start();
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    /// <summary>At most one token dialog, following the view model (temporary M365 test mode).</summary>
+    private static void ShowTokenDialogWhenAsked(TokenPromptViewModel prompt)
+    {
+        TokenDialog? dialog = null;
+        prompt.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName != nameof(TokenPromptViewModel.IsOpen))
+                return;
+            if (prompt.IsOpen && dialog is null)
+            {
+                dialog = new TokenDialog(prompt);
+                dialog.Show();
+            }
+            else if (!prompt.IsOpen && dialog is not null)
+            {
+                dialog.CloseFromViewModel();
+                dialog = null;
+            }
+        };
     }
 
     /// <summary>

@@ -44,10 +44,12 @@ esac
 OUT_DIR="$REPO_ROOT/qa/out/$LABEL"
 RUNTIME_DIR="$OUT_DIR/runtime"
 PORT="${EVA_QA_PORT:-5080}"
+# Release lets the harness run while a Debug backend started by the user locks bin/Debug.
+CONFIG="${EVA_QA_CONFIG:-Debug}"
 REPORT="$OUT_DIR/report.json"
 CHECKS="$RUNTIME_DIR/checks.ndjson"
-BACKEND_DLL="$REPO_ROOT/src/Eva.Backend/bin/Debug/net10.0/Eva.Backend.dll"
-SHELL_DLL="$REPO_ROOT/src/Eva.Shell/bin/Debug/net10.0/Eva.Shell.dll"
+BACKEND_DLL="$REPO_ROOT/src/Eva.Backend/bin/$CONFIG/net10.0/Eva.Backend.dll"
+SHELL_DLL="$REPO_ROOT/src/Eva.Shell/bin/$CONFIG/net10.0/Eva.Shell.dll"
 VENV_PY=/tmp/opencode/venv/bin/python   # python-Xlib (system pip is PEP-668-locked)
 BASE_URL="http://127.0.0.1:$PORT"
 WIDGET_SHOT="$OUT_DIR/widget-screenshot.png"
@@ -281,7 +283,7 @@ add_check "voice-sidecar-venv" "true" "sidecar venv python present; EVA_VOICE_SI
 echo "== building runtime projects (Eva.Backend + Eva.Shell)"
 build_ok="true"
 for proj in "$REPO_ROOT/src/Eva.Backend/Eva.Backend.csproj" "$REPO_ROOT/src/Eva.Shell/Eva.Shell.csproj"; do
-    if ! dotnet build "$proj" --nologo -v q -p:_HotReloadBrowserToolsEnabled=false >> "$RUNTIME_DIR/build.log" 2>&1; then
+    if ! dotnet build "$proj" -c "$CONFIG" --nologo -v q -p:_HotReloadBrowserToolsEnabled=false >> "$RUNTIME_DIR/build.log" 2>&1; then
         build_ok="false"
         echo "build failed: $proj" >> "$RUNTIME_DIR/build.log"
     fi
@@ -318,7 +320,7 @@ PY
 
 echo "== starting backend (pid tracked)"
 (
-    cd "$REPO_ROOT/src/Eva.Backend/bin/Debug/net10.0" &&
+    cd "$REPO_ROOT/src/Eva.Backend/bin/$CONFIG/net10.0" &&
     EVA_CONFIG_DIR="$RUNTIME_DIR/config" \
     EVA_DATA_DIR="$RUNTIME_DIR/data" \
     EVA_VAULT_DIR="$RUNTIME_DIR/vault" \
@@ -343,7 +345,7 @@ echo "$BACKEND_PID" > "$RUNTIME_DIR/backend.pid"
 # window and land its first /api/state poll before we capture it.
 echo "== starting shell/widget (pid tracked)"
 (
-    cd "$REPO_ROOT/src/Eva.Shell/bin/Debug/net10.0" &&
+    cd "$REPO_ROOT/src/Eva.Shell/bin/$CONFIG/net10.0" &&
     EVA_CONFIG_DIR="$RUNTIME_DIR/config" \
     EVA_DATA_DIR="$RUNTIME_DIR/data" \
     EVA_VAULT_DIR="$RUNTIME_DIR/vault" \
@@ -735,7 +737,7 @@ fi
 if [[ "${EVA_QA_VISION_SMOKE:-}" == "1" ]]; then
     export EVA_VISION_SMOKE_SEED_DIR="${EVA_VISION_SMOKE_SEED_DIR:-$REPO_ROOT/spike}"
     echo "== optional vision smoke (seed: $EVA_VISION_SMOKE_SEED_DIR)"
-    dotnet test "$REPO_ROOT/tests/Eva.Tests" --nologo --filter VisionRealSmoke \
+    dotnet test "$REPO_ROOT/tests/Eva.Tests" -c "$CONFIG" --nologo --filter VisionRealSmoke \
         --logger "console;verbosity=detailed" > "$RUNTIME_DIR/vision-smoke.log" 2>&1
     smoke_code=$?
     latency=$(grep -o "LATENCY wall=[0-9]* ms" "$RUNTIME_DIR/vision-smoke.log" | tail -1)
@@ -775,7 +777,7 @@ fi
 
 # Real Windows.Graphics.Capture against the tests' OWN fixture window (in memory only).
 if [[ "$IS_WINDOWS" == "true" ]]; then
-    if dotnet test "$REPO_ROOT/tests/Eva.Tests" --nologo --filter FullyQualifiedName~WindowsCaptureReal -p:_HotReloadBrowserToolsEnabled=false             > "$RUNTIME_DIR/wgc.log" 2>&1; then
+    if dotnet test "$REPO_ROOT/tests/Eva.Tests" -c "$CONFIG" --nologo --filter FullyQualifiedName~WindowsCaptureReal -p:_HotReloadBrowserToolsEnabled=false             > "$RUNTIME_DIR/wgc.log" 2>&1; then
         if grep -qE "Skipped: +[1-9]" "$RUNTIME_DIR/wgc.log"; then
             add_skip "wgc-fixture-window" "no unlocked interactive desktop"
         else
@@ -1287,7 +1289,7 @@ else
     echo "== starting German backend (pid tracked, EVA_LANGUAGE=de, no E2E env)"
     (
         unset Worklog__E2E__Enabled Worklog__E2E__WindowTitle Worklog__E2E__ProcessName
-        cd "$REPO_ROOT/src/Eva.Backend/bin/Debug/net10.0" &&
+        cd "$REPO_ROOT/src/Eva.Backend/bin/$CONFIG/net10.0" &&
         EVA_CONFIG_DIR="$DE_RUNTIME/config" \
         EVA_DATA_DIR="$DE_RUNTIME/data" \
         EVA_VAULT_DIR="$DE_RUNTIME/vault" \
@@ -1441,6 +1443,10 @@ if [[ "$IS_WINDOWS" == "true" ]]; then
 # -- 8 (Windows). Widget, flyout, chips, Maximized button (Win32: own windows only) ------
 SHELL_WINPID=$(cat "/proc/$SHELL_PID/winpid" 2>/dev/null || echo 0)
 python "$REPO_ROOT/qa/widget_windows.py" "$SHELL_WINPID" "$OUT_DIR" "$BASE_URL" "$CHECKS"     >> "$RUNTIME_DIR/shell.log" 2>&1     || add_check "widget-driver" "false" "qa/widget_windows.py crashed (see runtime/shell.log)"
+# -- 8b (Windows). TEMPORARY M365 test-token popup: fake token, fake Graph, own processes.
+python "$REPO_ROOT/qa/tokenmode_windows.py" "$BACKEND_DLL" "$SHELL_DLL" "${EVA_QA_TOKEN_PORT:-5082}" "$OUT_DIR" "$CHECKS" \
+    >> "$RUNTIME_DIR/shell.log" 2>&1 \
+    || add_check "tokenmode-driver" "false" "qa/tokenmode_windows.py crashed (see runtime/shell.log)"
 else
 # -- 8. Widget window + screenshot (native Avalonia widget via X11/spectacle) ---------
 # The working capture pattern on this NVIDIA/KWin box (XGetImage/xwd broken, no

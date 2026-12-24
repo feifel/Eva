@@ -51,6 +51,14 @@ public static class Program
             client.BaseAddress = config.BaseUrl;
             client.Timeout = TimeSpan.FromSeconds(30);
         });
+        // Temporary M365 test-token dialog (inactive unless the backend reports the mode).
+        services.AddHttpClient<IM365TokenApiClient, M365TokenApiClient>(client =>
+        {
+            client.BaseAddress = config.BaseUrl;
+            client.Timeout = TimeSpan.FromSeconds(30);
+        });
+        services.AddSingleton<TokenPromptViewModel>();
+        services.AddSingleton<M365TokenEvents>();
         services.AddSingleton<IBrowserLauncher, BrowserLauncher>();
         services.AddSingleton<IClipboardService, ClipboardService>();
         services.AddSingleton<IRegionSelector, Views.Overlays.RegionSelector>();

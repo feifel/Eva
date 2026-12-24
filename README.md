@@ -60,6 +60,13 @@ persistiert in der Tabelle `settings`, Mirror runtime-fähiger Keys in `config.j
 `templates/<id>.json` im Vault (Save = Commit); die SQLite-Tabellen sind stets
 rebuildbar. Secrets gehören in den Platform-Credential-Store, nie in Config oder Vault (§9).
 
+## Microsoft 365: temporärer Testmodus (nur Windows)
+
+`m365:enabled=true` + `m365:testTokenMode=true` (Standard: aus): Das Widget fragt nach einem
+Graph-Explorer-Access-Token; er bleibt nur im Arbeitsspeicher. Nicht produktionstauglich:
+kurzlebig, kein Refresh, noch kein lokaler API-Token (§9) — ein anderer lokaler Prozess
+könnte einen Token setzen. Details: SPECS.md §16.
+
 ## Sicherheit (SPECS §9)
 
 - Bindung **ausschließlich 127.0.0.1**.

@@ -123,11 +123,24 @@ try
 
     // Microsoft 365 (§6.4): off by default; MSAL and Graph are only touched once enabled.
     builder.Services.AddSingleton(sp => M365Options.Bind(sp.GetRequiredService<IConfiguration>()));
-    builder.Services.AddSingleton<IM365Auth>(sp => new MsalM365Auth(
-        sp.GetRequiredService<M365Options>(),
-        paths.DataDir,
-        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.M365")));
-    builder.Services.AddSingleton(sp => new GraphClient(sp.GetRequiredService<IM365Auth>()));
+    builder.Services.AddSingleton<IM365Auth>(sp =>
+    {
+        var options = sp.GetRequiredService<M365Options>();
+        if (!options.TokenMode)
+            return new MsalM365Auth(options, paths.DataDir,
+                sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.M365"));
+
+        // TEMPORARY test mode (§16). The variable is read once and removed, so child
+        // processes do not inherit the token.
+        var initial = Environment.GetEnvironmentVariable(GraphExplorerTokenAuth.EnvironmentVariable);
+        Environment.SetEnvironmentVariable(GraphExplorerTokenAuth.EnvironmentVariable, null);
+        var hub = sp.GetRequiredService<EvaEventHub>();
+        return new GraphExplorerTokenAuth(initial,
+            status => hub.Publish(new ServerEvent("m365-token-state", status, DateTimeOffset.UtcNow)));
+    });
+    builder.Services.AddSingleton(sp => new GraphClient(
+        sp.GetRequiredService<IM365Auth>(),
+        baseAddress: FakeGraphForTests(Environment.GetEnvironmentVariable, sp.GetRequiredService<M365Options>())));
     builder.Services.AddSingleton<M365SignIn>();
 
     // GitHub Copilot (§6.3): own OAuth app + device flow; the runtime is the installed Copilot CLI,
@@ -447,7 +460,8 @@ try
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<CounterRefreshService>(),
         onIncrement: new CounterTodoCreator(
             sp.GetRequiredService<ITodoService>(), sp.GetRequiredService<TodoProposalService>(),
-            sp.GetRequiredService<SettingsRepository>()).CreateAsync));
+            sp.GetRequiredService<SettingsRepository>()).CreateAsync,
+        recheckStale: sp.GetRequiredService<M365Options>().TokenMode));
 
     builder.Services.AddRazorComponents()
         .AddInteractiveServerComponents();
@@ -480,6 +494,12 @@ try
     app.MapCaptureApi();
     app.MapLlmApi();
     app.MapM365Api();
+    if (app.Services.GetRequiredService<M365Options>().TokenMode)
+    {
+        app.Services.GetRequiredService<IM365Auth>(); // read the initial token at startup
+        app.MapM365TestTokenApi();
+        Log.Warning("Microsoft 365: TEMPORARY Graph Explorer token test mode is on (m365:testTokenMode)");
+    }
 
     // Blazor maximized view (§5.5) — served at / with interactive server rendering (§16).
     app.MapRazorComponents<App>()
@@ -557,6 +577,19 @@ finally
 /// <summary>Marker for Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory&lt;Program&gt;.</summary>
 public partial class Program
 {
+    /// <summary>
+    /// QA seam: a fake Graph, honoured only from the environment (never a config file), only
+    /// in the test-token mode and only on loopback.
+    /// </summary>
+    internal static Uri? FakeGraphForTests(Func<string, string?> environment, M365Options options)
+    {
+        if (!options.TokenMode ||
+            !Uri.TryCreate(environment("M365__E2e__GraphBaseUrl"), UriKind.Absolute, out var url) || !url.IsLoopback)
+            return null;
+        Log.Warning("Microsoft 365: Graph calls go to the test double {Url}, not to graph.microsoft.com", url);
+        return url;
+    }
+
     /// <summary>
     /// For <c>llm:provider=auto</c> only (§6.3): a cached account means M365 Copilot.
     /// Reads the local token cache; no interactive sign-in, decided once at startup.

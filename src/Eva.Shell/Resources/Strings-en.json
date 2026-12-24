@@ -84,5 +84,20 @@
   "template.preview": "Preview",
   "template.previewNew": "Save the template first to enable the preview.",
   "template.previewKnown": "Known placeholders: {0} — rendered by the backend.",
-  "template.error": "Template operation failed"
+  "template.error": "Template operation failed",
+  "m365token.title": "Eva — Microsoft 365 token (temporary test mode)",
+  "m365token.temporary": "Temporary test mode: paste a Graph Explorer access token. It stays in memory only.",
+  "m365token.reason.missing": "No token yet.",
+  "m365token.reason.rejected": "The token is no longer accepted (expired or invalid).",
+  "m365token.reason.ok": "Replace the current token.",
+  "m365token.reason.unverified": "Replace the current token.",
+  "m365token.watermark": "Access token",
+  "m365token.explorer": "Open Graph Explorer",
+  "m365token.save": "Save",
+  "m365token.cancel": "Cancel",
+  "m365token.checking": "Checking…",
+  "m365token.invalid": "This is not a usable token.",
+  "m365token.rejected": "Microsoft Graph did not accept this token.",
+  "m365token.unverified": "Token saved, but it could not be verified.",
+  "m365token.unreachable": "Eva's backend could not be reached."
 }

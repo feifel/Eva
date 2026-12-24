@@ -49,11 +49,16 @@ public static class ApiEndpoints
             EvaStateService state,
             IWorklogEnvironment worklogEnvironment,
             AudioTodoService audioTodo,
+            Eva.Backend.Services.M365.IM365Auth m365,
             CancellationToken ct) =>
         {
             var snapshot = await BuildStateAsync(
                 templates, counterCache, state, worklogEnvironment, audioTodo, ct);
-            return Results.Json(snapshot);
+            // Present only in the temporary M365 test-token mode.
+            return Results.Json(snapshot with
+            {
+                M365Token = (m365 as Eva.Backend.Services.M365.GraphExplorerTokenAuth)?.Status,
+            });
         });
 
         api.MapGet("/settings", async (SettingsService settings, CancellationToken ct) =>

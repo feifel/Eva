@@ -261,5 +261,12 @@
   "todo.draftTo": "To: {0}",
   "todo.draftNoRecipient": "(no recipient)",
   "todo.draftSubject": "Subject: {0}",
-  "m365.corrected": "— Corrected answer —"
+  "m365.corrected": "— Corrected answer —",
+  "m365.testMode": "Temporary test mode (Graph Explorer token)",
+  "m365.token.missing": "No token — enter it in the Eva widget.",
+  "m365.token.rejected": "Token no longer accepted — enter a new one in the Eva widget.",
+  "m365.token.unverified": "Token not verified yet.",
+  "m365.token.ok": "Token works.",
+  "m365.token.open": "Open token dialog",
+  "m365.token.forbidden": "Missing permission or licence for a Microsoft 365 call."
 }

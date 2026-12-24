@@ -316,6 +316,13 @@ yourself.
   tested.
   **Open:** M365 admin consent — nothing verified on a real tenant; draft-confirm UI and
   widget counter click not tested by hand; local API token (§9).
+- **Temporary Graph Explorer token mode** (2026-12-24,
+  `prompts/m365-graph-explorer-token-test-mode.md`, `m365:testTokenMode`, default off):
+  widget popup for a RAM-only token, reviewed and fixed (fixes not re-reviewed). 1004
+  xUnit passed / 15 skipped; harness 89 pass / 3 skip.
+  **Verified by the user on real Graph:** mail and Teams unread counters show plausible
+  values. Not yet verified: popup on token expiry, M365 chat, drafts. No local API key
+  (user-accepted for this test mode). Linux not re-run since this change.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run

@@ -4,7 +4,7 @@ namespace Eva.Backend.Api;
 
 public sealed record M365StatusDto(
     bool Enabled, bool Configured, bool Supported, bool SignedIn, string? Account,
-    bool SigningIn, bool ConsentRequired, bool BackgroundPolling, IReadOnlyList<string> Scopes, string? Error);
+    bool SigningIn, bool ConsentRequired, bool BackgroundPolling, IReadOnlyList<string> Scopes, string? Error, string? TokenState = null);
 
 /// <summary>State of the one interactive sign-in; holds no token.</summary>
 public sealed class M365SignIn(M365Options options, IM365Auth auth, GraphClient graph)
@@ -20,7 +20,7 @@ public sealed class M365SignIn(M365Options options, IM365Auth auth, GraphClient 
     {
         lock (_lock)
         {
-            if (Running || !options.Enabled || !options.Configured || !auth.Supported || options.Scopes.Count == 0)
+            if (Running || !options.Enabled || !options.Configured || !auth.Supported || options.Scopes.Count == 0 && !options.TokenMode)
                 return Running;
             LastError = null;
             graph.ClearAuthErrors();
@@ -94,7 +94,7 @@ public static class M365Endpoints
             return Results.Json(new M365StatusDto(
                 options.Enabled, options.Configured, auth.Supported, account is not null, account?.Name,
                 signIn.Running, last?.ConsentRequired == true, options.BackgroundPolling,
-                options.Scopes, error));
+                options.Scopes, error, (auth as GraphExplorerTokenAuth)?.Status.State));
         });
 
         api.MapPost("/signin", (M365SignIn signIn) => signIn.Start()

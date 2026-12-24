@@ -32,6 +32,7 @@ public sealed class CounterRefreshService : BackgroundService
     private readonly Func<string, int, int, CancellationToken, Task>? _onIncrement;
     private readonly HashSet<string> _failing = new(StringComparer.Ordinal);
     private readonly CountersRepository _repository;
+    private readonly bool _recheckStale; // temporary M365 token mode: a new token counts at once
     private readonly Func<DateTimeOffset> _clock;
     private readonly ILogger<CounterRefreshService> _logger;
 
@@ -40,8 +41,10 @@ public sealed class CounterRefreshService : BackgroundService
         CountersRepository repository,
         Func<DateTimeOffset>? clock = null,
         ILogger<CounterRefreshService>? logger = null,
-        Func<string, int, int, CancellationToken, Task>? onIncrement = null)
+        Func<string, int, int, CancellationToken, Task>? onIncrement = null,
+        bool recheckStale = false)
     {
+        _recheckStale = recheckStale;
         _onIncrement = onIncrement;
         _providers = providers;
         _repository = repository;
@@ -66,7 +69,7 @@ public sealed class CounterRefreshService : BackgroundService
             // an unknown or mock value is re-checked on every tick.
             var live = sources.GetValueOrDefault(provider.Id)?.StartsWith("m365:", StringComparison.Ordinal) == true;
             if (cached.TryGetValue(provider.Id, out var entry) && now - entry.FetchedAt < interval &&
-                (provider is not ICategorisedCounter || (entry.Value is not null && live)))
+                (provider is not ICategorisedCounter || (entry.Value is not null && live && !(_recheckStale && entry.Stale))))
                 continue;
 
             CounterValue value;

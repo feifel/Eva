@@ -15,6 +15,12 @@
         {
             <span>@Strings.Get("m365.notConfigured")</span>
         }
+        else if (status.TokenState is { } state)
+        {
+            <span>@Strings.Get("m365.testMode")</span>
+            <span>@Strings.Get("m365.token." + state)</span>
+            <button type="button" @onclick="() => ActAsync(true)">@Strings.Get("m365.token.open")</button>
+        }
         else if (status.SigningIn)
         {
             <span>@Strings.Get("m365.signingIn")</span>
@@ -34,7 +40,11 @@
             <span>@Strings.Get("m365.signedout")</span>
             <button type="button" @onclick="() => ActAsync(true)">@Strings.Get("m365.signin")</button>
         }
-        @if (status.ConsentRequired)
+        @if (status.TokenState is not null && status.ConsentRequired)
+        {
+            <span>@Strings.Get("m365.token.forbidden")</span>
+        }
+        else if (status.ConsentRequired)
         {
             <span>@Strings.Get("m365.consent")</span>
         }
@@ -86,7 +96,7 @@
             return;
         }
         StateHasChanged();
-        if (_status?.SigningIn == true && !_polling)
+        if ((_status?.SigningIn == true || _status?.TokenState is not null) && !_polling)
         {
             _ = PollAsync();
         }
@@ -97,7 +107,7 @@
         _polling = true;
         try
         {
-            while (_status?.SigningIn == true)
+            while (_status?.SigningIn == true || _status?.TokenState is not null)
             {
                 await Task.Delay(2000, _cts.Token);
                 await InvokeAsync(RefreshAsync);

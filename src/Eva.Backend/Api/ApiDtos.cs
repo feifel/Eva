@@ -28,7 +28,8 @@ public sealed record StateSnapshotDto(
     RecordingStatusDto Recording,
     WorklogEnvironmentDto Worklog,
     /// <summary>Audio→TODO block (§5.4, Phase 5 Unit 2) — toggle/indicator state.</summary>
-    AudioTodoDto AudioTodo);
+    AudioTodoDto AudioTodo,
+    Eva.Backend.Services.M365.M365TokenStatus? M365Token = null);
 
 /// <summary>POST/PUT template payloads.</summary>
 public sealed record TemplateUpsertDto(

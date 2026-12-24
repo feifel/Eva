@@ -253,6 +253,13 @@ public sealed class VoiceTodoTests
                         == "remind me to review the quarterly report");
                 Assert.NotEmpty(FramesOfType(frames, "audio-todo-state"));
 
+                // Toggle off: capture stops within one boundary, the indicator follows.
+                var off = await rig.AudioTodo.SetEnabledAsync(false);
+                Assert.False(off.Enabled);
+                Assert.False(off.Capturing);
+                Assert.False(rig.State.AudioRecording);
+                Assert.NotNull(off.LastChunkAt);
+
                 // Vault: the daily JSONL exists and carries the line (§6.1: the audio itself NEVER).
                 var dayDir = Path.Combine(rig.VaultRoot, "voice", "transcripts");
                 Assert.True(Directory.Exists(dayDir), "the transcripts dir must exist in the vault");
@@ -261,13 +268,6 @@ public sealed class VoiceTodoTests
                 Assert.Contains(lines, l => l.Contains("remind me to review the quarterly report"));
                 Assert.DoesNotContain(Directory.GetFiles(rig.VaultRoot, "*", SearchOption.AllDirectories),
                     f => f.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
-
-                // Toggle off: capture stops within one boundary, the indicator follows.
-                var off = await rig.AudioTodo.SetEnabledAsync(false);
-                Assert.False(off.Enabled);
-                Assert.False(off.Capturing);
-                Assert.False(rig.State.AudioRecording);
-                Assert.NotNull(off.LastChunkAt);
             }
             finally
             {

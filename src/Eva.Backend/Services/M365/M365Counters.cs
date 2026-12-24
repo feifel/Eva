@@ -18,6 +18,7 @@ public abstract class M365CounterBase(
     private readonly Func<DateTimeOffset> _clock = clock ?? (() => DateTimeOffset.UtcNow);
     private DateTimeOffset _retryAt;
     private int _failures;
+    private string? _account;
 
     public string Id => id;
 
@@ -28,12 +29,18 @@ public abstract class M365CounterBase(
             !auth.Supported || await auth.GetAccountAsync(ct) is not { } account)
             return unknown;
 
+        // Another account (or a new test token) starts without the old pause.
+        if (account.UserId != _account)
+            (_account, _retryAt, _failures) = (account.UserId, default, 0);
         if (_clock() < _retryAt)
             throw new M365GraphException("Waiting before the next Microsoft Graph attempt.");
         try
         {
             var count = await CountAsync(account, ct);
             _failures = 0;
+            // Signed out or another token while counting: the number belongs to nobody.
+            if ((await auth.GetAccountAsync(ct))?.UserId != account.UserId)
+                return unknown;
             return new CounterValue(id, count, _clock(), Stale: false, Source: "m365:" + account.UserId);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
@@ -76,6 +83,10 @@ public sealed class M365TeamsCounter(
     protected override async Task<int> CountAsync(M365Account account, CancellationToken ct)
     {
         string[] scopes = [M365Options.TeamsCounterScope];
+        var me = account.UserId;
+        // The temporary token mode does not know the user; own messages must not count.
+        if (me.StartsWith(GraphExplorerTokenAuth.AccountPrefix, StringComparison.Ordinal))
+            me = (await graph.GetAsync("v1.0/me?$select=id", ["User.Read"], ct))["id"]?.GetValue<string>() ?? me;
         var chats = await graph.GetAsync(
             "v1.0/me/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc&$top=50",
             scopes, ct);
@@ -95,7 +106,7 @@ public sealed class M365TeamsCounter(
                 m["messageType"]?.GetValue<string>() == "message" &&
                 m["deletedDateTime"] is null &&
                 Date(m["createdDateTime"]) > read &&
-                m["from"]?["user"]?["id"]?.GetValue<string>() != account.UserId);
+                m["from"]?["user"]?["id"]?.GetValue<string>() != me);
         }
         return unread;
     }
