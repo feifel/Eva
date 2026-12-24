@@ -141,150 +141,155 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 
 ### 5.1 Compact widget (always on top)
 
-Small, frameless, always-on-top window; draggable; tray icon when closed. Default size ≈ 380×260 px (resizable; layout reflows). Dark theme by default.
+Small, frameless, always-on-top window; **resizable** (the prompt text area grows with it); draggable; tray icon when closed. Dark theme by default.
 
-**Implementation:** minimal Avalonia shell — the widget contains no business logic. **The backend renders, the shell displays:** the widget renders state from the backend API (counters, templates, recording status) and sends commands (capture, prompt, toggles) via REST/SSE — the same API the Blazor UI uses. The **⛶ Maximized** button opens the Blazor UI in the default browser (`http://127.0.0.1:<port>`). The same Avalonia widget code runs on Windows and Linux; on Linux the tray uses StatusNotifierItem/AppIndicator and always-on-top is achieved via `Topmost=true` (KDE window rules as fallback).
+**Implementation:** minimal Avalonia shell — the widget contains no business logic. **The backend renders, the shell displays:** the widget renders state from the backend API (request-type backlog counts, recording state, attachment list) and sends commands (capture, prompt, actions) via REST/SSE — the same API the Blazor UI uses. The **□** button opens the Blazor UI in the default browser (`http://127.0.0.1:<port>`). The same Avalonia widget code runs on Windows and Linux; on Linux the tray uses StatusNotifierItem/AppIndicator and always-on-top is achieved by `Topmost=true` (KDE window rules as fallback).
 
 ```
-┌──────────────────────────────────────────────────┐
-│  ✉ 3    💬 7    🎫 2    🗺 4          ─   ✕     │ ← counters + minimize/close
-├──────────────────────────────────────────────────┤
-│  [✂ Partial]  [🖥 Screen]  [📋 Text]  [🎤 Talk] │ ← attachment buttons
-├──────────────────────────────────────────────────┤
-│  [ Template ▾ ]   (editable dropdown)            │
-│  ┌────────────────────────────────────────────┐  │
-│  │ Ask anything…                              │  │ ← one-line prompt
-│  └────────────────────────────────────────────┘  │ [Send]
-├──────────────────────────────────────────────────┤
-│  [⏺ Rec 60s]  [🎙 Audio→TODO]  [⛶ Maximized]   │ ← toggles + open tab view
-└──────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│  ✉   💬  ◆  ⎇  📕  ▦                    ◎   ✕   □   │  request-type icons · bullseye · minimize · maximize
+│  ● 📷 ┌───────────────────────────────────────┐ ▷  ▾ │
+│  📎 +  │ Text area for prompt (grows)         │     ⚙ │
+│        └───────────────────────────────────────┘      │
+└──────────────────────────────────────────────────────┘
 ```
 
-**Counter strip (top):** four live tiles — see §5.6 for data sources and polling. Click a tile → navigate (deep link to the source app or the matching tab; configurable).
+- **First row — request-type icons:** one icon per request task type (✉ Mails, 💬 Teams, ◆ ToDo, ⎇ GitLab, 📕 WorkLogSubmission, ▦ ToBeDocumented, …). A **green dot** is overlaid on an icon while that type has requests in its `01-Requests` folder (§5.6). Click → Requests tab (§5.5) filtered to that type.
+- **Top right:** ◎ **bullseye** toggle (ambient ring-buffer capture, §5.2), ✕ **minimize** (hide the window to the tray — not close), □ **maximized view** in the browser.
+- **Capture column:** ● **record** — audio-only recording; on stop the clip lands in the attachment list. 📷 **screenshot** — full-screen capture → attachment list. 📎 **attachments** — count overlay; click opens a popup listing/removing the current attachments. **+** add menu — clipboard text, cached screenshots/audio, fixed prompts (§5.3).
+- **Prompt text area:** multi-line, grows with the window; attachments ride along. **▷** sends the prompt to a **quick chat** (response in the flyout). **▾** opens the action dropdown (§5.2). **⚙** opens configuration (LLM provider + key, recording, worklog, …).
 
-**Attachment buttons:** see §5.2.
+### 5.2 Capture, attachments and actions
 
-**Template dropdown:** see §5.3. Selecting a template inserts its prompt into the one-line input with placeholders filled from the current context (attachment, clipboard, selected text). The dropdown is editable: add/edit/delete/reorder templates, or "New template…".
+**Attachment list (RAM-only):** captured and added items — recorded audio, screenshots, clipboard text, ring-cache picks — form the **attachment list** of the current prompt session. The list lives **only in RAM** until an action consumes it or explicitly persists one item (e.g. "Add to Todo list" persists the screenshot as a todo attachment); otherwise it is dropped after send. The 📎 button shows a **count overlay**; clicking it opens a popup that lists the attachments (remove individually).
 
-**One-line prompt + Send:** free-form prompt; attachments ride along; response streams into the Chat tab (or a flyout if the maximized view is closed).
+**Capture controls:**
 
-**Toggle row:**
-- **⏺ Rec 60s** — screen recording toggle: one screenshot every 60 s through the worklog pipeline (§6.1). Active state: pulsing dot in widget + tray. Turning it off closes the current work segment and starts a break (§6.1).
-- **🎙 Audio→TODO** — audio recording toggle: microphone captured continuously, transcribed (STT), transcripts scanned for TODOs which are added to the TODO list (§6.5). Active state: mic icon + tray.
-- **⛶ Maximized** — shows/hides the maximized view with the four tabs (§5.5).
-
-### 5.2 Attachment buttons
-
-| Button | Behavior |
+| Control | Behavior |
 |---|---|
-| **✂ Partial** | Region capture: click → a transparent fullscreen overlay (Avalonia shell), drag a rectangle, `Esc` cancels. The rectangle is sent to the **backend**, which crops the region from a single screen grab, downscales to ≤1024 px long edge, and attaches it to the next prompt. DPI-aware (per-monitor). |
-| **🖥 Screen** | Immediate capture of the primary monitor (all-monitor option in settings) **in the backend**, downscaled to ≤1024 px, attached. |
-| **📋 Text** | Reads clipboard text (Unicode/CF_TEXT) and attaches it. Optional setting: restore the previous clipboard after send (default: keep). |
-| **🎤 Talk** | STT + AI prompt: click → backend records the microphone (VAD auto-stop or second click, max 120 s) → faster-whisper (default `en`, configurable) → transcript lands in the one-line input, editable before send. |
+| **● Record** | Start/stop microphone recording. On stop, the recording is added to the attachment list as an audio attachment (transcribed via STT on demand or when an action needs text). No automatic todo extraction from recordings. |
+| **📷 Screenshot** | Full-screen capture in the backend (≤1024 px long edge, DPI-aware) → added to the attachment list. |
+| **◎ Bullseye (toggle)** | Ambient capture: microphone audio into a **10-minute ring buffer** and a screenshot **every 10 seconds** into a screenshot ring buffer. Both caches are RAM-only and evict by age (oldest dropped first). While active: widget + tray recording indicator. |
+| **+ Add** | Menu: *Text from clipboard* · *Screenshots from cache (ring buffer)* · *Audio from cache (ring buffer)* · *Prompts* — the fixed prompt list (§5.3). |
 
 All capture and audio recording happens **in the .NET backend**, not in the browser — the widget and the Blazor UI are thin clients that trigger and display results. This keeps the capture path identical on Windows and (after swapping the platform implementation) on Linux.
 
-Attachments live in RAM for the current turn only — except when the user explicitly uses the "Add this screenshot to my Todo List" template (§5.3), which persists the screenshot as a todo attachment.
+**Prompt actions (▾ dropdown):**
 
-### 5.3 Template system
+| Action | Behavior |
+|---|---|
+| **Send to new chat** | Prompt + attachments go to a new conversation; the Chats tab opens/refreshes. |
+| **Quick chat (▷)** | Prompt + attachments go to the quick chat; the response is shown in the widget flyout. |
+| **Add to Todo list** | Creates a todo request (§5.5/§6.10 task type `ToDo`) from prompt + attachments; a screenshot attachment is persisted with the todo, audio is transcribed. |
+| **Add to worklog** | Appends a manual worklog entry (§6.1). |
+| **Refine with AI** | Rewrites the prompt text via the LLM; the result is editable before send. |
+| **Read aloud DE / EN** | TTS speaks the prompt text (or selection) in German or English — streaming, sentence-by-sentence (§6.5). |
+| **Pick from cache** | Popup to pick audio/screenshots from the bullseye ring caches into the attachment list. |
 
-Editable dropdown of prompt templates. Defaults (all user-editable; stored in the Git vault):
+### 5.3 Prompt list (fixed — the template system is removed)
 
-| # | Template | Context used | Behavior | Output |
-|---|---|---|---|---|
-| 1 | **Read aloud** | selected text / clipboard / last chat answer | TTS speaks the text (Libra-TTS, English voice by default) | audio output |
-| 2 | **Explain xxx in this context** | attached screenshot/text + prompt | LLM explains `{xxx}` grounded in the attachment and recent worklog context | Chat |
-| 3 | **Create a knowledge entry for LLM wiki** | attached context | LLM drafts a Markdown knowledge entry → preview → save as a pending proposal in the Wiki inbox; review, edit and approve to commit it to the wiki repo + embedding for search | Wiki |
-| 4 | **Add a todo list entry** | prompt/attachment | LLM extracts the task → creates a todo with at least one suggested next action | TODO tab |
-| 5 | **Translate this to German** | selected text / screenshot (OCR) | translates into German | Chat (copyable) |
-| 6 | **Extract the text from the Screenshot** | screenshot | VisionPsy2 (VLM) → Markdown text | Chat (copyable) |
-| 7 | **Help me to fix this error** | error text/screenshot + clipboard/worklog context | LLM debugging assistance, copyable code blocks | Chat |
-| 8 | **Add this screenshot to my Todo List** | explicitly captured screenshot | persists the screenshot as a todo attachment + LLM generates a todo entry from it | TODO tab |
+The template system (editable dropdown, CRUD, vault `templates/` store — earlier §5.3) is **removed** by the 2026-12-25 change request. Its flows are re-pointed: **Read aloud** is a ▾ action (DE/EN); **wiki drafts** come from the chat draft flow + proposer skill (§6.10); **screenshot → todo** is the *Add to Todo list* action on a screenshot attachment; **VLM text extraction** runs through the chat/vision path. In its place, the **+** menu offers this **fixed prompt list** (inserted into the prompt area; the user edits before send):
 
-**Template storage model:** `templates(id, name, body, context_requirements, target, sort_order, enabled)`. The body supports placeholders: `{text}`, `{screenshot}`, `{prompt}`, `{worklog}`, `{wiki_context}`. Editing happens in-widget (quick edit of the selected template) and on a Settings page (full CRUD).
+1. Translate from German to English
+2. Translate from English to German
+3. Please explain …
+4. Provide more detail to …
+5. Please help me to fix the attached error
+6. Please summarize
 
-### 5.4 Recording toggles
+### 5.4 Recording model
 
-**Screen recording (⏺ Rec 60s):**
-- ON → worklog pipeline runs every 60 s (§6.1). Each classified entry carries date/time, project, task, activity, source stage, confidence.
-- Consecutive entries with the same task group into a **task span** (start = first entry, end = last).
-- OFF → **break marker**: the current task span closes and a break starts (timestamped). The next ON starts a new work segment.
-- Idle detection (`GetLastInputInfo`) may suggest "take a break?" but the user's toggle is the authoritative signal.
+The old toggles (**⏺ Rec 60s** screen recording and **🎙 Audio→TODO** continuous capture) are **removed** by the 2026-12-25 change request:
 
-**Audio recording (🎙 Audio→TODO):**
-- ON → continuous microphone capture in rolling chunks (VAD-bounded, ~30 s) → STT (faster-whisper, default `en`, configurable) → transcripts written to the Git vault (searchable through the SQLite index) → TODO extraction: an LLM pass over recent transcripts proposes todo entries (title, notes, suggested next action), source = `voice`, shown in the TODO tab for one-click accept/edit/reject.
-- **System audio (v1, explicit opt-in):** the Audio→TODO settings include **Include system audio**, off by default. When enabled, the backend captures the default render-device loopback alongside the microphone and sends both sources to the same rolling STT path. Windows uses NAudio/WASAPI; Linux uses the PipeWire monitor source. Capturing other participants' audio requires checking corporate meeting-recording policy and applicable consent requirements (Open Question 11).
-- Visible recording indicator in widget + tray while active (mic-in-use is also shown by Windows).
+- **● Record** records audio only; on stop the clip becomes an attachment (§5.2) and the user chooses the action (e.g. add to the Todo list).
+- **◎ Bullseye** keeps the rolling 10-minute audio ring buffer + screenshots every 10 s; nothing is persisted unless the user picks a cached item into the attachment list and acts on it.
+- **Worklog time tracking is always-on and interaction-based** (§6.1) — it no longer depends on a recording toggle.
+
+Visible recording indicators in widget + tray while record or bullseye is active (mic-in-use is also shown by the OS). The system-audio loopback opt-in (§6.2) applies to record/bullseye capture when enabled.
 
 ### 5.5 Maximized view — Blazor browser UI
 
-Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` in the default browser. Implemented as a **Blazor app served by the .NET backend** — the same UI runs unchanged on Linux. Remembers the last tab (localStorage); the browser tab can be pinned/bookmarked like a normal window. All data flows through the backend REST/SSE API (streaming chat responses via SSE); the backend pushes state changes (counters, recording status, new todos) to open browser tabs.
+Opened via the **□** button, which opens `http://127.0.0.1:<port>` in the default browser. Implemented as a **Blazor app served by the .NET backend** — the same UI runs unchanged on Linux. **There is no app title in the header** (removed by the 2026-12-25 change request). Remembers the last tab (localStorage); the browser tab can be pinned/bookmarked like a normal window. All data flows through the backend REST/SSE API (streaming chat responses via SSE); the backend pushes state changes (backlog counts, recording state, new requests) to open browser tabs.
 
-**Tab 1 — TODO List**
-- Todos with title, status, due date, source (`manual | voice | worklog | screenshot | template`), and attachment (if any).
-- **Every todo shows at least one AI-proposed next action** (e.g., "Create Jira ticket EVT-123", "Draft an email to X", "Set a reminder for Friday", "Open file Y"). Proposals are actions of the request pipeline (§6.10) — this band renders the todo's pending pipeline actions; there is no separate proposal store.
-- The user confirms with a click ("Do it") or by saying/typing **"ok, please do this"** in the chat — both approve the bound pipeline action (pointer → `03-ApprovedActions`); the executor runs it via its **skill** (§6.10). Outcomes are logged back onto the todo and into the request's `log.jsonl`.
-- Filters: open/done, by source, by project. Quick-add field.
+**Tabs, in this order: Requests · Chats · Wiki · WorkLog.** There is **no dedicated Todo tab** — todos live in the Requests tab as task type `ToDo` alongside the other request types.
 
-**Tab 2 — Work Log**
-- Timeline of work segments and breaks: task start time (from the first classified entry), task end, break start (= screen recording stopped), break end (= recording started again).
-- Per entry: date/time, project, task, activity, source stage (0/1), confidence, window title/process (reviewable, editable).
-- Day/week grouping, filters, export (Markdown/CSV), push entries to JIRA or Wiki on demand.
+**Tab 1 — Requests (ReviewApp)**
+- One **subtab per task type**, each labelled with its backlog count (**NN** = number of pointer files in that type's `01-Requests` folder, §5.6): **ToDo NN · E-Mails NN · Teams NN · Jira NN · GitLab NN · ToBeDocumented NN · WorkLogSubmissions NN** (plus **WikiDraft** for AI-generated wiki drafts — kept as its own subtab so nothing is hidden).
+- **Jira subtab — saved JQL views:** open Veracode tickets · unassigned MP tickets · sprint tickets without Epic · unresolved blocker tickets (each view is a configured JQL query; adapter lands with the JIRA wave, §14).
+- **GitLab subtab — saved views:** old unmerged merge requests · old unmerged branches (adapter lands with the GitLab wave, §14).
+- Until an adapter is configured, its subtab renders an honest **"not configured"** state (no fake data).
+- Each subtab is a **horizontal split view**:
+  - **Top:** filterable list of requests (All / open / done).
+  - **Bottom:** detail of the selected request with **one tab per file**: `metadata.json` (read-only) · `request.md` (read-only) · `proposal.md` (read-only) · `action-NN.md` (**editable**, with approve/reject buttons) · `log.jsonl` (read-only).
+- Actions keep the Phase-10 semantics: refine an action (edit → rewrite of `action-NN.md`), approve individually or as a subset (unselected proposed actions flip to `rejected` in the same transition, §6.10), or reject the whole request.
+- **ToDo subtab:** todos as requests of task type `ToDo` — title, status (open/done), due date, source (`manual | voice | worklog | screenshot`), attachment (if any), quick-add field. **Every todo shows at least one AI-proposed next action** (the todo's pipeline actions); the user confirms with a click ("Do it") or by typing **"ok, please do this"** in the chat — both approve the bound pipeline action (pointer → `03-ApprovedActions`); the executor runs it via its **skill** (§6.10). Outcomes are logged back onto the request's `log.jsonl`.
 
-**Tab 3 — Chat**
+**Tab 2 — Chats**
 - Sidebar: list of all previous conversations (title, date, provider icon); **search box** across full chat history (FTS5 over messages, including attachment metadata).
-- Thread view: streaming responses, attribution links (M365), attachment thumbnails, template picker identical to the widget, "ok, please do this" confirmations for action proposals.
-- Conversations persist in the Git vault; the SQLite index provides history/search. New chats start from the widget input.
+- Thread view: streaming responses, attribution links (M365), attachment references, "ok, please do this" confirmations for action proposals. The widget's fixed prompt list (§5.3) replaces the old template picker.
+- Conversations persist in the Git vault; the SQLite index provides history/search.
 
-**Tab 4 — LLM Wiki**
+**Tab 3 — Wiki**
 - Accepted knowledge entries are Markdown + YAML frontmatter (title, tags, created, source chat/todo/screenshot), stored in the configured Git data vault.
-- AI-generated entries (template 3 draft turns, chat) enter the **request pipeline** (§6.10) as a `WikiDraft` request proposing the `wiki.create_entry` skill. The Requests tab (Tab 5) is their review surface: approve, edit & approve, or discard. Until approved, they are excluded from search, embeddings and chat context.
-- Proposals preserve their source context and creation time. `wiki/inbox/` is retired by the Phase-10 migration — pipeline stage `02` IS the inbox.
+- AI-generated entries (chat draft turns) enter the **request pipeline** (§6.10) as a `WikiDraft` request proposing the `wiki.create_entry` skill; the Requests tab is their review surface. Until approved, they are excluded from search, embeddings and chat context.
 - Manual entries may be saved directly to the accepted Wiki; AI-generated entries must pass through the pipeline.
-- Approving moves the request pointer to `03-ApprovedActions`; the executor runs the `wiki.create_entry` skill, which commits the accepted entry and adds it to the search/embedding index.
-- Search: FTS5 + embedding similarity (sqlite-vec or BLOB fallback).
+- Search: FTS5 + embedding similarity (BLOB + manual cosine, §16).
 - Entries can be toggled as **chat context** (grounding) — used as `additionalContext` for M365 Copilot calls and as system context for local/cloud LLM calls.
 
-**Tab 5 — Requests (review surface / ReviewApp)**
-- The pipeline's review surface (§6.10): stage views over `01-Requests` (queue), `02-AiActionProposals` (awaiting review) and `03-ApprovedActions` (executing/executed) across all task types.
-- Per request: the `request.md` content and every `action-NN` (skill, summary, payload preview, attachment references). Actions can be **refined** (edit → rewrite of `action-NN.md`), **approved** individually or as a subset, or the whole request **rejected**.
-- Filter by task type (Mails, Teams, WikiDraft, …) and status; the per-type backlog matches the §5.6 counter tiles.
-- This tab IS the ReviewApp of the SPECS2 concept — Blazor is its implementation (SPECS2 §5.3/§11 open question resolved).
+**Tab 4 — WorkLog**
+- Timeline of worklog entries (§6.1 — interaction-based time tracking): date/time, kind (interaction / inactivity / idle capture / manual), project, task/activity, source, confidence (idle captures), **optional Jira ticket number** per entry (used for Tempo submission, §6.10).
+- Day/week grouping, filters, export (Markdown/CSV), edit; entries with a Jira ticket feed the daily `WorkLogSubmission` request.
 
-### 5.6 Status counters
+### 5.6 Request-type icons & backlog counts
 
-**Counter policy (Phase 10, §6.10): every counter tile is a pipeline-backlog count — the number of pointer files in the task type's `01-Requests` folder.** The collector adapters fill the pipeline; a tile counts that backlog. One number, one source of truth, no separate aggregate queries and no drift between "unread" and "awaiting processing".
+**Policy (Phase 10, §6.10): every request-type icon shows a pipeline-backlog count — the number of pointer files in the task type's `01-Requests` folder.** The collector adapters fill the pipeline; the icon counts that backlog. One number, one source of truth.
 
-| Counter | Task type | Filled by adapter | Polling (default, configurable) | Click → |
-|---|---|---|---|---|
-| ✉ **E-Mails to read** | `Mails` | `graph` (inbox messages, per item) | 60 min | Requests tab (§5.5 Tab 5), filtered to the type |
-| 💬 **Teams messages to answer** | `Teams` | `graph` (unread chats, per item) | 10 min | Requests tab, filtered to the type |
-| 🎫 **New Jira tickets** | `JiraTickets` | `jira` (configurable JQL, e.g. `assignee = currentUser() AND created >= -1d AND status != Done`) | 24 h | Requests tab (Phase 11) |
-| 🗺 **Roadmap Ready Tracker** | `RoadmapReady` | `jira` (configurable JQL for "Ready" items — definition, see Open Questions) | 24 h | Requests tab (Phase 11) |
+- **Green dot overlay:** an icon carries a green dot while its backlog is ≥ 1; no count number is rendered in the widget (the dot is the signal; the Requests subtab shows NN).
+- **Click →** Requests tab (§5.5 Tab 1), subtab filtered to that type.
 
-Backlog counts are derived from the vault (pointer files), cached in SQLite for the widget strip, and refreshed with every pipeline transition (SSE `request-updated`). A failing adapter degrades gracefully: the tile shows the last known backlog with a stale indicator while the rest of the pipeline keeps running. External deep links (Outlook/Teams/Jira) remain available on the individual request records, not on the tile.
+| Icon | Task type | Filled by adapter |
+|---|---|---|
+| ✉ | `Mails` | `graph` (inbox messages, per item) |
+| 💬 | `Teams` | `graph` (unread chats, per item) |
+| ◆ | `ToDo` | manual quick-add, voice extraction, actions |
+| 🎫 / ▦ | `JiraTickets`, `RoadmapReady`, `ToBeDocumented` | `jira` (configurable JQL) / manual — adapter lands with the JIRA wave |
+| ⎇ | `GitLab` | `gitlab` (MRs/branches) — adapter lands with the GitLab wave |
+| 📕 | `WorkLogSubmission` | built-in daily worklog collector (§6.10) |
+
+Backlog counts are derived from the vault (pointer files), cached in SQLite, and refreshed with every pipeline transition (SSE `request-updated`). A failing adapter degrades gracefully: the last known backlog stays with a stale indicator while the rest of the pipeline keeps running.
 
 ---
 
 ## 6. Components
 
-### 6.1 Worklog pipeline
+### 6.1 Worklog pipeline (interaction-based time tracking)
 
-Tick every 60 s (configurable), only while screen recording is ON and the user is not idle (`GetLastInputInfo`):
+The worklog is **always-on** (no recording toggle, §5.4) and tracks the user's time through **every interaction with the app**. The old 60 s screen-recording tick and the segment/break toggle model are **replaced** by this model (2026-12-25 change request).
+
+**Entry kinds:**
+
+| Kind | Trigger |
+|---|---|
+| `interaction` | Every user interaction with Eva: prompts sent (quick chat / new chat), actions approved/rejected/refined, todo/wiki/worklog edits, captures (record stop, screenshot), voice commands, settings changes. Logged as timestamp + kind + short description (+ project via the rule engine when unambiguous). |
+| `inactivity` | System idle detected (§6.2 idle sources): an inactivity period is logged with start/end timestamps. |
+| `idle-capture` | User is **active at OS level but has not interacted with the app for 10 minutes** (configurable): Eva takes a screenshot and creates a worklog entry from it — stage-1 VLM classification when available (schema below), otherwise a metadata-only entry (window title/process + timestamp). |
+| `manual` | "Add to worklog" action (§5.2) — user-written entry. |
+
+**Idle-capture screenshots — retention (binding):** screenshots created for `idle-capture` entries are stored **outside the vault** (Eva data dir, `worklog-captures/`, never committed to Git) and **deleted after 5 days** by a startup + daily prune. This is the single exception to the RAM-only snapshot rule and supersedes it for this feature only (§16). All other captures stay RAM-only per the privacy rules below.
+
+**Jira ticket field:** every worklog entry may carry an **optional Jira ticket number** (editable in the WorkLog tab). It is the anchor for Jira Tempo worklog submission: the daily `WorkLogSubmission` request (§6.10) groups the day's entries, and approved `action-01` submits them to Tempo per ticket.
+
+**Capture mechanics (unchanged building blocks):**
 
 ```
 Stage 0 (~5 ms, free):    foreground window title + process name
                           → rule engine (config-based patterns, e.g. regex per project)
-                          → unambiguous? write entry. DONE.
-Stage 1 (~1–4 s, GPU):    snapshot (WGC) → downscale to ~1024 px long edge
+Stage 1 (~1–4 s):         snapshot → downscale to ~1024 px long edge
                           → llama-server (VisionPsy2) with prompt + JSON schema
                           → entry with confidence value
-                          (VisionPsy2 replaces the old OCR stage — one text-extraction
-                           path on all platforms, no Windows.Media.Ocr dependency)
-Then: dedupe (same window context → no new entry, just extend the current span),
-      write to the Git vault, update the SQLite index, show in Work Log tab,
-      export to JIRA/Wiki on demand.
 ```
+
+Stage 0 remains the context source while the app is in use (interactions inherit the foreground project); stage 1 runs only for `idle-capture` entries (and on-demand vision requests). Dedupe: consecutive identical contexts do not create duplicate entries — the span is extended instead. Entries are written to the Git vault, indexed in SQLite, shown in the WorkLog tab, and exported on demand.
 
 **VLM response schema (stage 1):**
 
@@ -298,9 +303,9 @@ Then: dedupe (same window context → no new entry, just extend the current span
 }
 ```
 
-**Privacy rules (binding for v1):**
-- Snapshots exist only in RAM for classification; they are **never persisted** unless the user explicitly attaches one via a template/button (§5.2, template 8).
-- Persisted: timestamp, window title, process name, classification result, confidence, optional OCR text.
+**Privacy rules (binding):**
+- Snapshots exist only in RAM for classification — **except** `idle-capture` screenshots, which follow the 5-day retention above (stored outside the vault, pruned, never committed).
+- Persisted: timestamp, entry kind, window title, process name, classification result, confidence, optional Jira ticket number.
 
 ### 6.2 Capture
 
@@ -332,7 +337,7 @@ Four implementations, selected by configuration (and platform):
 - **GitHub Copilot setup (Windows):** install the Copilot CLI (a real `copilot.exe`, SDK protocol 4, verified with 1.0.126; not bundled or downloaded by Eva). GitHub → Settings → Developer settings → OAuth Apps → New OAuth App (or under the organisation's settings); name `Eva`, homepage and callback `http://127.0.0.1:5080` (callback unused), tick **Enable Device Flow**, copy the **Client ID** (no secret). Organisations may require an owner to approve the app. Put `{"llm":{"provider":"github-copilot","githubCopilot":{"clientId":"…"}}}` into `%APPDATA%\Eva\config.json`, restart Eva, press *Sign in* in the maximized view and enter the code on github.com. Tokens go to Credential Manager (`Eva/llm/githubCopilot/tokens`). The CLI's own `copilot login` is **not** reused (§16). Optional: `model`, `cliPath`, `scope` (default `read:user`), `idleTimeoutSeconds` (120), `backgroundCalls`.
 - **What leaves the machine:** chat turns. Eva's own background calls (voice-todo extraction, todo proposals, wiki drafts) go to Copilot **only** with `llm:githubCopilot:backgroundCalls=true` (default `false`; proposals and drafts then use the deterministic fallback, transcripts stay unextracted). Images are refused.
 - **API:** `GET /api/llm/status`, `POST /api/llm/github/signin` (returns user code + URL), `POST /api/llm/github/signout`.
-- **Vision** (stage 1 classification, template 6) always goes through `OpenAiCompatProvider` pointed at the local llama-server (VisionPsy2) — identical on both platforms.
+- **Vision** (stage-1 classification, on-demand screenshot text extraction) always goes through `OpenAiCompatProvider` pointed at the local llama-server (VisionPsy2) — identical on both platforms.
 
 ### 6.4 M365 Copilot (direct via Graph) — experimental
 
@@ -351,7 +356,7 @@ Four implementations, selected by configuration (and platform):
 
 ### 6.5 Voice
 
-**Capture (.NET backend):** NAudio/WASAPI microphone capture (plus optional system-audio loopback, §5.4). Manual start/stop for the Talk button; rolling chunks for the Audio→TODO toggle. WAV sent to the sidecar via HTTP. Behind `IAudioCaptureProvider` so the Linux port swaps in PipeWire capture without core changes.
+**Capture (.NET backend):** NAudio/WASAPI microphone capture (plus optional system-audio loopback, §5.4). Sessions: ● record (manual start/stop → attachment), ◎ bullseye rolling ring buffer (10 min), on-demand transcription of audio attachments. WAV sent to the sidecar via HTTP. Behind `IAudioCaptureProvider` so the Linux port swaps in PipeWire capture without core changes.
 
 **Sidecar (Python, stateless):**
 
@@ -359,12 +364,15 @@ Four implementations, selected by configuration (and platform):
 |---|---|---|
 | `GET /health` | JSON | liveness + loaded models |
 | `GET /v1/models` | JSON | available voices/capabilities |
-| `POST /v1/audio/transcriptions` | multipart: `file`, `language` (default `en`) | STT via faster-whisper turbo int8 → `{text, language, duration_s}` |
-| `POST /v1/audio/speech` | JSON: `{input, voice, language, speed}` → audio stream | TTS via Libra-TTS, 24 kHz mono |
+| `POST /v1/audio/transcriptions` | multipart: `file`, `language` (default `en`) | STT via faster-whisper (device/compute_type per config below) → `{text, language, duration_s}` |
+| `POST /v1/audio/speech` | JSON: `{input, voice, language, speed}` → audio stream | TTS via Libra-TTS, 24 kHz mono — **streaming**: the response is chunked sentence-by-sentence (§ below) |
+
+- **STT device (GPU support, 2026-12-25 change request):** `voice:stt:device` = `auto | cuda | cpu` and `voice:stt:computeType` (default `int8` on cpu, `float16` on cuda). `auto` probes for CUDA + available VRAM and picks `cuda` when usable, else `cpu`. The Linux dev machine keeps `cpu` by default (the GPU belongs to Strata, §8); the Windows work machine may run cuda. `/health` reports the active device so the UI/logs stay honest.
+- **TTS streaming (2026-12-25 change request):** `POST /v1/audio/speech` splits the input into sentences and synthesizes them **pipelined** — sentence N plays while N+1 is still being converted (chunked transfer / multipart stream). Clients (`AudioPlaybackService`) start playback on the first chunk instead of waiting for the whole text. Sentence splitting is language-aware (EN/DE punctuation).
 
 - **Lifecycle:** .NET starts the sidecar exe on first voice use, stops it after ~5 min idle. The sidecar loads models lazily on first request (with 64 GB RAM it may also keep them resident — configurable).
 - **Voices/language:** default English voice (`nina`); German (`de`) selectable with a matching voice (e.g., `omar` — Libra-TTS ships per-voice language samples; `nina` stays the English default).
-- **TODO extraction:** core schedules an LLM pass over recent transcripts; proposals surface in the TODO tab (source `voice`).
+- **TODO extraction:** voice-sourced todos arrive as `ToDo` requests (§5.5/§6.10): an audio attachment (or a transcript the user acts on) is transcribed and proposed as a todo request with source `voice`.
 - **Replaceability:** the sidecar is stateless and speaks HTTP; a future .NET implementation can replace it without core changes.
 
 ### 6.6 Model manager & llama-server lifecycle
@@ -660,6 +668,28 @@ Separation of concerns: `Agents.md` = policy, `skills/` = discovery, `Skill.md` 
 
 Each data folder has an `attachments/` subfolder: sanitized original file names with `-1`/`-2` collision suffixes (never overwrite), referenced from `request.md`/`action-NN.md` with relative paths so the folder is self-contained. Size limit per task type in `config.json` (default: skip above 25 MB and record a placeholder note instead). Written by the collector (inbound) or executor (outbound), never modified afterwards, never deleted — part of the permanent audit trail. The executor validates every attachment path before use: it must resolve inside the request's own data folder (no traversal, no absolute paths, no `..`). **Privacy line (§6.1 stays intact):** incoming attachments are user data in the vault — committed to Git like every other vault record; the RAM-only rule continues to cover screen captures and microphone audio only.
 
+#### Task types (2026-12-25 change request)
+
+| Task type | Folder | Filled by | Notes |
+|---|---|---|---|
+| `ToDo` | `requests/ToDo/` | manual quick-add, voice extraction, widget "Add to Todo list" | **The todo list IS this task type** (§5.5) — there is no separate todo store tab; the existing `todos/` vault store migrates over (one-shot, pending todos become `ToDo` requests) |
+| `Mails`, `Teams` | as Phase 10 | `graph` adapter | unchanged |
+| `JiraTickets`, `RoadmapReady` | as Phase 10 | `jira` adapter | adapter lands with the JIRA wave (§14); saved JQL views configured per site |
+| `GitLab` | `requests/GitLab/` | `gitlab` adapter | views: old unmerged merge requests, old unmerged branches |
+| `ToBeDocumented` | `requests/ToBeDocumented/` | manual intake + proposer skill | no external collector in v1 |
+| `WorkLogSubmission` | `requests/WorkLogSubmission/` | **built-in daily collector** | see below |
+| `WikiDraft`, `TodoFollowUp` | as Phase 10 | producers | unchanged plumbing; `WikiDraft` keeps its own Requests subtab |
+
+#### WorkLogSubmission (daily)
+
+One request per day (`Data/yyyy/MM/dd/0000/` — the sequence is fixed at `0000`), created by a scheduled collector at end-of-day (configurable hour, default 18:00 local) from that day's worklog entries (§6.1):
+
+- `request.md` contains the recorded worklog (day's entries, with Jira ticket numbers).
+- The proposer produces `proposal.md` — the AI-cleaned-up version of the worklog.
+- `action-01.md` — skill instructing submission to **Jira Tempo** (per ticket number; requires the JIRA wave).
+- `action-02.md` — skill instructing submission to **EasyStep** or a **report in the LLM Wiki** (config-selected target).
+- Unapproved requests from a previous day stay in `01`/`02` until reviewed; the collector never duplicates a day (`.seen.json` dedup on the date).
+
 #### Counters & migration
 
 Counter tiles count the task type's `01-Requests` backlog (§5.6). **Migration is immediate replacement (no parallel stores):** every AI-proposed action in Eva becomes an action inside a request data folder; the legacy proposal stores are retired — the todo's `actions:` frontmatter, `wiki/inbox/` + `wiki_inbox` cache table, and `voice/proposals.json` + `voice_proposals` table — and their UIs (TODO proposal band, Wiki inbox band, voice suggestion band) render from pipeline stage `02` via `request_actions`. Pending legacy proposals are moved into request data folders by the migration (cache rebuild reconciles). The "ok, please do this" chat confirmation (§6.8/§16) keeps its binding semantics: it approves the conversation-bound pipeline action; unbound confirmations still execute nothing.
@@ -719,7 +749,7 @@ public interface IScreenCaptureProvider
 
 public interface IAudioCaptureProvider
 {
-    // Microphone capture (Talk button, Audio→TODO toggle)
+    // Microphone capture (record button, bullseye ring buffer, on-demand transcription)
     IAsyncEnumerable<AudioChunk> CaptureMicrophoneAsync(CancellationToken ct = default);
     // True when MicrophoneCaptureOptions.IncludeSystemAudio (mixed into the mic stream) works
     bool SupportsSystemAudio { get; }
@@ -785,8 +815,8 @@ With VisionPsy2, Nemotron and Libra-TTS resident, the three model runtimes consu
 - Bind to **127.0.0.1** only (llama-server, sidecar, backend/Blazor host); dynamic ports; local API keys.
 - The backend serves the Blazor UI and the REST/SSE API on localhost — protect capture/upload endpoints against cross-origin requests (anti-forgery tokens / origin check) so a foreign local page cannot drive screen capture.
 - **No telemetry**, no external calls beyond the configured providers (M365 Graph, JIRA, optionally Azure OpenAI).
-- Snapshots never persisted unless the user explicitly attaches one (§6.1); window titles/processes are the privacy-friendlier primary source.
-- Audio→TODO recording is **off by default**, user-toggled, with a visible indicator in widget + tray; transcripts stay local. Corporate meeting-recording policy should be checked before enabling in meetings (open question).
+- Snapshots never persisted unless the user explicitly attaches one (§6.1) — the single exception is the 10-minute idle-capture screenshot (§6.1), stored **outside the vault**, deleted after 5 days, never committed to Git. Window titles/processes remain the privacy-friendlier primary source.
+- Recording (● record, ◎ bullseye) is user-initiated with a visible indicator in widget + tray; ring caches are RAM-only; transcripts stay local. Corporate meeting-recording policy should be checked before enabling in meetings (open question).
 - Tokens/keys in Credential Manager (DPAPI); config without secrets.
 - Graph permissions kept minimal: delegated only, requested per enabled feature (§6.4).
 - **Code signing** for installer, sidecar exe (PyInstaller false-positive risk) and llama-server acquisition (official releases + hash check).
@@ -904,6 +934,23 @@ Eva/
 | **11 — JIRA integration** | JIRA client (REST v3, PAT: counters, issue create/transition/assign, sprint context), `jira` adapter task types (`JiraTickets`, `RoadmapReady` via JQL config), `jira.create_issue`/`jira.comment` skills, Roadmap Ready counter tile | **A new Jira task type runs with only `config.json` + skill files — proving §6.10 extensibility**; todo suggestion executes end-to-end (JIRA issue created) |
 | **12 — Polish & distribution** | Inno Setup installer, code signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
 
+### 14.1 Change request program (2026-12-25 — `CHANGE_REQUESTS.md`)
+
+The user's change requests restructure UI + recording + worklog (binding spec: §5, §6.1, §6.5, §6.10 above). **Decision: the redesigns land BEFORE the JIRA/GitLab adapters** — those subtabs ship as honest "not configured" placeholders first; real adapters follow. GPU STT is implemented here and verified on the Windows work machine (§8 discipline unchanged).
+
+| Wave | Content | Definition of Done |
+|---|---|---|
+| 1 | Chat draft bug (prompt remains in text field after send); STT GPU seam (`voice:stt:device`); streaming TTS (sentence-pipelined playback) | Bug reproduced + fixed + regression test; sidecar reports active STT device; TTS first audio before full synthesis; pytest + xUnit green |
+| 2 | Template system removed (API/vault/UI; flows re-pointed); new capture & attachment model: ● record → attachment, 📷 screenshot, ◎ bullseye (10 min audio ring + 10 s screenshot ring, RAM-only), attachment list API + 📎 popup | Templates gone (no dead routes); record/screenshot/bullseye round-trip through the attachment API; harness checks rewritten |
+| 3 | Worklog overhaul: interaction logging, inactivity logging, 10-min idle capture (5-day retention, outside vault), optional Jira ticket field | Entries of every kind appear in the WorkLog API/UI; prune works; Jira field editable |
+| 4 | Widget redesign (§5.1/§5.2): icon row + green dots, ● 📷 ◎ 📎 + ▷ ▾ ⚙, ✕ minimize, □ maximize, resizable growing text area, cache pickers, fixed prompt list | New layout renders per §5.1; all controls drive the real APIs; ui-review SHIP |
+| 5 | Blazor redesign (§5.5): no title; tabs Requests/Chats/Wiki/WorkLog; Requests subtabs per task type with NN counts; horizontal split; per-file detail tabs; Todo dissolved into `ToDo` subtab (+ migration of the `todos/` store) | Tab order + subtabs per §5.5; todo quick-add/status/Do-it work from the subtab; ui-review SHIP |
+| 6 | New task types: `GitLab`, `ToBeDocumented`, `WorkLogSubmission` (daily collector, proposal, action-01/02 skills — handlers honest stubs until Wave 7) | A `WorkLogSubmission` request is created daily from the worklog with proposal + two actions; extensibility criterion holds (config + Skill.md, no code) |
+| 7 | JIRA adapter (JQL config, saved views, `jira.create_issue`/Tempo worklog submission) + GitLab adapter (MR/branch collectors); WorkLogSubmission actions wired | A new Jira task type runs with only `config.json` + skill files; Tempo submission works for a ticket-tagged day — real traffic verified on Windows |
+| 8 | Full-program QA: complete harness run, ui-review of both surfaces, code-review sweep, known-weakness report | QA PASS with no CRITICAL/MAJOR defects |
+
+Phase 11 (JIRA) of the original table is superseded by Wave 7; Phase 12 (Polish & distribution) follows the program.
+
 ---
 
 ## 15. Risks & Verification Points
@@ -924,6 +971,8 @@ Eva/
 | 12 | **Continuous mic/system-audio recording in corporate environment** | Off by default, visible indicator, transcripts local; check meeting-recording policy (open question) |
 | 13 | **Nemotron embedding license and provenance** | The selected GGUF repository is an independent conversion under OpenMDW-1.1, not an official NVIDIA GGUF release; verify the license for Eva's deployment and retain the repository revision, SHA-256 and notices |
 | 14 | **Attachment vault growth + third-party data in incoming mail (Phase 10, §6.10)** | Incoming request attachments are committed to Git like every vault record. Mitigations: per-task-type size limit (default 25 MB, placeholder note instead of the file), retention/pruning config, path validation in the executor; §6.1 RAM-only stays scoped to captures. Revisit compression of data folders older than one year (SPECS2 §7.4) if the vault grows |
+| 15 | **Idle-capture screenshots on disk (CR 2026-12-25, §6.1)** | The only persisted-screenshot feature: stored outside the vault, 5-day prune (startup + daily), never committed to Git, visible recording indicator. If corporate policy rejects it, the feature gate (`worklog:idleCapture:enabled`) turns it off without touching interaction logging |
+| 16 | **Ring-buffer memory (bullseye)** | 10 min audio (~19 MB at 16 kHz mono) + ~60 downscaled screenshots (≤1024 px) is bounded and RAM-only; caps are config-bound and enforced at insert time |
 
 ---
 
@@ -1036,6 +1085,12 @@ Eva/
 | **Request cache keys are composite `(task_type, id)` — §6.7 sketch corrected (Phase 10, §6.7/§6.10)** | The §6.7 v7 sketch had `requests.id TEXT PRIMARY KEY` (global uniqueness), but the binding file contract allocates the sequence **per task type per day** (SPECS2 §3.2; §6.10) — the same `yyyy-MM-dd-#####` id can exist under two task types, and `action-NN` ids are unique only within a request. The file contract wins: `requests` is keyed `PRIMARY KEY (task_type, id)`, `request_actions` keyed `(task_type, request_id, id)` with a composite FK, and the API routes carry the type (`/api/requests/{taskType}/{id}…`). The vault layout is unchanged and the cache stays disposable/rebuildable — only the mirror's key follows the namespace the vault actually uses |
 | **Skill seeding repairs a non-empty `skills/` folder instead of skipping it (Phase 10D, §6.10)** | The v1 seeder checked all-or-nothing ("skills/ empty → seed everything") — a seed interrupted mid-run (crash window) or a user-deleted default folder left the missing contracts stranded forever: `HasAnySkill()` was true, so nothing was ever written again and discovery/execution stayed wedged. The seeder now compares against `SkillDefaults.All` on every run and adds ONLY the missing default contracts (warning-logged as a repair); existing skill folders are user-owned and never touched, `Agents.md` seeds independently, one commit covers the seed and the run stays idempotent — a partial seed no longer disables the pipeline's skill resolution (§6.10) |
 | **Subset approval REJECTS the remaining proposed actions in the same transition (Phase 10D-2b, §6.10)** | The ReviewApp may approve a subset of a request's proposed actions — but the request then moves to `approved`→`completed`, and every per-action transition (approve/reject/refine) requires the `proposed` status: leftovers would be orphaned forever, silently. The approve transition now flips every unselected proposed action to `rejected` in the SAME commit boundary (logged as `action.declined`, UI hints it before the click). Whole-request approval selects everything and leaves no remainder. Alternative considered: a second approve pass while `approved` — rejected because the executor can finalize between passes (race) and the state machine stays single-status |
+| **Template system removed; fixed prompt list replaces it (CR 2026-12-25, §5.3)** | User decision: templates are dropped ("I want to do it in a different way") — full removal (API, vault `templates/` store, widget dropdown/manager, Blazor picker), not a UI hide. The flows they drove are re-pointed: read-aloud → ▾ action (DE/EN), wiki drafts → chat draft flow + proposer skill, screenshot→todo → *Add to Todo list* action, VLM extraction → chat/vision path. In their place: the six fixed prompts of the widget **+** menu. Earlier §16 rows about template CRUD/rendering are superseded |
+| **Capture model: record = audio-only → attachment list; separate screenshot button; bullseye ring buffers (CR 2026-12-25, §5.2/§5.4)** | The old ⏺ Rec 60s + 🎙 Audio→TODO toggles are removed. ● records audio only and files the clip into a RAM-only attachment list on stop; 📷 takes a full screenshot into the same list; ◎ bullseye toggles ambient capture — 10-minute audio ring buffer + screenshots every 10 s, RAM-only, age-evicted (user decision resolved the 1-min/6-s vs 10-min/10-s contradiction in favour of 10/10). Attachments live in RAM until an action consumes or explicitly persists them (user decision) |
+| **Worklog becomes interaction-based time tracking; 10-min idle capture with 5-day retention (CR 2026-12-25, §6.1/§9)** | The 60 s toggle-driven tick + segment/break model is replaced: every app interaction and every inactivity period is logged; when the user is OS-active but app-inactive for 10 minutes, a screenshot produces a stage-1 entry. The idle-capture screenshot is the single exception to RAM-only: stored outside the vault (`worklog-captures/`), deleted after 5 days, never committed (§15 risk 15, feature-gated). Entries carry an optional Jira ticket number used for Tempo submission |
+| **Todos become the `ToDo` request task type; Blazor tabs collapse to Requests/Chats/Wiki/WorkLog (CR 2026-12-25, §5.5/§6.10)** | No dedicated Todo tab: todos are requests of task type `ToDo` in the Requests tab (NN = `01-Requests` backlog); the `todos/` vault store migrates over one-shot. Tab order: Requests · Chats · Wiki · WorkLog, no header title. Requests subtabs per task type with saved JQL (Jira) / MR+branch (GitLab) views; horizontal split list/detail with per-file tabs (`metadata.json`/`request.md`/`proposal.md` read-only, `action-NN.md` editable + approve, `log.jsonl` read-only). `WikiDraft` keeps its own subtab (lead default — nothing hidden) |
+| **New task types: GitLab, ToBeDocumented, WorkLogSubmission (CR 2026-12-25, §6.10)** | `WorkLogSubmission` is filled by a built-in daily collector (one request per day, sequence `0000`): `request.md` = the day's worklog, `proposal.md` = AI cleanup, `action-01` = Jira Tempo submission, `action-02` = EasyStep or Wiki report. `GitLab` collects old unmerged MRs/branches; `ToBeDocumented` is manual-intake only in v1 |
+| **Redesigns before JIRA/GitLab adapters; GPU STT here, verified on Windows (CR 2026-12-25, §14.1)** | User decision: widget + Blazor redesigns ship first; Jira/GitLab subtabs render an honest "not configured" state until the adapters land (Wave 7). STT gains `voice:stt:device` = auto/cuda/cpu + compute type (auto probes CUDA); the Linux dev GPU stays Strata's (§8), so real GPU STT is benchmarked on the Windows work machine. TTS becomes streaming: sentence-split, pipelined synthesis + playback |
 | **Counter tiles = pipeline backlog, implemented (Phase 10E-c)** | Implements the 10A policy row ("Counter tiles count the `01-Requests` backlog"): the `mail`/`teams` tiles count ONLY the top-level `*.ptr` pointers in their task type's `01-Requests` folder — the `_failed/` quarantine subfolder is EXCLUDED (inert until a human moves it back, §6.10; `TopDirectoryOnly` never descends), foreign extensions are ignored, and a missing workflow folder is an empty backlog (0, not an error). Cached in SQLite (`counters.source = "pipeline:<TaskType>"`, stable tile ids `mail`/`teams` for the widget glyph/i18n surface); a counting failure keeps the LAST value + `stale=1` (§5.6 degradation). Refresh is EVENT-DRIVEN via the new in-process `RequestPipelineService.Updated` seam (every `request-updated` transition triggers a single-flight refresh — the SSE hub is client-facing only), plus a startup refresh and a ~60 s safety-net tick (`requests:backlogScanSeconds`); kill-switch `requests:backlogLoop:enabled` (default on). The M365 unread counters (and their mock stand-ins) are DEREGISTERED as `ICounterProvider` — one number, one source; the classes stay (counter tests + the graph collector's query basis reference them), and `CounterRefreshService` skips pipeline-owned provider ids as defense-in-depth. The Phase 9 counter-todo bridge is UNWIRED (`CounterTodoCreator` + `m365.todo.*` i18n keys kept as historical references; counter todos already in a user's vault are user data and untouched). The tile click deep link (Requests tab, filtered to the type) follows in 10E-d |
 
 ---
