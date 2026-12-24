@@ -2,9 +2,14 @@
 
 Endpoints:
   GET  /health                     liveness + loaded/unloaded model state
+                                   (+ active STT device/compute, §6.5)
   GET  /v1/models                  available voices / capabilities
   POST /v1/audio/transcriptions    multipart (file=WAV, language=en|de) → STT
-  POST /v1/audio/speech            JSON {input, voice, language, speed} → WAV
+  POST /v1/audio/speech            JSON {input, voice, language, speed} → WAV;
+                                   with header `X-Eva-Stream: 1` the response
+                                   is CHUNKED sentence-by-sentence (§6.5
+                                   streaming TTS: one complete WAV chunk per
+                                   sentence, sent as soon as it is ready)
 
 Design rules:
   * Stateless, HTTP-only — replaceable by a future .NET implementation
@@ -31,14 +36,15 @@ from typing import Optional
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartParser
 
 import wavutil
 from stt import FakeSttEngine, SttEngine, WhisperSttEngine
-from tts import FakeTtsEngine, LibraTtsEngine, TtsEngine
+from tts import FakeTtsEngine, LibraTtsEngine, TtsEngine, split_sentences
 from versions import (
     LIBRA_TTS_SAMPLE_RATE,
     SIDECAR_VERSION,
@@ -46,7 +52,6 @@ from versions import (
     SUPPORTED_TTS_LANGUAGES,
     TTS_DEFAULT_LANGUAGE,
     TTS_VOICES,
-    WHISPER_COMPUTE_TYPE,
     WHISPER_MODEL_SIZE,
 )
 
@@ -150,11 +155,21 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
 
     @app.get("/health")
     def health() -> dict:
+        # §6.5 GPU seam: report the ACTIVE STT device + compute type (additive
+        # to the pre-existing shape). Before load this is the planned device
+        # (explicit setting, or the auto-probe verdict); after load it is the
+        # device the model actually runs on (auto may have fallen back to cpu).
+        stt = engines["stt"]
         return {
             "status": "ok",
             "version": SIDECAR_VERSION,
             "models": {
-                "stt": {"name": engines["stt"].name, "loaded": engines["stt"].loaded},
+                "stt": {
+                    "name": stt.name,
+                    "loaded": stt.loaded,
+                    "device": getattr(stt, "active_device", None),
+                    "compute_type": getattr(stt, "active_compute_type", None),
+                },
                 "tts": {"name": engines["tts"].name, "loaded": engines["tts"].loaded},
             },
         }
@@ -166,15 +181,17 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
         voices = [
             {"id": name, **meta} for name, meta in TTS_VOICES.items()
         ]
+        stt = engines["stt"]
         return {
             "object": "list",
             "data": [{"id": name} for name in TTS_VOICES],
             "stt": {
                 "model": WHISPER_MODEL_SIZE,
-                "compute_type": WHISPER_COMPUTE_TYPE,
+                "compute_type": getattr(stt, "active_compute_type", None),
+                "device": getattr(stt, "active_device", None),
                 "languages": list(SUPPORTED_STT_LANGUAGES),
                 "default_language": DEFAULT_STT_LANGUAGE,
-                "loaded": engines["stt"].loaded,
+                "loaded": stt.loaded,
             },
             "tts": {
                 "model": "libra-tts",
@@ -183,6 +200,8 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                 "languages": list(SUPPORTED_TTS_LANGUAGES),
                 "default_language": TTS_DEFAULT_LANGUAGE,
                 "sample_rate": LIBRA_TTS_SAMPLE_RATE,
+                # §6.5 streaming TTS: X-Eva-Stream: 1 → chunked per-sentence WAVs.
+                "streaming": True,
                 "loaded": engines["tts"].loaded,
             },
         }
@@ -217,23 +236,84 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
     # --- POST /v1/audio/speech -------------------------------------------------
 
     @app.post("/v1/audio/speech")
-    def speech(req: SpeechRequest) -> Response:
+    def speech(req: SpeechRequest, request: Request) -> Response:
         if req.voice not in TTS_VOICES:
             raise _error(f"unsupported voice '{req.voice}'; "
                          f"supported: {', '.join(sorted(TTS_VOICES))}")
         if req.language not in SUPPORTED_TTS_LANGUAGES:
             raise _error(f"unsupported language '{req.language}'; "
                          f"supported: {', '.join(SUPPORTED_TTS_LANGUAGES)}")
+
+        # §6.5 streaming TTS (CR 2026-12-25): `X-Eva-Stream: 1` opts into a
+        # chunked response — one COMPLETE WAV chunk per sentence, sent as soon
+        # as it is ready (clients start playing sentence N while N+1 is still
+        # being synthesized). Protocol decision: chunked transfer-encoding of
+        # whole WAV chunks rather than multipart/x-mixed-replace — every chunk
+        # is independently decodable (tests + clients frame by the RIFF header),
+        # and .NET's HttpContent has no built-in multipart-RESPONSE reader, so
+        # chunked WAV needs zero framing code on the client beyond reading.
+        # Default (no header) stays the original contract: one full-text WAV.
+        if request.headers.get("x-eva-stream", "").strip().lower() not in ("1", "true", "yes"):
+            _ensure_loaded("tts")
+            audio = engines["tts"].synthesize(req.input, req.voice, req.language, req.speed)
+            audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+            if audio.size == 0:
+                raise _error("synthesis produced no audio", "service_unavailable_error", 503)
+            wav_bytes = wavutil.encode_wav_16bit_mono(audio, LIBRA_TTS_SAMPLE_RATE)
+            return Response(content=wav_bytes, media_type="audio/wav", headers={
+                "X-Sample-Rate": str(LIBRA_TTS_SAMPLE_RATE),
+                "X-Voice": req.voice,
+                "X-Language": req.language,
+            })
+
+        sentences = split_sentences(req.input)
+        if not sentences:
+            raise _error("input contains no synthesizable sentences")
+
+        def synthesize_chunk(sentence: str) -> np.ndarray:
+            audio = engines["tts"].synthesize(sentence, req.voice, req.language, req.speed)
+            audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+            if audio.size == 0:
+                raise ValueError("synthesis produced no audio")
+            return audio
+
+        # The FIRST sentence is synthesized eagerly (this endpoint runs in a
+        # threadpool), so a load/synthesis failure still answers a clean 503
+        # before any response byte went out. Everything after streams: the
+        # client plays chunk N while chunk N+1 is being converted. Libra-TTS is
+        # single-instance — synthesis stays strictly sequential (no parallelism,
+        # §6.5): each chunk is awaited before the next starts.
         _ensure_loaded("tts")
-        audio = engines["tts"].synthesize(req.input, req.voice, req.language, req.speed)
-        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
-        if audio.size == 0:
-            raise _error("synthesis produced no audio", "service_unavailable_error", 503)
-        wav_bytes = wavutil.encode_wav_16bit_mono(audio, LIBRA_TTS_SAMPLE_RATE)
-        return Response(content=wav_bytes, media_type="audio/wav", headers={
+        try:
+            first_wav = wavutil.encode_wav_16bit_mono(
+                synthesize_chunk(sentences[0]), LIBRA_TTS_SAMPLE_RATE)
+        except Exception as exc:  # noqa: BLE001 — surface as 503, not a crash
+            logger.exception("streaming TTS failed on the first sentence")
+            raise _error(f"speech synthesis failed: {exc}",
+                         "service_unavailable_error", 503) from exc
+
+        async def chunks():
+            yield first_wav
+            for position, sentence in enumerate(sentences[1:], start=2):
+                try:
+                    audio = await run_in_threadpool(
+                        synthesize_chunk, sentence)
+                except Exception:  # noqa: BLE001 — abort honestly, logged
+                    # Headers (200) are already out; we cannot rewrite the
+                    # status. Aborting the generator drops the connection, which
+                    # the client detects as a truncated stream — better than
+                    # silently pretending the missing sentences were spoken.
+                    logger.exception(
+                        "streaming TTS failed mid-stream at sentence %d/%d: %r",
+                        position, len(sentences), sentence)
+                    raise
+                yield wavutil.encode_wav_16bit_mono(audio, LIBRA_TTS_SAMPLE_RATE)
+
+        return StreamingResponse(chunks(), media_type="audio/wav", headers={
             "X-Sample-Rate": str(LIBRA_TTS_SAMPLE_RATE),
             "X-Voice": req.voice,
             "X-Language": req.language,
+            "X-Eva-Stream": "1",
         })
 
     app.state.engines = engines

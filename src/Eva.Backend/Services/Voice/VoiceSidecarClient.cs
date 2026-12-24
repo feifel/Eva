@@ -46,6 +46,15 @@ public sealed class VoiceSidecarException : Exception
 /// </summary>
 public sealed class VoiceSidecarClient
 {
+    /// <summary>
+    /// m2 (review follow-up, CR 2026-12-25): cap for a single streaming WAV chunk.
+    /// Sentences are input-bounded, so 64 MB per sentence is generous; a hostile or
+    /// oversized <c>riffSize</c> is rejected cleanly (502) BEFORE buffering — no
+    /// unbounded buffer growth, no int overflow (the chunk size is computed as
+    /// <see cref="long"/>).
+    /// </summary>
+    internal const int MaxStreamChunkBytes = 64 * 1024 * 1024;
+
     private readonly Func<CancellationToken, Task<Uri>> _baseUrlResolver;
     private readonly HttpClient _http;
 
@@ -125,6 +134,101 @@ public sealed class VoiceSidecarClient
         return new SpeechResult(wav, sampleRate, responseVoice, responseLanguage);
     }
 
+    /// <summary>
+    /// POST /v1/audio/speech with <c>X-Eva-Stream: 1</c> — §6.5 streaming TTS
+    /// (CR 2026-12-25). The sidecar splits the input into sentences and streams
+    /// ONE COMPLETE WAV chunk per sentence (24 kHz mono), chunked transfer-encoding,
+    /// as soon as it is synthesized. This method frames the byte stream by the
+    /// RIFF structure and invokes <paramref name="onChunk"/> with each sentence
+    /// WAV, in order, as soon as it arrives — the caller starts playback of chunk
+    /// N while the sidecar is still synthesizing N+1.
+    /// </summary>
+    /// <exception cref="VoiceSidecarException">Non-success status (502) or a
+    /// malformed/truncated stream.</exception>
+    public async Task SpeakStreamAsync(
+        string input, string voice, string language, double speed,
+        Func<byte[], CancellationToken, Task> onChunk,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(onChunk);
+        var baseUrl = await _baseUrlResolver(ct).ConfigureAwait(false);
+        var payload = new { input, voice, language, speed };
+
+        using var response = await SendAsync(HttpMethod.Post, baseUrl, "/v1/audio/speech",
+            new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8,
+                "application/json"), ct,
+            completion: HttpCompletionOption.ResponseHeadersRead,
+            configure: request => request.Headers.TryAddWithoutValidation("X-Eva-Stream", "1"))
+            .ConfigureAwait(false);
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await FrameAndDispatchAsync(stream, onChunk, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Per-chunk WAV framing: the response body is a concatenation of
+    /// complete canonical WAV chunks (RIFF header + PCM). Chunks may be split at
+    /// ANY byte boundary by the transport, so bytes are accumulated and emitted
+    /// only when a full chunk is present; trailing bytes after the last complete
+    /// chunk mean a truncated/malformed stream.</summary>
+    private static async Task FrameAndDispatchAsync(
+        Stream stream, Func<byte[], CancellationToken, Task> onChunk, CancellationToken ct)
+    {
+        const int HeaderMin = 12; // "RIFF" + size + "WAVE"
+        var pending = new byte[64 * 1024];
+        var pendingLength = 0;
+        var readBuffer = new byte[64 * 1024];
+
+        while (true)
+        {
+            var read = await stream.ReadAsync(readBuffer, ct).ConfigureAwait(false);
+            if (read == 0)
+                break;
+            if (pendingLength + read > pending.Length)
+                Array.Resize(ref pending, Math.Max(pending.Length * 2, pendingLength + read));
+            Buffer.BlockCopy(readBuffer, 0, pending, pendingLength, read);
+            pendingLength += read;
+
+            var offset = 0;
+            while (pendingLength - offset >= HeaderMin)
+            {
+                if (pending[offset] != (byte)'R' || pending[offset + 1] != (byte)'I' ||
+                    pending[offset + 2] != (byte)'F' || pending[offset + 3] != (byte)'F' ||
+                    pending[offset + 8] != (byte)'W' || pending[offset + 9] != (byte)'A' ||
+                    pending[offset + 10] != (byte)'V' || pending[offset + 11] != (byte)'E')
+                    throw new VoiceSidecarException(502,
+                        "voice sidecar stream is not WAV-framed (expected RIFF/WAVE chunks)");
+                var riffSize = BitConverter.ToInt32(pending, offset + 4);
+                if (riffSize < 36)
+                    throw new VoiceSidecarException(502,
+                        "voice sidecar sent a malformed WAV chunk (riff size below 36)");
+                // m2 (review follow-up): the cap is checked BEFORE any buffering —
+                // an oversized/hostile riffSize must fail cleanly, not grow the
+                // pending buffer unboundedly. The chunk size itself is computed as
+                // long: int arithmetic wraps negative for riffSize > int.MaxValue−8,
+                // which previously turned into ArgumentOutOfRangeException → raw 500.
+                if (riffSize > MaxStreamChunkBytes - 8)
+                    throw new VoiceSidecarException(502,
+                        $"voice sidecar sent a WAV chunk above the {MaxStreamChunkBytes / (1024 * 1024)} MB cap (riff size {riffSize})");
+                long total = (long)riffSize + 8; // canonical: 8 (RIFF header) + riffSize
+                if (pendingLength - offset < total)
+                    break; // chunk incomplete — wait for more bytes
+                var chunk = pending.AsSpan(offset, (int)total).ToArray();
+                await onChunk(chunk, ct).ConfigureAwait(false);
+                offset += (int)total; // safe: the cap check above bounds total to int range
+            }
+
+            if (offset > 0)
+            {
+                Buffer.BlockCopy(pending, offset, pending, 0, pendingLength - offset);
+                pendingLength -= offset;
+            }
+        }
+
+        if (pendingLength > 0)
+            throw new VoiceSidecarException(502,
+                "voice sidecar stream ended mid-sentence (truncated WAV chunk)");
+    }
+
     /// <summary>GET /health — liveness + loaded-model state (§6.5).</summary>
     public async Task<JsonElement> GetHealthAsync(CancellationToken ct = default)
     {
@@ -146,17 +250,20 @@ public sealed class VoiceSidecarClient
     }
 
     private async Task<HttpResponseMessage> SendAsync(
-        HttpMethod method, Uri baseUrl, string path, HttpContent? content, CancellationToken ct)
+        HttpMethod method, Uri baseUrl, string path, HttpContent? content, CancellationToken ct,
+        HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead,
+        Action<HttpRequestMessage>? configure = null)
     {
         var url = new Uri(baseUrl, path);
         using var request = new HttpRequestMessage(method, url);
         if (content is not null)
             request.Content = content;
+        configure?.Invoke(request);
 
         HttpResponseMessage response;
         try
         {
-            response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+            response = await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
         }
         catch (HttpRequestException ex)
         {

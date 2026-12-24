@@ -80,15 +80,25 @@ public sealed class FakeSidecarStub : HttpMessageHandler
             }
             catch (JsonException) { /* defaults */ }
 
-            var response = new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new ByteArrayContent(FakeWav),
-            };
+            // §6.5 streaming TTS (CR 2026-12-25): X-Eva-Stream: 1 → two complete
+            // WAV chunks, released immediately by default (tests that need gated
+            // arrival build their own GatedChunkStreamContent via AsyncResponder).
+            var streaming = request.Headers.TryGetValues("X-Eva-Stream", out var streamValues) &&
+                            streamValues.Any(v => v.Trim() == "1");
+            HttpContent content = streaming
+                ? new GatedChunkStreamContent(FakeWav, FakeWav)
+                : new ByteArrayContent(FakeWav);
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
             response.Content.Headers.ContentType =
                 new System.Net.Http.Headers.MediaTypeHeaderValue("audio/wav");
             response.Headers.TryAddWithoutValidation("X-Sample-Rate", "24000");
             response.Headers.TryAddWithoutValidation("X-Voice", voice);
             response.Headers.TryAddWithoutValidation("X-Language", language);
+            if (streaming)
+            {
+                response.Headers.TryAddWithoutValidation("X-Eva-Stream", "1");
+                ((GatedChunkStreamContent)content).ReleaseAll();
+            }
             return response;
         }
 
@@ -158,5 +168,118 @@ public sealed class NoAudioPlayback : IAudioPlayback
     public Task<bool> PlayAsync(byte[] wav, CancellationToken ct = default) =>
         Task.FromResult(false);
 
+    public Task WaitUntilIdleAsync(CancellationToken ct = default) => Task.CompletedTask;
+
     public ValueTask StopAllAsync() => ValueTask.CompletedTask;
+}
+
+/// <summary>
+/// §6.5 streaming TTS stub content (CR 2026-12-25): emits each WAV chunk only
+/// when the test releases its gate — deterministic control over WHEN sentence
+/// chunks arrive, so pipelining ("play N while synthesizing N+1") and
+/// cancellation can be asserted. <see cref="ReleaseAll"/> makes every chunk
+/// available immediately (the stub's default streaming answer).
+///
+/// NOTE: the default <see cref="HttpContent.ReadAsStreamAsync"/> BUFFERS the
+/// whole content before returning a stream — fine for real connections
+/// (SocketsHttpHandler wraps responses in its own streaming content), fatal for
+/// an in-memory test handler (mid-stream gates could never be observed). This
+/// content therefore overrides <c>CreateContentReadStreamAsync</c> — the
+/// designated streaming hook — and hands out a gate-driven stream instead.
+/// </summary>
+public sealed class GatedChunkStreamContent : HttpContent
+{
+    private readonly byte[][] _chunks;
+    private readonly TaskCompletionSource[] _gates;
+
+    public GatedChunkStreamContent(params byte[][] chunks)
+    {
+        _chunks = chunks;
+        _gates = chunks
+            .Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))
+            .ToArray();
+    }
+
+    /// <summary>Releases one chunk (0-based) so its bytes become readable.</summary>
+    public void Release(int index) => _gates[index].TrySetResult();
+
+    /// <summary>Releases every chunk at once.</summary>
+    public void ReleaseAll()
+    {
+        foreach (var gate in _gates)
+            gate.TrySetResult();
+    }
+
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false; // unknown length → chunked transfer-encoding
+    }
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    {
+        for (var i = 0; i < _chunks.Length; i++)
+        {
+            await _gates[i].Task.ConfigureAwait(false);
+            await stream.WriteAsync(_chunks[i], CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>True streaming: bytes surface as soon as their gate opens.</summary>
+    protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<Stream>(new GatedStream(_chunks, _gates));
+
+    /// <summary>Gate-driven read-only stream over the chunk array (EOF at the end).</summary>
+    private sealed class GatedStream(byte[][] chunks, TaskCompletionSource[] gates) : Stream
+    {
+        private int _index;
+        private int _offset;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException("use ReadAsync");
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
+
+        public override void Flush() { }
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.Length == 0)
+                return 0;
+            while (true)
+            {
+                if (_index >= chunks.Length)
+                    return 0; // EOF — the client frames "ended mid-sentence" only on leftovers
+                var chunk = chunks[_index];
+                if (_offset >= chunk.Length)
+                {
+                    _index++;
+                    _offset = 0;
+                    continue;
+                }
+                await gates[_index].Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                var take = Math.Min(buffer.Length, chunk.Length - _offset);
+                chunk.AsMemory(_offset, take).CopyTo(buffer);
+                _offset += take;
+                return take;
+            }
+        }
+    }
 }

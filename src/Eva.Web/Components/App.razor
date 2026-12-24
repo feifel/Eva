@@ -29,6 +29,26 @@
                 el.scrollIntoView({ block: "end", behavior: "auto" });
             }
         };
+
+        // Programmatic value sync for form controls: writes the `value` PROPERTY
+        // directly — that always takes effect, even on a control the user has typed
+        // into ("dirty"), where attribute-based rewrites can be ignored. Used for the
+        // chat composer / todo quick-add clears and fills (send, new conversation,
+        // template pick) and to strip the newline the browser inserts after an Enter
+        // keypress. focus() keeps the caret ready for the next message (no focus loss
+        // after a send); setSelectionRange puts the caret at the end so a filled
+        // template can be continued/edited immediately.
+        window.evaSetInputValue = function (el, value) {
+            if (el) {
+                el.value = value == null ? '' : String(value);
+                el.focus();
+                try {
+                    el.setSelectionRange(el.value.length, el.value.length);
+                } catch (e) {
+                    // input types without a selection API (number/email/…) — ignore
+                }
+            }
+        };
     </script>
     <script src="_framework/blazor.web.js"></script>
 </body>

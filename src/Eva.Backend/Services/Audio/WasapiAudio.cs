@@ -121,7 +121,10 @@ public sealed class WasapiAudioPlayback : IAudioPlayback, IAsyncDisposable
 {
     private readonly Func<IWavePlayer> _createPlayer;
     private readonly ILogger _log;
-    private readonly ConcurrentDictionary<IWavePlayer, byte> _players = new();
+
+    /// <summary>Tracked players → completion signal for <see cref="WaitUntilIdleAsync"/>
+    /// (§6.5 streaming TTS: sentence players are sequenced without overlap).</summary>
+    private readonly ConcurrentDictionary<IWavePlayer, TaskCompletionSource> _players = new();
 
     public WasapiAudioPlayback(ILogger? logger = null, Func<IWavePlayer>? createPlayer = null)
     {
@@ -148,7 +151,7 @@ public sealed class WasapiAudioPlayback : IAudioPlayback, IAsyncDisposable
                 // Disposing on the playback thread itself would deadlock the join.
                 ThreadPool.QueueUserWorkItem(_ => Release(started, source));
             };
-            _players[player] = 0;
+            _players[player] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             player.Play();
             return Task.FromResult(true);
         }
@@ -161,6 +164,36 @@ public sealed class WasapiAudioPlayback : IAudioPlayback, IAsyncDisposable
             else
                 reader?.Dispose();
             return Task.FromResult(false);
+        }
+        catch
+        {
+            // n6 (review follow-up): any exception type OUTSIDE the filter above
+            // must not leak a tracked player or an incomplete TCS — a stale entry
+            // would wedge WaitUntilIdleAsync forever (the streaming player
+            // sequencer waits on it with an infinite sentinel). Clean up via the
+            // same exception-safe Release path, then RETHROW: an unexpected
+            // failure stays an honest error, not a silent "no output".
+            if (player is not null)
+                Release(player, reader);
+            else
+                reader?.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Completes when no tracked player is left (§6.5 streaming TTS).</summary>
+    public async Task WaitUntilIdleAsync(CancellationToken ct = default)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var completions = _players.Values.Select(c => c.Task).ToArray();
+            if (completions.Length == 0)
+                return;
+            using var sentinel = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            var finished = await Task.WhenAny([.. completions, sentinel]).ConfigureAwait(false);
+            if (ReferenceEquals(finished, sentinel))
+                throw new OperationCanceledException(ct);
         }
     }
 
@@ -175,7 +208,7 @@ public sealed class WasapiAudioPlayback : IAudioPlayback, IAsyncDisposable
 
     private void Release(IWavePlayer player, IDisposable? reader)
     {
-        _players.TryRemove(player, out _);
+        var completion = _players.TryRemove(player, out var c) ? c : null;
         try
         {
             player.Dispose();
@@ -185,6 +218,10 @@ public sealed class WasapiAudioPlayback : IAudioPlayback, IAsyncDisposable
         {
             _log.LogWarning("player dispose failed: {Message}", ex.Message);
         }
+        finally
+        {
+            completion?.TrySetResult();
+        }
     }
 }
 
@@ -192,6 +229,8 @@ public sealed class WasapiAudioPlayback : IAudioPlayback, IAsyncDisposable
 public sealed class SilentAudioPlayback : IAudioPlayback
 {
     public Task<bool> PlayAsync(byte[] wav, CancellationToken ct = default) => Task.FromResult(true);
+
+    public Task WaitUntilIdleAsync(CancellationToken ct = default) => Task.CompletedTask;
 
     public ValueTask StopAllAsync() => ValueTask.CompletedTask;
 }

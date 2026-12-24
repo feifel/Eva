@@ -172,8 +172,13 @@ public static class VoiceEndpoints
             var play = dto.Play ?? true;
             try
             {
-                var outcome = await voice.SpeakAsync(dto.Input, dto.Voice, dto.Language,
-                    dto.Speed, play, ct);
+                // §6.5 streaming TTS (CR 2026-12-25): stream=true → sentence-pipelined
+                // synthesis + playback (first audio before full synthesis).
+                var outcome = (dto.Stream ?? false)
+                    ? await voice.SpeakStreamAsync(dto.Input, dto.Voice, dto.Language,
+                        dto.Speed, play, ct)
+                    : await voice.SpeakAsync(dto.Input, dto.Voice, dto.Language,
+                        dto.Speed, play, ct);
 
                 if (!play)
                 {

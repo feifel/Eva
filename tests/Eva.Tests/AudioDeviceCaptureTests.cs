@@ -369,6 +369,43 @@ public sealed class AudioDeviceCaptureTests
     }
 
     [Fact]
+    public async Task Playback_UnexpectedExceptionType_DoesNotLeakPlayerOrWedgeIdleWait()
+    {
+        // n6 (review follow-up): an exception type OUTSIDE the graceful catch
+        // filter (here: NotSupportedException from Play — the window AFTER the
+        // TCS was registered) must not leak a tracked player: a stale entry with
+        // an incomplete TCS would wedge WaitUntilIdleAsync forever (the
+        // streaming player sequencer waits on it with an infinite sentinel).
+        // The exception itself still propagates (honest failure, not a silent
+        // "no output").
+        var playback = new WasapiAudioPlayback(createPlayer: () => new PlayExplodingPlayer());
+
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            playback.PlayAsync(WavWriter.BuildWav(new byte[3200], 24000, 1)));
+
+        Assert.Equal(0, playback.ActiveCount); // no leaked entry
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        await playback.WaitUntilIdleAsync(cts.Token); // returns — does not hang
+    }
+
+    /// <summary>Init succeeds, Play throws a type outside the graceful catch
+    /// filter — the n6 regression fixture.</summary>
+    private sealed class PlayExplodingPlayer : IWavePlayer
+    {
+        public bool Disposed { get; private set; }
+        public float Volume { get; set; }
+        public PlaybackState PlaybackState => PlaybackState.Stopped;
+        public WaveFormat OutputWaveFormat { get; private set; } = new();
+        public event EventHandler<StoppedEventArgs>? PlaybackStopped;
+
+        public void Init(IWaveProvider waveProvider) => OutputWaveFormat = waveProvider.WaveFormat;
+        public void Play() => throw new NotSupportedException("unexpected device error");
+        public void Stop() => PlaybackStopped?.Invoke(this, new StoppedEventArgs());
+        public void Pause() { }
+        public void Dispose() => Disposed = true;
+    }
+
+    [Fact]
     public void Factory_WindowsDefaultsToWasapi_FakeStaysSelectable()
     {
         static object Create(string? provider) => AudioProviderFactory.Create(new ConfigurationBuilder()

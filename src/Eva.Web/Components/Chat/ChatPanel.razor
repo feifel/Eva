@@ -130,6 +130,7 @@
             <textarea class="chat-draft" rows="2"
                       placeholder="@Strings.Get("chat.placeholder")"
                       value="@_draftText"
+                      @ref="_draftRef"
                       @oninput="OnDraftInput"
                       @onkeydown="OnDraftKeyDownAsync"></textarea>
             @if (_isStreaming)
@@ -159,6 +160,7 @@
     private TemplatePicker? _templatePicker;
     private ElementReference _messagesRef;
     private ElementReference _scrollEndRef;
+    private ElementReference _draftRef;
 
     private readonly List<ConversationDto> _conversations = [];
     private List<ChatMessageDto> _messages = [];
@@ -263,7 +265,7 @@
         await SelectConversationAsync(hit.ConversationId);
     }
 
-    private void NewConversationAsync()
+    private async Task NewConversationAsync()
     {
         _selectedId = "";
         _messages = [];
@@ -271,6 +273,7 @@
         _sendError = null; // the render guard is `is not null` — "" would show an empty banner
         _draftText = "";
         StateHasChanged();
+        await SyncDraftToDomAsync();
     }
 
     private async Task LoadMessagesAsync(string conversationId)
@@ -362,30 +365,34 @@
         }
 
         StateHasChanged();
+        // The composer may be dirty (user typed before picking) — write the rendered
+        // body into the control's value property so it actually shows on screen.
+        await SyncDraftToDomAsync();
     }
 
     // -- send / stream (§5.5 tab 3: SSE chat-token frames render live) ----------------------
 
-    private void OnDraftInput(ChangeEventArgs args)
+    private async Task OnDraftInput(ChangeEventArgs args)
     {
-        var value = args.Value?.ToString() ?? "";
-
         if (_enterSendPending)
         {
             _enterSendPending = false;
 
-            // The browser inserted "\n" after our Enter handler (SendAsync already
-            // cleared the draft). Swallow exactly that newline; any other content is
-            // real user input and stays.
-            if (value.Length == _draftText.Length + 1 &&
-                value.EndsWith('\n') &&
-                value[..^1] == _draftText)
-            {
-                value = _draftText;
-            }
+            // This input event is the newline the browser inserted after our Enter
+            // keydown (net10's KeyboardEventArgs cannot prevent the default action).
+            // SendAsync already cleared the draft — never let this artifact overwrite
+            // it: the old swallow check compared the inserted text against the
+            // ALREADY-CLEARED _draftText and could not match for any non-empty draft,
+            // which wrote "old text\n" back into the model and re-displayed it.
+            // Discard the artifact instead and re-assert the (empty) draft in the DOM.
+            // Edge case: if SendAsync bailed early (e.g. Enter during streaming) the
+            // draft was NOT cleared — re-asserting _draftText still only strips the
+            // newline and keeps the user's text, which is the intended behavior.
+            await SyncDraftToDomAsync();
+            return;
         }
 
-        _draftText = value;
+        _draftText = args.Value?.ToString() ?? "";
         StateHasChanged();
     }
 
@@ -396,8 +403,9 @@
 
         // KeyboardEventArgs in net10 exposes no PreventDefault() — the textarea would
         // insert a newline right after this handler. Remember that a send is pending so
-        // OnDraftInput can swallow the browser-inserted "\n" instead of treating it as
-        // user input (SendAsync clears the draft before the default action runs).
+        // OnDraftInput recognizes the browser-inserted "\n" as an artifact of THIS
+        // keypress and discards it (re-asserting the cleared draft in the DOM) instead
+        // of treating it as user input.
         _enterSendPending = true;
         await SendAsync();
     }
@@ -414,6 +422,10 @@
         _sendError = null;
         _liveAnswerText = "";
         _draftText = "";
+        // Clear the ACTUAL control now via JS (value property) instead of relying on
+        // the value binding alone — this also strips the newline the browser inserts
+        // after an Enter keypress (see SyncDraftToDomAsync / OnDraftInput).
+        await SyncDraftToDomAsync();
         _sendCts = new CancellationTokenSource();
         var ct = _sendCts.Token;
 
@@ -611,6 +623,26 @@
         catch (Exception)
         {
             // JS interop not ready / circuit gone — cosmetic only
+        }
+    }
+
+    /// <summary>
+    /// Writes the current draft into the textarea's value PROPERTY via JS interop —
+    /// deterministic, independent of the render diff — and re-focuses with the caret at
+    /// the end. Every programmatic draft change (send, new conversation, template pick,
+    /// Enter-artifact cleanup) goes through this so the control always matches the
+    /// model; the value binding alone cannot strip the newline the browser inserts
+    /// after an Enter keypress.
+    /// </summary>
+    private async Task SyncDraftToDomAsync()
+    {
+        try
+        {
+            await JS.InvokeVoidAsync("evaSetInputValue", _draftRef, _draftText);
+        }
+        catch (Exception)
+        {
+            // JS interop not ready / circuit gone — the next render corrects the value
         }
     }
 

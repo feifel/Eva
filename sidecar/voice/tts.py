@@ -6,6 +6,11 @@ wraps Libra-TTS (ONNX/CPU path, 24 kHz mono output — §6.5, §15 risk 5) and
 
 Libra-TTS is pinned to an exact GitHub commit (versions.LIBRA_TTS_COMMIT,
 requirements.txt) because the project is young (§15 risk 5).
+
+Streaming TTS (§6.5, CR 2026-12-25): `split_sentences()` cuts input into
+language-aware (EN/DE) sentences so the app can synthesize + stream them
+sentence-by-sentence — the client starts playing sentence N while N+1 is still
+being converted (Libra-TTS is single-instance: strictly sequential synthesis).
 """
 
 from __future__ import annotations
@@ -23,6 +28,41 @@ from versions import (
 )
 
 logger = logging.getLogger(__name__)
+
+# §6.5 sentence boundaries: EN+DE punctuation plus newline. `.` also covers
+# German abbreviations ("z.B.", "Dr.") and decimal points inside numbers are
+# NOT protected — acceptable for TTS pacing (a short pause); the `:` guard
+# below keeps times/measurements ("10:30", "3:2") intact.
+_SENTENCE_TERMINATORS = ".!?;:\n"
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split text into TTS sentences (§6.5 streaming; EN+DE aware).
+
+    Rules: split after any of ``. ! ? ; :`` or a newline; a ``:`` between
+    digits does NOT split (times like ``10:30``); whitespace inside a sentence
+    is collapsed; fragments without any word character (from ``!!``, ``...``,
+    leading/trailing whitespace) are dropped. Deterministic, pure — no engine
+    involved.
+    """
+    sentences: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        raw = "".join(buf)
+        buf.clear()
+        sentence = " ".join(raw.split())
+        if any(ch.isalnum() for ch in sentence):
+            sentences.append(sentence)
+
+    for index, char in enumerate(text):
+        buf.append(char)
+        if char in _SENTENCE_TERMINATORS:
+            if char == ":" and index >= 1 and text[index - 1].isdigit():
+                continue  # "10:30" — not a sentence boundary
+            flush()
+    flush()
+    return sentences
 
 
 @runtime_checkable

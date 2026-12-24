@@ -18,9 +18,32 @@ WHISPER_HF_REPO = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 # model_info().sha); passed to WhisperModel(revision=...) so downloads are
 # reproducible.
 WHISPER_HF_REVISION = "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
-WHISPER_COMPUTE_TYPE = "int8"
-WHISPER_DEVICE = "cpu"
 WHISPER_LANGUAGE_DEFAULT = "en"
+
+# --- STT device seam (SPECS.md §6.5 GPU support, CR 2026-12-25) ----------------
+#
+# The backend passes the configured device via the EVA_STT_DEVICE env var
+# (voice:stt:device in the .NET config; see VoiceSttOptions.cs) — the sidecar
+# contract's config channel is the child-process environment, so a future
+# replacement keeps the same seam. Values:
+#   auto (default) — probe CUDA (deviceprobe.cuda_available): ≥1 GPU AND free
+#       VRAM ≥ STT_MIN_CUDA_FREE_VRAM_MIB → cuda, else cpu. The Linux dev box
+#       keeps cpu here because its GPU belongs to Strata (§8: ~15.8/16 GB used).
+#   cuda — always cuda; a failed model load surfaces as an error (NO silent
+#       fallback — the operator asked for the GPU explicitly).
+#   cpu  — always cpu.
+# EVA_STT_COMPUTE_TYPE overrides the per-device default (cpu → int8, §8/§15
+# risk 6; cuda → float16).
+STT_DEVICES = ("auto", "cuda", "cpu")
+STT_DEFAULT_DEVICE = "auto"
+ENV_STT_DEVICE = "EVA_STT_DEVICE"
+ENV_STT_COMPUTE_TYPE = "EVA_STT_COMPUTE_TYPE"
+STT_DEFAULT_COMPUTE_TYPES = {"cpu": "int8", "cuda": "float16"}
+# "auto" needs headroom, not just a visible GPU: large-v3-turbo (int8) wants
+# ~2.5–3.5 GB VRAM (weights + KV cache + activations + CUDA context). A GPU
+# below this free-VRAM floor is treated as unusable → cpu (that is what keeps
+# the Strata-occupied dev box on cpu, §6.5/§8).
+STT_MIN_CUDA_FREE_VRAM_MIB = 3072
 # Languages accepted by the sidecar contract (SPECS.md §10: EN default, DE
 # selectable). Extend here if more are ever required.
 SUPPORTED_STT_LANGUAGES = ("en", "de")

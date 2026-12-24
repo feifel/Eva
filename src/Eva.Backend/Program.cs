@@ -567,6 +567,14 @@ try
     //    Paths come from `voice:sidecar` config / EVA_VOICE_SIDECAR_* env / repo walk.
     builder.Services.AddSingleton(sp => VoiceSidecarOptions.Bind(
         sp.GetRequiredService<IConfiguration>(), AppContext.BaseDirectory));
+    // §6.5 GPU seam (CR 2026-12-25): voice:stt:device/computeType → the sidecar's
+    // EVA_STT_DEVICE / EVA_STT_COMPUTE_TYPE env (VoiceSidecarHost).
+    // m3 (review follow-up): bound EAGERLY during host setup (EmbeddingOptions
+    // pattern) — a lazy singleton factory would only throw on the first voice
+    // request (unhandled 500). An invalid device now crashes startup with the
+    // actionable Bind message instead.
+    var voiceSttOptions = VoiceSttOptions.Bind(builder.Configuration);
+    builder.Services.AddSingleton(voiceSttOptions);
     builder.Services.AddSingleton<IVoiceSidecarHost, VoiceSidecarHost>();
     builder.Services.AddSingleton(sp => new VoiceSidecarClient(
         sp.GetRequiredService<IVoiceSidecarHost>().EnsureRunningAsync,

@@ -1,6 +1,7 @@
 @implements IAsyncDisposable
 @using System.Globalization
 @inject NavigationManager NavigationManager
+@inject IJSRuntime JS
 
 @* §5.5 tab 1 — TODO List: filtered list (status/source/project + FTS5 q), quick-add and
    the PIPELINE suggestion band (§6.10, Phase 10D-2b): every todo's ≥1 AI-proposed next
@@ -103,6 +104,7 @@
             <input class="worklog-input todo-quickadd" type="text" maxlength="2048"
                    placeholder="@Strings.Get("todo.quickAddPlaceholder")"
                    value="@_quickAddTitle"
+                   @ref="_quickAddRef"
                    @oninput='e => _quickAddTitle = e.Value?.ToString() ?? ""'
                    @onkeydown="OnQuickAddKeyDown" />
             <button type="button" class="worklog-btn primary" disabled="@_quickAddPending"
@@ -315,6 +317,7 @@
     private CancellationTokenSource? _searchCts;
 
     private string _quickAddTitle = "";
+    private ElementReference _quickAddRef;
     private bool _quickAddPending;
     private string? _quickAddError;
 
@@ -548,6 +551,24 @@
             await QuickAddAsync();
     }
 
+    /// <summary>
+    /// Clears the quick-add control via JS interop after a successful add (sets the
+    /// value PROPERTY directly, then re-focuses so the next todo can be typed
+    /// immediately) — a deterministic clear that does not depend on the render diff
+    /// reconciling a model reset on a dirty (user-typed) input.
+    /// </summary>
+    private async Task ClearQuickAddDomAsync()
+    {
+        try
+        {
+            await JS.InvokeVoidAsync("evaSetInputValue", _quickAddRef, "");
+        }
+        catch (Exception)
+        {
+            // JS interop not ready / circuit gone — the next render corrects the value
+        }
+    }
+
     private async Task QuickAddAsync()
     {
         var title = _quickAddTitle.Trim();
@@ -578,6 +599,7 @@
                 if (matchesFilters && !_todos.Any(t => t.Id == todo.Id))
                     _todos.Insert(0, todo);
                 _quickAddTitle = "";
+                await ClearQuickAddDomAsync();
                 await ReloadRequestsAsync();
             }
         }

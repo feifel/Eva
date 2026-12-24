@@ -1,24 +1,46 @@
 """STT engine seam (SPECS.md §13 MockProvider discipline; §6.5 contract).
 
 `SttEngine` is the interface the FastAPI app talks to; `WhisperSttEngine`
-wraps faster-whisper (large-v3-turbo, int8, CPU — §8 Linux-dev note), and
+wraps faster-whisper (large-v3-turbo; device/compute per the §6.5 GPU seam) and
 `FakeSttEngine` gives hermetic pytest coverage without multi-GB downloads.
 
 Both engines are constructed cheaply and load their model lazily on first
 use (§6.5: "loads models lazily on first request").
+
+Device seam (§6.5, CR 2026-12-25): `device` is one of `auto | cuda | cpu`
+(constructor arg > `EVA_STT_DEVICE` env > "auto"), `compute_type` one of
+ctranslate2's types (arg > `EVA_STT_COMPUTE_TYPE` env > per-device default:
+cpu → int8, cuda → float16). Resolution happens at LOAD time:
+
+  * cpu   → cpu, always.
+  * cuda  → cuda, always; a failed load raises (NO silent fallback — the
+    operator asked for the GPU explicitly).
+  * auto  → cuda only when deviceprobe says a GPU with usable free VRAM
+    exists, else cpu; if the model then fails to load on cuda (VRAM taken
+    between probe and load, driver hiccup, …) it is RETRIED on cpu with an
+    honest warning — auto is a best-effort mode, never a hard requirement.
+
+The Linux dev box resolves to cpu in practice: its GPU belongs to the
+user-managed Strata server (~15.8/16 GB VRAM used, §8), far below the free-VRAM
+floor in versions.STT_MIN_CUDA_FREE_VRAM_MIB.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from typing import Protocol, runtime_checkable
 
 import numpy as np
 
+import deviceprobe
 from versions import (
-    WHISPER_COMPUTE_TYPE,
-    WHISPER_DEVICE,
+    ENV_STT_COMPUTE_TYPE,
+    ENV_STT_DEVICE,
+    STT_DEFAULT_COMPUTE_TYPES,
+    STT_DEFAULT_DEVICE,
+    STT_DEVICES,
     WHISPER_HF_REPO,
     WHISPER_HF_REVISION,
     WHISPER_MODEL_SIZE,
@@ -33,6 +55,8 @@ class SttEngine(Protocol):
 
     name: str
     loaded: bool
+    active_device: str
+    active_compute_type: str
 
     def load(self) -> None:
         """Load the model (idempotent; called on first request)."""
@@ -43,25 +67,95 @@ class SttEngine(Protocol):
         ...
 
 
+def _resolve_device_setting(value: str | None, env_name: str, default: str) -> str:
+    raw = (value if value is not None else os.environ.get(env_name, default)).strip().lower()
+    if raw not in STT_DEVICES:
+        raise ValueError(
+            f"invalid STT device '{raw}' ({env_name}); supported: {', '.join(STT_DEVICES)}")
+    return raw
+
+
+def _resolve_compute_setting(value: str | None, env_name: str) -> str | None:
+    raw = value if value is not None else os.environ.get(env_name)
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if not raw:
+        return None
+    return raw
+
+
 class WhisperSttEngine:
-    """faster-whisper large-v3-turbo, int8 on CPU (§6.5, §8, §15 risk 6).
+    """faster-whisper large-v3-turbo (§6.5, §8, §15 risk 6).
 
     The model is downloaded from Hugging Face on first load (the sidecar's
     only permitted outbound call, §9) and cached under ``download_root``.
+    Device/compute follow the §6.5 seam described in the module docstring.
     """
 
     name = "faster-whisper"
 
     def __init__(self, cpu_threads: int | None = None,
-                 download_root: str | None = None) -> None:
+                 download_root: str | None = None,
+                 device: str | None = None,
+                 compute_type: str | None = None) -> None:
         self._model = None
         self._lock = threading.Lock()
         self._cpu_threads = cpu_threads
         self._download_root = download_root
+        self._requested_device = _resolve_device_setting(device, ENV_STT_DEVICE,
+                                                          STT_DEFAULT_DEVICE)
+        self._requested_compute = _resolve_compute_setting(compute_type, ENV_STT_COMPUTE_TYPE)
+        # What /health reports BEFORE the model loads: the explicit setting, or
+        # (auto) the probe's verdict at construction time. load() re-probes and
+        # records the authoritative value in _resolved_device.
+        self._planned_device = (self._requested_device
+                                if self._requested_device != "auto"
+                                else ("cuda" if deviceprobe.cuda_available() else "cpu"))
+        self._resolved_device: str | None = None
+        self._resolved_compute_type: str | None = None
+        if self._requested_device == "auto":
+            logger.info("STT device 'auto' → plan '%s' (cuda probe: %s)", self._planned_device,
+                        "gpu with usable VRAM" if self._planned_device == "cuda"
+                        else "no usable cuda gpu")
 
     @property
     def loaded(self) -> bool:
         return self._model is not None
+
+    @property
+    def active_device(self) -> str:
+        """Device in use (loaded) or planned (not yet loaded) — §6.5 /health."""
+        return self._resolved_device or self._planned_device
+
+    @property
+    def active_compute_type(self) -> str:
+        return self._resolved_compute_type or self._default_compute_for(self.active_device)
+
+    def _default_compute_for(self, device: str) -> str:
+        return self._requested_compute or STT_DEFAULT_COMPUTE_TYPES.get(device, "int8")
+
+    def _build_kwargs(self, device: str, compute_type: str) -> dict:
+        kwargs: dict = {
+            "device": device,
+            "compute_type": compute_type,
+        }
+        if WHISPER_HF_REVISION and WHISPER_HF_REVISION != "REPLACE_ME":
+            kwargs["revision"] = WHISPER_HF_REVISION
+        if self._download_root:
+            kwargs["download_root"] = self._download_root
+        if self._cpu_threads:
+            kwargs["cpu_threads"] = self._cpu_threads
+        return kwargs
+
+    def _resolve_for_load(self) -> tuple[str, str]:
+        device = self._requested_device
+        if device == "auto":
+            # Re-probe at load time: VRAM occupancy changes (the dev box's GPU
+            # is shared with Strata, §8) — the construction-time verdict may
+            # be stale.
+            device = "cuda" if deviceprobe.cuda_available() else "cpu"
+        return device, self._default_compute_for(device)
 
     def load(self) -> None:
         if self.loaded:
@@ -71,20 +165,32 @@ class WhisperSttEngine:
                 return
             from faster_whisper import WhisperModel  # lazy: keeps import cheap
 
-            logger.info("loading %s (%s, %s) …", WHISPER_MODEL_SIZE,
-                        WHISPER_COMPUTE_TYPE, WHISPER_DEVICE)
-            kwargs: dict = {
-                "device": WHISPER_DEVICE,
-                "compute_type": WHISPER_COMPUTE_TYPE,
-            }
-            if WHISPER_HF_REVISION and WHISPER_HF_REVISION != "REPLACE_ME":
-                kwargs["revision"] = WHISPER_HF_REVISION
-            if self._download_root:
-                kwargs["download_root"] = self._download_root
-            if self._cpu_threads:
-                kwargs["cpu_threads"] = self._cpu_threads
-            self._model = WhisperModel(WHISPER_MODEL_SIZE, **kwargs)
-            logger.info("%s loaded (%s)", WHISPER_HF_REPO, WHISPER_MODEL_SIZE)
+            device, compute_type = self._resolve_for_load()
+            logger.info("loading %s (%s, %s) …", WHISPER_MODEL_SIZE, compute_type, device)
+            kwargs = self._build_kwargs(device, compute_type)
+            try:
+                self._model = WhisperModel(WHISPER_MODEL_SIZE, **kwargs)
+            except Exception as exc:
+                if device != "cuda" or self._requested_device != "auto":
+                    raise
+                # auto only: the GPU was usable at probe time but the model does
+                # not fit (or the driver refuses) — fall back honestly. Explicit
+                # "cuda" never falls back (§6.5): the operator asked for the GPU;
+                # an auto-resolved cpu failure is a plain cpu failure — no retry.
+                # n7: the fallback DELIBERATELY hardcodes int8, discarding an
+                # explicit EVA_STT_COMPUTE_TYPE such as float16 — float16 on CPU
+                # is slow (no fp16 hardware to exploit it), int8 is the cpu
+                # default (§8/§15 risk 6). An operator who wants float16 sets
+                # device=cpu explicitly, which honours the compute type and
+                # never falls back — no silent surprise on either path.
+                logger.warning("cuda model load failed (%s) — falling back to cpu/int8", exc)
+                device, compute_type = "cpu", "int8"
+                self._model = WhisperModel(WHISPER_MODEL_SIZE,
+                                           **self._build_kwargs(device, compute_type))
+            self._resolved_device = device
+            self._resolved_compute_type = compute_type
+            logger.info("%s loaded (%s, %s, %s)", WHISPER_HF_REPO, WHISPER_MODEL_SIZE,
+                        device, compute_type)
 
     def transcribe(self, audio: np.ndarray, sample_rate: int, language: str) -> str:
         self.load()
@@ -104,12 +210,18 @@ class WhisperSttEngine:
 
 
 class FakeSttEngine:
-    """Deterministic stand-in for tests — returns fixed text per language."""
+    """Deterministic stand-in for tests — returns fixed text per language.
+
+    Reports a stable cpu/int8 device so /health and /v1/models keep their
+    shape (§6.5) in hermetic tests.
+    """
 
     name = "fake-stt"
 
     def __init__(self) -> None:
         self._loaded = False
+        self.active_device = "cpu"
+        self.active_compute_type = "int8"
         self.calls: list[tuple[int, str]] = []  # (n_samples, language)
 
     @property

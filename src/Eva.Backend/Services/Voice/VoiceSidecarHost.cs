@@ -36,13 +36,15 @@ public sealed class VoiceSidecarHost : IVoiceSidecarHost
     private readonly ManagedProcessHost _host;
     private readonly VoiceSidecarOptions _options;
 
-    public VoiceSidecarHost(VoiceSidecarOptions options, ManagedProcessHostFactory factory)
+    public VoiceSidecarHost(VoiceSidecarOptions options, VoiceSttOptions sttOptions,
+        ManagedProcessHostFactory factory)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(sttOptions);
         ArgumentNullException.ThrowIfNull(factory);
         _options = options;
         // The factory gives the child its own per-process logger (Eva.Process.voice-sidecar).
-        _host = factory.Create(BuildManagedOptions(options));
+        _host = factory.Create(BuildManagedOptions(options, sttOptions));
     }
 
     public bool IsRunning => _host.IsRunning;
@@ -63,20 +65,34 @@ public sealed class VoiceSidecarHost : IVoiceSidecarHost
 
     public ValueTask DisposeAsync() => _host.DisposeAsync();
 
-    internal static ManagedProcessOptions BuildManagedOptions(VoiceSidecarOptions options) => new()
+    internal static ManagedProcessOptions BuildManagedOptions(
+        VoiceSidecarOptions options, VoiceSttOptions sttOptions)
     {
-        Name = "voice-sidecar",
-        FileName = options.PythonPath,
-        // §6.5: the sidecar binds 127.0.0.1 on the port we hand it; models load lazily.
-        BuildArguments = (port, _) =>
-        [
-            options.AppPath,
-            "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture),
-        ],
-        HealthPath = "/health",
-        UseApiKey = false, // loopback + dynamic port is the §6.5 baseline (see class docs)
-        IdleTimeout = options.IdleTimeout,
-        HealthTimeout = options.HealthTimeout,
-        GracefulStopTimeout = TimeSpan.FromSeconds(8),
-    };
+        ArgumentNullException.ThrowIfNull(sttOptions);
+        return new ManagedProcessOptions
+        {
+            Name = "voice-sidecar",
+            FileName = options.PythonPath,
+            // §6.5: the sidecar binds 127.0.0.1 on the port we hand it; models load lazily.
+            BuildArguments = (port, _) =>
+            [
+                options.AppPath,
+                "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ],
+            // §6.5 GPU seam (CR 2026-12-25): the sidecar's configuration channel is
+            // the child-process environment (CLI flags stay process-level). A null
+            // compute type UNSETS any inherited value → the sidecar's per-device
+            // default (cpu → int8, cuda → float16) applies deterministically.
+            EnvironmentVariables = new Dictionary<string, string?>
+            {
+                ["EVA_STT_DEVICE"] = sttOptions.Device,
+                ["EVA_STT_COMPUTE_TYPE"] = sttOptions.ComputeType,
+            },
+            HealthPath = "/health",
+            UseApiKey = false, // loopback + dynamic port is the §6.5 baseline (see class docs)
+            IdleTimeout = options.IdleTimeout,
+            HealthTimeout = options.HealthTimeout,
+            GracefulStopTimeout = TimeSpan.FromSeconds(8),
+        };
+    }
 }

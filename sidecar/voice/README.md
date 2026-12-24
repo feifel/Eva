@@ -12,7 +12,7 @@ contract** without core changes (§6.5); microphone capture never lives here
 | `GET /health` | JSON | liveness + which models are loaded |
 | `GET /v1/models` | JSON | available voices / capabilities |
 | `POST /v1/audio/transcriptions` | multipart: `file` (WAV), `language` (default `en`, `de` selectable) | STT → `{"text", "language", "duration_s"}` |
-| `POST /v1/audio/speech` | JSON: `{"input", "voice", "language", "speed"}` | TTS → 24 kHz mono WAV stream |
+| `POST /v1/audio/speech` | JSON: `{"input", "voice", "language", "speed"}` | TTS → 24 kHz mono WAV stream; with `X-Eva-Stream: 1` → **chunked, one WAV per sentence** (§6.5 streaming TTS) |
 
 Error responses use a uniform shape: `{"error": {"message": ..., "type": ...}}`
 (4xx for bad input, 503 if a model fails to load).
@@ -88,6 +88,51 @@ Flags: `--port` (default 5095; the .NET host passes a dynamic one),
 `--threads` (CPU inference threads; default = ctranslate2/ONNX default, i.e.
 all cores — 16 on the dev box), `--engines real|fake`, `--download-root`.
 
+## Configuration (environment variables)
+
+The .NET backend passes sidecar configuration through the **child-process
+environment** (`ManagedProcessOptions.EnvironmentVariables` — the established
+config channel for the spawned sidecar; CLI flags stay for process-level
+concerns). These come from the `voice:stt` config section (`VoiceSttOptions`):
+
+| Env var | Config key | Values | Default |
+|---|---|---|---|
+| `EVA_STT_DEVICE` | `voice:stt:device` | `auto` \| `cuda` \| `cpu` | `auto` |
+| `EVA_STT_COMPUTE_TYPE` | `voice:stt:computeType` | any ctranslate2 compute type (`int8`, `float16`, …) | per device: `int8` (cpu), `float16` (cuda) |
+
+Device resolution happens at model-load time (§6.5):
+
+* `cpu` — always cpu.
+* `cuda` — always cuda; a failed model load **fails with an error** (no silent
+  fallback — the operator asked for the GPU).
+* `auto` — probe: NVML (via ctypes, no new dependency) must report ≥1 GPU with
+  **free VRAM ≥ 3 GiB** (`versions.STT_MIN_CUDA_FREE_VRAM_MIB`), and the model
+  must then actually load on cuda; any failure → cpu, logged honestly.
+
+**The Linux dev box stays on cpu under `auto`**: its GPU belongs to the
+user-managed Strata server (~15.8 of 16 GB VRAM used, §8) — far below the
+free-VRAM floor. Real cuda runs are verified on the Windows work machine
+(§14.1 Wave 1; never benchmark on the dev GPU).
+
+## Streaming TTS protocol (§6.5, CR 2026-12-25)
+
+`POST /v1/audio/speech` with header `X-Eva-Stream: 1`:
+
+* The input is split into sentences (language-aware EN/DE: `. ! ? ; :` +
+  newline; `:` between digits does not split — `10:30` stays intact; whitespace
+  collapsed; empties dropped — `tts.split_sentences`).
+* Sentences are synthesized **sequentially** (Libra-TTS is single-instance —
+  no parallel synthesis) and each sentence's **complete 24 kHz mono WAV** is
+  yielded as a chunk of a `Transfer-Encoding: chunked` response as soon as it
+  is ready. Clients start playing chunk N while chunk N+1 is being converted.
+* Response headers: `Content-Type: audio/wav`, `X-Sample-Rate`, `X-Voice`,
+  `X-Language`, `X-Eva-Stream: 1`.
+* The FIRST sentence is synthesized before the response starts, so load or
+  first-synthesis failures still answer a clean `503 {"error": …}`. A failure
+  mid-stream cannot rewrite the 200 — it is logged and the generator aborts
+  (the client detects the truncated connection).
+* Without the header, the original contract is unchanged: one full-text WAV.
+
 **Security (§9):** binds `127.0.0.1` only (hard-coded), no telemetry, no
 outbound calls except the initial Hugging Face model download, models are
 released on shutdown (graceful SIGTERM via uvicorn lifespan).
@@ -96,7 +141,7 @@ released on shutdown (graceful SIGTERM via uvicorn lifespan).
 
 | Component | Version / revision |
 |---|---|
-| faster-whisper | 1.2.1 (ctranslate2 4.9.4), model `large-v3-turbo`, **int8, CPU** |
+| faster-whisper | 1.2.1 (ctranslate2 4.9.4), model `large-v3-turbo`, device per §6.5 seam (`auto`/`cuda`/`cpu`; **cpu/int8 on the dev box**) |
 | Whisper weights | HF `mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ `0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf` (passed as `revision=` to `WhisperModel`) |
 | Libra-TTS | 0.1.2 @ GitHub commit `700cd13010f71a99f0ae8e84910351fcafff9fe7` (archive SHA256 `a5beead3…be2` in requirements.txt), ONNX backend |
 | Python | 3.12 (dev box), numpy 2.5.5, onnxruntime 1.32.0 |
@@ -114,12 +159,15 @@ cd sidecar/voice
 .venv/bin/pytest -m real    # opt-in real-engine smoke (downloads models, slow)
 ```
 
-Contract tests cover: `/health` lazy-state transitions, `/v1/models` voices &
-capabilities, transcription shape/default language/`duration_s`, STT error
-handling (missing file, garbage bytes, empty file, unsupported language),
-speech roundtrip (text → 24 kHz mono WAV → non-empty), voice/language
-passthrough, and 4xx on bad voice/language/speed/body. Real-engine tests are
-marked `real` and deselected by default (`pytest.ini`).
+Contract tests cover: `/health` lazy-state transitions (+ active STT device/
+compute type), `/v1/models` voices & capabilities, transcription shape/
+default language/`duration_s`, STT error handling (missing file, garbage
+bytes, empty file, unsupported language), speech roundtrip (text → 24 kHz mono
+WAV → non-empty), voice/language passthrough, 4xx on bad voice/language/
+speed/body, sentence splitting (EN/DE punctuation, `10:30` guard, empties,
+whitespace collapse) and the streaming endpoint shape (chunked per-sentence
+WAVs, non-streaming default unchanged). Real-engine tests are marked `real`
+and deselected by default (`pytest.ini`).
 
 ## Latency (dev box: 16-core CPU, idle load — measured 2026-12-21)
 

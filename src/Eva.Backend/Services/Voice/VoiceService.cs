@@ -1,4 +1,5 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Audio;
 using Microsoft.Extensions.Logging;
 
 namespace Eva.Backend.Services.Voice;
@@ -219,6 +220,120 @@ public sealed class VoiceService
 
         return new SpeakOutcome(true, resolvedVoice, resolvedLanguage,
             speech.SampleRateHz, EstimateWavDurationSeconds(speech.Wav), null);
+    }
+
+    /// <summary>
+    /// Streaming Read-aloud (§6.5 CR 2026-12-25): the sidecar splits the input
+    /// into sentences and streams ONE COMPLETE WAV chunk per sentence
+    /// (chunked transfer-encoding). Playback of chunk N starts as soon as it
+    /// arrives while the sidecar is still synthesizing N+1 — players are
+    /// sequenced through <see cref="IAudioPlayback.WaitUntilIdleAsync"/> (no
+    /// overlap); synthesis runs ahead over HTTP. Libra-TTS is single-instance,
+    /// so there is never parallel synthesis.
+    ///
+    /// With <paramref name="play"/> false the per-sentence PCM payloads are
+    /// concatenated into ONE WAV — the existing passthrough contract shape
+    /// (tests / later browser path).
+    ///
+    /// Cancellation: the caller's token aborts the HTTP request AND stops the
+    /// playback this call started ("stop = stop playback + abort HTTP request").
+    /// m4 (review follow-up): any OTHER failure (mid-stream truncation, sidecar
+    /// death, no-player) also stops playback before rethrowing — audio never
+    /// outlives a failed read-aloud.
+    /// Note: <see cref="IAudioPlayback.StopAllAsync"/> kills ALL tracked players —
+    /// Read-aloud is the only playback consumer in the app, so a cancelled or
+    /// failed streaming read also ends any other in-flight read-aloud (by design).
+    /// </summary>
+    public async Task<SpeakOutcome> SpeakStreamAsync(
+        string input, string? voice, string? language, double? speed, bool play, CancellationToken ct = default)
+    {
+        var resolvedVoice = string.IsNullOrWhiteSpace(voice) ? _options.DefaultVoice : voice.Trim();
+        var resolvedLanguage = string.IsNullOrWhiteSpace(language) ? _options.DefaultLanguage : language.Trim();
+
+        var sampleRateHz = 0;
+        long pcmBytes = 0;
+        // play=false: collect the sentence PCM payloads (canonical header stripped)
+        // and rebuild ONE WAV at the end.
+        var pcm = play ? null : new MemoryStream();
+        try
+        {
+            await _client.SpeakStreamAsync(input, resolvedVoice, resolvedLanguage, speed ?? 1.0,
+                async (chunk, chunkCt) =>
+                {
+                    var (rate, payload) = SplitCanonicalWavChunk(chunk);
+                    if (sampleRateHz == 0)
+                        sampleRateHz = rate;
+                    else if (rate != sampleRateHz)
+                        throw new VoiceSidecarException(502,
+                            "voice sidecar stream changed sample rate mid-sentence");
+                    pcmBytes += payload.Length;
+
+                    if (!play)
+                    {
+                        pcm!.Write(payload);
+                        return;
+                    }
+
+                    // Play N while synthesizing N+1: wait for the previous
+                    // player to finish, then start this sentence — no overlap.
+                    await _playback.WaitUntilIdleAsync(ct).ConfigureAwait(false);
+                    var played = await _playback.PlayAsync(chunk, chunkCt).ConfigureAwait(false);
+                    if (!played)
+                        throw new VoiceSidecarException(503,
+                            "no audio output available (player or output device) — cannot play the spoken text");
+                }, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await _playback.StopAllAsync().ConfigureAwait(false); // stop = stop playback
+            throw;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // m4 (review follow-up): a mid-stream failure (502 truncation, sidecar
+            // death, no-player 503, sample-rate change) must not leave audio
+            // playing — same documented global-stop semantics as the cancel path.
+            await _playback.StopAllAsync().ConfigureAwait(false);
+            throw;
+        }
+
+        if (sampleRateHz == 0)
+            throw new VoiceSidecarException(502, "voice sidecar streamed no audio");
+        var durationSeconds = (double)pcmBytes / (sampleRateHz * WavWriter.BytesPerSample);
+
+        if (!play)
+            return new SpeakOutcome(false, resolvedVoice, resolvedLanguage, sampleRateHz,
+                durationSeconds, WavWriter.BuildWav(pcm!.ToArray(), sampleRateHz, 1));
+
+        return new SpeakOutcome(true, resolvedVoice, resolvedLanguage, sampleRateHz,
+            durationSeconds, null);
+    }
+
+    /// <summary>
+    /// Splits a canonical WAV chunk (RIFF + fmt 16 B + data — the layout both
+    /// Python's <c>wave</c> and <see cref="WavWriter"/> emit) into its sample
+    /// rate and PCM payload. Strict: anything else is a contract violation.
+    /// </summary>
+    internal static (int SampleRateHz, byte[] Pcm) SplitCanonicalWavChunk(byte[] chunk)
+    {
+        if (chunk.Length < 44 ||
+            chunk[0] != (byte)'R' || chunk[1] != (byte)'I' || chunk[2] != (byte)'F' || chunk[3] != (byte)'F' ||
+            chunk[8] != (byte)'W' || chunk[9] != (byte)'A' || chunk[10] != (byte)'V' || chunk[11] != (byte)'E')
+            throw new VoiceSidecarException(502,
+                "malformed WAV chunk from voice sidecar (missing RIFF/WAVE header)");
+        var riffSize = BitConverter.ToInt32(chunk, 4);
+        var dataSize = BitConverter.ToInt32(chunk, 40);
+        if (riffSize + 8 != chunk.Length || dataSize < 0 || 44 + dataSize != chunk.Length ||
+            chunk[36] != (byte)'d' || chunk[37] != (byte)'a' || chunk[38] != (byte)'t' || chunk[39] != (byte)'a')
+            throw new VoiceSidecarException(502,
+                "malformed WAV chunk from voice sidecar (inconsistent sizes)");
+        var sampleRate = BitConverter.ToInt32(chunk, 24);
+        if (sampleRate <= 0)
+            throw new VoiceSidecarException(502,
+                "malformed WAV chunk from voice sidecar (sample rate)");
+        var pcm = new byte[dataSize];
+        Buffer.BlockCopy(chunk, 44, pcm, 0, dataSize);
+        return (sampleRate, pcm);
     }
 
     /// <summary>Validates speak inputs the same way the sidecar does (§6.5 contract).</summary>

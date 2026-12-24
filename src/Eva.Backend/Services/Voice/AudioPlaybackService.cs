@@ -17,6 +17,14 @@ public interface IAudioPlayback
     /// <returns><c>false</c> when there is no player or output device.</returns>
     Task<bool> PlayAsync(byte[] wav, CancellationToken ct = default);
 
+    /// <summary>
+    /// Completes when no tracked player is left (all started players have run to
+    /// completion or been killed). §6.5 streaming TTS (CR 2026-12-25) uses this
+    /// to sequence per-sentence players — "play N while synthesizing N+1" without
+    /// overlapping audio. Implementations must observe <paramref name="ct"/>.
+    /// </summary>
+    Task WaitUntilIdleAsync(CancellationToken ct = default);
+
     /// <summary>Kills every tracked player (app shutdown).</summary>
     ValueTask StopAllAsync();
 }
@@ -40,8 +48,10 @@ public sealed class AudioPlaybackService : IAudioPlayback, IAsyncDisposable
     private readonly ILogger<AudioPlaybackService> _log;
     private readonly ConcurrentDictionary<int, TrackedPlayer> _tracked = new();
 
-    /// <summary>One tracked player: the process + the transient WAV it is reading.</summary>
-    private sealed record TrackedPlayer(Process Process, string WavPath);
+    /// <summary>One tracked player: the process + the transient WAV it is reading +
+    /// a completion signal for <see cref="WaitUntilIdleAsync"/> (streaming TTS).</summary>
+    private sealed record TrackedPlayer(
+        Process Process, string WavPath, TaskCompletionSource Completion);
 
     public AudioPlaybackService(VoiceSidecarOptions options, ILogger<AudioPlaybackService>? logger = null)
     {
@@ -91,7 +101,8 @@ public sealed class AudioPlaybackService : IAudioPlayback, IAsyncDisposable
             return null;
         }
 
-        _tracked[process.Id] = new TrackedPlayer(process, wavPath);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _tracked[process.Id] = new TrackedPlayer(process, wavPath, completion);
         _log.LogDebug("playing {Path} via {Command} (pid {Pid})", wavPath, command, process.Id);
 
         // Fire-and-forget, but tracked. The watch deliberately does NOT take the
@@ -103,26 +114,59 @@ public sealed class AudioPlaybackService : IAudioPlayback, IAsyncDisposable
         {
             try
             {
-                await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _log.LogWarning(ex, "player watch failed (pid {Pid})", process.Id);
-            }
+                try
+                {
+                    await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(ex, "player watch failed (pid {Pid})", process.Id);
+                }
 
-            // On exit: the entry is still ours → kill by PID (no-op for a natural
-            // exit; guarantees the player is dead before its file goes away), then
-            // delete the transient WAV. StopAllAsync may have claimed the entry
-            // first (shutdown) — then the cleanup already happened there.
-            if (_tracked.TryRemove(process.Id, out _))
-            {
-                KillProcess(process);
-                TryDelete(wavPath);
+                // On exit: the entry is still ours → kill by PID (no-op for a natural
+                // exit; guarantees the player is dead before its file goes away), then
+                // delete the transient WAV. StopAllAsync may have claimed the entry
+                // first (shutdown) — then the cleanup already happened there.
+                if (_tracked.TryRemove(process.Id, out _))
+                {
+                    KillProcess(process);
+                    TryDelete(wavPath);
+                }
+                try { process.Dispose(); } catch (Exception) { /* best effort */ }
             }
-            try { process.Dispose(); } catch (Exception) { /* best effort */ }
+            finally
+            {
+                // Release WaitUntilIdleAsync waiters — the player is gone either way
+                // (natural exit, killed by StopAllAsync, or a failed watch).
+                completion.TrySetResult();
+            }
         });
 
         return process;
+    }
+
+    /// <summary>
+    /// Completes when no tracked player is left. Waits event-driven (per-player
+    /// completion signals, no polling); re-snapshots between waves so players
+    /// started meanwhile are covered too.
+    /// </summary>
+    public async Task WaitUntilIdleAsync(CancellationToken ct = default)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var completions = _tracked.Values.Select(t => t.Completion.Task).ToArray();
+            if (completions.Length == 0)
+                return;
+            // Sentinel so cancellation interrupts the wait even if no player ever
+            // finishes (a killed/stuck player must not wedge the streaming caller).
+            using var sentinel = Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            var finished = await Task
+                .WhenAny([.. completions, sentinel])
+                .ConfigureAwait(false);
+            if (finished == sentinel)
+                throw new OperationCanceledException(ct);
+        }
     }
 
     public ValueTask StopAllAsync()

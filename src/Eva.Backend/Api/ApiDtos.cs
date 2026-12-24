@@ -126,14 +126,20 @@ public sealed record VoiceStateDto(
 /// POST /api/voice/speak — Read-aloud (§5.3 template 1). `play` defaults to true;
 /// `play=false` returns the WAV bytes instead (tests / later browser path). `speed`
 /// is validated (0.5–2.0) and forwarded but NOT applied — Libra-TTS has no rate
-/// parameter (sidecar report, open question 2).
+/// parameter (sidecar report, open question 2). `stream` (default false) opts into
+/// §6.5 streaming TTS (CR 2026-12-25): the sidecar synthesizes sentence-by-sentence
+/// and playback of each sentence starts as soon as its chunk arrives — first audio
+/// before full synthesis. NOTE: with stream=true the request completes when the
+/// LAST sentence's playback has STARTED (the call no longer returns at the first
+/// chunk — the HTTP response carries the final outcome).
 /// </summary>
 public sealed record VoiceSpeakRequestDto(
     string Input,
     string? Voice = null,
     string? Language = null,
     double? Speed = null,
-    bool? Play = null);
+    bool? Play = null,
+    bool? Stream = null);
 
 /// <summary>POST /api/voice/speak with play=true — spoken, not returned as bytes.</summary>
 public sealed record VoiceSpeakResultDto(
