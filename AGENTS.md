@@ -347,8 +347,10 @@ yourself.
   (**10 = Requests pipeline & skills, 11 = JIRA — first config-driven adapter proving
   extensibility, 12 = Polish**), §15 risk 14 (attachment vault growth), §16 six new rows,
   §18 SPECS2 §11 questions resolved. Next: **10B request core** (backend-engineer: domain
-  model, vault writer, state machine, cache v7, REST/SSE, migration of pending legacy
-  proposals), then 10C skills, 10D review UI, 10E adapters/attachments, 10F harness+QA.
+  model, vault writer, state machine, cache v7, REST/SSE, manual intake + E2E fixture seam
+  — additive only, legacy stores untouched), then 10C skills+proposer, 10D review UI +
+  migration switch-over (pending legacy proposals move into request data folders here),
+  10E adapters/attachments/counters, 10F harness+QA.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run
