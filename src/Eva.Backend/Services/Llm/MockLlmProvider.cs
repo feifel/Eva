@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Requests;
+using Eva.Backend.Services.Skills;
 using Eva.Backend.Services.Voice;
 using Eva.Backend.Services.Wiki;
 
@@ -16,8 +18,12 @@ namespace Eva.Backend.Services.Llm;
 /// pipeline (strict parse → validate → attach) is exercised end-to-end without a
 /// model (§13). Voice transcript-extraction requests
 /// (<see cref="Voice.VoiceTodoExtractionPrompts.RequestMarker"/>, Phase 5 Unit 2) get a
-/// deterministic transcript-derived todo proposal the same way. The markers never occur
-/// in ordinary chat text, so chat behavior is byte-for-byte unchanged.
+/// deterministic transcript-derived todo proposal the same way. Request proposal
+/// requests (<see cref="Requests.RequestProposalPrompts.RequestMarker"/>, Phase 10C —
+/// the §6.10 Proposer) get a deterministic, skill-contract-valid proposal the same way,
+/// so the full pipeline (prompt → parse → validate → transition) runs without a model.
+/// The markers never occur in ordinary chat text, so chat behavior is byte-for-byte
+/// unchanged.
 /// </summary>
 public sealed class MockLlmProvider : ILlmProvider
 {
@@ -74,6 +80,12 @@ public sealed class MockLlmProvider : ILlmProvider
         // pipeline (strict parse → inbox proposal → preview) runs without a model.
         if (lastUser.Contains(WikiDraftPrompts.RequestMarker, StringComparison.Ordinal))
             return BuildWikiDraft(lastUser);
+
+        // Request proposal requests (§6.10 Proposer, Phase 10C): a deterministic,
+        // contract-valid JSON answer — the whole proposer chain (prompt assembly →
+        // strict parse → skill-contract validation → transition) runs without a model.
+        if (lastUser.Contains(RequestProposalPrompts.RequestMarker, StringComparison.Ordinal))
+            return BuildRequestProposal(lastUser);
 
         // Proposal requests: deterministic, todo-aware JSON (never the echo — the
         // proposal parser would reject it and everything would fall back, hiding the
@@ -146,6 +158,96 @@ public sealed class MockLlmProvider : ILlmProvider
                 },
             });
         }
+    }
+
+    /// <summary>
+    /// Builds the deterministic answer to a request proposal request
+    /// (<see cref="RequestProposalPrompts.RequestMarker"/>, §6.10): a
+    /// <c>todo.create</c> action whose summary carries the request subject — or the
+    /// first discovered skill when todo.create is absent — so the FULL proposer chain
+    /// (prompt → parse → skill-contract validation → proposal.md/action stubs →
+    /// pointer 01 → 02) runs without a model (§13). The skill is picked from the
+    /// prompt's <c>available-skill:</c> lines, so the answer always passes the
+    /// discovered-skill validation; ANY parsing surprise degrades to a generic but
+    /// contract-valid answer — the mock must never emit malformed JSON.
+    /// </summary>
+    private static string BuildRequestProposal(string prompt)
+    {
+        try
+        {
+            var subject = ExtractValue(prompt, "request.subject:");
+
+            var skills = new List<string>();
+            foreach (var line in prompt.Split('\n'))
+            {
+                if (!line.StartsWith(RequestProposalPrompts.AvailableSkillLine, StringComparison.Ordinal))
+                    continue;
+                var name = line[RequestProposalPrompts.AvailableSkillLine.Length..].Trim();
+                if (name.Length > 0 && !skills.Contains(name, StringComparer.Ordinal))
+                    skills.Add(name);
+            }
+
+            string skill;
+            if (skills.Contains("todo.create", StringComparer.Ordinal))
+            {
+                skill = "todo.create";
+            }
+            else if (skills.Count > 0)
+            {
+                skill = skills[0];
+            }
+            else
+            {
+                // No discovered skill listed — NoAction is the honest answer; a vault
+                // without NoAction fails validation on the proposer side (correctly).
+                skill = SkillRecord.NoActionName;
+            }
+
+            var summary = skill == SkillRecord.NoActionName
+                ? $"Mock: no action needed for '{TruncateSubject(subject)}'"
+                : $"Mock: follow up on '{TruncateSubject(subject)}'";
+
+            return System.Text.Json.JsonSerializer.Serialize(new
+            {
+                actions = new[]
+                {
+                    new
+                    {
+                        skill,
+                        summary,
+                        payload = "",
+                    },
+                },
+            });
+        }
+        catch (Exception)
+        {
+            // Last resort: a generic but contract-valid answer.
+            return System.Text.Json.JsonSerializer.Serialize(new
+            {
+                actions = new[]
+                {
+                    new
+                    {
+                        skill = SkillRecord.NoActionName,
+                        summary = "Mock: review the request",
+                        payload = "",
+                    },
+                },
+            });
+        }
+    }
+
+    /// <summary>First ~80 chars of the subject, cut at the last space — a readable deterministic summary.</summary>
+    private static string TruncateSubject(string? subject)
+    {
+        var text = string.IsNullOrWhiteSpace(subject) ? "the request" : subject.Trim();
+        var budget = Math.Min(80, text.Length);
+        var cut = text.AsSpan(0, budget);
+        var lastSpace = cut.LastIndexOf(' ');
+        if (lastSpace > 20)
+            cut = cut[..lastSpace];
+        return cut.ToString().TrimEnd(',', ';', ':');
     }
 
     private static string? ExtractValue(string prompt, string key)

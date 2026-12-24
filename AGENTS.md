@@ -374,6 +374,27 @@ yourself.
   untouched (switch-over is 10D). **10C backlog:** frontmatter-id-vs-filename reconcile
   (cross-file write risk); uncommitted writes after a throw (compensating pattern?).
   Next: **10C skills + proposer**.
+- **Phase 10C done (2026-12-24): skills + proposer.** New `Services/Skills/`: skill
+  contract (`SkillContracts.cs` — tolerant parser, folder name = canonical identity,
+  `[*]` wildcard, NoAction sentinel), 8 v1 skills + `Agents.md` defaults
+  (`SkillDefaults.cs`), content-hash-cached discovery, idempotent seeder (only when no
+  `Skill.md` exists; user edits never touched). Proposer: strict marker+parser gate
+  (unknown skill / taskType mismatch / unresolvable `implementedBy` → `ProposalException`,
+  never persisted), 15 s CTS, log-based retry counter (`proposal.failed` after the last
+  `proposal.requeued`; `metadata.json` stays §3.3-true), `_failed` quarantine + manual
+  requeue reset, single-flight scan loop (60 s default, `requests:proposeScanSeconds`,
+  kill-switch default ON; `EvaApiFactory` disables the gate for test hermeticity). Both
+  10B backlogs resolved: action-id pinned to the filename slot (+ `out idMismatch`),
+  abort-commit compensation on all 6 transitions. Review: FIX-THEN-SHIP (no
+  BLOCKER/CRITICAL/MAJOR) — fix block: prompt caps (§8: 128 KB total budget, dynamic
+  request budget, 64 KB skill-file cap checked before the full read), summary/subject
+  newline collapse (CHOSE collapse over reject; extended to `RefineActionAsync` — same
+  defect class), prompt-injection regression test, vacuous hash assertion fixed, seeder
+  top-level scoping, trailing newline, scan warning-spam filter. **Deferred to 10D:**
+  MINOR-3 (seeder crash window → repair policy + §16 row), NIT-3 (stray-archived retry
+  cycle), NIT-4 (Copilot `backgroundCalls` capability check). Build 0/0; xUnit **1099
+  passed / 0 failed / 22 skipped**; harness `phase10c-linux` **70/0/5 QA PASS**.
+  Next: **10D review UI + migration switch-over**.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run

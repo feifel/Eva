@@ -213,7 +213,7 @@ public static class RequestEndpoints
 
             try
             {
-                var record = await requests.ProposeAsync(taskType, id, actions, ct);
+                var record = await requests.ProposeAsync(taskType, id, actions, ct: ct);
                 return Results.Json(ToStateDto(record));
             }
             catch (ArgumentException ex)
@@ -229,6 +229,56 @@ public static class RequestEndpoints
             {
                 // Same error shape as approve/reject/create (review 10B-MINOR-6):
                 // vault-level failures are 409 conflicts, never 500s.
+                return Results.Json(new { error = ex.Message },
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+        });
+
+        // -- E2E seam: the REAL proposer pass (§6.10, requests:e2e:enabled — DEFAULT OFF) ----
+        //    Runs one RequestProposerService pass over a single request (LLM path — the
+        //    MockProvider default answers deterministically, §13): discovery → prompt →
+        //    parse → contract validation → proposal.md/action stubs → pointer 01 → 02,
+        //    with the retry/_failed bookkeeping. 200 carries the outcome (Proposed |
+        //    Failed — a failed pass is a recorded outcome, not a request error);
+        //    Skipped maps to 409 (the pointer is not in 01-Requests). Disabled → 404.
+        api.MapPost("/requests/{taskType}/{id}/propose-ai", async (
+            string taskType,
+            string id,
+            RequestProposerService proposer,
+            RequestPipelineService requests,
+            CancellationToken ct) =>
+        {
+            if (!requests.E2eEnabled)
+                return Results.NotFound(new { error = "request pipeline e2e seam is disabled (requests:e2e:enabled)" });
+
+            try
+            {
+                var outcome = await proposer.ProposeOneAsync(taskType, id, ct);
+                if (outcome.Status == ProposeOutcomeStatus.Skipped)
+                    return Results.Json(new { error = outcome.Detail },
+                        statusCode: StatusCodes.Status409Conflict);
+                return Results.Json(new
+                {
+                    outcome.RequestId,
+                    outcome.TaskType,
+                    Status = outcome.Status.ToString().ToLowerInvariant(),
+                    outcome.FailureCount,
+                    outcome.Archived,
+                    outcome.Detail,
+                });
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+            catch (RequestConflictException ex)
+            {
+                return Results.Json(new { error = ex.Message },
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+            catch (Services.Storage.Vault.VaultException ex)
+            {
+                // Same error shape as the other transitions (review 10B-MINOR-6).
                 return Results.Json(new { error = ex.Message },
                     statusCode: StatusCodes.Status409Conflict);
             }

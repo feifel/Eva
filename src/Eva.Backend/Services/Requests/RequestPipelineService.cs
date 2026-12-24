@@ -146,7 +146,9 @@ public sealed class RequestPipelineService
                 CreatedAt: now,
                 Status: RequestStatus.Requested,
                 Priority: priority,
-                Subject: input.Subject.Trim(),
+                // One-line from birth (review 10C-MINOR-2): the Subject rides a header
+                // line in request.md and the proposal prompt — newlines would inject lines.
+                Subject: RequestText.OneLine(input.Subject),
                 Participants: participants,
                 DataPath: string.Empty);
 
@@ -157,6 +159,11 @@ public sealed class RequestPipelineService
             await MirrorRequestAsync(created, ct);
             Publish("created", created);
             return created;
+        }
+        catch
+        {
+            await AbortTransitionAsync("create", "<new>");
+            throw;
         }
         finally
         {
@@ -229,14 +236,15 @@ public sealed class RequestPipelineService
     /// Proposer transition (requested → proposed): writes <c>proposal.md</c> + one
     /// <c>action-NN.md</c> per proposed action (status <c>proposed</c>), appends
     /// <c>proposal.created</c> to the log, flips the metadata status and MOVES the
-    /// pointer 01 → 02 — all in ONE commit. The LLM proposer of Phase 10C calls this
-    /// with model-generated actions; the E2E seam calls it with a deterministic
-    /// single-action default (§13).
+    /// pointer 01 → 02 — all in ONE commit. The LLM proposer (<see cref="RequestProposerService"/>)
+    /// calls this with model-generated actions (naming the model in <paramref name="model"/>);
+    /// the E2E seam calls it with a deterministic single-action default (§13).
     /// </summary>
     public async Task<RequestRecord> ProposeAsync(
         string taskType,
         string requestId,
         IReadOnlyList<ProposeActionInput> actions,
+        string? model = null,
         CancellationToken ct = default)
     {
         if (actions is null || actions.Count == 0)
@@ -275,7 +283,7 @@ public sealed class RequestPipelineService
             }
 
             await _store.WriteDataFileAsync(dataPath, "proposal.md",
-                SerializeProposal(now, written), ct);
+                SerializeProposal(now, written, model), ct);
             await _store.AppendLogEventAsync(dataPath,
                 RequestLogEvent.Proposed(now, written.Select(a => a.Id).ToList()),
                 commitMessage: string.Empty, commit: false, ct: ct);
@@ -295,6 +303,15 @@ public sealed class RequestPipelineService
             await MirrorActionsAsync(updated, written, ct);
             Publish("proposed", updated);
             return updated;
+        }
+        catch
+        {
+            // Compensating boundary (10B backlog): a transition that throws AFTER
+            // uncommitted writes must not leave the vault working tree dirty —
+            // dangling writes would ride an unrelated future commit and break
+            // "one commit per transition". See AbortTransitionAsync.
+            await AbortTransitionAsync("propose", requestId);
+            throw;
         }
         finally
         {
@@ -383,6 +400,11 @@ public sealed class RequestPipelineService
             Publish("approved", updated);
             return updated;
         }
+        catch
+        {
+            await AbortTransitionAsync("approve", requestId);
+            throw;
+        }
         finally
         {
             _gate.Release();
@@ -436,6 +458,11 @@ public sealed class RequestPipelineService
             Publish("rejected", updated);
             return updated;
         }
+        catch
+        {
+            await AbortTransitionAsync("reject", requestId);
+            throw;
+        }
         finally
         {
             _gate.Release();
@@ -478,7 +505,10 @@ public sealed class RequestPipelineService
 
             var updated = action with
             {
-                Summary = summary is null ? action.Summary : summary.Trim(),
+                // One-line normalization (review 10C-MINOR-2, same defect class as
+                // the proposal parser): a refined multi-line summary would inject
+                // real sections into action-NN.md on re-parse — collapse to spaces.
+                Summary = summary is null ? action.Summary : RequestText.OneLine(summary),
                 Payload = payload ?? action.Payload,
             };
 
@@ -494,6 +524,11 @@ public sealed class RequestPipelineService
             await MirrorActionsAsync(record, [written], ct);
             Publish("action_refined", record);
             return written;
+        }
+        catch
+        {
+            await AbortTransitionAsync("refine", $"{requestId}/{actionId}");
+            throw;
         }
         finally
         {
@@ -586,6 +621,11 @@ public sealed class RequestPipelineService
             Publish("completed", updated);
             return updated;
         }
+        catch
+        {
+            await AbortTransitionAsync("execute", requestId);
+            throw;
+        }
         finally
         {
             _gate.Release();
@@ -593,6 +633,42 @@ public sealed class RequestPipelineService
     }
 
     // -- helpers ------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Compensating boundary for a FAILED transition (10B backlog — "uncommitted writes
+    /// after a throw"). A transition writes its artifacts uncommitted and commits at the
+    /// pointer-move/delete boundary; if anything throws in between, those writes would
+    /// dangle in the working tree and ride an unrelated future commit — breaking the
+    /// "one commit per transition" invariant and leaving the vault inspectable as a
+    /// half-transition. The compensation COMMITS the pending writes under an abort
+    /// message instead of rolling them back (delete/revert): the pointer never moved
+    /// (the boundary did not fire) and the pointer location is the status authority
+    /// (§6.10), so the committed partial artifacts (proposal.md, action stubs, log
+    /// lines, status flips) are inert data the next successful pass overwrites — and
+    /// the audit trail keeps the attempt. Best-effort by design: a failing abort flush
+    /// is logged (the startup reconcile still commits anything left) and NEVER masks
+    /// the original exception. No-op on a clean tree.
+    /// </summary>
+    private async Task AbortTransitionAsync(string operation, string requestId)
+    {
+        try
+        {
+            // CancellationToken.None — the flush is best-effort and must not be skipped
+            // by the very cancellation that interrupted the transition.
+            await _store.CommitAsync(
+                $"requests: abort {operation} {requestId} — transition failed, pending writes committed");
+            _logger.LogWarning(
+                "transition '{Operation}' {RequestId} failed after durable writes — " +
+                "committed them as an abort so the working tree stays clean",
+                operation, requestId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex,
+                "abort flush failed for '{Operation}' {RequestId} — the working tree may hold " +
+                "uncommitted writes (the startup reconcile commits them)", operation, requestId);
+        }
+    }
 
     /// <summary>Loads the record + its data-folder path, validating the id format.</summary>
     private async Task<(RequestRecord Record, string DataPath)> LoadTransitionContextAsync(
@@ -855,12 +931,17 @@ public sealed class RequestPipelineService
     }
 
     /// <summary>Renders <c>proposal.md</c> (§3.5): frontmatter + the proposed action list.</summary>
-    private static string SerializeProposal(DateTimeOffset proposedAt, IReadOnlyList<RequestActionRecord> actions)
+    private static string SerializeProposal(
+        DateTimeOffset proposedAt, IReadOnlyList<RequestActionRecord> actions, string? model)
     {
         var sb = new StringBuilder();
         sb.Append("---\n");
         sb.Append("proposedAt: ").Append(proposedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
-        sb.Append("model: deterministic-pipeline-core\n");
+        // Provenance (§3.5 model: <model-id>) — the LLM path names its provider model,
+        // the deterministic seam keeps the 10B marker.
+        sb.Append("model: ").Append(string.IsNullOrWhiteSpace(model)
+            ? "deterministic-pipeline-core"
+            : model.Trim()).Append('\n');
         sb.Append("confidence: high\n");
         sb.Append("---\n");
         sb.Append('\n').Append("## Proposed Actions").Append('\n');

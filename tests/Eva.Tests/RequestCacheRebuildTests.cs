@@ -108,7 +108,10 @@ public sealed class RequestCacheRebuildTests : IDisposable
             Assert.Equal("skills/WikiCreateEntry/Skill.md", skill!.Path.Replace(Path.DirectorySeparatorChar, '/'));
             Assert.Equal("wiki.create_entry", skill.ImplementedBy);
             Assert.Equal("Create a wiki entry from a request", skill.Purpose);
-            Assert.Equal("Mails", skill.TaskTypes);
+            // taskTypes are stored in the canonical normalized form (10C: the cache
+            // mirror rides the same SkillFiles parser as discovery — a bare scalar
+            // `Mails` becomes the canonical list form `[Mails]`).
+            Assert.Equal("[Mails]", skill.TaskTypes);
         }
     }
 

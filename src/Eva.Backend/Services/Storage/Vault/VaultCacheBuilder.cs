@@ -628,8 +628,11 @@ public sealed class VaultCacheBuilder
             }
         }
 
-        // -- skills/<Name>/Skill.md (Phase 10B mirror, §6.10) ---------------------------------
-        //    The cache mirror of the vault skill contracts (discovery/execution is 10C).
+        // -- skills/<Name>/Skill.md (Phase 10C mirror, §6.10) ---------------------------------
+        //    The cache mirror of the vault skill contracts — parsed with the SAME
+        //    SkillFiles parser the discovery service uses (one format, one source of
+        //    truth). Tolerant: an unparseable file or a frontmatter name that disagrees
+        //    with the folder is skipped (logged), never aborts the rebuild.
         //    implemented_by is NOT NULL (§6.7) — a Skill.md without one is skipped.
         var skillsRoot = Path.Combine(_vault.RootPath, "skills");
         if (Directory.Exists(skillsRoot))
@@ -644,10 +647,9 @@ public sealed class VaultCacheBuilder
                 try { skillText = await File.ReadAllTextAsync(skillPath, ct); }
                 catch (IOException) { continue; }
 
-                var (fields, _) = Frontmatter.Parse(skillText);
-                var name = Frontmatter.Get(fields, "name") ?? Path.GetFileName(skillDir);
-                var implementedBy = Frontmatter.Get(fields, "implementedBy", "implemented_by");
-                if (implementedBy is not null)
+                var skill = Eva.Backend.Services.Skills.SkillFiles.Parse(
+                    skillText, Path.GetFileName(skillDir), ToVaultRelative(skillPath));
+                if (skill is not null)
                 {
                     await using var cmd = conn.CreateCommand();
                     cmd.Transaction = tx;
@@ -655,14 +657,21 @@ public sealed class VaultCacheBuilder
                         INSERT OR REPLACE INTO skills(name, path, purpose, when_to_use, task_types, implemented_by)
                         VALUES ($name, $path, $purpose, $whenToUse, $taskTypes, $implementedBy);
                         """;
-                    cmd.Parameters.AddWithValue("$name", name);
-                    cmd.Parameters.AddWithValue("$path", ToVaultRelative(skillPath));
-                    AddParam(cmd, "$purpose", Frontmatter.Get(fields, "purpose"));
-                    AddParam(cmd, "$whenToUse", Frontmatter.Get(fields, "whenToUse", "when_to_use"));
-                    AddParam(cmd, "$taskTypes", Frontmatter.Get(fields, "taskTypes", "task_types"));
-                    cmd.Parameters.AddWithValue("$implementedBy", implementedBy);
+                    cmd.Parameters.AddWithValue("$name", skill.Name);
+                    cmd.Parameters.AddWithValue("$path", skill.Path);
+                    AddParam(cmd, "$purpose", skill.Purpose);
+                    AddParam(cmd, "$whenToUse", skill.WhenToUse);
+                    AddParam(cmd, "$taskTypes",
+                        Eva.Backend.Services.Skills.SkillFiles.FormatTaskTypes(skill.TaskTypes));
+                    cmd.Parameters.AddWithValue("$implementedBy", skill.ImplementedBy);
                     await cmd.ExecuteNonQueryAsync(ct);
                     skills++;
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "skills: '{Folder}/Skill.md' is unparseable or its frontmatter name does not match the folder — skipped",
+                        Path.GetFileName(skillDir));
                 }
 
                 await SetHashAsync(ToVaultRelative(skillPath), skillText);

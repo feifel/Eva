@@ -123,6 +123,29 @@ public sealed record RequestLogEvent(
 
     public static RequestLogEvent Completed(DateTimeOffset at) =>
         new(at, ActorExecutor, "request.completed");
+
+    /// <summary>
+    /// Proposer failure (§6.10: "on LLM/parse failure the pointer stays in 01 with a
+    /// retry counter; after N attempts it moves to 01-Requests/_failed/"). The failure
+    /// EVENTS are the sidecar-free retry counter — <c>metadata.json</c> stays verbatim
+    /// per SPECS2 §3.3 (no extra fields); the count of <c>proposal.failed</c> events
+    /// after the last <c>proposal.requeued</c> marker is the attempt number.
+    /// </summary>
+    public static RequestLogEvent ProposalFailed(DateTimeOffset at, string detail) =>
+        new(at, ActorProposer, "proposal.failed", Detail: detail);
+
+    /// <summary>The pointer moved to <c>01-Requests/_failed/</c> (manual retry only, §6.10).</summary>
+    public static RequestLogEvent ProposalArchived(DateTimeOffset at, int attempts, string detail) =>
+        new(at, ActorProposer, "proposal.archived", Detail: $"attempts={attempts}: {detail}");
+
+    /// <summary>
+    /// A pointer that was archived reappeared in <c>01-Requests</c> — a human moved it
+    /// back (the manual-retry path). The proposer detects this and logs it (actor
+    /// <c>user</c>: the retry was triggered by the user, the proposer only observed it);
+    /// the failure counter resets after this marker.
+    /// </summary>
+    public static RequestLogEvent ProposalRequeued(DateTimeOffset at, string detail) =>
+        new(at, ActorUser, "proposal.requeued", Detail: detail);
 }
 
 /// <summary>
@@ -255,6 +278,46 @@ public static class RequestLimits
 }
 
 /// <summary>
+/// Text normalization for the one-line fields of the request domain (review 10C-MINOR-2).
+/// The durable formats are line-based: <c>action-NN.md</c> writes the Summary under a
+/// <c>## Summary</c> heading and re-parses by heading, <c>request.md</c> writes the
+/// Subject into a header line — a multi-line value would inject REAL sections/lines on
+/// re-parse (e.g. a summary ending in <c>\n## Result\n…</c> forges the Result section).
+/// The proposal parser COLLAPSES CR/LF runs to a single space instead of rejecting the
+/// answer: the prompt contract already demands one short line, and burning the retry
+/// budget (quarantining the request after N) over a real provider's harmless formatting
+/// quirk is worse than normalizing. Subject intake (<c>CreateAsync</c>) collapses the
+/// same way, so the record is single-line from birth.
+/// </summary>
+public static class RequestText
+{
+    /// <summary>Collapses CR/LF runs to single spaces and trims — a safe one-liner.</summary>
+    public static string OneLine(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return string.Empty;
+
+        var sb = new StringBuilder(text.Length);
+        var lastWasSpace = false;
+        foreach (var ch in text)
+        {
+            if (ch is (char)'\r' or '\n')
+            {
+                if (!lastWasSpace && sb.Length > 0)
+                    sb.Append(' ');
+                lastWasSpace = true;
+            }
+            else
+            {
+                sb.Append(ch);
+                lastWasSpace = false;
+            }
+        }
+        return sb.ToString().Trim();
+    }
+}
+
+/// <summary>
 /// Wire vocabulary for the request enums. Parsers throw <see cref="ArgumentException"/>
 /// with a human-readable message on invalid input — endpoints map that to 400 (same
 /// discipline as <c>WikiVocabulary</c>/<c>TodoVocabulary</c>).
@@ -352,21 +415,47 @@ public static class TaskTypeNames
     /// </summary>
     public static string EnsureValid(string? taskType)
     {
+        var validated = TryEnsureValid(taskType, out var error);
+        if (validated is null)
+            throw new ArgumentException(error);
+        return validated;
+    }
+
+    /// <summary>
+    /// Same validation as <see cref="EnsureValid"/> without throwing — the scan loop
+    /// uses it to skip foreign/invalid folder names SILENTLY (review 10C-NIT-6: a
+    /// lowercase folder would otherwise log a warning on every 60 s pass).
+    /// </summary>
+    public static bool IsValid(string? taskType) =>
+        TryEnsureValid(taskType, out _) is not null;
+
+    private static string? TryEnsureValid(string? taskType, out string error)
+    {
+        error = string.Empty;
         if (string.IsNullOrWhiteSpace(taskType))
-            throw new ArgumentException("taskType is required");
+        {
+            error = "taskType is required";
+            return null;
+        }
         var trimmed = taskType.Trim();
         if (trimmed.Length > RequestLimits.MaxTaskTypeLength)
-            throw new ArgumentException(
-                $"taskType exceeds {RequestLimits.MaxTaskTypeLength} characters");
+        {
+            error = $"taskType exceeds {RequestLimits.MaxTaskTypeLength} characters";
+            return null;
+        }
         if (!char.IsAsciiLetterUpper(trimmed[0]))
-            throw new ArgumentException(
-                $"taskType '{taskType}' must be PascalCase (start with an uppercase letter)");
+        {
+            error = $"taskType '{taskType}' must be PascalCase (start with an uppercase letter)";
+            return null;
+        }
         foreach (var ch in trimmed[1..])
         {
             if (!char.IsAsciiLetterOrDigit(ch))
-                throw new ArgumentException(
-                    $"taskType '{taskType}' contains an invalid character '{ch}' " +
-                    "(allowed: letters and digits after the first character)");
+            {
+                error = $"taskType '{taskType}' contains an invalid character '{ch}' " +
+                        "(allowed: letters and digits after the first character)";
+                return null;
+            }
         }
         return trimmed;
     }
@@ -568,11 +657,33 @@ public static class RequestActionFile
     /// <summary>
     /// Parses a durable <c>action-NN.md</c>. Tolerant: missing frontmatter falls back to
     /// the file-name id; unknown status → proposed; sections are extracted by heading.
+    /// The record's id is PINNED to the canonical file-name id (10B backlog) — see the
+    /// <see cref="Parse(string, string, out bool)"/> overload for the mismatch report.
     /// </summary>
-    public static RequestActionRecord Parse(string content, string fallbackId)
+    public static RequestActionRecord Parse(string content, string fallbackId) =>
+        Parse(content, fallbackId, out _);
+
+    /// <summary>
+    /// Parses a durable <c>action-NN.md</c>, pinning the record id to the CANONICAL
+    /// file-name id (<paramref name="fallbackId"/>, derived from the <c>action-NN.md</c>
+    /// slot — 10B backlog item "frontmatter-id-vs-Dateiname-Reconcile"). A frontmatter
+    /// <c>id</c> is never trusted as the record identity: a hand-edited vault file
+    /// (<c>action-01.md</c> claiming <c>id: action-05</c>) must never cause a cross-file
+    /// write (WriteActionAsync derives the target path from the record id). A declared id
+    /// that is not a canonical <c>action-NN</c> or disagrees with the slot is a MISMATCH:
+    /// the record is still returned with the canonical id (the file's content is pinned
+    /// to its slot; the next rewrite repairs the frontmatter), and <paramref name="idMismatch"/>
+    /// reports the mismatch so callers can surface it (the ReviewApp/executor paths).
+    /// </summary>
+    public static RequestActionRecord Parse(string content, string fallbackId, out bool idMismatch)
     {
         var (fields, body) = Frontmatter.Parse(content);
-        var id = Frontmatter.Get(fields, "id") ?? fallbackId;
+        var declaredId = Frontmatter.Get(fields, "id");
+
+        var id = fallbackId; // the file-name slot is canonical — never the frontmatter (§9)
+        idMismatch = declaredId is not null &&
+                     (!IsCanonicalActionId(declaredId) ||
+                      !string.Equals(declaredId, fallbackId, StringComparison.Ordinal));
 
         RequestActionStatus status;
         try { status = RequestVocabulary.ParseActionStatus(Frontmatter.Get(fields, "status")); }
@@ -588,6 +699,12 @@ public static class RequestActionFile
             ParseTimestamp(Frontmatter.Get(fields, "executedAt")),
             ExtractSection(body, "Result"));
     }
+
+    /// <summary>True when <paramref name="id"/> is a canonical <c>action-NN</c> (NN = 01..99).</summary>
+    internal static bool IsCanonicalActionId(string id) =>
+        id.Length == "action-NN".Length &&
+        id.StartsWith("action-", StringComparison.Ordinal) &&
+        RequestIds.IsActionNumber(id[7..]);
 
     /// <summary>Builds the action file id (<c>action-01</c>) for action number NN.</summary>
     public static string BuildId(int actionNumber) =>
@@ -701,12 +818,48 @@ public sealed record RequestOptions
     /// </summary>
     public bool E2eEnabled { get; init; }
 
+    /// <summary>
+    /// Proposer retry budget (§6.10: "after N attempts it moves to 01-Requests/_failed/").
+    /// Default 3; the attempts are the <c>proposal.failed</c> log events (see
+    /// <see cref="RequestLogEvent.ProposalFailed"/> — metadata.json stays verbatim).
+    /// </summary>
+    public int MaxProposeAttempts { get; init; } = 3;
+
+    /// <summary>
+    /// Proposer scan-loop interval (<c>requests:proposeScanSeconds</c>, default 60,
+    /// clamped 1..3600 by the loop service) — the trigger cadence of §6.10's
+    /// in-process proposer (BackgroundService + PeriodicTimer, Eva scheduler pattern).
+    /// </summary>
+    public int ProposeScanSeconds { get; init; } = 60;
+
+    /// <summary>
+    /// Kill-switch for the proposer scan loop (<c>requests:proposeLoop:enabled</c>,
+    /// DEFAULT TRUE — the lead decision wires the loop live in 10C: MockProvider
+    /// answers deterministically, and with a real provider auto-proposing is the
+    /// intended behavior). An explicit <c>false</c> stops the loop entirely — the
+    /// test factory uses it so the background pass never races request-state
+    /// assertions inside API tests (EvaApiFactory precedent).
+    /// </summary>
+    public bool ProposeLoopEnabled { get; init; } = true;
+
     public static RequestOptions Bind(IConfiguration configuration)
     {
         var options = new RequestOptions();
         var section = configuration.GetSection("requests:e2e");
         if (bool.TryParse(section["enabled"], out var enabled) && enabled)
             options = options with { E2eEnabled = true };
+
+        var attempts = configuration.GetValue<int?>("requests:maxProposeAttempts");
+        if (attempts is > 0)
+            options = options with { MaxProposeAttempts = attempts.Value };
+
+        if (int.TryParse(configuration["requests:proposeScanSeconds"], out var scan) &&
+            scan is > 0 and <= 3600)
+            options = options with { ProposeScanSeconds = scan };
+
+        // Only an explicit "false" disables the loop — absent/invalid stays live.
+        if (bool.TryParse(configuration["requests:proposeLoop:enabled"], out var loop) && !loop)
+            options = options with { ProposeLoopEnabled = false };
         return options;
     }
 }

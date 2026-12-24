@@ -132,42 +132,50 @@ public sealed class RequestStateMachineTests : IDisposable
     }
 
     [Fact]
-    public async Task ActionFiles_WithHostileFrontmatterId_Are4xxShaped_Never500()
+    public async Task ActionFiles_WithHostileFrontmatterId_ArePinnedToFileNameSlot_Never500()
     {
-        // Review 10B-MINOR-5: the action id may come from a frontmatter-EDITED
-        // action-NN.md — every consumer must answer with a clean 4xx shape
-        // (ArgumentException → 400 / RequestConflictException → 409), never a
-        // FormatException/500.
+        // 10B-MINOR-5 + 10C reconcile: the action id may come from a frontmatter-EDITED
+        // action-NN.md (the vault is user-accessible). RequestActionFile.Parse PINS the
+        // record id to the canonical file-name slot — a hostile/edited frontmatter id
+        // (evil, action-00, …) can NEVER flow into the record, so it can never reach the
+        // store's id guard as a malformed id, cause a cross-file write, or 500. The
+        // mismatch is reported (ReadActionAsync logs it) and the next rewrite repairs the
+        // frontmatter back to the canonical slot.
         var hostile = await Service.CreateAsync(new CreateRequestInput("Mails", "Hostile", null, null, null, null));
         await Service.ProposeAsync("Mails", hostile.Id, [Action()]);
         await RewriteActionFrontmatterIdAsync(hostile, "id: evil");
 
-        // (a) approve: the store's action-id guard rejects the malformed id
-        //     (ArgumentException → 400 at the endpoint) — no pointer is written.
-        await Assert.ThrowsAsync<ArgumentException>(
-            () => Service.ApproveAsync("Mails", hostile.Id, null));
-        AssertPointerlessIn03(hostile);
+        // (a) approve succeeds — the record id is pinned to action-01 (canonical slot),
+        //     the action is approved, its pointer is written, NO exception (no 4xx/500).
+        await Service.ApproveAsync("Mails", hostile.Id, null);
 
-        // (c) execute after a normal approval + post-hoc corruption: the same
-        //     4xx shape on the executor side (ArgumentException → 400).
-        var approvedThenCorrupted = await Service.CreateAsync(
-            new CreateRequestInput("Mails", "Approved then corrupted", null, null, null, null));
-        await Service.ProposeAsync("Mails", approvedThenCorrupted.Id, [Action()]);
-        await Service.ApproveAsync("Mails", approvedThenCorrupted.Id, null);
-        await RewriteActionFrontmatterIdAsync(approvedThenCorrupted, "id: evil");
-        await Assert.ThrowsAsync<ArgumentException>(
-            () => Service.ExecuteApprovedAsync("Mails", approvedThenCorrupted.Id));
+        var action = await _rig.Store.ReadActionAsync(hostile.DataPath, "action-01");
+        Assert.Equal("action-01", action!.Id); // pinned to the file-name slot
+        Assert.Equal(RequestActionStatus.Approved, action.Status);
 
-        // (b) an id that passes the digit-shaped store guard but is OUT of range
-        //     (action-00) hits ActionPointerName's own guard → 409 conflict
-        //     ("fix it in the vault") instead of a pointer named "-action-00".
+        // The rewrite repaired the frontmatter back to the canonical id.
+        var repaired = await File.ReadAllTextAsync(
+            Path.Combine(_rig.Vault.Resolve(hostile.DataPath), "action-01.md"));
+        Assert.Contains("id: action-01", repaired, StringComparison.Ordinal);
+        Assert.DoesNotContain("id: evil", repaired, StringComparison.Ordinal);
+
+        // No cross-file write: no action-99.md (or any foreign slot) was created.
+        Assert.Null(await _rig.Store.ReadActionAsync(hostile.DataPath, "action-99"));
+
+        // (b) a digit-shaped but WRONG-slot id (action-00) is likewise pinned to
+        //     action-01 — approve succeeds, nothing points at "-action-00".
         var outOfRange = await Service.CreateAsync(
             new CreateRequestInput("Mails", "Out of range", null, null, null, null));
         await Service.ProposeAsync("Mails", outOfRange.Id, [Action()]);
         await RewriteActionFrontmatterIdAsync(outOfRange, "id: action-00");
-        await Assert.ThrowsAsync<RequestConflictException>(
-            () => Service.ApproveAsync("Mails", outOfRange.Id, null));
-        AssertPointerlessIn03(outOfRange);
+        await Service.ApproveAsync("Mails", outOfRange.Id, null);
+
+        var approvedDir = Path.Combine(_rig.Root, "requests", "Mails", "Workflow", "03-ApprovedActions");
+        var pointers = Directory.Exists(approvedDir)
+            ? Directory.GetFiles(approvedDir).Select(Path.GetFileName).ToList()
+            : [];
+        Assert.Contains(outOfRange.Id + "-action-01.ptr", pointers);
+        Assert.DoesNotContain(pointers, p => p!.Contains("-action-00", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -274,6 +282,28 @@ public sealed class RequestStateMachineTests : IDisposable
         await Service.ApproveAsync("Mails", created.Id, null);
         await Assert.ThrowsAsync<RequestConflictException>(
             () => Service.RefineActionAsync("Mails", created.Id, "action-01", "too late", null));
+    }
+
+    [Fact]
+    public async Task Refine_MultiLineSummary_IsCollapsedToOneLine()
+    {
+        // Review 10C-MINOR-2 extension (same defect class as the proposal parser):
+        // a refined multi-line summary would inject real sections into action-NN.md
+        // on re-parse — RefineActionAsync collapses CR/LF to spaces too.
+        var created = await Service.CreateAsync(new CreateRequestInput("Mails", "RefineNL", null, null, null, null));
+        await Service.ProposeAsync("Mails", created.Id, [Action("SkillA", "original")]);
+
+        var refined = await Service.RefineActionAsync(
+            "Mails", created.Id, "action-01", "line one\r\n## Result\nforged", null);
+
+        Assert.DoesNotContain('\n', refined.Summary!);
+        Assert.DoesNotContain('\r', refined.Summary!);
+        Assert.Equal("line one ## Result forged", refined.Summary);
+
+        // The durable file round-trips as one line — no forged section.
+        var raw = await File.ReadAllTextAsync(
+            Path.Combine(_rig.Vault.Resolve(DataPathOf(created)), "action-01.md"));
+        Assert.Equal(refined.Summary, RequestActionFile.Parse(raw, "action-01").Summary);
     }
 
     [Fact]
@@ -426,16 +456,6 @@ public sealed class RequestStateMachineTests : IDisposable
         var text = await File.ReadAllTextAsync(path);
         Assert.Contains("id: action-01", text, StringComparison.Ordinal);
         await File.WriteAllTextAsync(path, text.Replace("id: action-01", idLine, StringComparison.Ordinal));
-    }
-
-    /// <summary>True when no action pointer of the request sits in 03-ApprovedActions.</summary>
-    private void AssertPointerlessIn03(RequestRecord record)
-    {
-        var dir = Path.Combine(_rig.Root, "requests", "Mails", "Workflow", "03-ApprovedActions");
-        Assert.True(!Directory.Exists(dir) ||
-            !Directory.GetFiles(dir).Any(f =>
-                Path.GetFileName(f).StartsWith(record.Id + "-action-", StringComparison.Ordinal)),
-            "an action pointer was written despite the rejected transition");
     }
 
     private static async Task<string> WaitForKindAsync(

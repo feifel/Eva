@@ -427,6 +427,67 @@ public sealed class RequestApiTests
         return null;
     }
 
+    // -- E2E seam: the REAL proposer (POST /propose-ai, requests:e2e gate) ------------------------------------
+
+    [Fact]
+    public async Task ProposeAi_GateOff_404()
+    {
+        var created = await CreateViaApiAsync(new { taskType = "ApiProposeAi", subject = "gate check" });
+
+        var response = await _client.PostAsync(
+            $"/api/requests/ApiProposeAi/{created.Id}/propose-ai", content: null);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        using (var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+        {
+            Assert.Contains("requests:e2e:enabled", doc.RootElement.GetProperty("error").GetString(),
+                StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task ProposeAi_GateOn_MockProposer_MovesToStage02_SecondCallIs409()
+    {
+        using var dirs = new OwnDirectories();
+        Environment.SetEnvironmentVariable("REQUESTS__E2E__ENABLED", "true");
+        try
+        {
+            await using var host = _factory.WithWebHostBuilder(_ => { });
+            var requests = host.Services.GetRequiredService<RequestPipelineService>();
+            var store = host.Services.GetRequiredService<RequestVaultStore>();
+            Assert.True(requests.E2eEnabled); // the derived host's gate is ON
+
+            var record = await requests.CreateAsync(new CreateRequestInput(
+                "ApiProposeAi2", "mock-proposed", null, null, null, null));
+            var client = host.CreateClient();
+
+            // The MockProvider (§13) answers the proposal prompt deterministically —
+            // the FULL proposer chain runs through the real host without a model.
+            var response = await client.PostAsync(
+                $"/api/requests/ApiProposeAi2/{record.Id}/propose-ai", content: null);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using (var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+            {
+                Assert.Equal("proposed", doc.RootElement.GetProperty("status").GetString());
+                Assert.Contains("via mock", doc.RootElement.GetProperty("detail").GetString(),
+                    StringComparison.Ordinal);
+            }
+
+            var found = await store.FindPointerAsync("ApiProposeAi2", record.Id);
+            Assert.Equal(RequestStage.Proposed, found!.Value.Stage);
+
+            // Second call: the pointer left 01 → Skipped → 409 (same shape as the
+            // other transitions' conflicts).
+            var again = await client.PostAsync(
+                $"/api/requests/ApiProposeAi2/{record.Id}/propose-ai", content: null);
+            Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("REQUESTS__E2E__ENABLED", null);
+        }
+    }
+
     /// <summary>
     /// Private temp directories for a DERIVED host (review 10B-MINOR-6): swaps the
     /// EVA_* path variables so the derived host never touches the fixture's

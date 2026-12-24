@@ -50,6 +50,13 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         Environment.SetEnvironmentVariable("EVA_DATA_DIR", Path.Combine(Root, "data"));
         Environment.SetEnvironmentVariable("EVA_VAULT_DIR", Path.Combine(Root, "vault"));
         Environment.SetEnvironmentVariable("EVA_PORT", "5080");
+        // The proposer scan loop is LIVE in production (lead decision, 10C) — but its
+        // background pass must never race request-state assertions inside API tests
+        // (a created request could be auto-proposed between create and assert). The
+        // kill-switch keeps the service registered but inert; the loop itself is
+        // covered at the service level (RequestProposerTests) and through the E2E-gated
+        // /propose-ai endpoint.
+        Environment.SetEnvironmentVariable("REQUESTS__PROPOSELOOP__ENABLED", "false");
     }
 
     /// <summary>Replaces the voice services with in-memory test doubles (last-write-wins DI).</summary>
@@ -78,7 +85,8 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
 
     public override ValueTask DisposeAsync()
     {
-        foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT" })
+        foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT",
+                                     "REQUESTS__PROPOSELOOP__ENABLED" })
             Environment.SetEnvironmentVariable(key, null);
         TestDirectory.Delete(Root);
         return base.DisposeAsync();

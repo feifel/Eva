@@ -1,0 +1,148 @@
+using Eva.Backend.Services.Actions;
+
+namespace Eva.Backend.Services.Skills;
+
+/// <summary>
+/// The v1 skill contracts (§6.8 handler table = the v1 skill implementations, §6.10:
+/// "existing handlers migrate 1:1 as v1 skills"). Seeded into the vault when
+/// <c>skills/</c> is empty (TemplateStore seeding precedent) — the seeded files are
+/// plain vault data the user may edit; Eva never overwrites an existing skill.
+///
+/// <c>implementedBy</c> is EXACTLY the registered <see cref="ActionHandlerIds"/> value
+/// (the handlers stay the executor's resolution target — skills are the contract
+/// around them, not a second implementation layer); <c>NoAction</c> carries the
+/// "none" sentinel because there is nothing to execute.
+/// </summary>
+public static class SkillDefaults
+{
+    public static IReadOnlyList<SkillRecord> All { get; } =
+    [
+        new(
+            Name: "todo.create",
+            Purpose: "Create a todo (optionally with body, project and due date).",
+            WhenToUse: "The request implies follow-up work the user should keep as a todo.",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: ActionHandlerIds.TodoCreate,
+            InputContract: "YAML payload with: title (required), body, project, due (ISO-8601 date, optional).",
+            ValidationRules: "title must not be empty; due, when present, must be a valid ISO-8601 date.",
+            Safety: "Creates a NEW todo only — never modifies, completes or deletes an existing one."),
+
+        new(
+            Name: "todo.schedule_reminder",
+            Purpose: "Set a reminder for a todo (the scheduler notifies at 09:00 UTC on the due date).",
+            WhenToUse: "The request needs a timed reminder attached to a todo.",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: ActionHandlerIds.TodoScheduleReminder,
+            InputContract: "YAML payload with: title (required), dueAt (ISO-8601 timestamp, required).",
+            ValidationRules: "dueAt is required and must parse as an ISO-8601 timestamp; title must not be empty.",
+            Safety: "Reminders only notify — they never auto-complete a todo or send anything externally."),
+
+        new(
+            Name: "wiki.create_entry",
+            Purpose: "Create a pending Wiki inbox proposal from proposal text.",
+            WhenToUse: "The request produces knowledge worth keeping searchable (a decision, a how-to, a note).",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: ActionHandlerIds.WikiCreateEntry,
+            InputContract: "YAML payload with: title (required), body (markdown, required), tags (optional, comma-separated).",
+            ValidationRules: "title and body must not be empty.",
+            Safety: "Writes to the wiki INBOX only — the entry stays unaccepted until the user approves it."),
+
+        new(
+            Name: "text.copy",
+            Purpose: "Put result text on the clipboard.",
+            WhenToUse: "The user needs the request's result text to paste it somewhere else.",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: ActionHandlerIds.TextCopy,
+            InputContract: "YAML payload with: text (required).",
+            ValidationRules: "text must not be empty.",
+            Safety: "Clipboard only — no network access, no file writes."),
+
+        new(
+            Name: "url.open",
+            Purpose: "Open a URL in the default browser/handler.",
+            WhenToUse: "The request points at a link the user should open.",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: ActionHandlerIds.UrlOpen,
+            InputContract: "YAML payload with: url (required, http/https).",
+            ValidationRules: "url must start with http:// or https:// and must not embed credentials.",
+            Safety: "http/https URLs only — never file:// paths or executables; the user confirms in the UI."),
+
+        new(
+            Name: "mail.draft",
+            Purpose: "Save an e-mail draft via Microsoft Graph (Eva has no send call — the user sends).",
+            WhenToUse: "The request is an e-mail that needs a reply or a follow-up draft.",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: ActionHandlerIds.MailDraft,
+            InputContract: "YAML payload with: to (required), subject (required), body (required).",
+            ValidationRules: "to must be a valid e-mail address; subject and body must not be empty.",
+            Safety: "Drafts only — never send. Never propose mailing an external domain without an explicit approval flag (Agents.md)."),
+
+        new(
+            Name: "teams.draft",
+            Purpose: "Open a Teams chat deep link with the text prefilled (the user sends it).",
+            WhenToUse: "The request is a Teams conversation the user should answer.",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: ActionHandlerIds.TeamsDraft,
+            InputContract: "YAML payload with: to (required), text (required, max 1000 characters).",
+            ValidationRules: "to must not be empty; text must not be empty and must stay within 1000 characters.",
+            Safety: "Deep link only — Eva never posts a message; the text rides in the URL (visible in browser history), so keep it free of secrets."),
+
+        new(
+            Name: SkillRecord.NoActionName,
+            Purpose: "Explicitly do nothing — the proposal option when no skill fits.",
+            WhenToUse: "No discovered skill applies to the request, or the request needs no action at all.",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: SkillRecord.NoActionImplementedBy,
+            InputContract: "No payload — the skill carries the proposal only.",
+            ValidationRules: "None.",
+            Safety: "No side effects by definition — prefer this skill when unsure (Agents.md)."),
+    ];
+}
+
+/// <summary>
+/// The default <c>Agents.md</c> (vault root, §6.10/SPECS2 §6.1): the global LLM policy —
+/// persona, the proposal output contract, general safety rules and the skill-discovery
+/// pointer. Policy only, NEVER a skill catalog (the what/when of each skill lives in its
+/// Skill.md — a single source of truth that cannot drift). Loaded into every proposal
+/// prompt; seeded when the file is missing.
+/// </summary>
+public static class AgentsMdDefaults
+{
+    public const string FileName = "Agents.md";
+
+    public static string Content => """
+# Eva — Global Agent Policy (Agents.md)
+
+You are Eva's in-process action proposer. You turn ONE incoming request into a small
+set of concrete, reviewable actions. This file is your policy; the skills available to
+you are discovered at runtime from the `skills/` folder — this file never enumerates
+them (single source of truth that cannot drift).
+
+## Persona & rules
+- Act as a careful assistant for a knowledge worker: be concrete, never invent facts.
+- Language: answer in the language of the request (English by default).
+- Privacy (SPECS §6.1): never ask for, echo or embed screen captures, microphone audio
+  or credentials in a proposal.
+
+## Proposal output contract
+- Return ONLY one JSON object — no commentary, no code fence:
+  {"actions":[{"skill":"<name>","summary":"<one line>","payload":"<optional YAML text>"}]}
+- At least one action; use the `NoAction` skill when nothing fits.
+- `skill` must be the exact name of a discovered skill for this task type.
+- `summary` is a short imperative sentence; `payload` follows the skill's Input contract
+  (YAML text, empty when the skill needs no payload).
+
+## Safety
+- Prefer `NoAction` when unsure — a wrong action is worse than no action.
+- Never propose sending anything automatically (mail and Teams are drafts/links only).
+- Never propose actions that need credentials, delete data, or touch external domains
+  without an explicit user approval flag.
+- LLM output is untrusted: every proposal is validated against the skill contracts
+  before it is persisted, and a human approves it before execution.
+
+## Skill discovery
+- Available skills are discovered from the `skills/` folder at runtime — see each
+  skill's `Skill.md` (purpose, whenToUse, Input contract, Validation rules, Safety).
+  Adding a skill = adding a folder; this file never changes.
+""";
+}

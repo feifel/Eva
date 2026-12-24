@@ -65,6 +65,13 @@ public sealed class RequestVaultStore
     public const string ProposedFolder = "02-AiActionProposals";
     public const string ApprovedFolder = "03-ApprovedActions";
 
+    /// <summary>
+    /// Quarantine subfolder of <c>01-Requests</c> for requests that exhausted the
+    /// proposer retry budget (§6.10: "after N attempts it moves to 01-Requests/_failed/
+    /// (manual retry only)"). Pointers here are inert until a human moves them back.
+    /// </summary>
+    public const string FailedSubfolder = "_failed";
+
     public const string PointerExtension = ".ptr";
 
     private readonly VaultStore _vault;
@@ -502,6 +509,55 @@ public sealed class RequestVaultStore
         }
     }
 
+    /// <summary>
+    /// Moves a 01-Requests pointer into the <c>_failed</c> quarantine subfolder (§6.10:
+    /// "after N attempts it moves to 01-Requests/_failed/ (manual retry only)") — one
+    /// atomic rename, one commit, conflict-checked against the source content.
+    ///
+    /// The pointer CONTENT stays canonical for <c>01-Requests</c> (<c>../../Data/…</c>):
+    /// while it sits in <c>_failed/</c> it is inert — no scanner descends into the
+    /// subfolder (<see cref="FindPointerAsync"/>, the id-allocation scan and the cache
+    /// rebuild all enumerate files non-recursively). Manual retry = a human moves the
+    /// file back to <c>01-Requests</c>, where its content is valid again; the proposer
+    /// detects the requeue via the log marker and resets the failure counter.
+    /// </summary>
+    public async Task MovePointerToFailedAsync(
+        string taskType,
+        string requestId,
+        string commitMessage,
+        CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var name = requestId + PointerExtension;
+            var source = WorkflowPointerPath(taskType, RequestStage.Requested, name);
+            var target =
+                $"{RootDirectory}/{taskType}/Workflow/{RequestedFolder}/{FailedSubfolder}/{name}";
+
+            var sourceFull = _vault.Resolve(source);
+            if (!File.Exists(sourceFull))
+                throw new RequestConflictException(
+                    $"pointer '{source}' does not exist — the request is not in {RequestedFolder} " +
+                    "(state changed externally?)");
+
+            var content = await File.ReadAllTextAsync(sourceFull, ct);
+            var result = await _vault.MoveRecordAsync(
+                source, target, content, commitMessage,
+                expectedSourceHash: RecordHashing.Compute(content), ct: ct);
+
+            if (result.Status == VaultWriteStatus.Conflict)
+                throw new RequestConflictException(
+                    result.Path == source
+                        ? $"pointer '{source}' changed externally during the move — refusing to move a changed pointer"
+                        : $"target '{target}' already exists — refusing to move");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     /// <summary>Writes a NEW pointer file (uncommitted — the caller's transition commits).</summary>
     public async Task WritePointerAsync(
         string taskType,
@@ -607,7 +663,15 @@ public sealed class RequestVaultStore
             return null;
 
         var text = await File.ReadAllTextAsync(full, ct);
-        var action = RequestActionFile.Parse(text, actionId);
+        // The record id is pinned to the file-name slot (10B backlog — frontmatter ids
+        // are never trusted); a mismatch is surfaced as a warning and the file is
+        // pinned to its slot (the next rewrite repairs the frontmatter).
+        var action = RequestActionFile.Parse(text, actionId, out var idMismatch);
+        if (idMismatch)
+            _logger.LogWarning(
+                "action file '{Path}' declares a frontmatter id that does not match its file-name slot — " +
+                "pinned to '{Id}' (fix the frontmatter in the vault)",
+                $"{dataPath}/{actionId}.md", actionId);
         return action with { Hash = RecordHashing.Compute(text) };
     }
 
@@ -660,6 +724,20 @@ public sealed class RequestVaultStore
     {
         EnsureDataPath(dataPath);
         return await _vault.ReadRecordAsync($"{dataPath}/{fileName}", ct);
+    }
+
+    /// <summary>
+    /// Reads one vault-root file (e.g. <c>Agents.md</c> — the global proposal policy,
+    /// §6.10); null when missing. No data-folder validation — the path comes from an
+    /// internal constant, never from a request.
+    /// </summary>
+    public async Task<string?> ReadVaultFileAsync(string relativePath, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath) ||
+            relativePath.Contains('\\') || Path.IsPathRooted(relativePath) ||
+            relativePath.Split('/').Any(s => s is "." or ".."))
+            throw new VaultException($"'{relativePath}' is not a safe vault-relative path");
+        return await _vault.ReadRecordAsync(relativePath, ct);
     }
 
     /// <summary>Writes one data-folder file (proposal.md …; uncommitted within a transition).</summary>

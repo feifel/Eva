@@ -318,15 +318,17 @@ try
         sp.GetRequiredService<WikiService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiDraftService>()));
 
-    // -- Request pipeline core (§6.10, Phase 10B) ---------------------------------------------------
+    // -- Request pipeline core (§6.10, Phase 10B + 10C) -----------------------------------------------
     //    The in-process state machine over the SPECS2 file contract: pointer workflow
     //    folders (01/02/03) + per-request data folders (metadata.json/request.md/
     //    log.jsonl/action-NN.md) in the Git vault — vault-first, one commit per
     //    transition, atomic-rename pointer moves. ADDITIVE: the legacy proposal stores
     //    (todo actions:/wiki inbox/voice proposals) stay untouched until the 10D
-    //    switch-over. No adapters, no proposer LLM, no executor handlers yet (10C+) —
-    //    the config-gated requests:e2e seam (DEFAULT OFF, §13) exposes the deterministic
-    //    propose/execute path so the pipeline is testable/demoable without models.
+    //    switch-over. Phase 10C adds the real proposer (vault skill contracts +
+    //    Agents.md policy + the configured LLM provider, MockProvider default per §13)
+    //    and its trigger loop; the config-gated requests:e2e seam (DEFAULT OFF, §13)
+    //    exposes the deterministic propose/execute path so the pipeline is testable/
+    //    demoable without models. No adapters, no executor handlers yet (10D+/11).
     builder.Services.AddSingleton(sp => RequestOptions.Bind(sp.GetRequiredService<IConfiguration>()));
     builder.Services.AddSingleton<RequestRepository>();
     builder.Services.AddSingleton(sp => new RequestVaultStore(
@@ -338,6 +340,40 @@ try
         sp.GetRequiredService<EvaEventHub>(),
         sp.GetRequiredService<RequestOptions>(),
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestPipelineService>()));
+
+    // -- Skills + Proposer (§6.10, Phase 10C) -----------------------------------------------------------
+    //    Skill contracts live in the vault (skills/<Name>/Skill.md + Agents.md policy —
+    //    user-extensible, versioned, portable, §16). Discovery scans at proposal time
+    //    (content-hash-cached); the seeder fills an empty skills/ with the v1 contracts
+    //    (TemplateStore seeding precedent). The proposer reads the pointers in 01,
+    //    builds the prompt from Agents.md + the task-type-filtered skills + the request,
+    //    calls the configured ILlmProvider (MockProvider default per §13) and validates
+    //    the answer against the skill contracts before it rides the pipeline transition.
+    builder.Services.AddSingleton(sp => new Eva.Backend.Services.Skills.SkillDiscoveryService(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<Eva.Backend.Services.Skills.SkillDiscoveryService>()));
+    builder.Services.AddSingleton(sp => new Eva.Backend.Services.Skills.SkillVaultSeeder(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<Eva.Backend.Services.Skills.SkillVaultSeeder>()));
+    builder.Services.AddSingleton(sp => new RequestProposerService(
+        sp.GetRequiredService<RequestVaultStore>(),
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<Eva.Backend.Services.Skills.SkillDiscoveryService>(),
+        sp.GetRequiredService<ILlmProvider>(),
+        sp.GetRequiredService<RequestOptions>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestProposerService>()));
+
+    //    Trigger loop (§6.10: in-process trigger, no FileSystemWatcher bus) —
+    //    BackgroundService + PeriodicTimer in the Eva scheduler pattern; the interval
+    //    is config-bound (requests:proposeScanSeconds, default 60). Live by default:
+    //    MockProvider answers deterministically (§13), and with a real provider
+    //    configured auto-proposing is the intended behavior. Kill-switch:
+    //    requests:proposeLoop:enabled=false (the test factory uses it).
+    builder.Services.AddHostedService(sp => new RequestProposerLoopService(
+        sp.GetRequiredService<RequestProposerService>(),
+        sp.GetRequiredService<RequestOptions>().ProposeScanSeconds,
+        enabled: sp.GetRequiredService<RequestOptions>().ProposeLoopEnabled,
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestProposerLoopService>()));
 
     // -- Wiki embeddings (§6.7 contract, Phase 6 Unit 2) -------------------------------------------
     //    DEFAULT OFF — matches the vision:enabled=false precedent (§13: the app runs
@@ -543,6 +579,14 @@ try
 
         var templateStore = app.Services.GetRequiredService<TemplateStore>();
         await templateStore.SeedDefaultsAsync();
+
+        // §6.10 (Phase 10C): seed the v1 skill contracts + Agents.md when the vault
+        // has none — BEFORE the rebuild below (the cache rebuild imports the skills
+        // table from disk; the seeding must be durable first, same ordering as the
+        // template seed). Idempotent: a user's edited/extended skills are never
+        // touched.
+        var skillSeeder = app.Services.GetRequiredService<Eva.Backend.Services.Skills.SkillVaultSeeder>();
+        await skillSeeder.SeedDefaultsAsync();
     }
     catch (Exception ex)
     {

@@ -1,4 +1,7 @@
+using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.Requests;
+using Eva.Backend.Services.Skills;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
@@ -7,9 +10,11 @@ namespace Eva.Tests;
 
 /// <summary>
 /// Hermetic request-pipeline test rig: temp Git-backed vault + SQLite cache + event hub
-/// + controllable clock. Mirrors <see cref="TodoTestRig"/>/<see cref="WikiTestRig"/> —
-/// the production code paths (real vault store, real repositories, real state machine)
-/// with no models, no adapters and no processes (§13 MockProvider discipline).
+/// + controllable clock + (Phase 10C) skill discovery/seeding + the real proposer.
+/// Mirrors <see cref="TodoTestRig"/>/<see cref="WikiTestRig"/> — the production code
+/// paths (real vault store, real repositories, real state machine, real proposer) with
+/// no models, no adapters and no processes (§13 MockProvider discipline). The LLM
+/// provider defaults to <see cref="MockLlmProvider"/>; failure-path tests inject a fake.
 /// </summary>
 internal sealed class RequestTestRig : IDisposable
 {
@@ -20,13 +25,18 @@ internal sealed class RequestTestRig : IDisposable
     public RequestRepository Repository { get; }
     public EvaEventHub Hub { get; } = new();
     public RequestPipelineService Service { get; }
+    public SkillDiscoveryService Discovery { get; }
+    public SkillVaultSeeder Seeder { get; }
+    public RequestProposerService Proposer { get; }
+    public ILlmProvider Llm { get; }
 
     /// <summary>Controlled clock — the rig's "now" (defaults to a fixed local date).</summary>
     public DateTimeOffset Now { get; set; } = new(2026, 12, 24, 9, 15, 0, TimeSpan.FromHours(1));
 
     public RequestTestRig(
         RequestOptions? options = null,
-        Func<string, CancellationToken, Task>? beforeDurableWrite = null)
+        Func<string, CancellationToken, Task>? beforeDurableWrite = null,
+        ILlmProvider? llm = null)
     {
         Directory.CreateDirectory(Root);
         Cache = new EvaCache(Path.Combine(Root, "cache.db"));
@@ -35,8 +45,14 @@ internal sealed class RequestTestRig : IDisposable
         Vault.EnsureRepositoryAsync().GetAwaiter().GetResult();
         Store = new RequestVaultStore(Vault, beforeDurableWrite: beforeDurableWrite);
         Repository = new RequestRepository(Cache);
+        var requestOptions = options ?? new RequestOptions();
         Service = new RequestPipelineService(Store, Repository, Hub,
-            options ?? new RequestOptions(), clock: () => Now);
+            requestOptions, clock: () => Now);
+        Discovery = new SkillDiscoveryService(Vault);
+        Seeder = new SkillVaultSeeder(Vault);
+        Llm = llm ?? new MockLlmProvider();
+        Proposer = new RequestProposerService(Store, Service, Discovery, Llm,
+            requestOptions, clock: () => Now);
     }
 
     /// <summary>Convenience: create a request through the service (manual intake).</summary>
