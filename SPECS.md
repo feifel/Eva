@@ -222,8 +222,8 @@ Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` i
 
 **Tab 1 — TODO List**
 - Todos with title, status, due date, source (`manual | voice | worklog | screenshot | template`), and attachment (if any).
-- **Every todo shows at least one AI-proposed next action** (e.g., "Create Jira ticket EVT-123", "Draft an email to X", "Set a reminder for Friday", "Open file Y").
-- The user confirms with a click ("Do it") or by saying/typing **"ok, please do this"** in the chat — the proposal is bound to the conversation and executed via an **ActionHandler** (§6.8). Outcomes are logged back onto the todo.
+- **Every todo shows at least one AI-proposed next action** (e.g., "Create Jira ticket EVT-123", "Draft an email to X", "Set a reminder for Friday", "Open file Y"). Proposals are actions of the request pipeline (§6.10) — this band renders the todo's pending pipeline actions; there is no separate proposal store.
+- The user confirms with a click ("Do it") or by saying/typing **"ok, please do this"** in the chat — both approve the bound pipeline action (pointer → `03-ApprovedActions`); the executor runs it via its **skill** (§6.10). Outcomes are logged back onto the todo and into the request's `log.jsonl`.
 - Filters: open/done, by source, by project. Quick-add field.
 
 **Tab 2 — Work Log**
@@ -238,23 +238,31 @@ Opened via the **⛶ Maximized** button, which opens `http://127.0.0.1:<port>` i
 
 **Tab 4 — LLM Wiki**
 - Accepted knowledge entries are Markdown + YAML frontmatter (title, tags, created, source chat/todo/screenshot), stored in the configured Git data vault.
-- AI-generated entries created via template 3 or an action handler first appear in the **Inbox**. The user can approve, edit & approve, or discard a proposal.
-- Inbox proposals preserve their source context and creation time. They are not included in search, embeddings or chat context until approved.
-- Manual entries may be saved directly to the accepted Wiki; AI-generated entries must pass through the Inbox.
-- Approving a proposal moves it from `wiki/inbox/` to the accepted Wiki, commits the change, and adds it to the search/embedding index.
+- AI-generated entries (template 3 draft turns, chat) enter the **request pipeline** (§6.10) as a `WikiDraft` request proposing the `wiki.create_entry` skill. The Requests tab (Tab 5) is their review surface: approve, edit & approve, or discard. Until approved, they are excluded from search, embeddings and chat context.
+- Proposals preserve their source context and creation time. `wiki/inbox/` is retired by the Phase-10 migration — pipeline stage `02` IS the inbox.
+- Manual entries may be saved directly to the accepted Wiki; AI-generated entries must pass through the pipeline.
+- Approving moves the request pointer to `03-ApprovedActions`; the executor runs the `wiki.create_entry` skill, which commits the accepted entry and adds it to the search/embedding index.
 - Search: FTS5 + embedding similarity (sqlite-vec or BLOB fallback).
 - Entries can be toggled as **chat context** (grounding) — used as `additionalContext` for M365 Copilot calls and as system context for local/cloud LLM calls.
 
+**Tab 5 — Requests (review surface / ReviewApp)**
+- The pipeline's review surface (§6.10): stage views over `01-Requests` (queue), `02-AiActionProposals` (awaiting review) and `03-ApprovedActions` (executing/executed) across all task types.
+- Per request: the `request.md` content and every `action-NN` (skill, summary, payload preview, attachment references). Actions can be **refined** (edit → rewrite of `action-NN.md`), **approved** individually or as a subset, or the whole request **rejected**.
+- Filter by task type (Mails, Teams, WikiDraft, …) and status; the per-type backlog matches the §5.6 counter tiles.
+- This tab IS the ReviewApp of the SPECS2 concept — Blazor is its implementation (SPECS2 §5.3/§11 open question resolved).
+
 ### 5.6 Status counters
 
-| Counter | Source | Polling (default, configurable) | Click → |
-|---|---|---|---|
-| ✉ **E-Mails to read** | Graph: `GET /me/mailFolders/inbox?$select=unreadItemCount` (`Mail.ReadBasic`) | 60 min | deep link to Outlook/M365 mail (configurable) |
-| 💬 **Teams messages to answer** | Graph: unread **chat** messages from others (`GET /me/chats?$expand=lastMessagePreview` + messages newer than `viewpoint.lastMessageReadDateTime`, `Chat.Read`); 50 chats × 50 messages; channel posts have no unread state in Graph | 10 min | deep link to Teams |
-| 🎫 **New Jira tickets** | JIRA REST search with configurable JQL (e.g., `assignee = currentUser() AND created >= -1d AND status != Done`) | 24 h | deep link to JIRA |
-| 🗺 **Roadmap Ready Tracker** | JIRA REST search with configurable JQL for "Ready" roadmap items (definition — see Open Questions) | 24 h | deep link to the JIRA board/roadmap |
+**Counter policy (Phase 10, §6.10): every counter tile is a pipeline-backlog count — the number of pointer files in the task type's `01-Requests` folder.** The collector adapters fill the pipeline; a tile counts that backlog. One number, one source of truth, no separate aggregate queries and no drift between "unread" and "awaiting processing".
 
-Counters are cached in SQLite, refreshed by the Scheduler, and rendered in the widget strip. All sources degrade gracefully: a failing source shows the last known value with a stale indicator.
+| Counter | Task type | Filled by adapter | Polling (default, configurable) | Click → |
+|---|---|---|---|---|
+| ✉ **E-Mails to read** | `Mails` | `graph` (inbox messages, per item) | 60 min | Requests tab (§5.5 Tab 5), filtered to the type |
+| 💬 **Teams messages to answer** | `Teams` | `graph` (unread chats, per item) | 10 min | Requests tab, filtered to the type |
+| 🎫 **New Jira tickets** | `JiraTickets` | `jira` (configurable JQL, e.g. `assignee = currentUser() AND created >= -1d AND status != Done`) | 24 h | Requests tab (Phase 11) |
+| 🗺 **Roadmap Ready Tracker** | `RoadmapReady` | `jira` (configurable JQL for "Ready" items — definition, see Open Questions) | 24 h | Requests tab (Phase 11) |
+
+Backlog counts are derived from the vault (pointer files), cached in SQLite for the widget strip, and refreshed with every pipeline transition (SSE `request-updated`). A failing adapter degrades gracefully: the tile shows the last known backlog with a stale indicator while the rest of the pipeline keeps running. External deep links (Outlook/Teams/Jira) remain available on the individual request records, not on the tile.
 
 ---
 
@@ -404,7 +412,7 @@ The .NET backend is the normal writer. It owns Eva-generated records and writes 
 ```text
 EvaData/
 ├── wiki/
-│   ├── inbox/                    # pending AI-generated Markdown proposals
+│   ├── inbox/                    # pending AI-generated Markdown proposals (retired by Phase 10 — see §6.10)
 │   └── *.md                      # accepted Markdown entries
 ├── todos/                        # Markdown + YAML frontmatter
 ├── conversations/                # one file per conversation
@@ -414,6 +422,9 @@ EvaData/
 │   └── settings.json
 ├── templates/                    # durable template records (CRUD per §5.3)
 ├── attachments/                  # only explicit user-attached files
+├── requests/                     # §6.10 pipeline: per type config.json + Workflow/ + Data/
+├── skills/                       # §6.10 Skill.md action contracts (user-extensible)
+├── Agents.md                     # §6.10 global LLM policy (persona, output contract, safety)
 └── .eva/
     ├── index.sqlite              # local cache/index; never committed
     └── lock                      # backend write coordination; never committed
@@ -429,7 +440,9 @@ The vault's `.gitignore` excludes `.eva/`, temporary files and any locally gener
 - **Worklog and transcripts:** JSONL for append-oriented records. A daily worklog file is preferred. A derived Markdown view may be generated for human reading, but it is not the source of truth.
 - **Conversations:** one durable file per conversation, with YAML metadata and ordered message content. The exact representation may be Markdown or JSON, but it must preserve message order and attachment references.
 - **Settings:** JSON, separate from secrets. Secrets remain in the platform credential store.
-- **Attachments:** persisted only when the user explicitly attaches a screenshot or another file. Their paths and metadata are recorded in the owning record.
+- **Attachments:** persisted only when the user explicitly attaches a screenshot or another file. Their paths and metadata are recorded in the owning record. Incoming request attachments (§6.10) are a separate category — they live in the request's own `attachments/` folder.
+- **Requests (§6.10):** one data folder per request (`requests/<Type>/Data/yyyy/MM/dd/#####/`) with `metadata.json` (current state only), `request.md`, append-only `log.jsonl` (the event trail — the single source of truth), `action-NN.md` files (YAML frontmatter + payload + result) and `attachments/`. Workflow state = pointer files (`.ptr`, one relative path line) in `01-Requests`/`02-AiActionProposals`/`03-ApprovedActions`, moved by atomic rename — never edited in place.
+- **Skills (§6.10):** `skills/<Name>/Skill.md` — Markdown with a machine-readable YAML frontmatter block (name/purpose/whenToUse/taskTypes/implementedBy) plus Input contract / Validation rules / Safety sections. Adding a skill = adding a folder; no code registration for discovery.
 
 #### Writing, reconciliation and Git
 
@@ -521,10 +534,28 @@ CREATE TABLE counters (
   id TEXT PRIMARY KEY, value INTEGER, fetched_at TEXT, stale INTEGER DEFAULT 0, source TEXT   -- v6: who produced the value
 );
 
+-- Phase 10 (schema v7): request pipeline & skills (§6.10)
+CREATE TABLE requests (
+  id TEXT PRIMARY KEY, task_type TEXT NOT NULL, path TEXT NOT NULL,
+  external_id TEXT, status TEXT NOT NULL,       -- requested | proposed | approved | completed | rejected | failed
+  priority TEXT, subject TEXT, created_at TEXT, updated_at TEXT
+);
+CREATE TABLE request_actions (
+  id TEXT PRIMARY KEY, request_id TEXT REFERENCES requests(id),
+  skill TEXT NOT NULL, status TEXT NOT NULL,    -- proposed | approved | rejected | executed | failed
+  summary TEXT, approved_at TEXT, executed_at TEXT, outcome TEXT
+);
+CREATE TABLE skills (
+  name TEXT PRIMARY KEY, path TEXT NOT NULL, purpose TEXT, when_to_use TEXT,
+  task_types TEXT, implemented_by TEXT NOT NULL
+);
+
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
 ```
 
 The cache also stores a per-record source hash/revision where needed to detect stale or externally changed records. FTS5 tables and embedding indexes are cache artifacts and are rebuilt with the rest of the index.
+
+**Schema v7 (Phase 10):** `requests`, `request_actions` and `skills` are added; the legacy proposal mirrors (`wiki_inbox`, `voice_proposals`, the `todo_actions` table and the todo's `actions:` frontmatter) are **retired** — the pipeline (§6.10) is the single proposal store, and its UIs render from `request_actions`. All retired tables were rebuildable cache artifacts; no durable data is lost (the migration moves pending legacy proposals into request data folders — see §16).
 
 ### 6.8 Scheduler, JIRA, Wiki, Actions
 
@@ -546,12 +577,89 @@ The cache also stores a per-record source hash/revision where needed to detect s
 
 The registry is extensible; every proposal shows its handler and outcome on the todo.
 
+**Phase 10 (§6.10):** every handler becomes a v1 skill — exposed as a `skills/<Name>/Skill.md` contract (frontmatter `implementedBy` = handler id) with per-skill Validation rules and Safety sections. The registry stays the executor's resolution target; outcomes are logged into the request's `log.jsonl` and onto the owning record.
+
 ### 6.9 Config & secrets
 
 - Config: `%APPDATA%\Eva\config.json` (user) + `appsettings.json` defaults in the install directory.
 - Secrets (Graph tokens, JIRA token, Azure keys): Windows Credential Manager / DPAPI. Never plaintext.
   - LLM API key: `cmdkey /generic:Eva/llm/openaiCompat/apiKey /user:eva /pass` (PowerShell/cmd; prompts for the key), remove with `cmdkey /delete:Eva/llm/openaiCompat/apiKey`; restart Eva. The `EVA_LLM_API_KEY` environment variable overrides it.
 - Logging: Serilog, rolling files under `%LOCALAPPDATA%\Eva\logs`, level `Information` by default.
+
+### 6.10 Request pipeline & skills (SPECS2 integration, Phase 10)
+
+Eva adopts the AIWorkFlow concept from **`SPECS2.md`** (repo root — kept as the reference document) **semantically**: its file contracts become the vault format and its workflow rules bind, but its four-process split does **not**. Collector/Proposer/ReviewApp/Executor are in-process services of the existing host (scheduler-driven, vault-first writes, SSE events); the file contract stays verbatim so the acceptance criteria hold — every stage is inspectable with plain tooling, restarts lose nothing, transitions are atomic.
+
+#### Directory contract (vault)
+
+```text
+requests/
+└── <TaskType>/                        # PascalCase, one folder per request type
+    ├── config.json                    # adapter selection + settings (below)
+    ├── Workflow/
+    │   ├── 01-Requests/               # pointer files: yyyy-MM-dd-#####.ptr
+    │   ├── 02-AiActionProposals/      # pointer files: yyyy-MM-dd-#####.ptr
+    │   └── 03-ApprovedActions/        # pointer files: yyyy-MM-dd-#####-action-NN.ptr
+    └── Data/
+        ├── .seen.json                 # dedup index: externalId → request id
+        └── yyyy/MM/dd/#####/          # ONE folder per request — the permanent record
+            ├── attachments/           # inbound/outbound binaries, never modified later
+            ├── metadata.json          # current state only (no history)
+            ├── request.md             # human/LLM-readable request description
+            ├── proposal.md            # AI-generated proposal summary + frontmatter
+            ├── action-NN.md           # one file per proposed action
+            └── log.jsonl              # append-only event trail — single source of truth
+skills/
+└── <SkillName>/Skill.md               # action contract, user-extensible (frontmatter + sections)
+Agents.md                              # global LLM policy — persona, output contract, safety
+```
+
+Binding rules (SPECS2 §2–§4, adopted verbatim):
+
+- **Pointer files:** `.ptr`, UTF-8, exactly one line — the relative path to the data folder. Moved between workflow folders by atomic rename, never edited in place. A pointer exists in **exactly one** workflow folder at a time; its location IS the status (`requested` → `proposed` → `approved`).
+- **Ownership:** each workflow folder has exactly one writer (producer) and one reader (consumer): `01` Collector→Proposer, `02` Proposer→ReviewApp, `03` ReviewApp→Executor.
+- **No `04-Completed`:** the executor deletes the pointer once all actions are terminal; the data folder is **never deleted** — it is the permanent audit record.
+- **Request id:** `yyyy-MM-dd-#####` — sequence zero-padded per task type per day, assigned by the collector; action pointers append `-action-NN`.
+- **`metadata.json`:** current state only (`id`, `taskType`, `externalId`, `source{kind,reference,url}`, `createdAt`, `status`, `priority`, `subject`, `participants`); immutable except `status`. Events never go here — they live in `log.jsonl`.
+- **`log.jsonl`:** append-only JSON Lines (`{"at","actor","event",...}`; actors: `collector`, `proposer`, `user`, `executor`; events dotted: `request.created`, `proposal.created`, `request.approved`, `action.executed`, …). A half-written last line (crash mid-write) is detected by JSON parse failure and truncated on next read.
+- **`action-NN.md`:** YAML frontmatter (`id`, `skill`, `status: proposed|approved|rejected|executed|failed`, `approvedAt`, `executedAt`) + Summary + YAML payload + Result section (filled by the executor).
+- **Conventions:** UTF-8 no BOM, LF, ISO 8601 timestamps with offset (SPECS2 §8).
+
+#### Adapters & per-type configuration (SPECS2 §5.1)
+
+`requests/<Type>/config.json` fully describes collection: `taskType` (must match the folder name), `adapter` (built-in engine: `graph`, `jira`, `gitlab`, `manual`, `custom`), `pollIntervalMinutes` (overrides the default), and `settings` (adapter-specific, e.g. JQL / mailbox folder / channel ids). Adapters are implemented once and parameterized by config — a new Jira project or monitored channel is a new `config.json`, never new code. Secrets are **never** in config: only named references resolved through `ISecretStore` (§6.9). The collector validates every config at startup; invalid configs are logged and skipped — the rest of the system keeps running.
+
+**Deduplication (SPECS2 §5.1.1):** every request carries a flat namespaced `externalId` (`graph:inbox:<msgId>`, `jira:comment:<KEY>:<commentId>`, `manual:<uuid>`, …) identifying the *specific event*. The collector keeps `Data/.seen.json` (externalId → request id), prunes entries beyond a retention window (default 90 days) and rebuilds the index from recent `metadata.json` files when missing/corrupt. Scheduled checks choose a `reReportPolicy` per adapter: deterministic (report once per condition) or dated (re-report every run).
+
+#### Proposer (in-process)
+
+Watches `01-Requests` (in-process trigger + debounce; no FileSystemWatcher bus). For each pointer: reads `request.md` + `metadata.json`, **discovers skills** (`skills/*/Skill.md` frontmatter, filtered by `taskTypes` including the current type, plus `[*]`), calls the LLM with `Agents.md` + the matching `Skill.md` contents + the request, and parses the structured response into `proposal.md` + `action-NN.md` stubs, appends `log.jsonl`, updates `metadata.json`, and moves the pointer to `02`. On LLM/parse failure the pointer stays in `01` with a retry counter; after N attempts it moves to `01-Requests/_failed/` (manual retry only) and the error is logged. Bounded by the same CTS discipline as the other LLM paths (15 s, deterministic fallback where a fallback exists).
+
+#### ReviewApp = Blazor Tab 5 (§5.5)
+
+The Requests tab lists stage-`02` pointers across all task types. For a selected request it shows `request.md` and every `action-NN`; the user can **refine** an action (edit → rewrite of `action-NN.md`), **approve** one or more actions (subset; `status: approved` + pointer → `03`), or **reject** the whole request (pointer deleted, `status: rejected`, data kept). Rejected action files stay in the data folder with `status: rejected`.
+
+#### Executor (in-process)
+
+Watches `03-ApprovedActions`. For each pointer: reads the data folder, finds all `action-NN.md` with `status: approved`, and executes them **sequentially per request** in `action-NN` order (bounded parallelism across requests). For each action it loads the skill's `Skill.md`, applies its **Validation rules + Safety** section, then resolves `implementedBy` to the registered handler (§6.8 table = the v1 skill implementations). Results are written into the action file (`status`, `executedAt`, Result section) and `log.jsonl`; the pointer is deleted when all actions are terminal. **Idempotency:** never re-execute an `executed` action; external side effects use the action id as idempotency key. Transient failures retry with exponential backoff (max 5 attempts per action per run); permanent failure sets `status: failed` + error, and the pointer is deleted only when no action is pending — otherwise it stays in `03` for manual retry. A global `_deadletter/` per stage catches repeatedly failing pointers (e.g. corrupt proposals).
+
+#### Skills system (SPECS2 §6)
+
+Separation of concerns: `Agents.md` = policy, `skills/` = discovery, `Skill.md` = contract. `Agents.md` never enumerates skills — the what/when of each skill lives only in its `Skill.md`, so there is a single source of truth that cannot drift.
+
+- **`Agents.md` (vault root):** persona, tone/language/privacy rules, the proposal output contract, general safety rules ("never propose sending to external domains without an explicit approval flag", "prefer `NoAction` when unsure"), and the pointer that skills are discovered at runtime. Loaded into every proposal prompt.
+- **`Skill.md` frontmatter:** `name` (must match the folder), `purpose` (LLM prompt), `whenToUse` (LLM prompt), `taskTypes` (`[*]` = all), `implementedBy` (executor resolution). Body sections: Input contract, Validation rules, Safety.
+- **Discovery:** the proposer scans at proposal time; the executor resolves at run time. **Adding a skill = adding a folder** — no `Agents.md` change, no config registration (only the implementation assembly must be registered in code for the executor).
+- **`NoAction`** ships as a built-in skill (explicit do-nothing proposal option).
+- Existing handlers migrate 1:1 as v1 skills: `todo.create`, `todo.schedule_reminder`, `wiki.create_entry`, `text.copy`, `url.open`, `mail.draft`, `teams.draft` (+ future `jira.*`, Phase 11).
+
+#### Attachments (SPECS2 §3.4.1 — integrated early per decision)
+
+Each data folder has an `attachments/` subfolder: sanitized original file names with `-1`/`-2` collision suffixes (never overwrite), referenced from `request.md`/`action-NN.md` with relative paths so the folder is self-contained. Size limit per task type in `config.json` (default: skip above 25 MB and record a placeholder note instead). Written by the collector (inbound) or executor (outbound), never modified afterwards, never deleted — part of the permanent audit trail. The executor validates every attachment path before use: it must resolve inside the request's own data folder (no traversal, no absolute paths, no `..`). **Privacy line (§6.1 stays intact):** incoming attachments are user data in the vault — committed to Git like every other vault record; the RAM-only rule continues to cover screen captures and microphone audio only.
+
+#### Counters & migration
+
+Counter tiles count the task type's `01-Requests` backlog (§5.6). **Migration is immediate replacement (no parallel stores):** every AI-proposed action in Eva becomes an action inside a request data folder; the legacy proposal stores are retired — the todo's `actions:` frontmatter, `wiki/inbox/` + `wiki_inbox` cache table, and `voice/proposals.json` + `voice_proposals` table — and their UIs (TODO proposal band, Wiki inbox band, voice suggestion band) render from pipeline stage `02` via `request_actions`. Pending legacy proposals are moved into request data folders by the migration (cache rebuild reconciles). The "ok, please do this" chat confirmation (§6.8/§16) keeps its binding semantics: it approves the conversation-bound pipeline action; unbound confirmations still execute nothing.
 
 ---
 
@@ -626,6 +734,19 @@ public interface IActionHandler
 {
     string Id { get; }                         // e.g. "jira.create_issue"
     Task<ActionOutcome> ExecuteAsync(ActionProposal proposal, CancellationToken ct = default);
+}
+
+// Phase 10 (§6.10) — request pipeline & skills:
+public interface IRequestCollector          // adapter engine: graph | jira | gitlab | manual | custom
+{
+    string AdapterId { get; }                // must match config.json "adapter"
+    Task<CollectedRequests> CollectAsync(TaskTypeConfig config, CancellationToken ct = default);
+}                                        // returns new items (externalId-deduped) for the collector to file
+
+public interface ISkill                     // one Skill.md, resolved via implementedBy → IActionHandler
+{
+    SkillManifest Manifest { get; }         // name, purpose, whenToUse, taskTypes, implementedBy
+    Task<SkillValidation> ValidateAsync(ActionPayload payload);   // Input contract + Safety rules
 }
 ```
 
@@ -711,6 +832,8 @@ Eva/
 │   │   │   ├── Llm/              (M365Graph, GitHubCopilot, OpenAiCompat, Mock)
 │   │   │   ├── Voice/            (sidecar client)
 │   │   │   ├── Counters/         (Mail, Teams, Jira, RoadmapReady)
+│   │   │   ├── Requests/         (§6.10 pipeline: collector/adapters, proposer, executor, store)
+│   │   │   ├── Skills/           (§6.10 Skill.md discovery + validation; handlers stay in Actions/)
 │   │   │   ├── Storage/          (Git vault repositories, SQLite/FTS5 cache)
 │   │   │   ├── Worklog/          (pipeline stage 0/1, rule engine, segments)
 │   │   │   ├── Actions/          (ActionHandler registry)
@@ -774,8 +897,9 @@ Eva/
 | **7 — Windows switch** | Move to the Windows work machine; verify backend + Avalonia shell + Blazor UI unchanged; platform-specific config paths (`%APPDATA%`, `%LOCALAPPDATA%`), Credential Manager secrets | Eva runs on Windows with the Linux implementation intact |
 | **8 — Windows capture & audio** | `IScreenCaptureProvider` WGC implementation, `IAudioCaptureProvider` (NAudio/WASAPI mic + system-audio loopback), screen-recording toggle, full 60 s automatic worklog tick (stage 0 window titles + stage 1 WGC snapshots), Screen attachment button, Partial-screenshot overlay (shell) + backend crop | 60 s tick stable over a workday; region capture works; VRAM policy holds |
 | **9 — Windows providers** | M365GraphProvider (MSAL + Graph: mail/Teams counters, Copilot chat, wiki entry creation), GitHubCopilotProvider; provider selection by platform/config; Graph-based action handlers (`mail.draft`, `teams.draft`) | Counters live; Copilot question answered with M365 context; wiki proposal enters Inbox and an approved entry is committed; GitHub Copilot chat works |
-| **10 — JIRA integration** | JIRA client (REST v3, PAT: counters, issue create/transition/assign, sprint context), `jira.create_issue` handler, Roadmap Ready counter | Todo suggestion executes end-to-end (e.g., JIRA issue created) |
-| **11 — Polish & distribution** | Inno Setup installer, code signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
+| **10 — Requests pipeline & skills (SPECS2 integration)** | Request domain in the vault (§6.10): pointer workflow folders, data folders (`metadata.json`/`request.md`/`log.jsonl`/`action-NN.md`/`attachments/`); config-driven adapters (`graph`/`jira`/`manual`/`custom` first) with `externalId` dedup + `.seen.json`; skill contracts (`skills/*/Skill.md`, `Agents.md` policy) + 1:1 migration of the existing handlers; **immediate replacement** of the todo-proposal / wiki-inbox / voice-suggestion stores by the pipeline; Blazor Requests tab (refine/approve/reject); attachments with size limit + path validation; counter tiles = `01-Requests` backlog (§5.6). Cross-platform — verified on Linux with mock/graph-fake adapters; real Graph traffic verified on Windows | An incoming item (mock adapter + manual) travels requested → proposed → approved → executed with a complete `log.jsonl` trail; a new task type works with only `config.json` + `Skill.md` (no code); restarting mid-flight loses nothing and duplicates no side effect; legacy pending proposals migrated |
+| **11 — JIRA integration** | JIRA client (REST v3, PAT: counters, issue create/transition/assign, sprint context), `jira` adapter task types (`JiraTickets`, `RoadmapReady` via JQL config), `jira.create_issue`/`jira.comment` skills, Roadmap Ready counter tile | **A new Jira task type runs with only `config.json` + skill files — proving §6.10 extensibility**; todo suggestion executes end-to-end (JIRA issue created) |
+| **12 — Polish & distribution** | Inno Setup installer, code signing, i18n EN, offline installer, error handling, docs | `Eva-Setup.exe` installs cleanly on the target machine |
 
 ---
 
@@ -796,6 +920,7 @@ Eva/
 | 11 | **.NET 10 Avalonia single-file publish** | Test early (self-contained, `PublishSingleFile`); two-file publish as fallback; verify tray (StatusNotifierItem) and always-on-top on the target Linux compositor (KDE: window rules as fallback) |
 | 12 | **Continuous mic/system-audio recording in corporate environment** | Off by default, visible indicator, transcripts local; check meeting-recording policy (open question) |
 | 13 | **Nemotron embedding license and provenance** | The selected GGUF repository is an independent conversion under OpenMDW-1.1, not an official NVIDIA GGUF release; verify the license for Eva's deployment and retain the repository revision, SHA-256 and notices |
+| 14 | **Attachment vault growth + third-party data in incoming mail (Phase 10, §6.10)** | Incoming request attachments are committed to Git like every vault record. Mitigations: per-task-type size limit (default 25 MB, placeholder note instead of the file), retention/pruning config, path validation in the executor; §6.1 RAM-only stays scoped to captures. Revisit compression of data folders older than one year (SPECS2 §7.4) if the vault grows |
 
 ---
 
@@ -899,6 +1024,12 @@ Eva/
 | **Screenshot attachments stay in the backend (Phase 8)** | `POST /api/capture/screen` returns metadata and an id; pixels sit in a RAM store (max 4, 10 min) and are consumed by the one chat turn that references the id. Clients never receive the image; the vault gets metadata only |
 | **`worklog:stage1Capture` default is per platform (Phase 8)** | Unset = on for Windows (WGC), off on Linux (XGetImage broken). No screenshot is taken while `vision:enabled=false` (default); `/api/state` then reports `captureAvailable=false` with that reason. Idle on Windows = no input for `idleAfterSeconds` or a locked/disconnected session |
 | **Temporary M365 test-token mode (2026-12-24, §6.4/§9)** | `m365:testTokenMode` (default off, Windows only, needs `m365:enabled`) replaces MSAL with a pasted Graph Explorer access token, held in RAM only, entered in a widget dialog (`POST /api/m365/test-token`, write-only; optional start value `EVA_M365_ACCESS_TOKEN`). Only a 401 invalidates it. A test seam, not the production flow. Limitations: short-lived token, no refresh, no local API token (another local process could set one), no broker/MSAL or app-registration validation |
+| **SPECS2 (AIWorkFlow) adopted semantically, not as a four-process split (Phase 10, §6.10)** | `SPECS2.md` (repo root) describes a folder-driven workflow bus with Collector/Proposer/ReviewApp/Executor as separate processes. Eva is a single host: the FILE CONTRACT is adopted verbatim (pointer workflow folders `01/02/03`, per-request data folders with `metadata.json`/`request.md`/`log.jsonl`/`action-NN.md`, single-writer/reader ownership, atomic-rename transitions, append-only audit, restart safety) but the services run in-process (scheduler-driven, vault-first writes, SSE). Rationale: same inspectability/recovery guarantees without duplicating Eva's host, cache and UI plumbing |
+| **Legacy proposal stores are replaced immediately, not run in parallel (Phase 10)** | The todo `actions:` frontmatter, `wiki/inbox/` + `wiki_inbox` table and `voice/proposals.json` + `voice_proposals` table are retired in Phase 10: every AI-proposed action lives in a request data folder (`action-NN.md`), and the TODO/Wiki/voice UI bands render from pipeline stage `02` via `request_actions`. Pending legacy proposals are migrated into request data folders; all retired stores were rebuildable or movable, so no durable data is lost. Decision rationale: one proposal machinery = one audit trail, no drift between parallel stores |
+| **Skills and Agents.md live in the vault (Phase 10, §6.10)** | `skills/<Name>/Skill.md` + `Agents.md` sit in the Git vault (not the app directory): users can add/extend skills and policy without a release, changes are versioned and portable, and the proposer/executor read them at runtime. `implementedBy` resolves to code-registered handlers — discovery needs no registration, execution does |
+| **Counter tiles count the `01-Requests` backlog (Phase 10, §5.6)** | User decision 2026-12-24: counter policy follows the number of pointer files in the task type's `01-Requests` folder — one source of truth, no drift between "unread" (Graph aggregate) and "awaiting processing" (pipeline). Adapters still fetch per item (graph/jira); the tile is derived from the vault, not from a separate aggregate query. Semantic change vs. Phase 9 (mail tile was `unreadItemCount`): a mail stops counting once proposed, and a failed adapter shows the last known backlog stale |
+| **Roadmap renumbered: Phase 10 = Requests pipeline & skills, JIRA → 11, Polish → 12 (Phase 10)** | The pipeline lands before JIRA so JIRA becomes the first config-driven adapter — proving §6.10's extensibility criterion (new task type = `config.json` + `Skill.md`, no code) with a real source. Phase 10 is cross-platform (Linux-verified with mock/fake adapters); real Graph/Jira traffic is Windows-verified in Phase 11 |
+| **Incoming attachments enter the vault early, with limits + path validation (Phase 10, §6.10/§15 risk 14)** | User decision 2026-12-24: attachments (SPECS2 §3.4.1) ship with the pipeline, not deferred — sanitized names, `-1`/`-2` collision suffixes, per-type size limit (default 25 MB → placeholder note), executor-side path validation (no traversal/absolute/`..`), permanent audit record. Privacy line kept explicit: §6.1 RAM-only stays scoped to screen captures and microphone audio; incoming attachments are user data like any vault record |
 
 ---
 
@@ -927,6 +1058,7 @@ The decisions from the 2026-12-20 clarification session are recorded in the Deci
 Resolved/removed from the open-question list:
 
 - Feature list; Teams unread semantics; action-handler scope; Azure OpenAI priority; JIRA project/base URL; Git vault; code signing (removed); counter click behavior; recording policy; template editing UX; and Blazor rendering mode.
+- SPECS2 §11 open questions (Phase 10): **ReviewApp UI** — decided: the Blazor Requests tab (§5.5 Tab 5 / §6.10); **Proposer LLM provider/model** — decided: the existing provider abstraction (§6.3, config-selected, MockProvider default per §13). Remaining SPECS2 items (`.ptr` extension, no `04-Completed`, wiki in the repo) are adopted as written (§6.10).
 
 ## 19. Future Ideas / Exploration
 

@@ -328,6 +328,27 @@ yourself.
   5 skip — QA PASS** (the tokenmode popup driver is Windows-only by design; the
   endpoint's API surface is covered by `M365TestTokenTests` + the existing
   `m365-default-off` check). No sidecar changes.
+- **Phase 10 started (2026-12-24): SPECS2 (AIWorkFlow) integration — spec pass 10A done.**
+  Decisions (user, 2026-12-24): **semantic adoption** — SPECS2's file contracts bind
+  (pointer workflow folders `01-Requests`/`02-AiActionProposals`/`03-ApprovedActions`,
+  per-request data folders with `metadata.json`/`request.md`/`log.jsonl`/`action-NN.md`/
+  `attachments/`, single-writer/reader ownership, atomic-rename transitions) but NO
+  four-process split — Collector/Proposer/ReviewApp/Executor run in-process; **immediate
+  replacement** of the legacy proposal stores (todo `actions:` frontmatter, `wiki/inbox/`,
+  `voice/proposals.json` → pipeline `action-NN.md` + stage-02 views; pending ones migrated);
+  **Skills + Agents.md live in the vault** (`skills/<Name>/Skill.md`, user-extensible,
+  `implementedBy` → code-registered handlers); **attachments early** (25 MB default limit,
+  sanitized names, executor path validation); **counter tiles = `01-Requests` backlog count**
+  per task type. SPECS.md updated: §5.5 Tab 5 (Requests/ReviewApp) + Tab 1/4 re-pointed,
+  §5.6 counter policy, §6.7 vault layout + record formats + cache schema v7 (`requests`,
+  `request_actions`, `skills`; legacy mirrors retired), §6.8 handler→skill note, new **§6.10
+  Request pipeline & skills** (the binding contract; `SPECS2.md` at repo root stays the
+  reference), §7 `IRequestCollector`/`ISkill`, §12 `Services/Requests|Skills`, §14 renumbered
+  (**10 = Requests pipeline & skills, 11 = JIRA — first config-driven adapter proving
+  extensibility, 12 = Polish**), §15 risk 14 (attachment vault growth), §16 six new rows,
+  §18 SPECS2 §11 questions resolved. Next: **10B request core** (backend-engineer: domain
+  model, vault writer, state machine, cache v7, REST/SSE, migration of pending legacy
+  proposals), then 10C skills, 10D review UI, 10E adapters/attachments, 10F harness+QA.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run
