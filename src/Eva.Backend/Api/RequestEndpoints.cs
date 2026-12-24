@@ -189,9 +189,12 @@ public static class RequestEndpoints
         });
 
         // -- E2E seam (§13, requests:e2e:enabled — DEFAULT OFF) ----------------------------------------------
-        //    Deterministic propose/execute so the QA harness can run the whole pipeline
-        //    without models or adapters (voicetodo:e2e precedent). Disabled → 404 (the
-        //    seam is not part of the production surface).
+        //    /propose stays the deterministic transition driver (QA harness runs the
+        //    whole pipeline without models or adapters — voicetodo:e2e precedent);
+        //    /execute drives the REAL executor (10D-1: runtime skill resolution →
+        //    §6.8 handlers with SPECS2 §7.3 retry/backoff — the E2E proposals' NoAction
+        //    sentinel executes as a no-op, real skills execute for real).
+        //    Disabled → 404 (the seam is not part of the production surface).
         api.MapPost("/requests/{taskType}/{id}/propose", async (
             string taskType,
             string id,
@@ -287,15 +290,18 @@ public static class RequestEndpoints
         api.MapPost("/requests/{taskType}/{id}/execute", async (
             string taskType,
             string id,
-            RequestPipelineService requests,
+            RequestExecutorService executor,
             CancellationToken ct) =>
         {
-            if (!requests.E2eEnabled)
+            if (!executor.E2eEnabled)
                 return Results.NotFound(new { error = "request pipeline e2e seam is disabled (requests:e2e:enabled)" });
 
             try
             {
-                var record = await requests.ExecuteApprovedAsync(taskType, id, ct);
+                // The REAL executor (10D-1): processes every action pointer of the request
+                // (resolution → §6.8 handler, SPECS2 §7.3 retry/backoff) and returns the
+                // final record (completed/failed, or the last applied state).
+                var record = await executor.ExecuteRequestAsync(taskType, id, ct);
                 return Results.Json(ToStateDto(record));
             }
             catch (ArgumentException ex)

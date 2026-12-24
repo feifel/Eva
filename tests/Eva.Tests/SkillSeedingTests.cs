@@ -51,7 +51,9 @@ public sealed class SkillSeedingTests : IDisposable
     public async Task Seed_ExistingSkills_AreNeverOverwritten_EditedSkillSurvives()
     {
         // A user's edited skill + a custom skill already in the vault (+ Agents.md, so
-        // the seed run has nothing left to write at all).
+        // the seed run has nothing left to write for THOSE files). MINOR-3 repair
+        // policy: the MISSING defaults are still added (a non-empty skills/ folder no
+        // longer wedges the vault) — the user's files are never touched.
         await _rig.Vault.WriteRecordAsync("Agents.md", AgentsMdDefaults.Content, "agents: seed");
         await _rig.Vault.WriteRecordAsync("skills/todo.create/Skill.md",
             """
@@ -74,11 +76,60 @@ public sealed class SkillSeedingTests : IDisposable
 
         var seeded = await _rig.Seeder.SeedDefaultsAsync();
 
-        Assert.Equal(0, seeded); // skills exist → the whole skill seeding is skipped
+        // 7 of the 8 defaults are missing (todo.create is the user's edited copy) —
+        // Agents.md already exists → 7 files written by the repair.
+        Assert.Equal(7, seeded);
         var edited = await File.ReadAllTextAsync(_rig.Vault.Resolve("skills/todo.create/Skill.md"));
-        Assert.Contains("MY CUSTOM PURPOSE", edited, StringComparison.Ordinal); // preserved
+        Assert.Contains("MY CUSTOM PURPOSE", edited, StringComparison.Ordinal); // preserved — never overwritten
         Assert.True(File.Exists(_rig.Vault.Resolve("skills/MyOwn/Skill.md"))); // untouched
-        Assert.False(File.Exists(_rig.Vault.Resolve("skills/url.open/Skill.md"))); // no partial seeding
+        Assert.True(File.Exists(_rig.Vault.Resolve("skills/url.open/Skill.md"))); // the repair added it
+        Assert.True(_rig.Seeder.HasAnySkill());
+    }
+
+    [Fact]
+    public async Task Seed_PartialDefaultSet_IsRepaired_Idempotently()
+    {
+        // Review 10C-MINOR-3 (the crash-window case): skills/ holds a PARTIAL set of
+        // defaults (e.g. a seed run interrupted after 2 of 8). The old all-or-nothing
+        // check saw "skills not empty" and never repaired — the vault was wedged
+        // forever. The repair adds ONLY the missing default contracts; user files are
+        // untouched; a second run is a no-op.
+        await _rig.Vault.WriteRecordAsync("skills/todo.create/Skill.md",
+            """
+            ---
+            name: todo.create
+            purpose: user-edited contract
+            whenToUse: my rule
+            taskTypes: [Mails]
+            implementedBy: todo.create
+            ---
+            """, "skills: user edit");
+        await _rig.Vault.WriteRecordAsync("skills/url.open/Skill.md",
+            """
+            ---
+            name: url.open
+            purpose: user-relocated contract
+            whenToUse: my rule
+            taskTypes: [Mails]
+            implementedBy: url.open
+            ---
+            """, "skills: pre-existing");
+
+        var seeded = await _rig.Seeder.SeedDefaultsAsync();
+
+        // 6 missing defaults (8 - 2 existing) + Agents.md = 7 files.
+        Assert.Equal(7, seeded);
+        var todo = await File.ReadAllTextAsync(_rig.Vault.Resolve("skills/todo.create/Skill.md"));
+        Assert.Contains("user-edited contract", todo, StringComparison.Ordinal); // user file preserved
+        var url = await File.ReadAllTextAsync(_rig.Vault.Resolve("skills/url.open/Skill.md"));
+        Assert.Contains("user-relocated contract", url, StringComparison.Ordinal); // user file preserved
+
+        foreach (var missing in SkillDefaults.All.Where(s => s.Name is not ("todo.create" or "url.open")))
+            Assert.True(File.Exists(_rig.Vault.Resolve($"skills/{missing.Name}/Skill.md")),
+                $"{missing.Name} must be repaired");
+
+        // Idempotent: everything exists now → a second run writes nothing.
+        Assert.Equal(0, await _rig.Seeder.SeedDefaultsAsync());
     }
 
     [Fact]

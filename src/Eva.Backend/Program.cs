@@ -104,6 +104,12 @@ try
     builder.Services.AddSingleton<IRecordHashStore>(sp => new SqliteRecordHashStore(sp.GetRequiredService<EvaCache>()));
     builder.Services.AddSingleton(sp => new VaultStore(paths.VaultDir, hashes: sp.GetRequiredService<IRecordHashStore>()));
     builder.Services.AddSingleton<VaultCacheBuilder>();
+    // Explicit completion signal for the async startup reconciliation below (review
+    // 10D-m7): tests that corrupt/inspect cache state wait for it instead of guessing
+    // a proxy table — the rebuild replaces every rebuildable cache table from the
+    // vault and would otherwise repair such state mid-assertion.
+    var startupRebuildSignal = new StartupRebuildSignal();
+    builder.Services.AddSingleton(startupRebuildSignal);
     builder.Services.AddSingleton<TemplateStore>();
     builder.Services.AddSingleton<ConversationStore>();
 
@@ -318,7 +324,7 @@ try
         sp.GetRequiredService<WikiService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiDraftService>()));
 
-    // -- Request pipeline core (§6.10, Phase 10B + 10C) -----------------------------------------------
+    // -- Request pipeline core (§6.10, Phase 10B + 10C + 10D) --------------------------------------------
     //    The in-process state machine over the SPECS2 file contract: pointer workflow
     //    folders (01/02/03) + per-request data folders (metadata.json/request.md/
     //    log.jsonl/action-NN.md) in the Git vault — vault-first, one commit per
@@ -326,9 +332,10 @@ try
     //    (todo actions:/wiki inbox/voice proposals) stay untouched until the 10D
     //    switch-over. Phase 10C adds the real proposer (vault skill contracts +
     //    Agents.md policy + the configured LLM provider, MockProvider default per §13)
-    //    and its trigger loop; the config-gated requests:e2e seam (DEFAULT OFF, §13)
-    //    exposes the deterministic propose/execute path so the pipeline is testable/
-    //    demoable without models. No adapters, no executor handlers yet (10D+/11).
+    //    and its trigger loop; Phase 10D-1 adds the real executor (runtime skill
+    //    resolution → §6.8 handler registry, SPECS2 §7.3 retry/backoff + dead-letter);
+    //    the config-gated requests:e2e seam (DEFAULT OFF, §13) exposes the pipeline
+    //    drives so it stays testable/demoable without models. No adapters yet (10E/11).
     builder.Services.AddSingleton(sp => RequestOptions.Bind(sp.GetRequiredService<IConfiguration>()));
     builder.Services.AddSingleton<RequestRepository>();
     builder.Services.AddSingleton(sp => new RequestVaultStore(
@@ -374,6 +381,34 @@ try
         sp.GetRequiredService<RequestOptions>().ProposeScanSeconds,
         enabled: sp.GetRequiredService<RequestOptions>().ProposeLoopEnabled,
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestProposerLoopService>()));
+
+    // -- Executor (§6.10/SPECS2 §7, Phase 10D-1) ---------------------------------------------------------
+    //    Real execution: for every action pointer in 03-ApprovedActions the skill is
+    //    resolved AT RUN TIME (vault contracts — "adding a skill = adding a folder"),
+    //    bridged into the §6.8 handler form (thin: Summary→Title, Payload→Body+Context,
+    //    handler validation stays authoritative) and executed with SPECS2 §7.3 failure
+    //    handling (exponential backoff, max 5 attempts per action per run; permanent
+    //    failures are terminal until a manual retry). The handler leg runs OUTSIDE the
+    //    pipeline gate (bounded backoff sleeps must not serialize the workflow); the
+    //    gated, conflict-checked apply is RequestPipelineService.ApplyExecutionAsync.
+    //    Unprocessable pointers dead-letter into 03-ApprovedActions/_deadletter/.
+    builder.Services.AddSingleton(sp => new RequestExecutorService(
+        sp.GetRequiredService<RequestVaultStore>(),
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<Eva.Backend.Services.Skills.SkillDiscoveryService>(),
+        sp.GetRequiredService<ActionHandlerRegistry>(),
+        sp.GetRequiredService<RequestOptions>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestExecutorService>()));
+
+    //    Trigger loop — the proposer-loop pattern: requests:executeScanSeconds
+    //    (default 10, clamped 1..3600). Live by default: the v1 handlers are
+    //    local/deterministic (todo/wiki file writes, clipboard, URL). Kill-switch:
+    //    requests:executeLoop:enabled=false (the test factory uses it).
+    builder.Services.AddHostedService(sp => new RequestExecutorLoopService(
+        sp.GetRequiredService<RequestExecutorService>(),
+        sp.GetRequiredService<RequestOptions>().ExecuteScanSeconds,
+        enabled: sp.GetRequiredService<RequestOptions>().ExecuteLoopEnabled,
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestExecutorLoopService>()));
 
     // -- Wiki embeddings (§6.7 contract, Phase 6 Unit 2) -------------------------------------------
     //    DEFAULT OFF — matches the vision:enabled=false precedent (§13: the app runs
@@ -623,6 +658,13 @@ try
         catch (Exception ex)
         {
             Log.Warning(ex, "Vault/cache startup reconciliation failed — continuing with empty cache");
+        }
+        finally
+        {
+            // Review 10D-m7: signal completion on BOTH outcomes — a failed rebuild
+            // degrades to the empty-cache state (logged above) and must never hang
+            // waiters (tests wait on StartupRebuildSignal.Completed).
+            startupRebuildSignal.MarkCompleted();
         }
     });
 

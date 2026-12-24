@@ -17,21 +17,32 @@ namespace Eva.Tests;
 /// and the drain is capped at 5 s, so shutdown is prompt.
 ///
 /// <para>
-/// The probe uses its OWN <see cref="WebApplicationFactory{TEntryPoint}"/> instance in
-/// a DisableParallelization collection: the test STOPS the host (which would break any
-/// factory shared with other tests), and the process-global EVA_* env vars must not
-/// race the shared eva-api fixture.
+/// The probe uses its OWN <see cref="WebApplicationFactory{TEntryPoint}"/> instance: the
+/// test STOPS the host (which would break any factory shared with other tests). It joins
+/// the <c>eva-api</c> collection: the process-global EVA_* env vars are the hermeticity
+/// seam of EVERY host in the suite (EvaPaths reads them directly — no IConfiguration
+/// layer), so this probe's swap must be SERIALIZED with the shared fixture and the
+/// derived-host tests (OwnDirectories) — a parallel swap let a derived host boot into
+/// the probe's directories and share its vault/cache (the startup rebuild then repaired
+/// rows the derived test had corrupted — flaky 409/200). Save/restore (not null-out)
+/// keeps the fixture's values intact for hosts that boot later.
 /// </para>
 /// </summary>
-[Collection("sse-shutdown-probe")]
+[Collection("eva-api")]
 public sealed class SseShutdownTests : IAsyncLifetime
 {
     private WebApplicationFactory<Program> _factory = null!;
     private string _root = string.Empty;
+    private Dictionary<string, string?> _previous = new();
 
     public async Task InitializeAsync()
     {
         _root = Path.Combine(Path.GetTempPath(), $"eva-sse-shutdown-{Guid.NewGuid():N}");
+        foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT" })
+        {
+            _previous[key] = Environment.GetEnvironmentVariable(key);
+        }
+
         Environment.SetEnvironmentVariable("EVA_CONFIG_DIR", Path.Combine(_root, "config"));
         Environment.SetEnvironmentVariable("EVA_DATA_DIR", Path.Combine(_root, "data"));
         Environment.SetEnvironmentVariable("EVA_VAULT_DIR", Path.Combine(_root, "vault"));
@@ -42,8 +53,8 @@ public sealed class SseShutdownTests : IAsyncLifetime
 
     public Task DisposeAsync()
     {
-        foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT" })
-            Environment.SetEnvironmentVariable(key, null);
+        foreach (var (key, value) in _previous)
+            Environment.SetEnvironmentVariable(key, value);
         TestDirectory.Delete(_root);
         return _factory.DisposeAsync().AsTask();
     }
@@ -120,6 +131,3 @@ public sealed class SseShutdownTests : IAsyncLifetime
             $"the SSE stream ended only after {sw.Elapsed.TotalSeconds:0.#} s");
     }
 }
-
-[CollectionDefinition("sse-shutdown-probe", DisableParallelization = true)]
-public sealed class SseShutdownProbeCollection;

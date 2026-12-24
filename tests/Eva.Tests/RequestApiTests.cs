@@ -348,17 +348,44 @@ public sealed class RequestApiTests
             var repository = host.Services.GetRequiredService<RequestRepository>();
             Assert.True(requests.E2eEnabled); // the derived host's gate is ON
 
+            // Wait for the derived host's async startup reconciliation (Program.cs:
+            // `_ = Task.Run(Reconcile → CommitPending → RebuildFromVault)`) to LAND —
+            // the rebuild replaces the cache mirror from the vault in one transaction
+            // and would otherwise repair the corrupted row below mid-assertion (the
+            // 409-mapping flake: under load the rebuild lands between the corruption
+            // and the execute call, turning the expected 409 into a 200). The host
+            // signals completion EXPLICITLY (StartupRebuildSignal, review 10D-m7 —
+            // no polling, no fragile proxy table).
+            var signal = host.Services.GetRequiredService<StartupRebuildSignal>();
+            try
+            {
+                await signal.Completed.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            catch (TimeoutException)
+            {
+                Assert.Fail("the host's startup cache rebuild did not complete within 30 s " +
+                            "(StartupRebuildSignal never marked complete)");
+            }
+
             var created = await requests.CreateAsync(new CreateRequestInput(
                 "ApiShape", "shape check", null, null, null, null));
-            // Drive to proposed so both endpoints would otherwise be legal steps.
+            // Drive to APPROVED so the execute endpoint has a real 03 pointer to process
+            // (the VaultException must surface from the gated apply, not from a missing
+            // pointer — the executor's pointer check would short-circuit first).
             await requests.ProposeAsync("ApiShape", created.Id,
                 [new ProposeActionInput("NoAction", "seed")]);
+            await requests.ApproveAsync("ApiShape", created.Id, null);
 
             // Corrupt the cache mirror's path → every transition's context load hits a
             // vault-level VaultException (EnsureDataPath refuses the non-canonical path).
             var row = await repository.GetAsync("ApiShape", created.Id);
             Assert.NotNull(row);
             await repository.UpsertAsync(row! with { Path = "evil/path" });
+
+            // Precondition: the corruption is visible to the host's own reads (a
+            // silent no-op would make the 409 asserts below vacuous).
+            var check = await repository.GetAsync("ApiShape", created.Id);
+            Assert.Equal("evil/path", check!.Path);
 
             var client = host.CreateClient();
 
@@ -390,13 +417,17 @@ public sealed class RequestApiTests
             "ApiPipeline", "Full HTTP-independent pipeline", "body", null, null, null));
 
         var proposed = await service.ProposeAsync("ApiPipeline", record.Id,
-            [new ProposeActionInput("WikiCreateEntry", "document the outcome")]);
+            [new ProposeActionInput("wiki.create_entry", "document the outcome")]);
         Assert.Equal(RequestStatus.Proposed, proposed.Status);
 
         var approved = await service.ApproveAsync("ApiPipeline", record.Id, null);
         Assert.Equal(RequestStatus.Approved, approved.Status);
 
-        var completed = await service.ExecuteApprovedAsync("ApiPipeline", record.Id);
+        // The REAL executor (10D-1) from the DI graph: wiki.create_entry is a seeded
+        // v1 skill contract (§13) resolving to the WikiInboxActionHandler — the
+        // execution runs for real (no stubs, no models).
+        var executor = _factory.Services.GetRequiredService<RequestExecutorService>();
+        var completed = await executor.ExecuteRequestAsync("ApiPipeline", record.Id);
         Assert.Equal(RequestStatus.Completed, completed.Status);
 
         // Terminal state: no pointer anywhere, data folder kept, action executed.

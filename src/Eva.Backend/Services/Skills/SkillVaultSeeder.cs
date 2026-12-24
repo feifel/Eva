@@ -9,9 +9,12 @@ namespace Eva.Backend.Services.Skills;
 /// (TemplateStore.SeedDefaultsAsync precedent, §16: "Skills and Agents.md live in the
 /// vault"). Binding rules:
 /// <list type="bullet">
-///   <item><b>Skills:</b> seeded only when <c>skills/</c> holds NO <c>Skill.md</c> at
-///     all (the vault is the source of truth — a user who added/edited skills has taken
-///     ownership and is never overwritten; partial seeding would surprise).</item>
+///   <item><b>Skills:</b> every <c>SkillDefaults.All</c> contract whose folder does NOT
+///     exist yet is written (the vault is the source of truth — existing skill folders
+///     are user-owned and NEVER touched). A non-empty skills/ folder with missing
+///     defaults (partial seed / crash window / deleted folder — review 10C-MINOR-3) is
+///     REPAIRED: only the missing names are added, with a warning log; a pristine
+///     vault seeds everything quietly.</item>
 ///   <item><b>Agents.md:</b> seeded when the file is missing (independently of the
 ///     skills — policy and contracts evolve on their own).</item>
 ///   <item>One Git commit covers the whole seed (startup, not tick-paced — §6.7).</item>
@@ -36,9 +39,27 @@ public sealed class SkillVaultSeeder
     {
         var seeded = 0;
 
-        if (!HasAnySkill())
+        // Repair policy (review 10C-MINOR-3): the old all-or-nothing check
+        // ("skills/ empty → seed everything") wedged a vault whose skills/ folder held a
+        // PARTIAL set — a crash mid-seed (or a user who deleted one default folder) left
+        // the missing defaults stranded forever: HasAnySkill() was true, so nothing was
+        // ever written again. Detection: "skills/ not empty, but default names missing"
+        // → write ONLY the missing defaults (idempotent, ONE commit) and warn. A user
+        // edit is never touched — existing skill folders are owned by the user; only
+        // names from SkillDefaults.All that have no folder are added.
+        var existingNames = new HashSet<string>(StringComparer.Ordinal);
+        var skillsRoot = Path.Combine(_vault.RootPath, SkillsDirectory);
+        if (Directory.Exists(skillsRoot))
         {
-            foreach (var skill in SkillDefaults.All)
+            foreach (var dir in Directory.EnumerateDirectories(skillsRoot))
+                if (File.Exists(Path.Combine(dir, SkillFileName)))
+                    existingNames.Add(Path.GetFileName(dir));
+        }
+
+        var missing = SkillDefaults.All.Where(s => !existingNames.Contains(s.Name)).ToList();
+        if (missing.Count > 0)
+        {
+            foreach (var skill in missing)
             {
                 SkillNames.EnsureValid(skill.Name);
                 await _vault.WriteRecordAsync(
@@ -48,7 +69,15 @@ public sealed class SkillVaultSeeder
                     expectedHash: null, commit: false, ct: ct);
                 seeded++;
             }
-            _logger.LogInformation("skills: seeded {Count} v1 skill contracts", seeded);
+
+            if (existingNames.Count > 0)
+                _logger.LogWarning(
+                    "skills: repair — {Count} default contract(s) missing from a non-empty " +
+                    "skills/ folder (partial seed / crash window / deleted folder): {Names} — " +
+                    "added; existing skills untouched",
+                    missing.Count, string.Join(", ", missing.Select(s => s.Name)));
+            else
+                _logger.LogInformation("skills: seeded {Count} v1 skill contracts", seeded);
         }
 
         var agentsPath = AgentsMdDefaults.FileName;

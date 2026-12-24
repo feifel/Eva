@@ -146,6 +146,62 @@ public sealed record RequestLogEvent(
     /// </summary>
     public static RequestLogEvent ProposalRequeued(DateTimeOffset at, string detail) =>
         new(at, ActorUser, "proposal.requeued", Detail: detail);
+
+    // -- executor events (Phase 10D-1, SPECS2 §7.3) -------------------------------------------------
+
+    /// <summary>
+    /// One TRANSIENT execution attempt failed (SPECS2 §7.3: "retry with exponential
+    /// backoff inside the Executor; max 5 attempts per action per run"). The retry
+    /// counter is the in-run attempt loop — these events are the AUDIT trail (written
+    /// uncommitted together with the terminal event; the action-pointer deletion commits
+    /// them). metadata.json stays verbatim (SPECS2 §3.3).
+    /// </summary>
+    public static RequestLogEvent ActionRetry(
+        DateTimeOffset at, string action, int attempt, int maxAttempts, string detail) =>
+        new(at, ActorExecutor, "action.retry",
+            Action: action, Detail: $"attempt {attempt}/{maxAttempts}: {detail}");
+
+    /// <summary>
+    /// PERMANENT execution failure (SPECS2 §7.3: "action file gets status: failed +
+    /// error in ## Result"): the attempt budget (<c>action.retry</c> × max) is exhausted
+    /// or the skill/handler could not be resolved at run time.
+    /// </summary>
+    public static RequestLogEvent ActionFailed(
+        DateTimeOffset at, string action, string error, int attempts) =>
+        new(at, ActorExecutor, "action.failed",
+            Action: action, Result: error, Detail: $"attempts={attempts}");
+
+    /// <summary>
+    /// A pointer could not be PROCESSED (corrupt/unreadable action file, contradicting
+    /// state — NOT an action failure). The count of these events per action is the
+    /// dead-letter budget: once <c>RequestExecutorService.DeadLetterAfter</c> occurrences
+    /// have accumulated — CUMULATIVE, the count never resets (review 10D-m5) — the
+    /// pointer moves to <c>03-ApprovedActions/_deadletter/</c>.
+    /// </summary>
+    public static RequestLogEvent ActionProcessingFailed(
+        DateTimeOffset at, string? action, int count, string detail) =>
+        new(at, ActorExecutor, "action.processing_failed",
+            Action: action, Detail: $"count={count}: {detail}");
+
+    /// <summary>
+    /// The request reached a terminal state with at least one permanently failed action
+    /// (SPECS2 §7.3): all action pointers left <c>03-ApprovedActions</c>, the metadata
+    /// status is <c>failed</c>, the data folder stays as the permanent audit record.
+    /// Manual retry (failed → approved) re-creates the action pointers.
+    /// </summary>
+    public static RequestLogEvent RequestFailed(DateTimeOffset at, IReadOnlyList<string> failedActions) =>
+        new(at, ActorExecutor, "request.failed",
+            Actions: failedActions,
+            Detail: $"{failedActions.Count} action(s) failed permanently");
+
+    /// <summary>
+    /// Manual retry of a failed request (10D-2 ReviewApp seam): failed actions flip back
+    /// to <c>approved</c>, their action pointers are re-created in
+    /// <c>03-ApprovedActions</c>, the request status returns to <c>approved</c>. Actor
+    /// <c>user</c> — the retry was triggered by a human, the service only executes it.
+    /// </summary>
+    public static RequestLogEvent Retried(DateTimeOffset at, IReadOnlyList<string> actions) =>
+        new(at, ActorUser, "request.retried", Actions: actions);
 }
 
 /// <summary>
@@ -842,6 +898,22 @@ public sealed record RequestOptions
     /// </summary>
     public bool ProposeLoopEnabled { get; init; } = true;
 
+    /// <summary>
+    /// Executor scan-loop interval (<c>requests:executeScanSeconds</c>, default 10,
+    /// clamped 1..3600 by the loop service) — the trigger cadence of §6.10's in-process
+    /// executor (BackgroundService + PeriodicTimer; <c>03-ApprovedActions</c> pointers
+    /// are executed as soon as they appear, SPECS2 §7).
+    /// </summary>
+    public int ExecuteScanSeconds { get; init; } = 10;
+
+    /// <summary>
+    /// Kill-switch for the executor scan loop (<c>requests:executeLoop:enabled</c>,
+    /// DEFAULT TRUE — same live-by-default reasoning as the proposer loop). An explicit
+    /// <c>false</c> stops the loop entirely — the test factory uses it so the background
+    /// pass never races request-state assertions inside API tests.
+    /// </summary>
+    public bool ExecuteLoopEnabled { get; init; } = true;
+
     public static RequestOptions Bind(IConfiguration configuration)
     {
         var options = new RequestOptions();
@@ -860,6 +932,13 @@ public sealed record RequestOptions
         // Only an explicit "false" disables the loop — absent/invalid stays live.
         if (bool.TryParse(configuration["requests:proposeLoop:enabled"], out var loop) && !loop)
             options = options with { ProposeLoopEnabled = false };
+
+        if (int.TryParse(configuration["requests:executeScanSeconds"], out var execScan) &&
+            execScan is > 0 and <= 3600)
+            options = options with { ExecuteScanSeconds = execScan };
+
+        if (bool.TryParse(configuration["requests:executeLoop:enabled"], out var execLoop) && !execLoop)
+            options = options with { ExecuteLoopEnabled = false };
         return options;
     }
 }

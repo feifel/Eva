@@ -200,6 +200,61 @@ public sealed class RequestProposerTests : IDisposable
     }
 
     [Fact]
+    public async Task ArchiveConflict_OccupiedFailedSlot_NoDanglingMarker_NoClobber()
+    {
+        // Review 10D-m6: the _failed slot is OCCUPIED (a human quarantine file already
+        // sits there) — the archive move conflicts. The uncommitted proposal.archived
+        // marker must be WITHDRAWN (a dangling event would falsely trigger the
+        // manual-requeue detection and cycle the counter forever — review 10C-NIT-3),
+        // the occupying file is never overwritten, and the pointer stays in 01.
+        var rig2 = new RequestTestRig(llm: new RecordingLlmProvider
+        {
+            CompleteFault = new InvalidOperationException("always down"),
+        });
+        using (rig2)
+        {
+            var r2 = await rig2.Service.CreateAsync(
+                new CreateRequestInput("Mails", "x", null, null, null, null));
+            await rig2.Seeder.SeedDefaultsAsync();
+            var proposer = new RequestProposerService(
+                rig2.Store, rig2.Service, rig2.Discovery, rig2.Llm, clock: () => rig2.Now);
+
+            // Attempts 1+2 fail; before attempt 3 (budget exhausted → archive) a human
+            // occupies the _failed slot with a quarantine file.
+            await proposer.ProposeOneAsync("Mails", r2.Id);
+            await proposer.ProposeOneAsync("Mails", r2.Id);
+
+            var in01 = Path.Combine(rig2.Root, "requests", "Mails", "Workflow",
+                RequestVaultStore.RequestedFolder);
+            var failedDir = Path.Combine(in01, RequestVaultStore.FailedSubfolder);
+            Directory.CreateDirectory(failedDir);
+            var occupant = Path.Combine(failedDir, r2.Id + RequestVaultStore.PointerExtension);
+            await File.WriteAllTextAsync(occupant, "human quarantine file");
+
+            var third = await proposer.ProposeOneAsync("Mails", r2.Id);
+
+            Assert.Equal(ProposeOutcomeStatus.Failed, third.Status);
+            Assert.Equal(3, third.FailureCount);
+            Assert.False(third.Archived);
+            Assert.Contains("archive conflict", third.Detail, StringComparison.Ordinal);
+
+            // The occupying file is untouched (never overwritten) …
+            Assert.Equal("human quarantine file", await File.ReadAllTextAsync(occupant));
+            // … and the pointer stays in 01 (the move refused).
+            var found = await rig2.Store.FindPointerAsync("Mails", r2.Id);
+            Assert.Equal(RequestStage.Requested, found!.Value.Stage);
+
+            // The marker was WITHDRAWN: no dangling proposal.archived (three committed
+            // proposal.failed events ride the log; the undo rewrote the file back to
+            // exactly those lines — committed history untouched).
+            var log = await rig2.Store.ReadLogAsync(r2.DataPath);
+            Assert.Equal(3, log.Count(e => e.Event == "proposal.failed"));
+            Assert.DoesNotContain(log, e => e.Event == "proposal.archived");
+            Assert.DoesNotContain(log, e => e.Event == "proposal.requeued");
+        }
+    }
+
+    [Fact]
     public async Task ManualRequeue_MovingThePointerBack_ResetsTheCounter()
     {
         await _rig.Seeder.SeedDefaultsAsync();

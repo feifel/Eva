@@ -1,6 +1,7 @@
 using System.Text;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.Skills;
 using Eva.Backend.Services.Storage.Vault;
 using Microsoft.Extensions.Logging;
@@ -182,6 +183,26 @@ public sealed class RequestProposerService
             return await RecordFailureAsync(taskType, requestId, dataPath, failures,
                 $"LLM call timed out after {LlmTimeout.TotalSeconds:0}s ({_provider.Info.Id})", ct);
         }
+        catch (BackgroundLlmDisabledException ex)
+        {
+            // Review 10C-NIT-4 (deferred to 10D-1): the configured provider REFUSES
+            // background calls (Copilot backgroundCalls=false — §16 Phase-9 precedent).
+            // That is a CONFIG problem, not a proposal problem: log the actionable
+            // detail (the setting to enable) instead of quarantining on the generic
+            // exception shape. Decision: NO pre-loop capability check — ILlmProvider
+            // has no capability surface and a stale check is worse than none; the
+            // standard retry path runs (the budget quarantines after
+            // MaxProposeAttempts), so fixing the config + moving the pointer back
+            // retries exactly like any other failure.
+            _logger.LogError(ex,
+                "request {Id}: {Message} — enable the provider's background-calls opt-in " +
+                "(e.g. llm:githubCopilot:backgroundCalls) or stop the proposer loop " +
+                "(requests:proposeLoop:enabled=false)", requestId, ex.Message);
+            return await RecordFailureAsync(taskType, requestId, dataPath, failures,
+                $"background calls disabled ({ex.Message}) — enable the provider's " +
+                "background-calls opt-in (e.g. llm:githubCopilot:backgroundCalls) or " +
+                "disable the proposer loop", ct);
+        }
         catch (Exception ex)
         {
             // Provider errors AND contract violations (ProposalException) — both are
@@ -321,19 +342,50 @@ public sealed class RequestProposerService
     }
 
     /// <summary>
-    /// Quarantine: logs <c>proposal.archived</c> (uncommitted) and moves the pointer
-    /// into <c>01-Requests/_failed/</c> — the move's commit carries the log line
-    /// (one commit per archive). Manual retry = a human moves the pointer back; the
-    /// proposer resets the counter on the requeue (ProposalRequeued).
+    /// Quarantine: writes the <c>proposal.archived</c> marker FIRST (uncommitted), then
+    /// moves the pointer into <c>01-Requests/_failed/</c> — the move's commit carries
+    /// the marker (review 10D-m6: ONE commit covers marker + move, so a crash between
+    /// the two leaves NEITHER in history and the startup reconcile never sees a
+    /// half-transition). Manual retry = a human moves the pointer back; the proposer
+    /// detects the requeue via the log marker and resets the failure counter.
+    ///
+    /// An archive CONFLICT (the _failed slot already exists) is logged LOUD and the
+    /// uncommitted marker is WITHDRAWN (rewrite without its line — committed history
+    /// is untouched): a dangling <c>proposal.archived</c> would falsely trigger the
+    /// manual-requeue detection and cycle the retry counter forever
+    /// (review 10C-NIT-3; review 10D-m6 makes marker + move atomic).
     /// </summary>
     private async Task<ProposeOutcome> ArchiveAsync(
         string taskType, string requestId, string dataPath, int failures, string detail, CancellationToken ct)
     {
-        await _store.AppendLogEventAsync(dataPath,
-            RequestLogEvent.ProposalArchived(_clock(), failures, detail),
-            commitMessage: string.Empty, commit: false, ct: ct);
-        await _store.MovePointerToFailedAsync(taskType, requestId,
-            $"requests: archive {requestId} to _failed after {failures} attempts", ct);
+        var marker = RequestLogEvent.ProposalArchived(_clock(), failures, detail);
+        var markerWritten = false;
+        try
+        {
+            // Marker FIRST (uncommitted) — the move's commit below carries it.
+            await _store.AppendLogEventAsync(dataPath, marker,
+                commitMessage: string.Empty, commit: false, ct: ct);
+            markerWritten = true;
+
+            await _store.MovePointerToFailedAsync(taskType, requestId,
+                $"requests: archive {requestId} to _failed after {failures} attempts", ct: ct);
+        }
+        catch (RequestConflictException ex)
+        {
+            // Undo the uncommitted marker (only when WE wrote it — a conflict inside
+            // the append itself leaves nothing to withdraw), then stay LOUD: the
+            // pointer stays in 01, the budget stays exhausted, and every subsequent
+            // pass re-tries the archive until a human intervenes (move/rename the
+            // occupying quarantine file).
+            if (markerWritten)
+                await _store.UndoLastLogEventAsync(dataPath, marker, ct);
+
+            _logger.LogError(
+                "request {Id}: archive CONFLICT — {Detail} (manual intervention required: " +
+                "the _failed slot is occupied)", requestId, ex.Message);
+            return new ProposeOutcome(requestId, taskType, ProposeOutcomeStatus.Failed,
+                failures, Archived: false, Detail: $"archive conflict: {ex.Message}");
+        }
 
         _logger.LogWarning(
             "request {Id}: proposal budget exhausted ({Attempts}/{Max}) — pointer moved to _failed (manual retry only)",
@@ -350,8 +402,9 @@ public sealed class RequestProposerService
     /// follows it while the pointer sits in 01 → the move-back happened. Logs the
     /// requeue (actor <c>user</c> — the retry was triggered by the user; the proposer
     /// only observes it) so the failure counter resets. A stray archived event whose
-    /// move never happened (crash window) resets the counter too — harmless: the next
-    /// failure re-archives, and the alternative would wedge the request forever.
+    /// move never committed (crash between marker and move — review 10D-m6 makes both
+    /// ride ONE commit, so the window is small) resets the counter too — harmless: the
+    /// next failure re-archives, and the alternative would wedge the request forever.
     /// </summary>
     /// <returns>True when a requeue marker was appended (the caller must re-read the log).</returns>
     private async Task<bool> HandleManualRequeueAsync(

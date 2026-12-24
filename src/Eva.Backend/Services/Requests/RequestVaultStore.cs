@@ -72,6 +72,16 @@ public sealed class RequestVaultStore
     /// </summary>
     public const string FailedSubfolder = "_failed";
 
+    /// <summary>
+    /// Quarantine subfolder of <c>03-ApprovedActions</c> for action pointers that
+    /// repeatedly FAIL PROCESSING (corrupt/unreadable action files, contradicting
+    /// state — SPECS2 §7.3: "a global _deadletter/ folder per workflow stage catches
+    /// pointers that repeatedly fail processing"). Action FAILURES are not dead-lettered
+    /// (they are terminal states of their own); only pointers the executor cannot even
+    /// process land here. Pointers here are inert until a human moves them back.
+    /// </summary>
+    public const string DeadLetterSubfolder = "_deadletter";
+
     public const string PointerExtension = ".ptr";
 
     private readonly VaultStore _vault;
@@ -145,6 +155,29 @@ public sealed class RequestVaultStore
             throw new ArgumentException(
                 $"data folder '{dataFolderPath}' is not a requests/<Type>/Data/… path");
         return "../.." + dataFolderPath[dataIdx..];
+    }
+
+    /// <summary>
+    /// Canonical shape gate for ACTION pointer file names
+    /// (<c>&lt;requestId&gt;-action-NN{PointerExtension}</c>) — defense-in-depth for
+    /// the quarantine moves (review 10D-m4): callers construct the name from
+    /// already-validated stems, but the boundary that BUILDS a vault path from it
+    /// re-validates (id formats per §6.10 — no traversal, no stray names).
+    /// </summary>
+    public static bool IsCanonicalActionPointerFileName(string fileName)
+    {
+        if (string.IsNullOrEmpty(fileName) ||
+            !fileName.EndsWith(PointerExtension, StringComparison.Ordinal))
+            return false;
+
+        var stem = fileName[..^PointerExtension.Length];
+        var marker = "-action-";
+        var index = stem.LastIndexOf(marker, StringComparison.Ordinal);
+        if (index <= 0)
+            return false;
+
+        return RequestIds.IsValid(stem[..index]) &&
+               RequestActionFile.IsCanonicalActionId("action-" + stem[(index + marker.Length)..]);
     }
 
     // -- pointer validation (§9: resolved target must stay inside the task type's Data/) ------
@@ -459,6 +492,74 @@ public sealed class RequestVaultStore
         }
     }
 
+    /// <summary>
+    /// Withdraws an UNCOMMITTED log event (review 10D-m6: the archive marker is written
+    /// BEFORE the quarantine move so the move's commit carries both — when the move
+    /// CONFLICTS, the marker must not dangle in the working tree; a dangling
+    /// <c>proposal.archived</c> would falsely trigger the manual-requeue detection and
+    /// cycle the retry counter forever — review 10C-NIT-3). Rewrites <c>log.jsonl</c>
+    /// without the event's line — and ONLY when it is exactly the last line: committed
+    /// history is untouched (the append-only contract protects committed lines; this
+    /// line never entered a commit), and an external change in between surfaces as a
+    /// refusal rather than a clobber.
+    /// </summary>
+    /// <returns>True when the event was withdrawn (or was never on disk); false when
+    /// the last line is no longer the event (external change — the stray marker stays
+    /// for the startup reconcile / the requeue detector's harmless-reset path).</returns>
+    public async Task<bool> UndoLastLogEventAsync(
+        string dataPath, RequestLogEvent evt, CancellationToken ct = default)
+    {
+        EnsureDataPath(dataPath);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var relative = $"{dataPath}/log.jsonl";
+            var full = _vault.Resolve(relative);
+            if (!File.Exists(full))
+                return true; // nothing was written — nothing to undo
+
+            var existing = await File.ReadAllTextAsync(full, ct);
+            var expectedHash = RecordHashing.Compute(existing);
+            var serialized = RequestLogLine.Serialize(evt);
+
+            var lines = existing.Split('\n')
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .Select(l => l.TrimEnd('\r'))
+                .ToList();
+            if (lines.Count == 0 || lines[^1] != serialized)
+            {
+                _logger.LogWarning(
+                    "request log {Path}: log-event undo skipped — the last line is not the event " +
+                    "(external change landed; the stray line stays for the reconcile/requeue path)",
+                    dataPath);
+                return false;
+            }
+
+            lines.RemoveAt(lines.Count - 1);
+            var sb = new StringBuilder();
+            foreach (var line in lines)
+                sb.Append(line).Append('\n');
+
+            var result = await _vault.WriteRecordAsync(
+                relative, sb.ToString(), commitMessage: string.Empty,
+                expectedHash: expectedHash, commit: false, ct: ct);
+
+            if (result.Status == VaultWriteStatus.Conflict)
+            {
+                _logger.LogError(
+                    "request log {Path}: log-event undo hit an external change — the line stays " +
+                    "(the requeue detector resets the counter on a stray marker)", dataPath);
+                return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     // -- workflow pointers (atomic moves, single-folder invariant) ------------------------------------
 
     /// <summary>
@@ -558,6 +659,64 @@ public sealed class RequestVaultStore
         }
     }
 
+    /// <summary>
+    /// Moves an <c>03-ApprovedActions</c> ACTION pointer into the <c>_deadletter</c>
+    /// quarantine subfolder (SPECS2 §7.3: "a global _deadletter/ folder per workflow
+    /// stage catches pointers that repeatedly fail processing") — one atomic rename,
+    /// one commit, conflict-checked against the source content. The pointer content
+    /// stays canonical for <c>03-ApprovedActions</c> (<c>../../Data/…</c>): while it
+    /// sits in <c>_deadletter/</c> it is inert — no scanner descends into the
+    /// subfolder. Manual retry = a human moves the file back.
+    ///
+    /// <paramref name="pointerFileName"/> is the full pointer file name
+    /// (<c>&lt;requestId&gt;-action-NN.ptr</c>) — action pointers carry the action
+    /// suffix, so the name is a parameter (unlike the request-level quarantine above).
+    /// </summary>
+    public async Task MovePointerToDeadLetterAsync(
+        string taskType,
+        string pointerFileName,
+        string commitMessage,
+        CancellationToken ct = default)
+    {
+        // Defense-in-depth (review 10D-m4): the name is built into vault paths below —
+        // re-validate the canonical shape at this boundary (callers pass stems that
+        // came from validated pointers, but a corrupt caller must never steer the move).
+        if (!IsCanonicalActionPointerFileName(pointerFileName))
+            throw new ArgumentException(
+                $"'{pointerFileName}' is not a canonical action pointer file name " +
+                $"(<requestId>-action-NN{PointerExtension}) — refusing to build a quarantine " +
+                "path from it");
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var source = WorkflowPointerPath(taskType, RequestStage.Approved, pointerFileName);
+            var target =
+                $"{RootDirectory}/{taskType}/Workflow/{ApprovedFolder}/{DeadLetterSubfolder}/{pointerFileName}";
+
+            var sourceFull = _vault.Resolve(source);
+            if (!File.Exists(sourceFull))
+                throw new RequestConflictException(
+                    $"pointer '{source}' does not exist — the action is not in {ApprovedFolder} " +
+                    "(state changed externally?)");
+
+            var content = await File.ReadAllTextAsync(sourceFull, ct);
+            var result = await _vault.MoveRecordAsync(
+                source, target, content, commitMessage,
+                expectedSourceHash: RecordHashing.Compute(content), ct: ct);
+
+            if (result.Status == VaultWriteStatus.Conflict)
+                throw new RequestConflictException(
+                    result.Path == source
+                        ? $"pointer '{source}' changed externally during the move — refusing to move a changed pointer"
+                        : $"target '{target}' already exists — refusing to move " +
+                          "(manual intervention required: the dead-letter slot is occupied)");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
     /// <summary>Writes a NEW pointer file (uncommitted — the caller's transition commits).</summary>
     public async Task WritePointerAsync(
         string taskType,

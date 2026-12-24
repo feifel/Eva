@@ -395,6 +395,29 @@ yourself.
   cycle), NIT-4 (Copilot `backgroundCalls` capability check). Build 0/0; xUnit **1099
   passed / 0 failed / 22 skipped**; harness `phase10c-linux` **70/0/5 QA PASS**.
   Next: **10D review UI + migration switch-over**.
+- **Phase 10D-1 done (2026-12-24): request executor + deferred 10C items.** Real executor
+  (`RequestExecutorService` + `RequestExecutorLoopService`): 03-scanner (10 s default,
+  kill-switch, single-flight, never-throw) → runtime skill resolution via discovery →
+  handler bridge (thin; handler validation stays authoritative) → SPECS2 §7.3 retry
+  (1/2/4/8 s backoff, max 5/run, Zero-Delay test seam) → result write-back
+  (`action-NN.md` + `log.jsonl`) → pointer rules (all terminal → deleted; pending → stays
+  in 03) → finalize (`completed` / `failed`) → `_deadletter` after 3 accumulated processing
+  failures (immediate when the data folder is missing) → `RetryFailedRequestAsync`
+  (failed→approved, one commit, SSE `retried`) as the 10D-2 UI seam. Architecture: executor
+  ORCHESTRATES, pipeline keeps the gated transactions — handler leg runs OUTSIDE the gate
+  (backoff sleeps never block user transitions; parallel ≤4 requests, sequential per
+  request), apply re-validates inside the gate (external change between leg and apply →
+  409 superseded, never clobber). Review FIX-THEN-SHIP (1 MAJOR + 7 MINOR, no
+  BLOCKER/CRITICAL): scan cap 100 enforced, backoff-schedule + superseded + archive-conflict
+  tests, `/execute` serialized behind the same single-flight, canonical pointer-shape
+  checks, docs aligned (cumulative dead-letter counter), archive crash window closed
+  (marker+move in ONE commit, `UndoLastLogEventAsync` on conflict), explicit
+  `StartupRebuildSignal` replacing the fragile skills-table proxy. Three stable full runs.
+  Deferred to 10E/10D-2: FindPointer stage-shadowing (no real conflict), seeder default
+  re-create (intended repair policy), dead-letter conflict loop (intentional loud design),
+  discovery enumeration caching (perf note). Build 0/0; xUnit **1120 passed / 0 failed /
+  22 skipped**; harness `phase10d1-linux` **70/0/5 QA PASS**. Next: **10D-2 review UI + migration
+  switch-over**.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run

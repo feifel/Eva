@@ -83,52 +83,53 @@ public sealed class RequestStateMachineTests : IDisposable
     [Fact]
     public async Task Execute_OnProposed_AndOnCompleted_AreRejected()
     {
+        await _rig.Seeder.SeedDefaultsAsync(); // the executor resolves NoAction at run time
         var created = await Service.CreateAsync(new CreateRequestInput("Mails", "Third", null, null, null, null));
         await Service.ProposeAsync("Mails", created.Id, [Action()]);
 
-        // proposed → execute is illegal (10B: ONLY approved may execute — see the
-        // Execute_FromFailed_IsRejected test for the failed case).
+        // proposed → execute is illegal (10D-1: the executor only acts on 03 action
+        // pointers — a proposed request has none).
         await Assert.ThrowsAsync<RequestConflictException>(
-            () => Service.ExecuteApprovedAsync("Mails", created.Id));
+            () => _rig.Executor.ExecuteRequestAsync("Mails", created.Id));
 
-        // Drive it to completed, then prove re-execution is refused.
+        // Drive it to completed, then prove re-execution is refused (all pointers gone).
         await Service.ApproveAsync("Mails", created.Id, null);
-        await Service.ExecuteApprovedAsync("Mails", created.Id);
+        await _rig.Executor.ExecuteRequestAsync("Mails", created.Id);
         await Assert.ThrowsAsync<RequestConflictException>(
-            () => Service.ExecuteApprovedAsync("Mails", created.Id));
+            () => _rig.Executor.ExecuteRequestAsync("Mails", created.Id));
     }
 
     [Fact]
     public async Task Execute_FromFailed_IsRejected_NothingExecutes()
     {
-        // Review 10B-MINOR-4: ExecuteApprovedAsync accepts ONLY approved. SPECS2 §7.3
-        // keeps a permanently failed request in 03 for MANUAL retry via the ReviewApp
-        // (failed → approved arrives with the 10C executor) — executing from failed in
-        // 10B would run the actions and then die at the completion step
-        // (CanTransition(Failed, Completed) is false → 409 AFTER the side effects).
+        // Review 10B-MINOR-4 + 10D-1: a permanently failed action is NEVER re-run by
+        // the executor (idempotence — terminal actions are skipped); the request
+        // finalizes as failed (SPECS2 §7.3) and the MANUAL retry
+        // (RetryFailedRequestAsync — failed → approved, pointers re-created) is the
+        // only path back. Executing "from failed" therefore does nothing.
+        await _rig.Seeder.SeedDefaultsAsync();
         var created = await Service.CreateAsync(new CreateRequestInput("Mails", "Failed retry", null, null, null, null));
-        await Service.ProposeAsync("Mails", created.Id, [Action()]);
+        await Service.ProposeAsync("Mails", created.Id, [Action("GhostSkill")]); // unresolvable → permanent failure
+        await Service.ApproveAsync("Mails", created.Id, null);
 
-        // Simulate the terminal failed state (10C will produce it): pointer gone +
-        // metadata status failed.
-        File.Delete(_rig.Vault.Resolve(
-            $"requests/Mails/Workflow/02-AiActionProposals/{created.Id}.ptr"));
-        var metadataPath = _rig.Vault.Resolve($"{created.DataPath}/metadata.json");
-        var text = await File.ReadAllTextAsync(metadataPath);
-        await File.WriteAllTextAsync(metadataPath,
-            text.Replace("\"status\": \"proposed\"", "\"status\": \"failed\""));
+        // The real failure flow: the leg cannot resolve the skill → the action is
+        // terminal failed, the request finalizes as failed, the pointer is gone.
+        var failed = await _rig.Executor.ExecuteRequestAsync("Mails", created.Id);
+        Assert.Equal(RequestStatus.Failed, failed.Status);
 
+        // Re-execution: no pointers left → conflict; nothing runs a second time.
         await Assert.ThrowsAsync<RequestConflictException>(
-            () => Service.ExecuteApprovedAsync("Mails", created.Id));
+            () => _rig.Executor.ExecuteRequestAsync("Mails", created.Id));
 
-        // Nothing executed: the action is still proposed, the metadata still failed,
-        // no completion log line was written.
+        // Nothing completed: the action is failed, the trail ends with request.failed.
         var action = await _rig.Store.ReadActionAsync(created.DataPath, "action-01");
-        Assert.Equal(RequestActionStatus.Proposed, action!.Status);
-        var final = await File.ReadAllTextAsync(metadataPath);
-        Assert.Contains("\"status\": \"failed\"", final);
+        Assert.Equal(RequestActionStatus.Failed, action!.Status);
         var log = await _rig.Store.ReadLogAsync(created.DataPath);
+        Assert.Contains(log, e => e.Event == "request.failed" && e.Actor == "executor");
         Assert.DoesNotContain(log, e => e.Event == "request.completed");
+        var finalMetadata = await File.ReadAllTextAsync(
+            _rig.Vault.Resolve($"{created.DataPath}/metadata.json"));
+        Assert.Contains("\"status\": \"failed\"", finalMetadata);
     }
 
     [Fact]
@@ -316,16 +317,17 @@ public sealed class RequestStateMachineTests : IDisposable
             () => Service.RefineActionAsync("Mails", created.Id, "action-01", null, null));
     }
 
-    // -- executor seam: approved → completed ------------------------------------------------------------------------
+    // -- executor transitions: approved → completed -----------------------------------------------------------
 
     [Fact]
     public async Task ExecuteApproved_FlipsActionsToExecuted_DeletesPointers_Completes()
     {
+        await _rig.Seeder.SeedDefaultsAsync(); // NoAction resolves at run time
         var created = await Service.CreateAsync(new CreateRequestInput("Mails", "Execute", null, null, null, null));
-        await Service.ProposeAsync("Mails", created.Id, [Action("SkillA"), Action("SkillB")]);
+        await Service.ProposeAsync("Mails", created.Id, [Action(), Action()]);
         await Service.ApproveAsync("Mails", created.Id, null);
 
-        var completed = await Service.ExecuteApprovedAsync("Mails", created.Id);
+        var completed = await _rig.Executor.ExecuteRequestAsync("Mails", created.Id);
 
         Assert.Equal(RequestStatus.Completed, completed.Status);
 
@@ -390,7 +392,10 @@ public sealed class RequestStateMachineTests : IDisposable
             await Service.ApproveAsync("Mails", created.Id, null);
             Assert.Equal("approved", await WaitForKindAsync(channel, created.Id));
 
-            await Service.ExecuteApprovedAsync("Mails", created.Id);
+            await _rig.Seeder.SeedDefaultsAsync();
+            await _rig.Executor.ExecuteRequestAsync("Mails", created.Id);
+            // The executor publishes the action outcome first, then the finalize kind.
+            Assert.Equal("action_executed", await WaitForKindAsync(channel, created.Id));
             Assert.Equal("completed", await WaitForKindAsync(channel, created.Id));
         }
         finally

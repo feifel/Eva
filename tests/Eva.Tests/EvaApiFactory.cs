@@ -57,6 +57,9 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         // covered at the service level (RequestProposerTests) and through the E2E-gated
         // /propose-ai endpoint.
         Environment.SetEnvironmentVariable("REQUESTS__PROPOSELOOP__ENABLED", "false");
+        // Same reasoning for the executor scan loop (10D-1, live by default): a
+        // background execution pass must never race request-state assertions.
+        Environment.SetEnvironmentVariable("REQUESTS__EXECUTELOOP__ENABLED", "false");
     }
 
     /// <summary>Replaces the voice services with in-memory test doubles (last-write-wins DI).</summary>
@@ -86,7 +89,8 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
     public override ValueTask DisposeAsync()
     {
         foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT",
-                                     "REQUESTS__PROPOSELOOP__ENABLED" })
+                                     "REQUESTS__PROPOSELOOP__ENABLED",
+                                     "REQUESTS__EXECUTELOOP__ENABLED" })
             Environment.SetEnvironmentVariable(key, null);
         TestDirectory.Delete(Root);
         return base.DisposeAsync();

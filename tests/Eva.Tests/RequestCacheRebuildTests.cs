@@ -29,28 +29,8 @@ public sealed class RequestCacheRebuildTests : IDisposable
     {
         var service = _rig.Service;
 
-        // R1 — full pipeline: requested → proposed → approved → completed (no pointer).
-        var r1 = await service.CreateAsync(new CreateRequestInput("Mails", "Full pipeline", "body", "high", "ext-1", null));
-        await service.ProposeAsync("Mails", r1.Id, [Action("SkillA", "a"), Action("SkillB", "b")]);
-        await service.ApproveAsync("Mails", r1.Id, null);
-        await service.ExecuteApprovedAsync("Mails", r1.Id);
-
-        // R2 — stays proposed (pointer in 02). Its metadata is then corrupted to
-        // "completed": the rebuild MUST take the pointer location, not the file (§6.10).
-        var r2 = await service.CreateAsync(new CreateRequestInput("JiraBlockers", "Stuck in review", null, null, null, null));
-        await service.ProposeAsync("JiraBlockers", r2.Id, [Action("JiraComment", "post a comment")]);
-        await CorruptStatusAsync(r2, "completed");
-
-        // R3 — proposed then rejected (terminal, no pointer, data kept).
-        var r3 = await service.CreateAsync(new CreateRequestInput("Mails", "Doomed", null, null, null, null));
-        await service.ProposeAsync("Mails", r3.Id, [Action("NoAction", "nevermind")]);
-        await service.RejectAsync("Mails", r3.Id);
-
-        // R4 — fresh request (pointer in 01).
-        var r4 = await service.CreateAsync(new CreateRequestInput("Mails", "Fresh", null, null, null, null));
-
-        // Two skills: one valid contract, one without implementedBy (skipped — the
-        // column is NOT NULL per §6.7).
+        // Two skills FIRST (the executor resolves them at run time): one valid contract,
+        // one without implementedBy (skipped — the column is NOT NULL per §6.7).
         await WriteSkillAsync("WikiCreateEntry", """
             ---
             name: WikiCreateEntry
@@ -66,6 +46,27 @@ public sealed class RequestCacheRebuildTests : IDisposable
             purpose: no handler wired
             ---
             """);
+
+        // R1 — full pipeline: requested → proposed → approved → EXECUTED for real
+        // (WikiCreateEntry → wiki.create_entry handler) → completed (no pointer).
+        var r1 = await service.CreateAsync(new CreateRequestInput("Mails", "Full pipeline", "body", "high", "ext-1", null));
+        await service.ProposeAsync("Mails", r1.Id, [Action("WikiCreateEntry", "a"), Action("WikiCreateEntry", "b")]);
+        await service.ApproveAsync("Mails", r1.Id, null);
+        await _rig.Executor.ExecuteRequestAsync("Mails", r1.Id);
+
+        // R2 — stays proposed (pointer in 02). Its metadata is then corrupted to
+        // "completed": the rebuild MUST take the pointer location, not the file (§6.10).
+        var r2 = await service.CreateAsync(new CreateRequestInput("JiraBlockers", "Stuck in review", null, null, null, null));
+        await service.ProposeAsync("JiraBlockers", r2.Id, [Action("JiraComment", "post a comment")]);
+        await CorruptStatusAsync(r2, "completed");
+
+        // R3 — proposed then rejected (terminal, no pointer, data kept).
+        var r3 = await service.CreateAsync(new CreateRequestInput("Mails", "Doomed", null, null, null, null));
+        await service.ProposeAsync("Mails", r3.Id, [Action("NoAction", "nevermind")]);
+        await service.RejectAsync("Mails", r3.Id);
+
+        // R4 — fresh request (pointer in 01).
+        var r4 = await service.CreateAsync(new CreateRequestInput("Mails", "Fresh", null, null, null, null));
 
         var result = await new VaultCacheBuilder(_rig.Cache, _rig.Vault).RebuildFromVaultAsync();
 

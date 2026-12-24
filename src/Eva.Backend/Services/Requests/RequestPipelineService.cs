@@ -36,16 +36,18 @@ public sealed record RequestDetailView(
 /// Transitions (validated — illegal steps are rejected with
 /// <see cref="RequestConflictException"/>, never half-applied):
 /// <code>
-///   requested → proposed   (ProposeAsync — proposer; LLM leg arrives in 10C)
+///   requested → proposed   (ProposeAsync — proposer; LLM leg arrived in 10C)
 ///   proposed  → approved   (ApproveAsync — ReviewApp, action subset)
 ///   proposed  → rejected   (RejectAsync — ReviewApp, whole request, data kept)
-///   approved  → completed  (ExecuteApprovedAsync — executor; real skill execution in 10C)
-///   approved  → failed     (executor permanent failure — 10C)
-///   failed    → approved   (manual retry via ReviewApp, §6.10 — 10C+)
+///   approved  → completed  (ApplyExecutionAsync — real executor, Phase 10D-1)
+///   approved  → failed     (ApplyExecutionAsync — ≥1 action failed permanently, SPECS2 §7.3)
+///   failed    → approved   (RetryFailedRequestAsync — manual retry via ReviewApp, §6.10)
 /// </code>
-/// 10B discipline: <see cref="ExecuteApprovedAsync"/> accepts ONLY <c>approved</c> —
-/// the <c>failed</c> retry flow (failed → approved → execute) arrives with the 10C
-/// executor; see the method doc for the SPECS2 §7.3 rationale.
+/// Execution discipline (10D-1): the handler legs run OUTSIDE the gate in
+/// <see cref="RequestExecutorService"/> (bounded backoff sleeps must not serialize the
+/// workflow); <see cref="ApplyExecutionAsync"/> is the gated, conflict-checked apply —
+/// it re-validates the pointer/action state before writing, so an external change in
+/// between surfaces as a 409, never a clobber.
 ///
 /// Discipline (binding, mirrors the todo/wiki services):
 /// <list type="bullet">
@@ -53,7 +55,8 @@ public sealed record RequestDetailView(
 ///     (§6.7); logged, the cache rebuilds on the next reconciliation.</item>
 ///   <item>One Git commit per transition (user-paced, never tick-paced).</item>
 ///   <item>Every mutation emits a <c>request-updated</c> SSE event (kind ∈ created |
-///     proposed | approved | rejected | completed | action_refined).</item>
+///     proposed | approved | rejected | completed | failed | retried |
+///     action_refined | action_executed | action_failed).</item>
 ///   <item>One gate serializes mutations — single-writer per workflow folder (§6.10).</item>
 /// </list>
 /// </summary>
@@ -536,94 +539,307 @@ public sealed class RequestPipelineService
         }
     }
 
-    // -- executor seam: approved → completed / failed ------------------------------------------------------
+    // -- executor transitions (Phase 10D-1 — real execution, SPECS2 §7.3) -------------------------------
 
     /// <summary>
-    /// Executor transition (approved → completed): runs every still-approved action and
-    /// flips it to <c>executed</c> (executedAt + Result), logs <c>action.executed</c>
-    /// per action plus <c>request.completed</c>, deletes the 03 action pointers (no
-    /// 04-Completed folder — §6.10) and flips the metadata status.
-    ///
-    /// 10B discipline (review MINOR-4): the entry state is ONLY <c>approved</c>. The
-    /// transition table keeps <c>failed → approved</c> (manual retry), but SPECS2 §7.3
-    /// puts the retry on the ReviewApp side: a permanently failed request keeps its
-    /// pointer in 03 until a human re-approves — nothing sets <c>failed</c> in 10B yet,
-    /// and accepting <c>failed</c> here would execute the actions and then die at the
-    /// completion step (<c>CanTransition(Failed, Completed)</c> is false by design →
-    /// 409 AFTER the side effects). The failed → approved retry step arrives with the
-    /// 10C executor; until then a <c>failed</c> request is refused with 409.
-    ///
-    /// 10B ships the DETERMINISTIC seam only: no skill resolution, no handler
-    /// invocation, no external side effects — the real executor (Skill.md Validation
-    /// rules + Safety, implementedBy → handler registry, retry/backoff, dead letter)
-    /// arrives in Phase 10C and rides this same transition. The E2E gate
-    /// (<c>requests:e2e:enabled</c>, default off) exposes it so the QA harness can run
-    /// the whole pipeline (§13, voicetodo:e2e precedent).
+    /// Applies one execution leg under the transition gate. The executor ran the handler
+    /// OUTSIDE the gate (side effects must not block user transitions; bounded backoff
+    /// sleeps must not serialize the workflow); this is the gated half: it reloads the
+    /// record + action FRESH and re-validates (pointer still in 03, action still
+    /// approved, request still approved — an external change in between surfaces as a
+    /// 409 conflict, never a clobber), writes the action file
+    /// (<c>executed</c>/<c>failed</c> + executedAt + Result), appends the audit trail
+    /// (<c>action.retry</c> lines + the terminal <c>action.executed</c>/<c>action.failed</c>),
+    /// deletes the action pointer (its commit is the transition boundary — ONE commit per
+    /// transition, §6.10) and FINALIZES the request when no approved action remains:
+    /// all-executed → <c>completed</c>, ≥1 failed → <c>failed</c> (SPECS2 §7.3 — the data
+    /// folder stays as the permanent audit record; <see cref="RetryFailedRequestAsync"/>
+    /// re-creates the pointers for the manual retry). Mirrors the cache + emits
+    /// <c>request-updated</c> (kind <c>action_executed</c>/<c>action_failed</c>, plus
+    /// <c>completed</c>/<c>failed</c> on finalize).
     /// </summary>
-    public async Task<RequestRecord> ExecuteApprovedAsync(
-        string taskType, string requestId, CancellationToken ct = default)
+    public async Task<RequestRecord> ApplyExecutionAsync(
+        string taskType,
+        string requestId,
+        string actionId,
+        ExecutionLegResult leg,
+        CancellationToken ct = default)
     {
+        taskType = TaskTypeNames.EnsureValid(taskType);
+        if (!RequestIds.IsValid(requestId))
+            throw new RequestConflictException($"'{requestId}' is not a valid request id");
+        if (!TryActionNumber(actionId, out _))
+            throw new RequestConflictException($"'{actionId}' is not a valid action id");
+
         await _gate.WaitAsync(ct);
         try
         {
             var (record, dataPath) = await LoadTransitionContextAsync(taskType, requestId, ct);
-            // ONLY approved (review MINOR-4 — see the method doc): never execute from
-            // failed; the completion step could not commit that state (409 after the
-            // actions already ran).
             if (record.Status != RequestStatus.Approved)
-                throw RequestConflict(record, "execute");
+                throw RequestConflict(record, "apply execution for");
 
-            var existing = await LoadActionsAsync(dataPath, ct);
-            var approvedActions = existing.Where(a => a.Status == RequestActionStatus.Approved).ToList();
-            if (approvedActions.Count == 0)
+            // The action pointer must still sit in 03 — its location is the workflow
+            // authority (§6.10): a parallel pass or a human may have moved/deleted it.
+            var pointerName = ActionPointerNameFor(record.Id, actionId);
+            if (!PointerExistsInApproved(taskType, pointerName))
                 throw new RequestConflictException(
-                    $"request '{requestId}' has no approved actions to execute");
+                    $"action pointer '{pointerName}' is not in {RequestVaultStore.ApprovedFolder} — " +
+                    "the action was already applied or moved (superseded)");
+
+            var action = await _store.ReadActionAsync(dataPath, actionId, ct)
+                ?? throw new RequestConflictException(
+                    $"action '{actionId}' of request '{record.Id}' is missing — the data folder changed externally");
+            if (action.Status != RequestActionStatus.Approved)
+                throw new RequestConflictException(
+                    $"action '{actionId}' is '{RequestVocabulary.ToWire(action.Status)}' — " +
+                    "only approved actions may be applied (superseded)");
 
             var now = _clock();
-            foreach (var action in approvedActions)
-            {
-                var executed = action with
+            var applied = leg.Status == RequestActionStatus.Executed
+                ? action with
                 {
                     Status = RequestActionStatus.Executed,
                     ExecutedAt = now,
-                    Result = "Executed via the deterministic pipeline path — no external " +
-                             "side effects (real skill execution arrives in Phase 10C).",
+                    Result = leg.ResultText,
+                }
+                : action with
+                {
+                    Status = RequestActionStatus.Failed,
+                    Result = leg.ResultText,
                 };
-                await _store.WriteActionAsync(dataPath, executed,
-                    commitMessage: string.Empty, commit: false, ct: ct);
+            await _store.WriteActionAsync(dataPath, applied,
+                commitMessage: string.Empty, commit: false, ct: ct);
+
+            // Audit trail: the transient attempts first, then the terminal event — all
+            // uncommitted; the pointer deletion below is the commit boundary.
+            for (var i = 0; i < leg.RetryDetails.Count; i++)
                 await _store.AppendLogEventAsync(dataPath,
-                    RequestLogEvent.ActionExecuted(now, action.Id, "success",
-                        "deterministic executor seam (10B) — skill execution lands in 10C"),
+                    RequestLogEvent.ActionRetry(now, actionId, i + 1,
+                        RequestExecutorService.MaxActionAttempts, leg.RetryDetails[i]),
                     commitMessage: string.Empty, commit: false, ct: ct);
 
-                // Pointer deletion per action — each deletion commits (execution-paced,
-                // bounded by the action count; the single-action case is exactly one
-                // commit, §6.10 "the executor deletes the pointer once all actions are
-                // terminal").
-                await _store.DeletePointerAsync(record.TaskType, RequestStage.Approved,
-                    ActionPointerName(record, action),
-                    $"requests: execute {record.Id}/{action.Id}", ct: ct);
+            if (leg.Status == RequestActionStatus.Executed)
+                await _store.AppendLogEventAsync(dataPath,
+                    RequestLogEvent.ActionExecuted(now, actionId, leg.ResultText,
+                        $"attempts={leg.RetryDetails.Count + 1}"),
+                    commitMessage: string.Empty, commit: false, ct: ct);
+            else
+                await _store.AppendLogEventAsync(dataPath,
+                    RequestLogEvent.ActionFailed(now, actionId, leg.ResultText,
+                        leg.RetryDetails.Count + 1),
+                    commitMessage: string.Empty, commit: false, ct: ct);
+
+            // Pointer deletion — the commit boundary carrying action write + audit trail.
+            await _store.DeletePointerAsync(record.TaskType, RequestStage.Approved,
+                pointerName, $"requests: execute {record.Id}/{actionId}", ct: ct);
+
+            // Finalize when no approved action remains (the executor's work is done —
+            // remaining PROPOSED actions of a partially-approved request are ReviewApp
+            // business, not the executor's).
+            var afterActions = await LoadActionsAsync(dataPath, ct);
+            var pending = afterActions.Count(a => a.Status == RequestActionStatus.Approved);
+            RequestRecord updated;
+            if (pending == 0)
+            {
+                var failedIds = afterActions
+                    .Where(a => a.Status == RequestActionStatus.Failed)
+                    .Select(a => a.Id).ToList();
+                var finalStatus = failedIds.Count > 0
+                    ? RequestStatus.Failed
+                    : RequestStatus.Completed;
+                await UpdateStatusAsync(record, dataPath, finalStatus, commit: false, ct: ct);
+                await _store.AppendLogEventAsync(dataPath,
+                    finalStatus == RequestStatus.Failed
+                        ? RequestLogEvent.RequestFailed(now, failedIds)
+                        : RequestLogEvent.Completed(now),
+                    commitMessage: string.Empty, commit: false, ct: ct);
+                // Final commit boundary (carries the terminal log + metadata).
+                await _store.CommitAsync(
+                    finalStatus == RequestStatus.Failed
+                        ? $"requests: fail {record.Id} ({failedIds.Count} action(s))"
+                        : $"requests: complete {record.Id}", ct: ct);
+                updated = record with { Status = finalStatus };
+                _logger.LogInformation(
+                    "request {Id} finalized as {Status} (actions: {Actions})",
+                    record.Id, RequestVocabulary.ToWire(finalStatus), afterActions.Count);
+            }
+            else
+            {
+                updated = record; // pending actions remain — their pointers stay in 03
             }
 
-            await UpdateStatusAsync(record, dataPath, RequestStatus.Completed,
-                commit: false, ct: ct);
-            await _store.AppendLogEventAsync(dataPath, RequestLogEvent.Completed(_clock()),
-                commitMessage: string.Empty, commit: false, ct: ct);
-            // Final commit boundary (carries the completion log + metadata).
-            await _store.CommitAsync($"requests: complete {record.Id}", ct);
-
-            var updated = record with { Status = RequestStatus.Completed };
-            _logger.LogInformation("request {Id} completed ({Actions} actions executed)",
-                record.Id, approvedActions.Count);
             await MirrorRequestAsync(updated, ct);
             // Re-read AFTER the flips — the pre-transition list carries stale statuses.
-            await MirrorActionsAsync(updated, await LoadActionsAsync(dataPath, ct), ct);
-            Publish("completed", updated);
+            await MirrorActionsAsync(updated, afterActions, ct);
+            Publish(leg.Status == RequestActionStatus.Executed ? "action_executed" : "action_failed", updated);
+            if (pending == 0)
+                Publish(updated.Status == RequestStatus.Failed ? "failed" : "completed", updated);
             return updated;
         }
         catch
         {
             await AbortTransitionAsync("execute", requestId);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Books a pointer the executor could not PROCESS at all (corrupt/unreadable action
+    /// file, contradicting state — NOT an action failure; SPECS2 §7.3: "a global
+    /// _deadletter/ folder per workflow stage catches pointers that repeatedly fail
+    /// processing"). The count of <c>action.processing_failed</c> events for this action
+    /// IS the budget (the log is the counter — metadata.json stays verbatim, SPECS2
+    /// §3.3): once <see cref="RequestExecutorService.DeadLetterAfter"/> occurrences have
+    /// ACCUMULATED — CUMULATIVE, the count never resets (review 10D-m5) — the pointer
+    /// moves into <c>03-ApprovedActions/_deadletter/</c>.
+    /// A missing data folder (un-loggable — writing log.jsonl there would recreate a
+    /// half-folder) quarantines IMMEDIATELY.
+    /// </summary>
+    /// <returns>True when the pointer is now in <c>_deadletter/</c>.</returns>
+    public async Task<bool> RecordProcessingFailureAsync(
+        string taskType,
+        string requestId,
+        string pointerFileName,
+        string? dataPath,
+        string? actionId,
+        string detail,
+        CancellationToken ct = default)
+    {
+        taskType = TaskTypeNames.EnsureValid(taskType);
+        if (!RequestIds.IsValid(requestId))
+            throw new RequestConflictException($"'{requestId}' is not a valid request id");
+        // Defense-in-depth (review 10D-m4): the name steers the quarantine move's vault
+        // paths — re-validate the canonical shape at this public boundary.
+        if (!RequestVaultStore.IsCanonicalActionPointerFileName(pointerFileName))
+            throw new RequestConflictException(
+                $"'{pointerFileName}' is not a canonical action pointer file name " +
+                $"(<requestId>-action-NN{RequestVaultStore.PointerExtension})");
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            // Un-loggable = no data folder to append to (gone entirely): quarantine
+            // immediately — writing log.jsonl into a missing folder would recreate a
+            // half-folder without its metadata.json.
+            if (dataPath is null ||
+                !Directory.Exists(Path.Combine(_store.RootPath,
+                    dataPath.Replace('/', Path.DirectorySeparatorChar))))
+            {
+                await _store.MovePointerToDeadLetterAsync(taskType, pointerFileName,
+                    $"requests: dead-letter {pointerFileName} (unprocessable — no data folder)", ct: ct);
+                _logger.LogError(
+                    "pointer '{Pointer}': unprocessable (no data folder) — moved to _deadletter immediately",
+                    pointerFileName);
+                return true;
+            }
+
+            var log = await _store.ReadLogAsync(dataPath, ct);
+            var count = log.Count(e => e.Event == "action.processing_failed" &&
+                (actionId is null || string.Equals(e.Action, actionId, StringComparison.Ordinal))) + 1;
+
+            await _store.AppendLogEventAsync(dataPath,
+                RequestLogEvent.ActionProcessingFailed(_clock(), actionId, count, detail),
+                commitMessage: string.Empty, commit: false, ct: ct);
+
+            if (count >= RequestExecutorService.DeadLetterAfter)
+            {
+                // The move's commit carries the processing-failed log line above.
+                await _store.MovePointerToDeadLetterAsync(taskType, pointerFileName,
+                    $"requests: dead-letter {pointerFileName} after {count} processing failures", ct: ct);
+                _logger.LogError(
+                    "pointer '{Pointer}': dead-lettered after {Count} processing failures — {Detail}",
+                    pointerFileName, count, detail);
+                return true;
+            }
+
+            // One commit per processing failure (proposer RecordFailureAsync
+            // precedent — user-paced, rare).
+            await _store.CommitAsync(
+                $"requests: processing failed {requestId} ({count}/{RequestExecutorService.DeadLetterAfter})", ct: ct);
+            _logger.LogWarning(
+                "pointer '{Pointer}': processing failure {Count}/{DeadLetter} — {Detail}",
+                pointerFileName, count, RequestExecutorService.DeadLetterAfter, detail);
+            return false;
+        }
+        catch
+        {
+            await AbortTransitionAsync("deadletter", requestId);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Manual retry of a FAILED request (§6.10/SPECS2 §4 <c>failed → approved</c> —
+    /// the 10D-2 ReviewApp seam): every failed action flips back to <c>approved</c>
+    /// (executedAt/Result reset — the re-run writes them fresh), <c>request.retried</c>
+    /// is logged, the request status returns to <c>approved</c>, and the action pointers
+    /// are RE-CREATED in <c>03-ApprovedActions</c> (the terminal transition deleted
+    /// them) — ONE commit. The executor picks the pointers up on its next scan;
+    /// <see cref="RequestExecutorService.ExecuteRequestAsync"/> runs them on demand.
+    /// </summary>
+    public async Task<RequestRecord> RetryFailedRequestAsync(
+        string taskType,
+        string requestId,
+        CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var (record, dataPath) = await LoadTransitionContextAsync(taskType, requestId, ct);
+            EnsureStatus(record, RequestStatus.Failed, "retry");
+
+            var existing = await LoadActionsAsync(dataPath, ct);
+            var failed = existing.Where(a => a.Status == RequestActionStatus.Failed).ToList();
+            if (failed.Count == 0)
+                throw new RequestConflictException(
+                    $"request '{requestId}' has no failed actions to retry");
+
+            var now = _clock();
+            foreach (var action in failed)
+                await _store.WriteActionAsync(dataPath,
+                    action with
+                    {
+                        Status = RequestActionStatus.Approved,
+                        ApprovedAt = now,
+                        ExecutedAt = null,
+                        Result = null,
+                    },
+                    commitMessage: string.Empty, commit: false, ct: ct);
+
+            await _store.AppendLogEventAsync(dataPath,
+                RequestLogEvent.Retried(now, failed.Select(a => a.Id).ToList()),
+                commitMessage: string.Empty, commit: false, ct: ct);
+            await UpdateStatusAsync(record, dataPath, RequestStatus.Approved,
+                commit: false, ct: ct);
+
+            // Re-create the action pointers (the terminal transition deleted them) —
+            // then ONE commit boundary (there is no pointer deletion to ride on).
+            foreach (var action in failed)
+                await _store.WritePointerAsync(record.TaskType, RequestStage.Approved,
+                    ActionPointerNameFor(record.Id, action.Id), dataPath, ct);
+            await _store.CommitAsync($"requests: retry {record.Id} ({failed.Count} action(s))", ct: ct);
+
+            var updated = record with { Status = RequestStatus.Approved };
+            _logger.LogInformation(
+                "request {Id} retried ({Actions} failed actions re-queued for execution)",
+                record.Id, failed.Count);
+            await MirrorRequestAsync(updated, ct);
+            // Re-read AFTER the flips — the pre-transition list carries stale statuses.
+            await MirrorActionsAsync(updated, await LoadActionsAsync(dataPath, ct), ct);
+            Publish("retried", updated);
+            return updated;
+        }
+        catch
+        {
+            await AbortTransitionAsync("retry", requestId);
             throw;
         }
         finally
@@ -716,25 +932,39 @@ public sealed class RequestPipelineService
         new($"request '{record.Id}' cannot be {operation}d from status " +
             $"'{RequestVocabulary.ToWire(record.Status)}'");
 
+    private static string ActionPointerName(RequestRecord record, RequestActionRecord action) =>
+        ActionPointerNameFor(record.Id, action.Id);
+
     /// <summary>
-    /// The action pointer file name in 03-ApprovedActions: <c>&lt;id&gt;-action-NN.ptr</c>
-    /// (the .ptr extension is load-bearing — FindPointerAsync, the id-allocation scan and
-    /// the cache rebuild only see *.ptr files).
-    ///
-    /// The action id may come from a frontmatter-EDITED action-NN.md (the vault is
-    /// user-accessible) — never <c>int.Parse</c> an unvalidated id (review 10B-MINOR-5:
+    /// The action pointer file name in 03-ApprovedActions for an id pair:
+    /// <c>&lt;requestId&gt;-action-NN.ptr</c> (the .ptr extension is load-bearing —
+    /// FindPointerAsync, the id-allocation scan and the cache rebuild only see *.ptr
+    /// files). The action id may come from a frontmatter-EDITED action-NN.md (the vault
+    /// is user-accessible) — never <c>int.Parse</c> an unvalidated id (review 10B-MINOR-5:
     /// a FormatException/ArgumentOutOfRangeException there would surface as a 500 in
     /// approve/execute). An invalid id is a corrupt vault record → 409-shaped conflict.
     /// </summary>
-    private static string ActionPointerName(RequestRecord record, RequestActionRecord action)
+    private static string ActionPointerNameFor(string requestId, string actionId)
     {
-        if (!TryActionNumber(action.Id, out var number))
+        if (!TryActionNumber(actionId, out var number))
             throw new RequestConflictException(
-                $"action '{action.Id}' of request '{record.Id}' has no valid action-NN id — " +
+                $"action '{actionId}' has no valid action-NN id — " +
                 "the action file's frontmatter is corrupt or externally edited; fix it in the vault");
-        return record.Id +
+        return requestId +
                RequestIds.ActionSuffix(number) +
                RequestVaultStore.PointerExtension;
+    }
+
+    /// <summary>
+    /// True when the named pointer currently sits in <c>03-ApprovedActions</c> — the
+    /// workflow-location check the executor's gated apply re-validates (a parallel pass
+    /// or a human may have moved/deleted it between the leg and the apply).
+    /// </summary>
+    private bool PointerExistsInApproved(string taskType, string pointerName)
+    {
+        var relative = RequestVaultStore.WorkflowPointerPath(taskType, RequestStage.Approved, pointerName)
+            .Replace('/', Path.DirectorySeparatorChar);
+        return File.Exists(Path.Combine(_store.RootPath, relative));
     }
 
     /// <summary>True when <paramref name="actionId"/> is a canonical <c>action-NN</c>
