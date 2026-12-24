@@ -7,6 +7,8 @@ using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
 using Eva.Backend.Services.Todos;
+using Eva.Backend.Services.Voice;
+using Eva.Backend.Services.Wiki;
 
 namespace Eva.Tests;
 
@@ -40,6 +42,24 @@ internal sealed class RequestTestRig : IDisposable
     public ActionHandlerRegistry Registry { get; }
     public RequestExecutorService Executor { get; }
 
+    // -- wiki domain (the wiki.create_entry handler writes accepted entries, decision
+    // 10D-2a-1) — real vault service + repository + the rig's hub, no embeddings.
+    public WikiRepository WikiRepository { get; }
+    public WikiVaultService WikiVault { get; }
+    public WikiService Wiki { get; }
+
+    // -- todo + voice domains + legacy migration (Phase 10D-2a) ----------------------------------
+    public TodoRepository TodoRepository { get; }
+    public TodoProposalService TodoProposals { get; }
+    public VoiceTodoRepository VoiceRepository { get; }
+    public VoiceTodoProposalService VoiceProposals { get; }
+    public SettingsRepository Settings { get; }
+
+    /// <summary>The one-time legacy-proposal migration (also the <see cref="ILegacyProposalFreeze"/>
+    /// the two legacy writers consult lazily). Assigned last in the ctor — the freeze
+    /// factories capture it by reference and only CALL it at write time.</summary>
+    public LegacyProposalMigrationService Migration { get; private set; } = null!;
+
     /// <summary>Controlled clock — the rig's "now" (defaults to a fixed local date).</summary>
     public DateTimeOffset Now { get; set; } = new(2026, 12, 24, 9, 15, 0, TimeSpan.FromHours(1));
 
@@ -64,26 +84,50 @@ internal sealed class RequestTestRig : IDisposable
         Proposer = new RequestProposerService(Store, Service, Discovery, Llm,
             requestOptions, clock: () => Now);
 
+        // Wiki domain — the wiki.create_entry handler writes accepted entries through
+        // this service (decision 10D-2a-1); real vault service + repository + rig hub.
+        // The freeze factory captures Migration BY REFERENCE and is only CALLED at write
+        // time (lazy — resolves the DI cycle WikiService ← ILegacyProposalFreeze ←
+        // LegacyProposalMigrationService ← WikiService).
+        WikiRepository = new WikiRepository(Cache);
+        WikiVault = new WikiVaultService(Vault, WikiRepository);
+        Wiki = new WikiService(WikiVault, WikiRepository, Hub, clock: () => Now,
+            freezeFactory: () => Migration);
+
         // Todo domain pipeline — same wiring as production DI (TodoTestRig precedent),
         // every platform seam a fake: the §6.8 handlers the executor bridges into.
-        var todoRepository = new TodoRepository(Cache);
-        TodoVault = new TodoVaultService(Vault, todoRepository);
-        Todos = new TodoService(TodoVault, todoRepository, Hub, clock: () => Now);
-        var todoProposals = new TodoProposalService(new StubLlmProvider(), Todos);
+        TodoRepository = new TodoRepository(Cache);
+        TodoVault = new TodoVaultService(Vault, TodoRepository);
+        Todos = new TodoService(TodoVault, TodoRepository, Hub, clock: () => Now);
+        TodoProposals = new TodoProposalService(new StubLlmProvider(), Todos, Service, Repository);
         Registry = new ActionHandlerRegistry(
         [
-            new TodoCreateActionHandler(Todos, todoProposals),
+            new TodoCreateActionHandler(Todos, TodoProposals),
             new TodoReminderActionHandler(),
-            new WikiInboxActionHandler(Vault),
+            new WikiInboxActionHandler(Wiki),
             new TextCopyActionHandler(new FakeClipboardProvider()),
             new UrlOpenActionHandler(new FakeUrlOpener()),
         ]);
+
+        // Voice domain (Phase 10D-2a) — the legacy voice/proposals.json store the
+        // migration consumes + the freeze-gated safety-net writer.
+        VoiceRepository = new VoiceTodoRepository(Cache);
+        VoiceProposals = new VoiceTodoProposalService(Vault, VoiceRepository, Todos,
+            TodoProposals, Hub, freezeFactory: () => Migration);
+
+        Settings = new SettingsRepository(Cache);
 
         // The real executor — zero-delay backoff seam (tests drive the retry path
         // without real sleeps; production backoff is covered by the delay-schedule
         // assertion in RequestExecutorTests).
         Executor = new RequestExecutorService(Store, Service, Discovery, Registry,
             requestOptions, clock: () => Now, delay: (_, _) => Task.CompletedTask);
+
+        // The legacy-proposal migration (Phase 10D-2a) — assigned LAST so the two lazy
+        // freeze factories above resolve it. Also the ILegacyProposalFreeze itself.
+        Migration = new LegacyProposalMigrationService(
+            Settings, Service, Repository, VoiceProposals, Wiki, WikiVault, WikiRepository,
+            TodoVault, TodoRepository);
     }
 
     /// <summary>Convenience: create a request through the service (manual intake).</summary>

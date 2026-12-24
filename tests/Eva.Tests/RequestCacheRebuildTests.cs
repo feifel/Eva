@@ -180,9 +180,11 @@ public sealed class RequestCacheRebuildTests : IDisposable
         Assert.Equal(SnapshotOf(firstRequests), SnapshotOf(secondRequests));
         Assert.Equal(SnapshotOf(firstActions), SnapshotOf(secondActions));
 
-        // The subset approval survived the rebuild: action-01 approved, action-02 proposed.
+        // The subset approval survived the rebuild: action-01 approved, action-02
+        // rejected (subset semantics — the unselected action flips in the same
+        // transition, review MAJOR fix).
         Assert.Equal(
-            ["approved", "proposed"],
+            ["approved", "rejected"],
             secondActions.Select(a => a.Status).OrderBy(s => s, StringComparer.Ordinal).ToArray());
     }
 
@@ -210,7 +212,7 @@ public sealed class RequestCacheRebuildTests : IDisposable
     }
 
     private async Task<IReadOnlyList<RequestRow>> QueryRequestsAsync() =>
-        await _rig.Repository.QueryAsync(taskType: null, status: null, offset: 0, limit: 200);
+        await _rig.Repository.QueryAsync(taskType: null, status: null, sourceRef: null, offset: 0, limit: 200);
 
     private static string SnapshotOf(IReadOnlyList<RequestRow> rows) =>
         string.Join("\n", rows.Select(r =>

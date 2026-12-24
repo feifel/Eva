@@ -19,10 +19,14 @@ public static class RequestEndpoints
 {
     public static IEndpointRouteBuilder MapRequestEndpoints(this RouteGroupBuilder api)
     {
-        // -- list (taskType/status filters + paging) ------------------------------------------------
+        // -- list (taskType/status/sourceRef filters + paging) ---------------------------------------------
+        //    sourceRef (Phase 10D-2a): exact match on metadata.json source.reference —
+        //    the 10D-2b review bands address a source object's requests (e.g. all
+        //    TodoFollowUp requests of one todo, all Voice requests of one transcript).
         api.MapGet("/requests", async (
             string? taskType,
             string? status,
+            string? sourceRef,
             int? offset,
             int? limit,
             RequestPipelineService requests,
@@ -31,8 +35,12 @@ public static class RequestEndpoints
             try
             {
                 var rows = await requests.ListAsync(
-                    taskType, status, offset ?? 0, limit ?? 50, ct);
-                return Results.Json(rows.Select(r => ToListDto(r)).ToList());
+                    taskType, status, sourceRef, offset ?? 0, limit ?? 50, ct);
+                // Phase 10D-2b: the list rows carry their action summaries (the TODO
+                // band / row strips / Tab 5 rows consume them) — one bulk query.
+                var actionsByRequest = await requests.GetActionsForAsync(rows, ct);
+                return Results.Json(rows.Select(r => ToListDto(r,
+                    actionsByRequest.TryGetValue((r.TaskType, r.Id), out var acts) ? acts : [])).ToList());
             }
             catch (ArgumentException ex)
             {
@@ -91,7 +99,8 @@ public static class RequestEndpoints
                 new RequestRow(record.Id, record.TaskType, record.DataPath, record.ExternalId,
                     RequestVocabulary.ToWire(record.Status), record.Priority, record.Subject,
                     record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
-                    record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture)),
+                    record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                    record.Source.Reference),
                 []));
         });
 
@@ -237,6 +246,36 @@ public static class RequestEndpoints
             }
         });
 
+        // -- ReviewApp: manual retry of a FAILED request (§6.10 / SPECS2 §4 failed → approved) ----
+        //    Flips every failed action back to approved, re-creates the 03 pointers and
+        //    logs `request.retried` in ONE commit; the executor loop picks them up.
+        api.MapPost("/requests/{taskType}/{id}/retry", async (
+            string taskType,
+            string id,
+            RequestPipelineService requests,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var record = await requests.RetryFailedRequestAsync(taskType, id, ct);
+                return Results.Json(ToStateDto(record));
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+            catch (RequestConflictException ex)
+            {
+                return Results.Json(new { error = ex.Message },
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+            catch (Services.Storage.Vault.VaultException ex)
+            {
+                return Results.Json(new { error = ex.Message },
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+        });
+
         // -- E2E seam: the REAL proposer pass (§6.10, requests:e2e:enabled — DEFAULT OFF) ----
         //    Runs one RequestProposerService pass over a single request (LLM path — the
         //    MockProvider default answers deterministically, §13): discovery → prompt →
@@ -332,7 +371,7 @@ public static class RequestEndpoints
 
     private static RequestDto ToListDto(RequestRow row, IReadOnlyList<RequestActionRow>? actions = null) =>
         new(row.Id, row.TaskType, row.ExternalId, row.Status, row.Priority, row.Subject,
-            row.CreatedAt, row.UpdatedAt,
+            row.CreatedAt, row.UpdatedAt, row.SourceRef,
             (actions ?? []).Select(a => new RequestActionSummaryDto(
                 a.Id, a.Skill, a.Status, a.Summary, a.ApprovedAt, a.ExecutedAt)).ToList());
 

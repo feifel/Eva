@@ -213,7 +213,9 @@ public sealed class RequestApiTests
             Assert.Equal("approved", doc.RootElement.GetProperty("status").GetString());
         }
 
-        // Only action-01 got a pointer in 03; action-02 stays proposed in the data folder.
+        // Only action-01 got a pointer in 03; action-02 flips to rejected in the same
+        // transition (subset semantics — review MAJOR fix: leftovers would otherwise
+        // stay proposed forever and be unresolvable).
         var approvedDir = Vault.Resolve("requests/ApiApprove/Workflow/03-ApprovedActions");
         Assert.Equal(
             [created.Id + "-action-01.ptr"],
@@ -223,7 +225,7 @@ public sealed class RequestApiTests
         var detail = await Requests.GetAsync("ApiApprove", created.Id);
         var actions = detail!.Actions;
         Assert.Equal("approved", RequestVocabulary.ToWire(actions[0].Status));
-        Assert.Equal("proposed", RequestVocabulary.ToWire(actions[1].Status));
+        Assert.Equal("rejected", RequestVocabulary.ToWire(actions[1].Status));
 
         // A second approve is an illegal step → 409.
         var repeat = await _client.PostAsJsonAsync(
@@ -251,6 +253,53 @@ public sealed class RequestApiTests
 
         // Rejecting twice is illegal → 409.
         var repeat = await _client.PostAsync($"/api/requests/ApiReject/{created.Id}/reject", content: null);
+        Assert.Equal(HttpStatusCode.Conflict, repeat.StatusCode);
+    }
+
+    [Fact]
+    public async Task RetryEndpoint_NonFailedIs409_UnknownIs409_HappyPathFlipsBackToApproved()
+    {
+        // §6.10 / SPECS2 §4: failed → approved is the manual ReviewApp retry — the
+        // endpoint flips every failed action back, re-creates the 03 pointers and
+        // logs `request.retried` in ONE commit (service-level behaviour is pinned in
+        // RequestExecutorTests; this test pins the HTTP surface + the shapes).
+
+        // Precondition guard: retrying a NON-failed request is illegal → 409.
+        var fresh = await CreateViaApiAsync(new { taskType = "ApiRetry", subject = "not failed yet" });
+        await ProposeViaServiceAsync("ApiRetry", fresh.Id);
+        var wrongState = await _client.PostAsync($"/api/requests/ApiRetry/{fresh.Id}/retry", content: null);
+        Assert.Equal(HttpStatusCode.Conflict, wrongState.StatusCode);
+
+        // Unknown id → same conflict shape as the other transitions → 409.
+        var unknown = await _client.PostAsync("/api/requests/ApiRetry/does-not-exist/retry", content: null);
+        Assert.Equal(HttpStatusCode.Conflict, unknown.StatusCode);
+
+        // Drive a REAL failure: an action whose skill no discovery can resolve fails
+        // permanently (SPECS2 §7.3), which finalises the request as `failed`.
+        var doomed = await CreateViaApiAsync(new { taskType = "ApiRetry", subject = "doomed" });
+        await ProposeViaServiceAsync("ApiRetry", doomed.Id,
+            new ProposeActionInput("NoSuchSkillAnywhere", "will never resolve"));
+        await Requests.ApproveAsync("ApiRetry", doomed.Id, null);
+        var executor = _factory.Services.GetRequiredService<RequestExecutorService>();
+        var failedRun = await executor.ExecuteRequestAsync("ApiRetry", doomed.Id);
+        Assert.Equal(RequestStatus.Failed, failedRun.Status);
+
+        // The retry endpoint flips it back: 200, status approved, 03 pointers re-created.
+        var retried = await _client.PostAsync($"/api/requests/ApiRetry/{doomed.Id}/retry", content: null);
+        Assert.Equal(HttpStatusCode.OK, retried.StatusCode);
+        using (var doc = JsonDocument.Parse(await retried.Content.ReadAsStringAsync()))
+        {
+            Assert.Equal("approved", doc.RootElement.GetProperty("status").GetString());
+        }
+        var approvedDir = Vault.Resolve("requests/ApiRetry/Workflow/03-ApprovedActions");
+        Assert.Contains(
+            doomed.Id + "-action-01.ptr",
+            Directory.Exists(approvedDir)
+                ? Directory.GetFiles(approvedDir).Select(f => Path.GetFileName(f))
+                : Enumerable.Empty<string>());
+
+        // Now approved → a second retry is illegal again → 409.
+        var repeat = await _client.PostAsync($"/api/requests/ApiRetry/{doomed.Id}/retry", content: null);
         Assert.Equal(HttpStatusCode.Conflict, repeat.StatusCode);
     }
 

@@ -78,11 +78,33 @@ public sealed class TodoCreateActionHandler : IActionHandler
         TodoActionContext.TryGet(context, "project", out var project);
         TodoActionContext.TryGet(context, "due", out var due);
 
+        // Provenance (§6.7 `source` field): the producer MAY carry a `source` hint
+        // in the payload (VoiceTodoExtractionService does — its voice todos must
+        // stay source=voice). The executor bridge is deliberately THIN (no
+        // synthesis), so the payload carries the data and THIS handler is what
+        // maps it. An invalid hint is a producer bug → honest failed outcome,
+        // never a silent default.
+        TodoSource? source = null;
+        if (TodoActionContext.TryGet(context, "source", out var sourceRaw) &&
+            !string.IsNullOrWhiteSpace(sourceRaw))
+        {
+            try
+            {
+                source = TodoVocabulary.ParseSource(sourceRaw);
+            }
+            catch (ArgumentException)
+            {
+                return new ActionOutcome(false, Error:
+                    $"todo.create got an invalid source '{sourceRaw}' " +
+                    $"(expected one of: {string.Join(", ", TodoVocabulary.Sources)})");
+            }
+        }
+
         TodoRecord created;
         try
         {
             created = await _todos.CreateAsync(
-                new TodoCreateInput(title, body, Source: null, project, due), ct);
+                new TodoCreateInput(title, body, source, project, due), ct);
         }
         catch (ArgumentException ex)
         {

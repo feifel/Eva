@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Eva.Backend.Api;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.Voice;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -122,11 +123,18 @@ public sealed class VoiceTodoApiTests
         var todoId = accepted.GetProperty("todoId").GetString();
         Assert.False(string.IsNullOrEmpty(todoId));
 
-        // The todo is real: source=voice, ≥1 pending action proposal (§5.5 via EnsureProposals).
+        // The todo is real: source=voice (§5.4).
         var todo = await _client.GetFromJsonAsync<TodoDto>($"/api/todos/{todoId}");
         Assert.NotNull(todo);
         Assert.Equal("voice", todo!.Source);
-        Assert.Contains(todo.Actions, a => a.Status == "pending");
+
+        // Phase 10D-2a: the ≥1-proposal guarantee (§5.5 via EnsureProposals) now lands
+        // as a born-proposed TodoFollowUp REQUEST (sourceRef = the todo id) — not a
+        // legacy todo_actions entry.
+        Assert.Empty(todo.Actions);
+        var requests = _factory.Services.GetRequiredService<RequestPipelineService>();
+        var followUps = await requests.ListAsync("TodoFollowUp", "proposed", todoId, 0, 50);
+        Assert.Single(followUps);
 
         // Double-accept → 409 (already decided).
         var doubleAccept = await _client.PostAsync(

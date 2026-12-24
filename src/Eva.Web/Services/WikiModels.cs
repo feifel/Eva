@@ -23,36 +23,9 @@ public sealed record WikiEntryDto(
     string? SourceContext,
     string? Hash);
 
-/// <summary>
-/// One PENDING inbox proposal (GET /api/wiki/inbox — list shape, NO body; the detail
-/// endpoint carries it). <see cref="Source"/>: chat | todo | screenshot. Inbox
-/// proposals are never searchable/context until approved (§5.5 tab 4).
-/// </summary>
-public sealed record WikiInboxItemDto(
-    string Id,
-    string Title,
-    IReadOnlyList<string> Tags,
-    string Source,
-    string? SourceContext,
-    double? Confidence,
-    DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
-
-/// <summary>GET /api/wiki/inbox/{id} — the proposal WITH its Markdown body.</summary>
-public sealed record WikiInboxDetailDto(
-    string Id,
-    string Title,
-    string? Body,
-    IReadOnlyList<string> Tags,
-    string Source,
-    string? SourceContext,
-    double? Confidence,
-    DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
-
 /// <summary>POST /api/wiki — manual create (§5.5 tab 4: manual entries save directly
-/// accepted; AI-generated entries must pass through the inbox). Omitting <c>Source</c>
-/// stores the entry as manual.</summary>
+/// accepted; AI-generated entries pass through the request pipeline as a `WikiDraft`
+/// request, reviewed in the Requests tab — 10D-2a retired the `wiki/inbox/` store).</summary>
 public sealed record WikiCreateDto(
     string Title,
     string? Body = null,
@@ -70,13 +43,6 @@ public sealed record WikiPatchDto(
 /// <summary>POST /api/wiki/{id}/context — the §5.5 chat-context toggle. The client
 /// always sends the explicit target state (never relies on the body-less toggle).</summary>
 public sealed record WikiContextSetDto(bool Context);
-
-/// <summary>POST /api/wiki/inbox/{id}/approve — optional overrides (edit & approve);
-/// nulls keep the proposal's values.</summary>
-public sealed record WikiApproveDto(
-    string? Title = null,
-    IReadOnlyList<string>? Tags = null,
-    string? Body = null);
 
 /// <summary>One wiki search hit (accepted entries only — pending never searchable).
 /// NOTE: the score is MODE-dependent (fts: bm25 ≤0 smaller-better; hybrid: RRF ≥0

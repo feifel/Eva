@@ -418,6 +418,98 @@ yourself.
   discovery enumeration caching (perf note). Build 0/0; xUnit **1120 passed / 0 failed /
   22 skipped**; harness `phase10d1-linux` **70/0/5 QA PASS**. Next: **10D-2 review UI + migration
   switch-over**.
+- **Phase 10D-2a done (2026-12-24): migration switch-over (backend).** Legacy proposal
+  stores REPLACED by the request pipeline (user decision „immediate replacement"): all three
+  producers re-pointed — voice extraction → `Voice` request (Dedupe incl.
+  `QueryRecentSubjectsAsync`), Template-3 wiki drafts → `WikiDraft` request (outcome carries
+  `RequestId`, no more inbox), todo suggestions → `TodoFollowUp` request (source.reference =
+  todo id, idempotent via `ExistsBySourceRefAsync`). New core path
+  `CreateProposedRequestAsync` (born-proposed: metadata `status: proposed` from birth, pointer
+  directly in `02-AiActionProposals`, ONE commit — deliberately bypasses the proposer loop).
+  One-shot idempotent migration of pending legacy records (voice `proposals.json`,
+  `wiki/inbox/`, todo `actions:`) with consumption semantics (records leave the legacy stores
+  for good; marker `requests.legacyMigration.v1` in cache settings is only a fast path;
+  re-run after marker loss = no-op). Legacy writers frozen (lazy
+  `Func<ILegacyProposalFreeze?>` factory breaks the DI cycle; fail-open by design; kill-switch
+  `requests:legacyMigration:enabled` default on, off in `EvaApiFactory`). Lead decisions:
+  `wiki.create_entry` writes the FINAL accepted entry (request approval IS the review gate —
+  no double review, no stranded inbox entries); wiki body survives the payload path via
+  `Frontmatter.Quote` escape → bridge `---\n…\n---` → `Unquote` (DoD test: byte-identical
+  round-trip with `\n\n`). Schema v7→v8 (`requests.source_ref` + index),
+  `GET /api/requests?sourceRef=` for the 10D-2b bands. Review FIX-THEN-SHIP (2 MAJOR + 1
+  MINOR): M1/M2 crash windows closed (skip branches now consume — reference check for voice,
+  Todo-pattern consumption for wiki inbox), m3 corruption isolation (type-safe parsing +
+  per-store try/catch, marker only on full pass). m5 crash window (second entry on re-run
+  after leg crash) deliberately accepted + documented, consistent with `todo.create`.
+  Deferred to 10E: m4 (`EnsureProposalsAsync` check-then-create race), v7→v8 ALTER test.
+  Interim: legacy UI bands render empty until 10D-2b (documented, accepted). Build 0/0;
+  xUnit **1135 passed / 0 failed / 22 skipped**; harness `phase10d2a-linux` **60 pass /
+  10 fail / 5 skip** — all 10 failures are stale checks asserting the replaced legacy
+  flows (voicetodo-proposal, todo-crud, todo-doit, wiki-inbox-*, todo-ui,
+  todo-voice-accept, wiki-ui), diagnosed as expected, NOT product regressions. Lead
+  rewrote the 7 API-level checks against the pipeline (TodoFollowUp via sourceRef,
+  born-proposed WikiDraft, approve→executor-loop→completed, new `requests-lifecycle`
+  manual-intake check; `requests__proposeScanSeconds=3` / `requests__executeScanSeconds=2`
+  accelerate the scan loops) — the 3 UI checks wait for the 10D-2b selector inventory.
+  Lead fix during the UI rewrite: **voice-todo provenance** — the thin executor bridge
+  (no synthesis) + `TodoCreateActionHandler` with `Source: null` silently dropped the
+  `source=voice` origin of voice todos (Phase-5 regression). Fixed producer-side: the
+  voice extraction payload now carries `source: "voice"` and the handler maps context
+  `source` → `TodoSource` (invalid hint → honest failed outcome, never a silent default);
+  +3 regression tests in ActionHandlerTests.
+- **Phase 10D-2b done (2026-12-24): review UI + migration switch-over.**
+  **UI:** new Tab 5 "Requests" (the ReviewApp): `RequestsPanel.razor` — stage views
+  (all/queue/review/executing/terminal, folder glyphs 01/02/03/✗), taskType+status
+  filters, request rows (stage badge, status chip, task-type badge, action summary
+  strip, time), detail column (request.md as `<pre>`, action cards with per-action
+  status/result/payload disclosure + refine form, log.jsonl trail, approve-all/selected
+  + two-step reject + retry), `?taskType=` deep link; TODO suggestion band re-pointed
+  to the pipeline (`TodoFollowUp` + `sourceRef` join) with per-row `.todo-doit` strips
+  and whole-request approve (D1 — per-action subset approval lives ONLY in Tab 5);
+  Wiki inbox band REMOVED (request approval IS the review gate — no second gate);
+  client contract mirrors (`RequestModels.cs`, `SkillLabels.cs`), EvaApiClient +6/−9
+  methods, legacy proposal DTOs out; i18n web 302/302 + shell 101/101 (parity test
+  gained dead-key absence assertions + a 57-key request-fact); 5 new TestServer
+  contract tests deserialize live JSON into Eva.Web records (DTO drift fails the suite).
+  **Backend fixes during the round:** (1) LIST view carries action summaries now —
+  bulk `(task_type, request_id)`-pair query (the band/row strips/Tab 5 rows consume
+  them; the detail stays vault-first). (2) **Subset-approve semantics (review MAJOR):**
+  unselected proposed actions flip to `rejected` in the SAME transition (logged as
+  `action.declined`, UI hints it before the click) — leftovers were orphaned forever
+  before (request → approved→completed; every per-action transition requires proposed).
+  SPECS.md §16 row + ReviewApp text updated. (3) Detail race (review MINOR): generation
+  guard on open/close/refresh (stale responses dropped, old detail never stays
+  interactive). (4) Dead `wiki-inbox-*` CSS section removed; XSS grep clean.
+  **Harness:** UI checks rewritten from the selector inventory — `todo-ui` (band +
+  per-row Do it → executor → completed), `todo-voice-accept` (Tab 5 approve →
+  source=voice todo, §5.4 DoD), NEW `requests-ui` (stage views, rich completed detail,
+  SSE live refresh), `wiki-ui` (inbox-band-gone assertion + entry list/search/detail/
+  context/manual create), `wiki-german` (band gone + localized Tab 5 label); 4 harness
+  bugs fixed en route (TDZ `sendJson`, Mock-title truncation matching, wiki prompt
+  suffixes, exact title match for the lifecycle row — its TodoFollowUp subject
+  CONTAINS the lifecycle subject). Build 0/0; xUnit **1146 passed / 0 failed /
+  22 skipped**; harness `phase10d2b-linux` **72 pass / 0 fail / 5 skip (Windows-only)
+  — QA PASS**. ui-review round 1 (Requests tab NO-SHIP): 2 MUST-FIX fixed — the
+  detail column's flex-shrink squashed the request-body `<pre>` to a ~20px sliver
+  (`.worklog-detail > * { flex-shrink: 0 }` — natural stacking, column scrolls) and
+  row selection compared `Id` alone — request ids are per-type-per-day sequences
+  (§6.7), so three rows of different types shared one `.active` highlight (composite
+  key `_selectedTaskType` in row/open/refresh); SHOULD: source reference now
+  ellipsized on one line (no mid-token wrap) with the redundant kind prefix stripped,
+  muted-text contrast measured 6.2:1 (`--eva-muted` on `--eva-panel` — passes, no
+  bump); NIT: labelled action counts ("1 action" / "{0} actions", EN+DE) and
+  title-case priority. Re-run + re-review: **8/10 SHIP** — both MUST-FIXes
+  decisively resolved (single `.active` row confirmed by pixel scan; body renders
+  legibly), contrast independently verified (6.19:1 panel / 6.98:1 row), the five
+  remaining surfaces all SHIP / SHIP-WITH-POLISH. Round-2 SHOULDs fixed on the
+  spot: band density cap (`.request-suggestions-body` 40vh + internal scroll —
+  the band never eats the whole viewport) and German pluralization
+  (`suggestionsPendingOne` "1 Anfrage wartet auf Prüfung" / `…Many` "{0} Anfragen
+  warten auf Prüfung"; EN split the same way). Remaining NITs carry over from
+  earlier phases (wiki context-chip fill-only state / delete tint, culture-
+  invariant DE dates, empty-state glyph) — deliberately deferred, see
+  limitations. Next:
+  **10E adapters + attachments + counters**.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run

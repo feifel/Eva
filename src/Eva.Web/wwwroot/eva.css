@@ -1230,6 +1230,13 @@ body {
     padding: 0.8rem 0.9rem;
 }
 
+/* Natural stacking (ui-review 10D-2b MUST-FIX): children keep their CONTENT height
+   and the column scrolls — the default flex-shrink compressed tall sections instead,
+   squashing the requests detail body <pre> to an unreadable ~20px sliver. */
+.worklog-detail > * {
+    flex-shrink: 0;
+}
+
 /* Small-caps caption shared by the empty state and the selected state (typography
    consistent with the toolbar field labels). */
 .worklog-detail-caption {
@@ -1400,7 +1407,8 @@ body {
    close it early and swallow the rule below.) */
 
 .todo-panel,
-.wiki-panel {
+.wiki-panel,
+.request-panel {
     display: flex;
     flex-direction: column;
     flex: 1;
@@ -1445,13 +1453,16 @@ body {
     line-height: 1.35;
 }
 
-/* -- voice-suggestion band (§5.4 accept/edit/reject) ----------------------- */
+/* -- request suggestion band (§6.10, Phase 10D-2b) -------------------------- */
 
-/* Pending voice proposals are NOT todos — they get their own amber-tinted review
-   band ABOVE the list (the app's "needs your attention" family, same palette as the
-   §6.2 degraded banner), so the main list stays "real todos only". */
+/* The proposed `TodoFollowUp` requests of the request pipeline get their own
+   amber-tinted review band ABOVE the todo list (the app's "needs your attention"
+   family, same palette as the §6.2 degraded banner), so the main list stays
+   "real todos only". One card per proposed request (todo): action rows (skill +
+   summary) and the whole-request "Do it" — D1: approve {actions:null}; per-action
+   subset approval lives ONLY in the Requests tab (Tab 5). */
 
-.todo-suggestions {
+.request-suggestions {
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
@@ -1460,19 +1471,30 @@ body {
     border-bottom: 1px solid #4a4128;
 }
 
-.todo-suggestions-head {
+/* Density cap (ui-review 10D-2b round 2): the band never eats the whole viewport —
+   past ~40vh the cards scroll INSIDE, the todo list below stays reachable (the
+   collapse toggle remains the manual escape hatch). */
+.request-suggestions-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    max-height: 40vh;
+    overflow-y: auto;
+}
+
+.request-suggestions-head {
     display: flex;
     align-items: center;
     gap: 0.55rem;
 }
 
-.todo-suggestions-title {
+.request-suggestions-title {
     color: #e0b568;
     font-size: 0.85rem;
     font-weight: 700;
 }
 
-.todo-suggestions-count {
+.request-suggestions-count {
     color: #b8a06a;
     background: #3a3222;
     border: 1px solid #5a4a2a;
@@ -1483,7 +1505,7 @@ body {
     white-space: nowrap;
 }
 
-.todo-suggestions-toggle {
+.request-suggestions-toggle {
     margin-left: auto;
     background: transparent;
     border: none;
@@ -1493,11 +1515,11 @@ body {
     padding: 0.1rem 0.35rem;
 }
 
-.todo-suggestions-toggle:hover {
+.request-suggestions-toggle:hover {
     color: #f0cd8a;
 }
 
-.todo-suggestion {
+.request-suggestion {
     display: grid;
     grid-template-columns: 1fr auto;
     gap: 0.3rem 0.9rem;
@@ -1507,28 +1529,21 @@ body {
     padding: 0.5rem 0.7rem;
 }
 
-.todo-suggestion-main {
+.request-suggestion-main {
     display: flex;
     flex-direction: column;
     gap: 0.2rem;
     min-width: 0;
 }
 
-.todo-suggestion-title {
+.request-suggestion-title {
     color: var(--eva-text);
     font-size: 0.88rem;
     font-weight: 600;
     overflow-wrap: anywhere;
 }
 
-.todo-suggestion-excerpt {
-    color: var(--eva-muted);
-    font-size: 0.78rem;
-    line-height: 1.4;
-    overflow-wrap: anywhere;
-}
-
-.todo-suggestion-meta {
+.request-suggestion-meta {
     display: flex;
     align-items: center;
     gap: 0.5rem;
@@ -1536,14 +1551,11 @@ body {
     font-size: 0.72rem;
 }
 
-.todo-suggestion-time {
+.request-suggestion-time {
     font-variant-numeric: tabular-nums;
 }
 
-.todo-suggestion-actions {
-    /* ui-review phase 5 fix 3: the vertical 3-button stack set the card height and
-       left ~55px of dead space under the date. A horizontal action row keeps the
-       buttons together and lets the card hug its content. */
+.request-suggestion-actions {
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -1552,25 +1564,32 @@ body {
     align-self: center;
 }
 
-.todo-suggestion-edit {
+.request-suggestion-action-list {
     grid-column: 1 / -1;
     display: flex;
     flex-direction: column;
-    gap: 0.4rem;
+    gap: 0.15rem;
     border-top: 1px dashed #4a4128;
-    padding-top: 0.5rem;
+    padding-top: 0.4rem;
 }
 
-.todo-suggestion-edit .worklog-field,
-.todo-suggestion-edit .worklog-input,
-.todo-suggestion-edit .worklog-textarea {
-    width: 100%;
-    box-sizing: border-box;
-}
-
-.todo-suggestion-edit-actions {
+.request-suggestion-action {
     display: flex;
     gap: 0.4rem;
+    align-items: baseline;
+    min-width: 0;
+    color: var(--eva-muted);
+    font-size: 0.76rem;
+}
+
+.request-suggestion-action-skill {
+    flex: none;
+    color: var(--eva-accent-soft);
+    font-weight: 600;
+}
+
+.request-suggestion-action-summary {
+    overflow-wrap: anywhere;
 }
 
 .todo-btn {
@@ -1912,46 +1931,6 @@ body {
     width: 240px;
 }
 
-/* -- inbox band extras -------------------------------------------------------- */
-
-/* Empty inbox: a designed "inbox zero" strip (icon + hint, same amber family) —
-   the review gate stays discoverable instead of the band vanishing (the TODO
-   band hides when empty; the wiki band is a permanent, honest surface). */
-
-.wiki-inbox-empty {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    color: #b8a06a;
-    font-size: 0.8rem;
-    line-height: 1.45;
-    padding: 0.15rem 0.1rem 0.05rem;
-}
-
-.wiki-inbox-empty-icon {
-    font-size: 0.95rem;
-    line-height: 1;
-    /* Explicit emoji chain so the glyph never degrades to tofu (todo pattern). */
-    font-family: "Noto Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", sans-serif;
-    opacity: 0.8;
-}
-
-/* Confidence chip on an inbox card (LLM self-rating, when the draft carried one —
-   §5.5 inbox shape). Violet-attention family, muted so it never outshouts the title. */
-
-.wiki-confidence {
-    flex: none;
-    background: #2a2745;
-    border: 1px solid #453f68;
-    border-radius: 999px;
-    color: var(--eva-accent-soft);
-    font-size: 0.68rem;
-    font-weight: 600;
-    padding: 0.05rem 0.45rem;
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
-}
-
 /* -- entry rows ------------------------------------------------------------------ */
 
 /* Mirrors .todo-row (flex + wrap so the badge cluster drops to a second line
@@ -2213,7 +2192,395 @@ body {
 .eva-llm-strip { display: flex; gap: 0.6rem; align-items: center; margin-left: auto; min-width: 0; flex: 1; flex-wrap: wrap; justify-content: flex-end; row-gap: 0; font-size: 0.75rem; line-height: 1.3; overflow-wrap: anywhere; color: var(--eva-muted); }
 .eva-llm-strip button { font: inherit; padding: 0.15rem 0.7rem; border: 1px solid var(--eva-border); border-radius: 6px; background: transparent; color: var(--eva-text); cursor: pointer; }
 
-/* Draft actions show everything that would be written (§6.8). */
-.todo-action-strip.draft { flex-wrap: wrap; }
-.todo-draft-preview { display: flex; flex-direction: column; flex-basis: 100%; min-width: 0; font-size: 0.74rem; overflow-wrap: anywhere; }
-.todo-draft-body { white-space: pre-wrap; }
+/* -- requests tab (§5.5 tab 5 / §6.10 ReviewApp) ----------------------------- */
+
+/* The pipeline review surface: stage buckets over the request rows (list column,
+   same rhythm as .todo-row) + the always-present detail column (request.md,
+   action cards with subset checkboxes, refine form, log.jsonl trail). Status
+   chips: proposed = amber ("needs your attention"), approved = accent,
+   completed = green, failed = red, rejected/terminal = muted. */
+
+.request-count {
+    color: var(--eva-muted);
+    font-size: 0.76rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.request-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: var(--eva-text);
+    font-size: 0.84rem;
+    margin: 0 0 0.3rem;
+    padding: 0.35rem 0.6rem;
+    cursor: pointer;
+}
+
+.request-row:hover {
+    background: #21242c;
+}
+
+.request-row.active {
+    background: #2a3140;
+    border-color: var(--eva-accent);
+}
+
+/* Stage badge: the §6.10 folder number the wire status maps to. */
+.request-stage-badge {
+    flex: none;
+    min-width: 1.6em;
+    text-align: center;
+    border-radius: 6px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    padding: 0.12rem 0.3rem;
+    border: 1px solid var(--eva-border);
+    color: var(--eva-muted);
+    background: #21242c;
+}
+
+.request-stage-badge.review {
+    border-color: #8a6f3e;
+    color: #e0b568;
+    background: #2b2717;
+}
+
+.request-stage-badge.executing {
+    border-color: #453f68;
+    color: var(--eva-accent-soft);
+    background: #2a2745;
+}
+
+.request-stage-badge.terminal {
+    border-color: #5a3a3e;
+    color: #d8a0a6;
+    background: #2b1d20;
+}
+
+.request-row-main {
+    flex: 1 1 14ch;
+    min-width: 14ch;
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
+}
+
+.request-row-title {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.request-row-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    min-width: 0;
+}
+
+.request-row-actions {
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 40ch;
+}
+
+.request-time {
+    flex: none;
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+/* Status chip — shared by the row meta and the detail meta. */
+.request-status-chip {
+    flex: none;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.1rem 0.5rem;
+    white-space: nowrap;
+    border: 1px solid var(--eva-border);
+    background: #21242c;
+    color: var(--eva-muted);
+}
+
+.request-status-chip.requested {
+    border-color: #453f68;
+    color: var(--eva-accent-soft);
+    background: #2a2745;
+}
+
+.request-status-chip.proposed {
+    border-color: #8a6f3e;
+    color: #e0b568;
+    background: #2b2717;
+}
+
+.request-status-chip.approved {
+    border-color: var(--eva-accent);
+    color: var(--eva-accent-soft);
+    background: #2a2745;
+}
+
+.request-status-chip.completed {
+    border-color: #3e5a45;
+    color: #8fbf9a;
+    background: #1d2b21;
+}
+
+.request-status-chip.failed {
+    border-color: #8a3e44;
+    color: #f0b8be;
+    background: #2b1d20;
+}
+
+.request-status-chip.rejected {
+    color: var(--eva-muted);
+}
+
+/* Detail column ------------------------------------------------------------- */
+
+.request-detail-title {
+    color: var(--eva-text);
+    font-size: 0.95rem;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+    margin-bottom: 0.4rem;
+}
+
+pre.request-body {
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-text);
+    font-size: 0.76rem;
+    line-height: 1.45;
+    margin: 0.2rem 0 0.6rem;
+    max-height: 18rem;
+    overflow: auto;
+    padding: 0.5rem 0.6rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.request-source {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+}
+
+.request-source-ref {
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+    font-variant-numeric: tabular-nums;
+    /* One line, ellipsized (title carries the full value) — mid-token wrapping
+       read as accidental (ui-review 10D-2b). */
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.request-actions-head {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    margin-top: 0.4rem;
+}
+
+.request-actions-hint {
+    color: var(--eva-muted);
+    font-size: 0.7rem;
+}
+
+/* Action cards ---------------------------------------------------------------- */
+
+.request-action {
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-left: 3px solid var(--eva-border);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    margin: 0.35rem 0;
+    padding: 0.45rem 0.55rem;
+}
+
+.request-action.proposed {
+    border-left-color: #8a6f3e;
+}
+
+.request-action.approved {
+    border-left-color: var(--eva-accent);
+}
+
+.request-action.executed {
+    border-left-color: #3e5a45;
+}
+
+.request-action.failed {
+    border-left-color: #8a3e44;
+}
+
+.request-action.rejected {
+    border-left-color: #4a4f5c;
+    opacity: 0.75;
+}
+
+.request-action-head {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+}
+
+.request-action-check {
+    flex: none;
+    accent-color: var(--eva-accent);
+    cursor: pointer;
+}
+
+.request-action-status {
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: var(--eva-muted);
+    white-space: nowrap;
+}
+
+.request-action-summary {
+    color: var(--eva-text);
+    font-size: 0.78rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.request-action-payload {
+    font-size: 0.74rem;
+}
+
+.request-action-payload > summary {
+    color: var(--eva-accent-soft);
+    cursor: pointer;
+}
+
+.request-action-payload pre {
+    background: var(--eva-panel);
+    border: 1px solid var(--eva-border);
+    border-radius: 6px;
+    color: var(--eva-muted);
+    font-size: 0.72rem;
+    margin: 0.25rem 0 0;
+    max-height: 10rem;
+    overflow: auto;
+    padding: 0.4rem 0.5rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.request-refine {
+    align-self: flex-start;
+}
+
+.request-refine-form {
+    border-top: 1px dashed var(--eva-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    padding-top: 0.45rem;
+}
+
+.request-refine-form .worklog-field,
+.request-refine-form .worklog-input,
+.request-refine-form .worklog-textarea {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.request-refine-actions {
+    display: flex;
+    gap: 0.4rem;
+}
+
+.request-action-timestamp {
+    color: var(--eva-muted);
+    font-size: 0.7rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.request-action-result {
+    border-radius: 6px;
+    font-size: 0.74rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+    padding: 0.3rem 0.5rem;
+}
+
+.request-action-result.ok {
+    background: #1d2b21;
+    border: 1px solid #3e5a45;
+    color: #8fbf9a;
+}
+
+.request-action-result.bad {
+    background: #2b1d20;
+    border: 1px solid #8a3e44;
+    color: #f0b8be;
+}
+
+/* Log trail (log.jsonl) --------------------------------------------------------- */
+
+.request-log-head {
+    margin-top: 0.5rem;
+}
+
+.request-log-event {
+    border-bottom: 1px solid #21242c;
+    color: var(--eva-muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.15rem 0.5rem;
+    font-size: 0.72rem;
+    line-height: 1.4;
+    padding: 0.25rem 0.1rem;
+}
+
+.request-log-at {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.request-log-actor {
+    color: var(--eva-accent-soft);
+    white-space: nowrap;
+}
+
+.request-log-name {
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.request-log-actions,
+.request-log-action,
+.request-log-result,
+.request-log-detail {
+    overflow-wrap: anywhere;
+}
+
+.request-log-result {
+    color: #8fbf9a;
+}

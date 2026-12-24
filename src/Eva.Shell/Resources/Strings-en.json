@@ -48,7 +48,7 @@
   "audio.error.noDevice": "No audio device found",
   "audio.error.deviceLost": "Audio device disconnected — waiting for it",
   "audio.error.failed": "Audio capture failed",
-  "tooltip.audioTodo": "Audio→TODO — rolling capture turns your voice into todo proposals (accept or reject them in the TODO tab)",
+  "tooltip.audioTodo": "Audio→TODO — rolling capture turns your voice into todo proposals (review them in the Requests tab)",
   "tooltip.audioTodo.capturing": "Audio→TODO is listening — speak to create todo proposals; click again to stop",
   "recording.audioTodo.on": "Audio→TODO on — start speaking to create todo proposals",
   "recording.audioTodo.off": "Audio→TODO off",

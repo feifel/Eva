@@ -35,8 +35,13 @@ public sealed class EvaCache : IDisposable
     ///     folders + data folders + vault skill contracts). Additive: the legacy
     ///     proposal mirrors (`wiki_inbox`, `voice_proposals`, `todo_actions`) are only
     ///     RETIRED in Phase 10D — 10B ships alongside them untouched.
+    /// 8 = Phase 10D-2a: `requests` gains `source_ref` (the `metadata.json
+    ///     source.reference` value) so the `GET /api/requests?sourceRef=` filter and the
+    ///     producer dedupe/idempotence queries run over the cache mirror, not a vault
+    ///     scan. Additive column — fresh databases get it from the CREATE TABLE, a
+    ///     pre-existing v7 database via ALTER TABLE ADD COLUMN.
     /// </summary>
-    public const int SchemaVersion = 7;
+    public const int SchemaVersion = 8;
 
     public string ConnectionString { get; }
 
@@ -121,10 +126,30 @@ public sealed class EvaCache : IDisposable
             // The legacy proposal mirrors are retired in Phase 10D, NOT here (10B is
             // additive: Todo/Wiki/voice stores stay untouched).
 
+            // v8 (Phase 10D-2a): `requests` gains `source_ref` (the metadata.json
+            // source.reference value) — a pre-existing v7 database needs the column
+            // added (fresh databases get it from the CREATE TABLE in SchemaStatements).
+            if (current < 8 && !await ColumnExistsAsync(conn, "requests", "source_ref", ct))
+            {
+                await using var addRef = conn.CreateCommand();
+                addRef.CommandText = "ALTER TABLE requests ADD COLUMN source_ref TEXT;";
+                await addRef.ExecuteNonQueryAsync(ct);
+            }
+
             await using var set = conn.CreateCommand();
             set.CommandText = $"PRAGMA user_version = {SchemaVersion};";
             await set.ExecuteNonQueryAsync(ct);
         }
+
+        // v8 (Phase 10D-2a): the source_ref index is created HERE — after the version
+        // migrations — because a pre-existing v7 database only gains the column via the
+        // ALTER TABLE above; running CREATE INDEX from SchemaStatements (which executes
+        // BEFORE the migrations) would reference a not-yet-existing column. IF NOT
+        // EXISTS makes this idempotent for fresh databases (column from the CREATE
+        // TABLE) and already-v8 databases.
+        await using var refIndex = conn.CreateCommand();
+        refIndex.CommandText = RequestsSourceRefSql;
+        await refIndex.ExecuteNonQueryAsync(ct);
     }
 
     /// <summary>
@@ -521,6 +546,7 @@ public sealed class EvaCache : IDisposable
           id TEXT NOT NULL, task_type TEXT NOT NULL, path TEXT NOT NULL,
           external_id TEXT, status TEXT NOT NULL,
           priority TEXT, subject TEXT, created_at TEXT, updated_at TEXT,
+          source_ref TEXT,
           PRIMARY KEY (task_type, id)
         );
         """;
@@ -531,6 +557,10 @@ public sealed class EvaCache : IDisposable
 
     private const string RequestsStatusSql = """
         CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
+        """;
+
+    private const string RequestsSourceRefSql = """
+        CREATE INDEX IF NOT EXISTS idx_requests_source_ref ON requests(source_ref);
         """;
 
     /// <summary>§6.7 v7: pipeline actions of a request (skill/status/summary/

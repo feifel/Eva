@@ -1,5 +1,6 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.Todos;
 
 namespace Eva.Tests;
@@ -112,10 +113,18 @@ public sealed class ActionHandlerTests : IDisposable
         Assert.Equal("Q1 numbers", created.Body);
 
         // §5.5: every todo shows ≥1 proposed next action — the create handler's
-        // best-effort proposal pass attached the fallback.
-        var proposal = Assert.Single(created.Actions);
-        Assert.Equal(TodoActionStatus.Pending, proposal.Status);
-        Assert.Equal(ActionHandlerIds.TextCopy, proposal.HandlerId);
+        // best-effort proposal pass now attaches a born-proposed TodoFollowUp
+        // REQUEST (Phase 10D-2a; the legacy todo_actions entry is gone). The stub
+        // LLM answers "{}" → parser rejects → deterministic fallback (no due date →
+        // text.copy).
+        Assert.Empty(created.Actions);
+        var followUps = await _rig.Requests.ListAsync("TodoFollowUp", "proposed", created.Id, 0, 50);
+        var followUp = Assert.Single(followUps);
+        var detail = await _rig.Requests.GetAsync("TodoFollowUp", followUp.Id);
+        Assert.NotNull(detail);
+        var action = Assert.Single(detail!.Actions);
+        Assert.Equal(RequestActionStatus.Proposed, action.Status);
+        Assert.Equal(ActionHandlerIds.TextCopy, action.Skill);
     }
 
     [Fact]
@@ -156,6 +165,50 @@ public sealed class ActionHandlerTests : IDisposable
         Assert.Contains("title", outcome.Error, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task TodoCreate_SourceContext_MapsOntoTheTodoSource()
+    {
+        // §6.7 provenance: the voice producer (VoiceTodoExtractionService) carries
+        // `source: voice` in the todo.create payload — the executor bridge is thin
+        // by design, so the HANDLER is what maps it onto TodoRecord.Source. The
+        // voice todo must keep its origin exactly like the legacy accept path did.
+        var outcome = await _rig.Registry.ExecuteAsync(Proposal(
+            ActionHandlerIds.TodoCreate,
+            context: Ctx(("title", "Voice todo"), ("source", "voice"))));
+
+        Assert.True(outcome.Success);
+        var todos = await _rig.Service.ListAsync(null, "voice", null, null, default);
+        var created = Assert.Single(todos);
+        Assert.Equal("Voice todo", created.Title);
+        Assert.Equal(TodoSource.Voice, created.Source);
+    }
+
+    [Fact]
+    public async Task TodoCreate_InvalidSource_FailedOutcome()
+    {
+        // A malformed source hint is a producer bug → honest failure, never a
+        // silent default to manual.
+        var outcome = await _rig.Registry.ExecuteAsync(Proposal(
+            ActionHandlerIds.TodoCreate,
+            context: Ctx(("title", "x"), ("source", "telepathy"))));
+
+        Assert.False(outcome.Success);
+        Assert.Contains("source", outcome.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task TodoCreate_NoSource_KeepsTheManualDefault()
+    {
+        var outcome = await _rig.Registry.ExecuteAsync(Proposal(
+            ActionHandlerIds.TodoCreate,
+            context: Ctx(("title", "Plain todo"))));
+
+        Assert.True(outcome.Success);
+        var todos = await _rig.Service.ListAsync(null, "manual", null, null, default);
+        var created = Assert.Single(todos);
+        Assert.Equal(TodoSource.Manual, created.Source);
+    }
+
     // -- todo.schedule_reminder ----------------------------------------------------------------
 
     [Fact]
@@ -187,37 +240,50 @@ public sealed class ActionHandlerTests : IDisposable
     // -- wiki.create_entry ----------------------------------------------------------------------
 
     [Fact]
-    public async Task WikiInbox_WritesPendingProposalFile_InsideInboxOnly()
+    public async Task WikiCreateEntry_WritesAcceptedEntry_InboxStaysEmpty()
     {
+        // Phase 10D-2a (lead decision 10D-2a-1): the request approval (02→03) IS the
+        // review gate — the handler writes the FINAL, ACCEPTED entry directly instead
+        // of a proposal-grade inbox file (the inbox is a frozen read/migration
+        // residual). Formerly WikiInbox_WritesPendingProposalFile_InsideInboxOnly.
         var outcome = await _rig.Registry.ExecuteAsync(Proposal(
             ActionHandlerIds.WikiCreateEntry,
             title: "Phase 5 decisions",
             body: "What we decided and why.",
-            context: Ctx(("tags", "phase5, decisions"), ("source", "chat")),
-            id: "wiki-proposal-0001"));
+            context: Ctx(
+                ("tags", "phase5, decisions"),
+                ("source", "chat"),
+                ("source_context", "conversation conv-1")),
+            id: "wiki-entry-0001"));
 
         Assert.True(outcome.Success);
+        Assert.Contains("Wiki entry created:", outcome.ResultText, StringComparison.Ordinal);
 
-        // The file lives under wiki/inbox/ ONLY — accepted wiki paths untouched.
-        var inboxDir = Path.Combine(_rig.Root, "wiki", "inbox");
-        Assert.True(Directory.Exists(inboxDir));
-        var file = Assert.Single(Directory.GetFiles(inboxDir, "*.md"));
-        Assert.Contains("phase-5-decisions", Path.GetFileName(file), StringComparison.Ordinal);
+        // The entry lives under wiki/ (NOT under inbox/ — the inbox dir either does not
+        // exist or holds no files: the writer is frozen post-migration).
+        var wikiRoot = Path.Combine(_rig.Root, "wiki");
+        var inboxDir = Path.Combine(wikiRoot, "inbox");
+        Assert.True(!Directory.Exists(inboxDir) ||
+                    Directory.GetFiles(inboxDir, "*.md", SearchOption.AllDirectories).Length == 0);
+        var files = Directory.GetFiles(wikiRoot, "*.md", SearchOption.AllDirectories);
+        var file = Assert.Single(files);
+        Assert.StartsWith("phase-5-decisions", Path.GetFileName(file), StringComparison.Ordinal);
 
-        // Frontmatter: proposal-grade, status PENDING (Phase 6 owns approval), source
-        // and tags carried through. Nothing was written outside the inbox.
-        var content = await _rig.Vault.ReadRecordAsync("wiki/inbox/" + Path.GetFileName(file));
+        // Accepted-entry frontmatter: no status key (accepted-ness is structural),
+        // source and tags carried through, source_context preserved.
+        var content = await _rig.Vault.ReadRecordAsync("wiki/" + Path.GetFileName(file));
         Assert.NotNull(content);
         Assert.StartsWith("---\n", content, StringComparison.Ordinal);
-        Assert.Contains("status: pending", content!, StringComparison.Ordinal);
+        Assert.DoesNotContain("status:", content!, StringComparison.Ordinal);
         Assert.Contains("title: \"Phase 5 decisions\"", content!, StringComparison.Ordinal);
-        Assert.Contains("source: \"chat\"", content!, StringComparison.Ordinal);
+        Assert.Contains("source: chat", content!, StringComparison.Ordinal);
+        Assert.Contains("source_context: \"conversation conv-1\"", content!, StringComparison.Ordinal);
         Assert.Contains("What we decided and why.", content!, StringComparison.Ordinal);
 
-        var wikiRoot = Path.Combine(_rig.Root, "wiki");
-        Assert.Equal(
-            Directory.GetFiles(inboxDir, "*.md").Length,
-            Directory.GetFiles(wikiRoot, "*.md", SearchOption.AllDirectories).Length);
+        // The cache mirror agrees (the entry is queryable).
+        var entries = await _rig.Wiki.ListAsync(null, null, null, default);
+        var entry = Assert.Single(entries);
+        Assert.Equal("Phase 5 decisions", entry.Title);
     }
 
     [Fact]

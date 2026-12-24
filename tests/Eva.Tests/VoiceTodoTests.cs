@@ -1,7 +1,9 @@
 using System.Text.Json;
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Audio;
 using Eva.Backend.Services.Llm;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
@@ -39,6 +41,12 @@ internal sealed class VoiceTodoTestRig : IDisposable
     public VoiceTodoProposalService ProposalSvc { get; }
     public VoiceTodoExtractionService Extraction { get; }
 
+    // Request pipeline (Phase 10D-2a) — extraction now persists BORN-PROPOSED Voice
+    // requests (CreateWithProposalAsync) instead of legacy voice/proposals.json entries.
+    public RequestVaultStore RequestStore { get; }
+    public RequestRepository RequestRepository { get; }
+    public RequestPipelineService Requests { get; }
+
     public FakeSidecarStub SidecarStub { get; } = new();
     public AudioTodoService AudioTodo { get; }
 
@@ -60,12 +68,22 @@ internal sealed class VoiceTodoTestRig : IDisposable
         TodoRepo = new TodoRepository(Cache);
         TodoVault = new TodoVaultService(Vault, TodoRepo);
         TodoSvc = new TodoService(TodoVault, TodoRepo, Hub);
-        TodoProposals = new TodoProposalService(Llm, TodoSvc);
+
+        // Request pipeline (Phase 10D-2a) — extraction persists BORN-PROPOSED Voice
+        // requests now (CreateWithProposalAsync); the legacy voice/proposals.json
+        // store stays frozen/consumed (migration lives in RequestTestRig).
+        RequestStore = new RequestVaultStore(Vault);
+        RequestRepository = new RequestRepository(Cache);
+        Requests = new RequestPipelineService(RequestStore, RequestRepository, Hub,
+            new RequestOptions());
+
+        TodoProposals = new TodoProposalService(Llm, TodoSvc, Requests, RequestRepository);
         Transcripts = new TranscriptVaultService(Vault, VoiceRepo);
         ProposalSvc = new VoiceTodoProposalService(Vault, VoiceRepo, TodoSvc, TodoProposals, Hub);
 
         var captureOptions = options ?? new VoiceTodoOptions();
-        Extraction = new VoiceTodoExtractionService(VoiceRepo, ProposalSvc, Llm, captureOptions, Hub);
+        Extraction = new VoiceTodoExtractionService(VoiceRepo, Llm, captureOptions,
+            Requests, RequestRepository);
 
         // Capture driver: the E2E fixture seam stands in for the microphone; the STT
         // client rides the in-memory sidecar stub (fixed URL — no process ever).
@@ -364,7 +382,7 @@ public sealed class VoiceTodoTests
     }
 
     [Fact]
-    public async Task Extraction_ProposesPendingVoiceTodoProposal()
+    public async Task Extraction_CreatesBornProposedVoiceRequest()
     {
         using var rig = new VoiceTodoTestRig();
         await rig.Transcripts.AppendAsync(
@@ -377,36 +395,39 @@ public sealed class VoiceTodoTests
             var created = await rig.Extraction.TickOnceAsync();
 
             Assert.Equal(1, created);
-            var proposals = await rig.ProposalSvc.ListAsync(null, 10);
-            var proposal = Assert.Single(proposals);
-            Assert.Equal(VoiceProposalStatus.Pending, proposal.Status);
-            Assert.Equal("Review the quarterly report", proposal.Title);
-            Assert.Equal("as spoken", proposal.Notes);
-            Assert.Equal(["t1"], proposal.TranscriptIds);
-            // QA minor (phase 5): the human-readable excerpt carries the UTTERANCE,
-            // not the raw transcript id (ids live on TranscriptIds).
-            Assert.DoesNotContain("[t1]", proposal.TranscriptExcerpt);
-            Assert.Contains("remind me to review the quarterly report", proposal.TranscriptExcerpt);
-            Assert.Null(proposal.TodoId);
 
-            // SSE: the proposal is announced.
+            // Phase 10D-2a: the extraction pass creates a BORN-PROPOSED Voice REQUEST
+            // (02-AiActionProposals, source.reference = the first transcript id) — the
+            // legacy voice/proposals.json store is frozen and stays untouched.
+            var requests = await rig.Requests.ListAsync("Voice", "proposed", "t1", 0, 50);
+            var request = Assert.Single(requests);
+            Assert.Equal("Review the quarterly report", request.Subject);
+            var detail = await rig.Requests.GetAsync("Voice", request.Id);
+            Assert.NotNull(detail);
+            Assert.Equal(RequestStatus.Proposed, detail.Request.Status);
+            Assert.Equal("voice", detail.Request.Source.Kind);
+            Assert.Equal("t1", detail.Request.Source.Reference);
+
+            var action = Assert.Single(detail.Actions);
+            Assert.Equal(ActionHandlerIds.TodoCreate, action.Skill);
+            Assert.Contains("Review the quarterly report", action.Payload ?? string.Empty, StringComparison.Ordinal);
+            Assert.Contains("as spoken", action.Payload ?? string.Empty, StringComparison.Ordinal); // notes ride along
+
+            // request.md = notes + transcript excerpt (the legacy accept path's body
+            // composition — an approved request produces the same todo as before).
+            Assert.Contains("as spoken", detail.RequestMarkdown ?? string.Empty, StringComparison.Ordinal);
+            Assert.Contains("remind me to review the quarterly report",
+                detail.RequestMarkdown ?? string.Empty, StringComparison.Ordinal);
+
+            // The legacy store stays untouched: no proposals.json, no cache rows.
+            Assert.False(File.Exists(Path.Combine(rig.VaultRoot, "voice", "proposals.json")));
+            Assert.Empty(await rig.ProposalSvc.ListAsync(null, 10));
+
+            // SSE: the request-updated (proposed) event is announced.
             var frames = await DrainFramesAsync(channel, TimeSpan.FromSeconds(1));
-            Assert.Contains(FramesOfType(frames, "voice-proposal-updated"), e =>
-                e.GetProperty("payload").GetProperty("action").GetString() == "proposed"
-                && e.GetProperty("payload").GetProperty("id").GetString() == proposal.Id);
-
-            // Durable vault file + cache mirror.
-            var proposalsFile = Path.Combine(rig.VaultRoot, "voice", "proposals.json");
-            Assert.True(File.Exists(proposalsFile));
-            using (var doc = JsonDocument.Parse(await File.ReadAllTextAsync(proposalsFile)))
-            {
-                var array = doc.RootElement.GetProperty("proposals");
-                Assert.Equal(1, array.GetArrayLength());
-                Assert.Equal(proposal.Id, array[0].GetProperty("id").GetString());
-            }
-            var row = await rig.VoiceRepo.GetProposalAsync(proposal.Id);
-            Assert.NotNull(row);
-            Assert.Equal(VoiceProposalStatus.Pending, row!.Status);
+            Assert.Contains(FramesOfType(frames, "request-updated"), e =>
+                e.GetProperty("payload").GetProperty("kind").GetString() == "proposed"
+                && e.GetProperty("payload").GetProperty("id").GetString() == request.Id);
 
             // The batch is marked extracted — the next tick has nothing to do.
             Assert.Empty(await rig.VoiceRepo.GetUnextractedTranscriptsAsync(20));
@@ -430,14 +451,16 @@ public sealed class VoiceTodoTests
         Assert.Equal(1, await rig.Extraction.TickOnceAsync());
 
         // A NEW transcript whose answer would repeat the same normalized title
-        // (case/punctuation-insensitive) must NOT duplicate the proposal.
+        // (case/punctuation-insensitive) must NOT duplicate — the dedupe window now
+        // includes existing Voice REQUEST subjects (Phase 10D-2a: the proposals live
+        // in the request pipeline, so the request subjects ARE the live window).
         await rig.Transcripts.AppendAsync(SeedTranscript(rig, "t3", "third utterance"));
         rig.Llm.ResponseText =
             """{"proposals":[{"title":"review THE quarterly report!","notes":"repeat"}]}""";
         Assert.Equal(0, await rig.Extraction.TickOnceAsync());
 
-        var proposals = await rig.ProposalSvc.ListAsync(null, 10);
-        Assert.Single(proposals);
+        var requests = await rig.Requests.ListAsync("Voice", null, null, 0, 50);
+        Assert.Single(requests);
         // Both later transcripts are still consumed (marked extracted), no pile-up.
         Assert.Empty(await rig.VoiceRepo.GetUnextractedTranscriptsAsync(20));
     }
@@ -527,8 +550,14 @@ public sealed class VoiceTodoTests
         Assert.Equal("review the quarterly report", todo.Title);
         Assert.NotNull(todo.Body);
 
-        // §5.5: every todo carries ≥1 pending action proposal.
-        Assert.Contains(todo.Actions, a => a.Status == TodoActionStatus.Pending);
+        // §5.5 (Phase 10D-2a): every todo carries ≥1 proposal — now as a born-proposed
+        // TodoFollowUp REQUEST (sourceRef = the todo id), not a legacy todo_actions entry.
+        var followUps = await rig.Requests.ListAsync("TodoFollowUp", "proposed", accepted.TodoId, 0, 50);
+        var followUp = Assert.Single(followUps);
+        var followUpDetail = await rig.Requests.GetAsync("TodoFollowUp", followUp.Id);
+        var proposalAction = Assert.Single(followUpDetail!.Actions);
+        Assert.Equal(RequestActionStatus.Proposed, proposalAction.Status);
+        Assert.Equal("text.copy", proposalAction.Skill); // the stub's valid answer
 
         // The durable file reflects the acceptance.
         var proposalsFile = Path.Combine(rig.VaultRoot, "voice", "proposals.json");

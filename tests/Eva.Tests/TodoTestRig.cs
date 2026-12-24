@@ -1,9 +1,12 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Requests;
+using Eva.Backend.Services.Skills;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
 using Eva.Backend.Services.Todos;
+using Eva.Backend.Services.Wiki;
 
 namespace Eva.Tests;
 
@@ -25,6 +28,12 @@ internal sealed class TodoTestRig : IDisposable
     public TodoVaultService VaultService { get; }
     public TodoService Service { get; }
 
+    // -- wiki domain (the wiki.create_entry handler writes accepted entries, decision
+    // 10D-2a-1) — minimal wiring: real vault service + repository + the rig's hub, no
+    // embeddings (disabled by default, §6.7/§16).
+    public WikiRepository WikiRepository { get; }
+    public WikiService Wiki { get; }
+
     // -- action pipeline (Unit 1b) -------------------------------------------------------
     public StubLlmProvider Llm { get; } = new();
     public FakeClipboardProvider Clipboard { get; } = new();
@@ -33,6 +42,21 @@ internal sealed class TodoTestRig : IDisposable
     public ActionHandlerRegistry Registry { get; private set; } = null!;
     public ActionExecutionService Execution { get; private set; } = null!;
     public ReminderSchedulerService Reminders { get; private set; } = null!;
+
+    // -- request pipeline (Phase 10D-2a) --------------------------------------------------
+    //    TodoProposalService.EnsureProposalsAsync now creates a born-proposed TodoFollowUp
+    //    request instead of attaching a legacy todo_actions entry — the rig therefore needs
+    //    the real request pipeline (store + repository + state machine) wired alongside.
+    public RequestVaultStore RequestStore { get; private set; } = null!;
+    public RequestRepository RequestRepository { get; private set; } = null!;
+    public RequestPipelineService Requests { get; private set; } = null!;
+
+    // Skill discovery/seeding + the request executor (zero-delay backoff seam) — so a
+    // proposal test can approve a born-proposed request and EXECUTE its action end-to-end
+    // through the real handler registry (the pre-10D-2a "the proposal is executable" proof).
+    public SkillDiscoveryService Discovery { get; private set; } = null!;
+    public SkillVaultSeeder Seeder { get; private set; } = null!;
+    public RequestExecutorService RequestExecutor { get; private set; } = null!;
 
     /// <summary>Controlled clock — the rig's "now" (defaults to real UTC now).</summary>
     public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
@@ -58,17 +82,39 @@ internal sealed class TodoTestRig : IDisposable
             beforeDurableWrite: (path, ct) => BeforeDurableWrite?.Invoke(path, ct) ?? Task.CompletedTask);
         Service = new TodoService(VaultService, Repository, Hub, clock: () => Now);
 
+        // Wiki domain — the wiki.create_entry handler writes accepted entries through
+        // this service (decision 10D-2a-1); real vault service + repository + rig hub,
+        // no embeddings (disabled by default).
+        WikiRepository = new WikiRepository(Cache);
+        Wiki = new WikiService(new WikiVaultService(Vault, WikiRepository), WikiRepository, Hub, clock: () => Now);
+
+        // Request pipeline (Phase 10D-2a) — the proposal target now. Real store/repository/
+        // state machine over the rig vault + cache + hub, controllable clock, no e2e gate
+        // on the producer path (CreateWithProposalAsync is ungated).
+        RequestStore = new RequestVaultStore(Vault);
+        RequestRepository = new RequestRepository(Cache);
+        Requests = new RequestPipelineService(RequestStore, RequestRepository, Hub,
+            new RequestOptions(), clock: () => Now);
+        Discovery = new SkillDiscoveryService(Vault);
+        Seeder = new SkillVaultSeeder(Vault);
+
         // Action pipeline — same wiring as production DI, but every platform seam is a
         // fake and the LLM is the configurable stub (proposal tests swap ResponseText).
-        Proposals = new TodoProposalService(Llm, Service);
+        Proposals = new TodoProposalService(Llm, Service, Requests, RequestRepository);
         Registry = new ActionHandlerRegistry(
         [
             new TodoCreateActionHandler(Service, Proposals),
             new TodoReminderActionHandler(),
-            new WikiInboxActionHandler(Vault),
+            new WikiInboxActionHandler(Wiki),
             new TextCopyActionHandler(Clipboard),
             new UrlOpenActionHandler(UrlOpener),
         ]);
+
+        // The request executor (zero-delay backoff seam) — wired AFTER the registry so a
+        // proposal test can approve a born-proposed request and execute its action.
+        RequestExecutor = new RequestExecutorService(RequestStore, Requests, Discovery, Registry,
+            clock: () => Now, delay: (_, _) => Task.CompletedTask);
+
         Execution = new ActionExecutionService(Repository, Service, Registry);
         Reminders = new ReminderSchedulerService(
             Repository, Service, Hub, tickSeconds: TodosOptions.DefaultReminderTickSeconds, clock: () => Now);

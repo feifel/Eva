@@ -2,6 +2,8 @@ using System.Text.RegularExpressions;
 using Eva.Backend.Services.M365;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Requests;
+using Eva.Backend.Services.Storage;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -10,8 +12,12 @@ namespace Eva.Backend.Services.Todos;
 /// <summary>
 /// Proposal generation (§5.5: "every todo shows at least one AI-proposed next
 /// action"). After a todo is created through ANY path (API quick-add, the
-/// <c>todo.create</c> handler, — and Unit 2's voice extraction will call this too),
-/// <see cref="EnsureProposalsAsync"/> attaches ≥1 pending proposal:
+/// <c>todo.create</c> handler, the voice accept path),
+/// <see cref="EnsureProposalsAsync"/> guarantees the proposal: since Phase 10D-2a
+/// the target is the REQUEST PIPELINE — a <c>TodoFollowUp</c> request born-proposed
+/// in <c>02-AiActionProposals</c> (source.reference = the todo id, request.md =
+/// the todo's title/body, one <c>action-NN.md</c> per proposed action with the
+/// handler context as flat-YAML payload). The LLM leg is unchanged:
 ///
 /// <list type="number">
 ///   <item>the configured <see cref="ILlmProvider"/> answers the strict-JSON proposal
@@ -27,8 +33,16 @@ namespace Eva.Backend.Services.Todos;
 ///
 /// The MockProvider answers proposal requests with a valid deterministic proposal
 /// (marker-dispatched, chat untouched — §13), so tests and demos exercise the whole
-/// pipeline without models. Attach is idempotent: a todo that already carries a
-/// pending proposal is left alone (no duplicates on repeated Ensure calls).
+/// pipeline without models. Idempotence: a todo that already carries a
+/// <c>TodoFollowUp</c> request (ANY status — <c>source_ref</c> lookup) or a legacy
+/// pending action is left alone (no duplicates on repeated Ensure calls).
+///
+/// <para><b>Phase 10D-2a (structural re-point):</b> this service NO LONGER attaches
+/// legacy <c>actions:</c> frontmatter entries — the shared
+/// <see cref="ITodoService.AddActionAsync"/> seam stays alive for the MANUAL action
+/// API and the handlers (deliberately not frozen), but the producer path is the
+/// request pipeline. The legacy pending actions were migrated one-time by
+/// <see cref="LegacyProposalMigrationService"/>.</para>
 /// </summary>
 public sealed class TodoProposalService
 {
@@ -50,17 +64,23 @@ public sealed class TodoProposalService
 
     private readonly ILlmProvider _provider;
     private readonly ITodoService _todos;
+    private readonly RequestPipelineService _requests;
+    private readonly RequestRepository _requestRepository;
     private readonly ILogger<TodoProposalService> _logger;
 
     public TodoProposalService(
         ILlmProvider provider,
         ITodoService todos,
+        RequestPipelineService requests,
+        RequestRepository requestRepository,
         ILogger<TodoProposalService>? logger = null,
         M365Options? m365 = null)
     {
         _m365 = m365 ?? new M365Options();
         _provider = provider;
         _todos = todos;
+        _requests = requests;
+        _requestRepository = requestRepository;
         _logger = logger ?? NullLogger<TodoProposalService>.Instance;
     }
 
@@ -106,8 +126,12 @@ public sealed class TodoProposalService
     }
 
     /// <summary>
-    /// Ensures the todo carries ≥1 pending proposal. Returns how many were attached
-    /// (0 = unknown todo, already-proposed todo, or every attach failed — logged).
+    /// Ensures the todo carries the ≥1-proposal guarantee (Phase 10D-2a: as a
+    /// <c>TodoFollowUp</c> request born-proposed in <c>02-AiActionProposals</c> —
+    /// source.reference = the todo id). Returns how many proposed actions the request
+    /// carries (0 = unknown todo, already-proposed todo, or the create failed — logged).
+    /// Idempotent: an existing <c>TodoFollowUp</c> request (ANY status, sourceRef
+    /// lookup) OR a legacy pending action short-circuits.
     /// </summary>
     public async Task<int> EnsureProposalsAsync(string todoId, CancellationToken ct = default)
     {
@@ -116,7 +140,10 @@ public sealed class TodoProposalService
             return 0;
 
         if (todo.Actions.Any(a => a.Status == TodoActionStatus.Pending))
-            return 0; // idempotent — a live proposal already exists
+            return 0; // idempotent — a live legacy proposal already exists
+
+        if (await _requestRepository.ExistsBySourceRefAsync("TodoFollowUp", todoId, ct))
+            return 0; // idempotent — the todo already earned its follow-up request
 
         IReadOnlyList<ProposedAction> proposals;
         try
@@ -135,35 +162,69 @@ public sealed class TodoProposalService
             proposals = Fallback(todo);
         }
 
-        var attached = 0;
-        foreach (var proposal in proposals.Take(MaxProposals))
+        var selected = proposals.Take(MaxProposals).ToList();
+        var proposeActions = selected
+            .Select(p => new ProposeActionInput(
+                p.HandlerId,
+                p.Title,
+                RequestActionPayload.Build(PayloadValues(p.Context, p.Title, p.Body))))
+            .ToList();
+
+        try
         {
-            try
-            {
-                await _todos.AddActionAsync(todoId, new NewTodoAction(
-                    proposal.HandlerId,
-                    proposal.Title,
-                    proposal.Body,
-                    proposal.Context is null ? null : TodoActionContext.Serialize(proposal.Context),
-                    ConversationId: null,
-                    Id: Guid.NewGuid().ToString("N")), ct);
-                attached++;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "could not attach proposal '{HandlerId}' to todo {Id}",
-                    proposal.HandlerId, todoId);
-            }
+            var record = await _requests.CreateWithProposalAsync(
+                new CreateRequestInput(
+                    TaskType: "TodoFollowUp",
+                    Subject: todo.Title,
+                    Body: todo.Body,
+                    Priority: null,
+                    ExternalId: "todo:" + todoId,
+                    Participants: null,
+                    Source: new RequestSource("todo", todoId, null)),
+                proposeActions,
+                model: _provider.Info.Id,
+                ct: ct);
+
+            _logger.LogInformation(
+                "todo {Id}: TodoFollowUp request {RequestId} proposed ({Actions} actions)",
+                todoId, record.Id, proposeActions.Count);
+            return proposeActions.Count;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "could not create the TodoFollowUp request for todo {Id}", todoId);
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// Builds the flat payload values for a proposed action: the handler context keys
+    /// PLUS the action's display fields (title/body — <c>todo.create</c> reads them;
+    /// other handlers ignore unknown keys). An existing context key wins. Shared by
+    /// the live proposal path and the legacy migration (Phase 10D-2a).
+    /// </summary>
+    public static List<KeyValuePair<string, string?>> PayloadValues(
+        IReadOnlyDictionary<string, string>? context, string? title, string? body)
+    {
+        var values = new List<KeyValuePair<string, string?>>();
+        if (context is not null)
+        {
+            foreach (var pair in context)
+                values.Add(new KeyValuePair<string, string?>(pair.Key, pair.Value));
         }
 
-        if (attached == 0)
-            _logger.LogWarning("todo {Id} got NO proposals — every attach attempt failed", todoId);
+        var hasTitle = context?.Keys.Any(k => string.Equals(k, "title", StringComparison.OrdinalIgnoreCase)) ?? false;
+        var hasBody = context?.Keys.Any(k => string.Equals(k, "body", StringComparison.OrdinalIgnoreCase)) ?? false;
+        if (!hasTitle && !string.IsNullOrWhiteSpace(title))
+            values.Add(new KeyValuePair<string, string?>("title", title));
+        if (!hasBody && !string.IsNullOrWhiteSpace(body))
+            values.Add(new KeyValuePair<string, string?>("body", body));
 
-        return attached;
+        return values;
     }
 
     /// <summary>

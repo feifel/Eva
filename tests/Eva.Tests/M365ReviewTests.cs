@@ -4,6 +4,7 @@ using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.M365;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
@@ -227,6 +228,12 @@ public sealed partial class M365Tests
         private readonly Db _db = new();
         private readonly string _vault = Path.Combine(Path.GetTempPath(), $"eva-m365-vault-{Guid.NewGuid():N}");
 
+        // Request pipeline (Phase 10D-2a) — counter todos now carry their ≥1 proposal as
+        // a born-proposed TodoFollowUp request instead of a legacy todo_actions entry.
+        private readonly RequestVaultStore _requestStore;
+        private readonly RequestRepository _requestRepository;
+        private readonly RequestPipelineService _requests;
+
         public Todos()
         {
             var vault = new VaultStore(_vault, hashes: new SqliteRecordHashStore(_db.Cache));
@@ -234,13 +241,19 @@ public sealed partial class M365Tests
             var repository = new TodoRepository(_db.Cache);
             Service = new TodoService(new TodoVaultService(vault, repository), repository, new EvaEventHub());
             Settings = new SettingsRepository(_db.Cache);
+            _requestStore = new RequestVaultStore(vault);
+            _requestRepository = new RequestRepository(_db.Cache);
+            _requests = new RequestPipelineService(_requestStore, _requestRepository,
+                new EvaEventHub(), new RequestOptions());
         }
 
         public TodoService Service { get; }
         public SettingsRepository Settings { get; }
+        public RequestPipelineService Requests => _requests;
+        public RequestRepository RequestRepository => _requestRepository;
 
         public TodoProposalService Proposals(M365Options options) =>
-            new(new MockLlmProvider(), Service, m365: options);
+            new(new MockLlmProvider(), Service, _requests, _requestRepository, m365: options);
 
         public void Dispose()
         {
@@ -262,7 +275,12 @@ public sealed partial class M365Tests
         var todo = Assert.Single(await todos.Service.ListAsync(null, null, "mail", null));
         Assert.Equal("5 unread e-mail(s)", todo.Title);
         Assert.Null(todo.Body);
-        Assert.Single(todo.Actions);
+        // Phase 10D-2a: the counter todo's ≥1 proposal is a born-proposed TodoFollowUp
+        // request (sourceRef = the todo id) — the legacy todo_actions entry is gone.
+        Assert.Empty(todo.Actions);
+        var followUps = await todos.Requests.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
+        Assert.Single(followUps);
+        Assert.Equal(todo.Id, followUps[0].SourceRef); // provenance rides the request source ref
 
         await todos.Service.PatchAsync(todo.Id, new TodoPatchInput(Status: TodoStatus.Done));
         await creator.CreateAsync("mail", 1, 6, default);

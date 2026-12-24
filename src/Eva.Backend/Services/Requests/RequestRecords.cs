@@ -112,6 +112,15 @@ public sealed record RequestLogEvent(
     public static RequestLogEvent Approved(DateTimeOffset at, IReadOnlyList<string> actions) =>
         new(at, ActorUser, "request.approved", Actions: actions);
 
+    /// <summary>
+    /// Subset approval declined the listed actions — they flip to <c>rejected</c> in
+    /// the SAME approve transition (otherwise they would stay orphaned forever: the
+    /// request has moved to approved→completed, and per-action transitions require
+    /// the proposed status). Whole-request approval leaves no remainder.
+    /// </summary>
+    public static RequestLogEvent ActionDeclined(DateTimeOffset at, IReadOnlyList<string> actions) =>
+        new(at, ActorUser, "action.declined", Actions: actions);
+
     public static RequestLogEvent Rejected(DateTimeOffset at, IReadOnlyList<string> actions) =>
         new(at, ActorUser, "request.rejected", Actions: actions);
 
@@ -374,6 +383,60 @@ public static class RequestText
 }
 
 /// <summary>
+/// Builds the <c>action-NN.md</c> Payload block for producer-proposed actions
+/// (Phase 10D-2a). The durable payload is a FLAT <c>key: value</c> YAML block (the
+/// executor bridge feeds it through <c>Frontmatter.Parse</c> to rebuild the §6.8
+/// handler <c>Context</c> — <see cref="RequestExecutorService"/> BuildProposal). The
+/// legacy todo-action context is stored as JSON (<see cref="Todos.TodoActionContext"/>);
+/// this helper re-renders a parsed context dictionary (or an explicit key/value set)
+/// into the flat YAML shape the executor can read back.
+///
+/// <para><b>Formatting guarantee (lead decision 10D-2a-2):</b> values are NOT collapsed
+/// to one line. Every value is double-quoted with <see cref="Frontmatter.Quote"/>, which
+/// escapes newlines as the two characters <c>\n</c> (and <c>\\</c>/<c>\"</c>), so a
+/// multi-line body stays on ONE physical line in the fenced payload block yet survives
+/// the round-trip EXACTLY: <c>Frontmatter.Parse</c> unquotes (<c>Unquote</c> resolves
+/// <c>\n</c> back to a real newline). A wiki/todo body therefore keeps its paragraph
+/// structure (<c>\n\n</c>) through proposal → approve → execute → durable entry. This is
+/// the "newline-escape in the flat-YAML value" mechanism — no block scalars, no Base64.</para>
+/// </summary>
+public static class RequestActionPayload
+{
+    /// <summary>Renders one flat <c>key: value</c> line. The value is double-quoted with
+    /// <see cref="Frontmatter.Quote"/> — newlines are escaped (NOT collapsed), so a
+    /// multi-line body round-trips through the executor bridge with formatting intact.</summary>
+    public static string Line(string key, string? value) =>
+        key + ": " + Frontmatter.Quote(value ?? string.Empty);
+
+    /// <summary>Renders a full payload block from an ordered key/value set
+    /// (null/whitespace values are skipped; an empty set yields null — "no payload").
+    /// Defensive by design (review n3): an absent/blank key simply does not appear in
+    /// the payload — handlers treat a missing key as their own validation failure
+    /// (failed outcome, never a half-filled default), so skipping here cannot mask a
+    /// producer bug as a successful action.</summary>
+    public static string? Build(IEnumerable<KeyValuePair<string, string?>> values)
+    {
+        var lines = new List<string>();
+        foreach (var (key, value) in values)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                continue;
+            lines.Add(Line(key, value));
+        }
+        return lines.Count == 0 ? null : string.Join("\n", lines);
+    }
+
+    /// <summary>Renders a payload from a §6.8 handler context dictionary (the legacy
+    /// todo-action migration path: <see cref="Todos.TodoActionContext.Parse"/> output).</summary>
+    public static string? FromContext(IReadOnlyDictionary<string, string> context)
+    {
+        if (context.Count == 0)
+            return null;
+        return Build(context.Select(p => new KeyValuePair<string, string?>(p.Key, p.Value)));
+    }
+}
+
+/// <summary>
 /// Wire vocabulary for the request enums. Parsers throw <see cref="ArgumentException"/>
 /// with a human-readable message on invalid input — endpoints map that to 400 (same
 /// discipline as <c>WikiVocabulary</c>/<c>TodoVocabulary</c>).
@@ -463,6 +526,24 @@ public static class RequestVocabulary
 /// <summary>Validates task-type folder names (§6.10: PascalCase, one folder per type).</summary>
 public static class TaskTypeNames
 {
+    /// <summary>
+    /// The CODE-REGISTERED task types Eva itself produces (Phase 10D-2a producers):
+    /// <c>Voice</c> (audio→TODO extraction, §5.4), <c>WikiDraft</c> (the template-3
+    /// wiki draft flow, §5.5) and <c>TodoFollowUp</c> (the ≥1-proposal-per-todo
+    /// guarantee, §5.5). The registry is the canonical name list for these internal
+    /// producers — it is NOT an allow-list gate: <see cref="EnsureValid"/> stays
+    /// format-only because external/config-driven adapters (Phase 10E/11 — JIRA etc.)
+    /// and manual intake register their own PascalCase types at runtime ("no-code"
+    /// criterion per §6.10 applies to the config adapters, not to these three).
+    /// </summary>
+    public static readonly IReadOnlyList<string> Known =
+        ["Voice", "WikiDraft", "TodoFollowUp"];
+
+    /// <summary>True when <paramref name="taskType"/> is one of the registered
+    /// producer types (exact, case-sensitive match).</summary>
+    public static bool IsKnown(string? taskType) =>
+        taskType is not null && Known.Contains(taskType, StringComparer.Ordinal);
+
     /// <summary>
     /// A task type is a single path-safe PascalCase identifier: an ASCII letter followed
     /// by letters/digits (no separators, no traversal, no case-only variants of each
@@ -914,6 +995,16 @@ public sealed record RequestOptions
     /// </summary>
     public bool ExecuteLoopEnabled { get; init; } = true;
 
+    /// <summary>
+    /// Kill-switch for the one-time legacy-proposal migration + freeze
+    /// (<c>requests:legacyMigration:enabled</c>, DEFAULT TRUE — production runs the
+    /// migration at startup so the legacy writers freeze). An explicit <c>false</c>
+    /// skips it entirely — the API test factory uses it so the legacy proposal
+    /// lifecycle surface (voice accept/reject/edit) stays seedable and unfrozen while
+    /// the migration itself is covered at the service level (LegacyProposalMigrationTests).
+    /// </summary>
+    public bool LegacyMigrationEnabled { get; init; } = true;
+
     public static RequestOptions Bind(IConfiguration configuration)
     {
         var options = new RequestOptions();
@@ -939,6 +1030,11 @@ public sealed record RequestOptions
 
         if (bool.TryParse(configuration["requests:executeLoop:enabled"], out var execLoop) && !execLoop)
             options = options with { ExecuteLoopEnabled = false };
+
+        // Only an explicit "false" skips the migration — absent/invalid stays enabled
+        // (production runs it; the API test factory disables it via the env override).
+        if (bool.TryParse(configuration["requests:legacyMigration:enabled"], out var migration) && !migration)
+            options = options with { LegacyMigrationEnabled = false };
         return options;
     }
 }

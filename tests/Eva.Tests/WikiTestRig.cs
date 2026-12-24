@@ -1,5 +1,6 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Embeddings;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
@@ -26,6 +27,12 @@ internal sealed class WikiTestRig : IDisposable
     public WikiEmbeddingService? Embeddings { get; }
     public WikiService Service { get; }
 
+    // Request pipeline (Phase 10D-2a) — the template-3 draft flow now lands as a
+    // born-proposed WikiDraft request; the rig needs the real pipeline for that.
+    public RequestVaultStore RequestStore { get; }
+    public RequestRepository RequestRepository { get; }
+    public RequestPipelineService Requests { get; }
+
     /// <summary>Controlled clock — the rig's "now" (defaults to real UTC now).</summary>
     public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
 
@@ -46,6 +53,11 @@ internal sealed class WikiTestRig : IDisposable
                 Repository, Settings, embeddingProvider,
                 embeddingOptions ?? new EmbeddingOptions { Enabled = true });
         Service = new WikiService(VaultService, Repository, Hub, clock: () => Now, embeddings: Embeddings);
+
+        RequestStore = new RequestVaultStore(Vault);
+        RequestRepository = new RequestRepository(Cache);
+        Requests = new RequestPipelineService(RequestStore, RequestRepository, Hub,
+            new RequestOptions(), clock: () => Now);
     }
 
     /// <summary>Rig with the deterministic mock embedding provider wired in (§13 —
@@ -96,7 +108,14 @@ internal sealed class WikiTestRig : IDisposable
 
     /// <summary>Subscribes a hub channel and collects wiki-updated events for
     /// <paramref name="after"/> milliseconds (event-driven delivery proof).</summary>
-    public async Task<List<ServerEvent>> CollectWikiEventsAsync(Func<Task> action, int collectMs = 250)
+    public Task<List<ServerEvent>> CollectWikiEventsAsync(Func<Task> action, int collectMs = 250) =>
+        CollectEventsAsync(action, "wiki-updated", collectMs);
+
+    /// <summary>Subscribes a hub channel and collects ONE event type for
+    /// <paramref name="after"/> milliseconds (event-driven delivery proof — the
+    /// request-pipeline tests collect <c>request-updated</c> the same way).</summary>
+    public async Task<List<ServerEvent>> CollectEventsAsync(
+        Func<Task> action, string eventType, int collectMs = 250)
     {
         var channel = Hub.Subscribe();
         var events = new List<ServerEvent>();
@@ -110,7 +129,7 @@ internal sealed class WikiTestRig : IDisposable
                 {
                     var evt = System.Text.Json.JsonSerializer.Deserialize<ServerEvent>(json,
                         new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
-                    if (evt is not null && evt.Type == "wiki-updated")
+                    if (evt is not null && evt.Type == eventType)
                         events.Add(evt);
                 }
                 else

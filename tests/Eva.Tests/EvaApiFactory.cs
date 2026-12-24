@@ -60,6 +60,12 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         // Same reasoning for the executor scan loop (10D-1, live by default): a
         // background execution pass must never race request-state assertions.
         Environment.SetEnvironmentVariable("REQUESTS__EXECUTELOOP__ENABLED", "false");
+        // The one-time legacy-proposal migration (10D-2a) runs at startup in production
+        // and FREEZES the legacy writers — but these API tests exercise the legacy
+        // proposal lifecycle surface (voice accept/reject/edit), which must stay
+        // seedable and unfrozen. The migration is covered at the service level
+        // (LegacyProposalMigrationTests), so the API host skips it.
+        Environment.SetEnvironmentVariable("REQUESTS__LEGACYMIGRATION__ENABLED", "false");
     }
 
     /// <summary>Replaces the voice services with in-memory test doubles (last-write-wins DI).</summary>
@@ -90,7 +96,8 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
     {
         foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT",
                                      "REQUESTS__PROPOSELOOP__ENABLED",
-                                     "REQUESTS__EXECUTELOOP__ENABLED" })
+                                     "REQUESTS__EXECUTELOOP__ENABLED",
+                                     "REQUESTS__LEGACYMIGRATION__ENABLED" })
             Environment.SetEnvironmentVariable(key, null);
         TestDirectory.Delete(Root);
         return base.DisposeAsync();

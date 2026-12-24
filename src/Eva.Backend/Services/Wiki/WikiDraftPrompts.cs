@@ -166,9 +166,10 @@ public static class WikiDraftFallback
     /// <summary>
     /// The readable chat preview for a wiki draft turn — the client receives ONE full
     /// assistant message with this (the raw JSON is never streamed to the user):
-    /// <c># &lt;title&gt;</c> + body + a one-line note that the draft was saved to the
-    /// Wiki Inbox for review.
+    /// <c># &lt;title&gt;</c> + body + a one-line note that the draft was saved as a
+    /// WikiDraft REQUEST for review (Phase 10D-2a: the request pipeline replaced the
+    /// legacy wiki inbox — the review surface is the Requests tab, 10D-2b).
     /// </summary>
     public static string BuildPreview(string title, string body) =>
-        $"# {title}\n\n{body}\n\n---\nSaved to the **Wiki Inbox** for review — approve, edit or discard it there.";
+        $"# {title}\n\n{body}\n\n---\nSaved as a **Wiki draft request** for review — approve, edit or discard it in the review queue.";
 }

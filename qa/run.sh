@@ -5,8 +5,11 @@
 # contract: lazy sidecar, transcribe/speak/talk, vision-disabled fallback), the
 # Phase-4 worklog contract: recording toggle → stage-0 entries → edit → export → sync,
 # the Work Log tab (Playwright) and the widget ⏺ Rec chip (XTEST), the Phase-5 todo
-# contract: CRUD + proposal + "Do it" execution + chat confirmation + the Audio→TODO
-# E2E roundtrip (transcript → voice proposal → accept → voice todo), the TODO tab
+# contract: CRUD + the ≥1-proposal guarantee (TodoFollowUp requests, Phase 10D-2a) +
+# "Do it" execution via the request pipeline + chat confirmation + the Audio→TODO
+# E2E roundtrip (transcript → Voice request → approve → voice todo), the Phase-10
+# request-pipeline contract: manual intake → proposer loop → approve → executor loop →
+# completed (requests-lifecycle), the TODO tab
 # (Playwright, incl. the German render spot-check) and the widget 🎙 Audio chip (XTEST),
 # screenshots the Blazor maximized view + Chat tab (Playwright), the native widget,
 # its response flyout and the Talk recording state (X11/spectacle + XTEST), and
@@ -335,6 +338,8 @@ echo "== starting backend (pid tracked)"
     VoiceTodo__E2E__TranscriptOverride="remind me to review the quarterly report" \
     VoiceTodo__ChunkSeconds=1 \
     VoiceTodo__ExtractionTickSeconds=1 \
+    requests__proposeScanSeconds=3 \
+    requests__executeScanSeconds=2 \
     exec dotnet "$BACKEND_DLL"
 ) > "$RUNTIME_DIR/app.log" 2>&1 &
 BACKEND_PID=$!
@@ -1118,10 +1123,11 @@ curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
     -d '{"on":false}' "$BASE_URL/api/state/recording/screen" || true
 
 # -- 5f. Phase-5 Audio→TODO E2E roundtrip (§5.4 DoD): default-off → toggle → transcript →
-# voice proposal. The proposal is LEFT PENDING on purpose: the TODO-tab browser check
-# (run.mjs) screenshots the suggestion band and accepts it through the UI (§5.4
-# one-click accept) — that acceptance is what turns the proposal into the source=voice
-# todo asserted here and on the tab. AutoStart is deliberately FALSE: an AutoStart boot
+# voice request (Phase 10D-2a: the extraction creates a born-proposed Voice REQUEST —
+# the legacy proposal surface is frozen). The request is LEFT PROPOSED on purpose: the
+# Requests-tab/TODO-band browser check (run.mjs) screenshots the band and approves it
+# through the UI — that approval is what turns the request into the source=voice todo
+# asserted there. AutoStart is deliberately FALSE: an AutoStart boot
 # would arm capture before the phase-3 voice-health boot checks run and break the
 # lazy-sidecar assertion; the toggle below is the only arming path, exactly like prod.
 echo "== phase-5 voice→todo API checks (E2E seam)"
@@ -1222,44 +1228,60 @@ case "$vt_tr_res" in
     *) add_check "voicetodo-transcript" "false" "${vt_tr_res#fail:}" ;;
 esac
 
-# -- voice proposal: MockProvider answers the extraction prompt deterministically --------
+# -- voice request: MockProvider answers the extraction prompt deterministically --------
+# Phase 10D-2a: the extraction creates a BORN-PROPOSED Voice REQUEST (the legacy
+# /api/voice/proposals surface is frozen). The request is LEFT PROPOSED on purpose:
+# the Requests-tab accept path (UI check) is what approves it into a voice todo.
 vt_prop_found="false"
 for _ in $(seq 1 90); do
     sleep 0.5
-    curl -sf "$BASE_URL/api/voice/proposals?status=pending" -o "$RUNTIME_DIR/vt-proposals.json" 2>/dev/null || true
-    vt_prop_n=$(python3 - "$RUNTIME_DIR/vt-proposals.json" <<'PY'
+    curl -sf "$BASE_URL/api/requests?taskType=Voice" -o "$RUNTIME_DIR/vt-requests.json" 2>/dev/null || true
+    vt_prop_n=$(python3 - "$RUNTIME_DIR/vt-requests.json" "$VT_OVERRIDE" <<'PY'
 import json, sys
+path, override = sys.argv[1], sys.argv[2]
+# The MockProvider title truncates at the last space within 80 chars ("…review the
+# quarterly" — the final word drops), so match the stable stem, not the full
+# override text (the old check matched 'quarterly' for the same reason).
 try:
-    print(len(json.load(open(sys.argv[1], encoding="utf-8"))))
+    rows = json.load(open(path, encoding="utf-8"))
 except Exception:
-    print(0)
+    print(0); raise SystemExit
+if not isinstance(rows, list):
+    print(0); raise SystemExit
+print(sum(1 for r in rows if "quarterly" in (r.get("subject") or "")))
 PY
     )
     [[ "${vt_prop_n:-0}" -ge 1 ]] && { vt_prop_found="true"; break; }
 done
-vt_prop_res=$(python3 - "$vt_prop_found" "$RUNTIME_DIR/vt-proposals.json" "$VT_OVERRIDE" <<'PY'
-import json, sys
-found, path, override = sys.argv[1], sys.argv[2], sys.argv[3]
+vt_prop_res=$(python3 - "$vt_prop_found" "$RUNTIME_DIR/vt-requests.json" "$VT_OVERRIDE" "$BASE_URL" <<'PY'
+import json, sys, urllib.request
+found, path, override, base = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 if found != "true":
     print("empty"); raise SystemExit
 try:
-    props = json.load(open(path, encoding="utf-8"))
+    rows = json.load(open(path, encoding="utf-8"))
 except Exception as e:
     print(f"fail:unreadable: {e}"); raise SystemExit
-p = props[0]
+row = next(r for r in rows if "quarterly" in (r.get("subject") or ""))
+with urllib.request.urlopen(f"{base}/api/requests/Voice/{row['id']}") as resp:
+    detail = json.load(resp)
 probs = []
-if p.get("status") != "pending": probs.append(f"status={p.get('status')!r}")
-if "quarterly" not in (p.get("title") or ""): probs.append(f"title={p.get('title')!r} lacks 'quarterly'")
-if not p.get("transcriptIds"): probs.append("transcriptIds empty")
-if override not in (p.get("transcriptExcerpt") or ""): probs.append("excerpt lacks the override text")
+if detail.get("status") != "proposed": probs.append(f"status={detail.get('status')!r}")
+if detail.get("sourceKind") != "voice": probs.append(f"sourceKind={detail.get('sourceKind')!r}")
+if not detail.get("sourceReference"): probs.append("sourceReference empty (expected the transcript id)")
+acts = detail.get("actions") or []
+if len(acts) != 1 or acts[0].get("skill") != "todo.create":
+    probs.append(f"actions={json.dumps(acts)[:120]}")
+elif acts[0].get("status") != "proposed":
+    probs.append(f"action status={acts[0].get('status')!r}")
 if probs:
     print("fail:" + ";".join(probs)); raise SystemExit
-print(f"ok id={p['id'][:8]}… title='{p['title']}' (left PENDING for the TODO-tab accept check)")
+print(f"ok id={row['id'][:8]}… subject='{row.get('subject')}' (left PROPOSED for the Requests-tab accept check)")
 PY
 )
 case "$vt_prop_res" in
     ok*) add_check "voicetodo-proposal" "true" "extraction pass proposed ${vt_prop_res#ok }" ;;
-    empty*) add_check "voicetodo-proposal" "false" "no pending voice proposal within 45 s of 1 s extraction ticks" ;;
+    empty*) add_check "voicetodo-proposal" "false" "no Voice request with the override subject within 45 s of 1 s extraction ticks" ;;
     *) add_check "voicetodo-proposal" "false" "${vt_prop_res#fail:}" ;;
 esac
 
@@ -1434,7 +1456,7 @@ print("e2e folded:", ", ".join(f"{r['name']}={'pass' if r['pass'] else 'FAIL'}" 
 PY
 else
     tail -10 "$RUNTIME_DIR/e2e.log" >&2
-    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors todo-crud todo-doit chat-confirm-bound chat-confirm-unbound todo-ui todo-voice-accept todo-german wiki-manual-create wiki-inbox-template3 wiki-inbox-approve wiki-inbox-edit-approve wiki-inbox-discard wiki-search-fts wiki-context-toggle wiki-conflict wiki-ui wiki-german; do
+    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors todo-crud todo-doit requests-lifecycle chat-confirm-bound chat-confirm-unbound todo-ui todo-voice-accept requests-ui todo-german wiki-manual-create wiki-draft-request wiki-draft-approve wiki-draft-refine wiki-draft-reject wiki-search-fts wiki-context-toggle wiki-conflict wiki-ui wiki-german; do
         add_check "$name" "false" "run.mjs produced no e2e.json (see runtime/e2e.log)"
     done
 fi

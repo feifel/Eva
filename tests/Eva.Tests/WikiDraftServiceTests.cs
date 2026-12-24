@@ -1,5 +1,6 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Llm;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Wiki;
 
@@ -8,9 +9,11 @@ namespace Eva.Tests;
 /// <summary>
 /// The template-3 wiki-draft pipeline (§5.5 tab 4): strict-JSON parser, the bounded
 /// draft service (success / parse-failure / provider-fault / timeout all still end
-/// with a durable inbox proposal), the MockProvider marker dispatch (§13 — the whole
+/// with a durable proposal), the MockProvider marker dispatch (§13 — the whole
 /// flow runs without a model) and the ChatService integration (ONE readable preview
 /// message, raw JSON never streamed, proposal persisted, conversation updated).
+/// Phase 10D-2a: the durable target is a born-proposed <c>WikiDraft</c> REQUEST
+/// (02-AiActionProposals) — the legacy wiki inbox is frozen.
 /// </summary>
 public sealed class WikiDraftServiceTests : IDisposable
 {
@@ -19,7 +22,7 @@ public sealed class WikiDraftServiceTests : IDisposable
     public void Dispose() => _rig.Dispose();
 
     private WikiDraftService DraftService(ILlmProvider provider, TimeSpan? timeout = null) =>
-        new(provider, _rig.Service, llmTimeout: timeout);
+        new(provider, _rig.Requests, llmTimeout: timeout);
 
     // -- strict parser -------------------------------------------------------------------------
 
@@ -90,7 +93,7 @@ public sealed class WikiDraftServiceTests : IDisposable
     // -- draft service: the bounded pipeline -----------------------------------------------------
 
     [Fact]
-    public async Task Generate_ValidLlmAnswer_InboxProposalWithConfidence1()
+    public async Task Generate_ValidLlmAnswer_CreatesBornProposedWikiDraftRequest()
     {
         var provider = new RecordingLlmProvider
         {
@@ -104,24 +107,38 @@ public sealed class WikiDraftServiceTests : IDisposable
         Assert.Equal(1.0, outcome.Confidence);
         Assert.Equal("Vault layout", outcome.Draft.Title);
         Assert.Equal(["vault"], outcome.Draft.Tags);
+        Assert.False(string.IsNullOrWhiteSpace(outcome.RequestId));
 
-        // Durable inbox proposal: file under wiki/inbox/, id + provenance in frontmatter.
-        Assert.StartsWith("wiki/inbox/", outcome.InboxPath, StringComparison.Ordinal);
-        var content = await File.ReadAllTextAsync(Path.Combine(_rig.Root, outcome.InboxPath));
-        Assert.Contains($"id: {outcome.InboxId}", content, StringComparison.Ordinal);
-        Assert.Contains("status: pending", content, StringComparison.Ordinal);
-        Assert.Contains("source: \"chat\"", content, StringComparison.Ordinal);
-        Assert.Contains("conversation conv-d1", content, StringComparison.Ordinal);
-        Assert.Contains("confidence: 1", content, StringComparison.Ordinal);
+        // Phase 10D-2a: the draft is a born-proposed WikiDraft REQUEST (02-AiActionProposals),
+        // NOT a legacy wiki/inbox proposal — status Proposed from birth, provenance in the
+        // source block, the wiki.create_entry action carries the draft as flat-YAML payload.
+        var detail = await _rig.Requests.GetAsync("WikiDraft", outcome.RequestId);
+        Assert.NotNull(detail);
+        Assert.Equal(RequestStatus.Proposed, detail.Request.Status);
+        Assert.Equal("chat", detail.Request.Source.Kind);
+        Assert.NotEmpty(detail.Request.Source.Reference ?? string.Empty);
 
-        // Cache mirror + the proposal is NOT accepted (search can never see it).
-        Assert.NotNull(await _rig.Repository.GetInboxAsync(outcome.InboxId));
-        Assert.Null(await _rig.Repository.GetAsync(outcome.InboxId));
+        var action = Assert.Single(detail.Actions);
+        Assert.Equal("wiki.create_entry", action.Skill);
+        Assert.Equal(RequestActionStatus.Proposed, action.Status);
+        // Flat-YAML payload: values are double-quoted (Frontmatter.Quote), newlines escaped.
+        Assert.Contains("title: \"Vault layout\"", action.Payload ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("One file per record.", action.Payload ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("conversation conv-d1", action.Payload ?? string.Empty, StringComparison.Ordinal); // source_context rides along
 
-        // Preview: readable Markdown + the inbox note — never raw JSON.
+        // The log trail records the one-commit birth: request.created + proposal.created.
+        Assert.Contains(detail.Log, e => e.Event == "request.created");
+        Assert.Contains(detail.Log, e => e.Event == "proposal.created");
+
+        // The legacy stores stay untouched: no inbox proposal, no accepted entry (search
+        // can never see the draft until the request is approved AND executed).
+        Assert.Empty(await _rig.Service.ListInboxAsync());
+        Assert.Null(await _rig.Repository.GetAsync(outcome.RequestId));
+
+        // Preview: readable Markdown + the review note — never raw JSON.
         Assert.StartsWith("# Vault layout", outcome.Preview, StringComparison.Ordinal);
         Assert.Contains("One file per record.", outcome.Preview, StringComparison.Ordinal);
-        Assert.Contains("Wiki Inbox", outcome.Preview, StringComparison.Ordinal);
+        Assert.Contains("Wiki draft request", outcome.Preview, StringComparison.Ordinal);
         Assert.DoesNotContain("\"tags\"", outcome.Preview, StringComparison.Ordinal);
     }
 
@@ -138,8 +155,11 @@ public sealed class WikiDraftServiceTests : IDisposable
         Assert.Equal("Sure! Here is some prose, not JSON.", outcome.Draft.Title); // first line
         Assert.Contains("not JSON.", outcome.Draft.Body, StringComparison.Ordinal);
 
-        // The contract holds: a proposal ALWAYS exists (durable + cache + event).
-        Assert.NotNull(await _rig.Repository.GetInboxAsync(outcome.InboxId));
+        // The contract holds: a proposal ALWAYS exists (born-proposed request + cache).
+        var detail = await _rig.Requests.GetAsync("WikiDraft", outcome.RequestId);
+        Assert.NotNull(detail);
+        Assert.Equal(RequestStatus.Proposed, detail.Request.Status);
+        Assert.Single(detail.Actions);
     }
 
     [Fact]
@@ -150,7 +170,7 @@ public sealed class WikiDraftServiceTests : IDisposable
         var outcome = await DraftService(provider).GenerateAsync(new WikiDraftRequest("template", "text"));
 
         Assert.False(outcome.Parsed);
-        Assert.NotNull(await _rig.Repository.GetInboxAsync(outcome.InboxId));
+        Assert.NotNull(await _rig.Requests.GetAsync("WikiDraft", outcome.RequestId));
     }
 
     [Fact]
@@ -169,11 +189,11 @@ public sealed class WikiDraftServiceTests : IDisposable
 
         Assert.False(outcome.Parsed); // fallback fired — the turn never hung
         Assert.True(elapsed < TimeSpan.FromSeconds(10), $"timeout bound violated: {elapsed}");
-        Assert.NotNull(await _rig.Repository.GetInboxAsync(outcome.InboxId)); // proposal still durable
+        Assert.NotNull(await _rig.Requests.GetAsync("WikiDraft", outcome.RequestId)); // proposal still durable
     }
 
     [Fact]
-    public async Task Generate_EmitsInboxAddedEvent()
+    public async Task Generate_EmitsRequestUpdatedEvent()
     {
         var provider = new RecordingLlmProvider
         {
@@ -181,14 +201,14 @@ public sealed class WikiDraftServiceTests : IDisposable
         };
 
         WikiDraftOutcome? outcome = null;
-        var events = await _rig.CollectWikiEventsAsync(async () =>
-            outcome = await DraftService(provider).GenerateAsync(new WikiDraftRequest("t", "x")));
+        var events = await _rig.CollectEventsAsync(async () =>
+            outcome = await DraftService(provider).GenerateAsync(new WikiDraftRequest("t", "x")),
+            eventType: "request-updated");
 
         var evt = Assert.Single(events);
-        Assert.Equal("wiki-updated", evt.Type);
         var payload = System.Text.Json.JsonSerializer.Serialize(evt.Payload);
-        Assert.Contains("inbox_added", payload, StringComparison.Ordinal);
-        Assert.Contains(outcome!.InboxId, payload, StringComparison.Ordinal);
+        Assert.Contains("\"kind\":\"proposed\"", payload.Replace(" ", ""), StringComparison.Ordinal);
+        Assert.Contains(outcome!.RequestId, payload, StringComparison.Ordinal);
     }
 
     // -- MockProvider (§13: the whole flow without a model) ---------------------------------------
@@ -229,7 +249,7 @@ public sealed class WikiDraftServiceTests : IDisposable
         {
             CompleteResponse = """{"title": "K8s notes", "tags": ["k8s"], "body": "Pods run containers."}""",
         };
-        var draftService = new WikiDraftService(provider, rig.WikiService);
+        var draftService = new WikiDraftService(provider, rig.Requests);
 
         var events = await rig.RunTurnAsync(provider, "wiki-entry", "draft k8s notes", wikiDraft: draftService);
 
@@ -243,16 +263,19 @@ public sealed class WikiDraftServiceTests : IDisposable
         // The preview is readable Markdown — the raw draft JSON never reaches the client.
         Assert.StartsWith("# K8s notes", preview.Text!, StringComparison.Ordinal);
         Assert.Contains("Pods run containers.", preview.Text!, StringComparison.Ordinal);
-        Assert.Contains("Wiki Inbox", preview.Text!, StringComparison.Ordinal);
+        Assert.Contains("Wiki draft request", preview.Text!, StringComparison.Ordinal);
         Assert.DoesNotContain("\"tags\"", preview.Text!, StringComparison.Ordinal);
 
-        // The proposal is durable and pending (never accepted without review).
-        var inbox = await rig.WikiService.ListInboxAsync();
-        var proposal = Assert.Single(inbox);
-        Assert.Equal("K8s notes", proposal.Title);
-        Assert.Equal("chat", proposal.Source);
-        Assert.Contains("conversation ", proposal.SourceContext!, StringComparison.Ordinal);
-        Assert.Equal(1.0, proposal.Confidence);
+        // Phase 10D-2a: the proposal is a born-proposed WikiDraft REQUEST (never an
+        // accepted entry without review, and the legacy inbox stays empty).
+        var requests = await rig.Requests.ListAsync("WikiDraft", "proposed", null, 0, 50);
+        var request = Assert.Single(requests);
+        Assert.Equal("K8s notes", request.Subject);
+        var detail = await rig.Requests.GetAsync("WikiDraft", request.Id);
+        var action = Assert.Single(detail!.Actions);
+        Assert.Contains("K8s notes", action.Payload ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("conversation ", action.Payload ?? string.Empty, StringComparison.Ordinal); // provenance
+        Assert.Empty(await rig.WikiService.ListInboxAsync());
 
         // …and the turn's assistant message was persisted once (conversation updated).
         var messages = await rig.Conversations.GetMessagesAsync(events[0].ConversationId!);
@@ -265,7 +288,7 @@ public sealed class WikiDraftServiceTests : IDisposable
         using var rig = new WikiChatRig();
         await rig.Templates.SeedDefaultsAsync();
         var provider = new MockLlmProvider(); // §13: no model, no cloud
-        var draftService = new WikiDraftService(provider, rig.WikiService);
+        var draftService = new WikiDraftService(provider, rig.Requests);
 
         var events = await rig.RunTurnAsync(provider, "wiki-entry", "draft a note", wikiDraft: draftService);
 
@@ -273,8 +296,8 @@ public sealed class WikiDraftServiceTests : IDisposable
         var preview = Assert.Single(events, e => e.Kind == "token");
         Assert.Contains("Mock:", preview.Text!, StringComparison.Ordinal);
 
-        var inbox = await rig.WikiService.ListInboxAsync();
-        Assert.Single(inbox);
-        Assert.StartsWith("Mock:", inbox[0].Title, StringComparison.Ordinal);
+        var requests = await rig.Requests.ListAsync("WikiDraft", "proposed", null, 0, 50);
+        var request = Assert.Single(requests);
+        Assert.StartsWith("Mock:", request.Subject, StringComparison.Ordinal);
     }
 }

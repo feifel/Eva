@@ -2,11 +2,24 @@
 @using System.Globalization
 @inject NavigationManager NavigationManager
 
-@* §5.5 tab 1 — TODO List: filtered list (status/source/project + FTS5 q), quick-add,
-   the §5.4 voice-suggestion review band (one-click accept/edit/reject) and the §6.8
-   action proposals with their "Do it" execution path. Style + structure mirror the
-   Work Log tab: same toolbar rhythm, chip/badge vocabulary, always-present detail
-   column, SSE-driven refresh (todo-updated / voice-proposal-updated / audio-todo-state).
+@* §5.5 tab 1 — TODO List: filtered list (status/source/project + FTS5 q), quick-add and
+   the PIPELINE suggestion band (§6.10, Phase 10D-2b): every todo's ≥1 AI-proposed next
+   action lives in a `TodoFollowUp` request (born-proposed in stage 02) — this band
+   renders those requests (one card per todo) with the "Do it" button, and each todo row
+   carries the same affordance as a compact strip (D2: row → request by sourceRef).
+
+   D1 (lead decision): the band/row "Do it" approves the WHOLE request
+   (approve {actions: null} = every proposed action) — the legacy "accept proposal"
+   semantics. Per-action SUBSET approval with checkboxes lives ONLY in Tab 5
+   (RequestsPanel), where the user sees exactly what they approve: ApproveAsync flips
+   the entire request to approved, so a subset would orphan the remaining proposed
+   actions (EnsureStatus(Proposed) then fails forever).
+
+   The legacy proposal surfaces are GONE (10D-2a retired the stores): no voice-suggestion
+   band (voice → `Voice` requests, reviewed in Tab 5) and no todo `actions:` frontmatter
+   in the detail panel. Style + structure still mirror the Work Log tab: same toolbar
+   rhythm, chip/badge vocabulary, always-present detail column, SSE-driven refresh
+   (todo-updated / request-updated / audio-todo-state).
    THIN CLIENT: every rendered value comes from the backend API; the only local state is
    UI state (filters, selection, edit drafts, toolbar messages) — no polling here. *@
 
@@ -97,28 +110,38 @@
         </div>
     </div>
 
-    @* §5.4 voice-suggestion review band — pending proposals are NOT todos yet; they
-       live here (distinct amber-tinted surface) until accept/edit/reject decides them.
-       Accepted proposals leave this band and appear in the main list (source=voice). *@
-    @if (PendingProposals.Count > 0)
+    @* Pipeline suggestion band (§6.10, 10D-2b) — the proposed `TodoFollowUp` requests,
+       one card per todo, with the whole-request "Do it" (D1). Amber "needs your
+       attention" family (the retired voice band's palette), rendered ONLY while there
+       are proposals to review. *@
+    @if (_requests.Count > 0)
     {
-        <section class="todo-suggestions">
-            <div class="todo-suggestions-head">
-                <span class="todo-suggestions-title">🎙 @Strings.Get("todo.suggestions")</span>
-                <span class="todo-suggestions-count">@string.Format(CultureInfo.InvariantCulture, Strings.Get("todo.suggestionsPending"), PendingProposals.Count)</span>
-                <button type="button" class="todo-suggestions-toggle"
+        <section class="request-suggestions">
+            <div class="request-suggestions-head">
+                <span class="request-suggestions-title">✨ @Strings.Get("request.suggestions")</span>
+                <span class="request-suggestions-count">@(_requests.Count == 1
+                    ? Strings.Get("request.suggestionsPendingOne")
+                    : string.Format(CultureInfo.InvariantCulture,
+                        Strings.Get("request.suggestionsPendingMany"), _requests.Count))</span>
+                @if (_bandError is not null)
+                {
+                    <span class="todo-op-error">@_bandError</span>
+                }
+                <button type="button" class="request-suggestions-toggle"
                         aria-expanded="@(_suggestionsCollapsed ? "false" : "true")"
-                        title="@Strings.Get("todo.suggestionsToggle")"
+                        title="@Strings.Get("request.suggestionsToggle")"
                         @onclick="ToggleSuggestions">
                     @(_suggestionsCollapsed ? "▸" : "▾")
                 </button>
             </div>
             @if (!_suggestionsCollapsed)
             {
-                @foreach (var proposal in PendingProposals)
-                {
-                    @ProposalCard(proposal)
-                }
+                <div class="request-suggestions-body">
+                    @foreach (var request in _requests)
+                    {
+                        @SuggestionCard(request)
+                    }
+                </div>
             }
         </section>
     }
@@ -147,7 +170,8 @@
 
         @* Detail column — ALWAYS rendered (Work Log ui-review P4-1 pattern): designed
            empty state when nothing is selected, review/edit form when a todo is picked.
-           The generic detail/meta/field classes are shared with the Work Log polish. *@
+           The legacy `actions:` frontmatter section is GONE (10D-2a) — the todo's
+           proposals live in the pipeline band above. *@
         <aside class="worklog-detail">
             <div class="worklog-detail-head">
                 <span class="worklog-detail-caption">@Strings.Get("todo.detail")</span>
@@ -217,18 +241,6 @@
                     </select>
                 </label>
 
-                <div class="todo-detail-actions-head">
-                    <span class="worklog-detail-caption">@Strings.Get("todo.actions")</span>
-                </div>
-                @foreach (var action in _selected.Actions)
-                {
-                    @ActionItem(action)
-                }
-
-                @if (_actionError is not null)
-                {
-                    <p class="worklog-save-error">@_actionError</p>
-                }
                 @if (_saveError is not null)
                 {
                     <p class="worklog-save-error">@_saveError</p>
@@ -262,13 +274,20 @@
     private readonly CancellationTokenSource _disposeCts = new();
 
     private List<TodoDto> _todos = [];
-    private List<VoiceProposalDto> _proposals = [];
+
+    /// <summary>The proposed `TodoFollowUp` requests behind the band + the per-row
+    /// strips (GET /api/requests?taskType=TodoFollowUp&status=proposed — 10D-2b).</summary>
+    private List<RequestDto> _requests = [];
+    private string? _bandError;
+    private bool _suggestionsCollapsed;
+
     private WebStateDto? _state;
     private bool _audioCapturing;
     private bool _systemAudioOn;
     private bool _systemAudioAvailable;
     private string? _captureError;
     private string? _systemAudioError;
+    private bool _systemAudioSaveFailed;
 
     private static bool Flag(System.Text.Json.JsonElement payload, string name) =>
         payload.TryGetProperty(name, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.True;
@@ -278,8 +297,6 @@
             ? value.GetString()
             : null;
 
-    private bool _systemAudioSaveFailed;
-
     private async Task SetSystemAudioAsync(bool include)
     {
         var saved = _api is not null && await _api.SetSystemAudioAsync(include, _disposeCts.Token);
@@ -287,6 +304,7 @@
         if (saved)
             _systemAudioOn = include;
     }
+
     private bool _loadFailed;
 
     // -- UI state (filters / quick-add / selection) --------------------------------------------
@@ -311,18 +329,9 @@
     private bool _confirmDelete;
     private bool _deletePending;
 
-    // -- §6.8 action execution ("Do it") ----------------------------------------------------------
-    private string? _executingActionId;
-    private string? _actionError;
-
-    // -- §5.4 voice-suggestion band --------------------------------------------------------------
-    private bool _suggestionsCollapsed;
-    private string? _editingProposalId;
-    private string _editProposalTitle = "";
-    private string _editProposalNotes = "";
-    private string _editProposalDue = "";
-    private string? _proposalBusyId;
-    private string? _proposalError;
+    // -- pipeline "Do it" (D1: approve the WHOLE request) -------------------------------------
+    private string? _approveBusyId;
+    private string? _confirmApproveId;
 
     private static bool _stringsLoaded;
 
@@ -330,9 +339,6 @@
     /// refreshes the detail panel in place; a deleted todo simply closes the panel.</summary>
     private TodoDto? _selected =>
         _selectedId is null ? null : _todos.FirstOrDefault(t => t.Id == _selectedId);
-
-    private IReadOnlyList<VoiceProposalDto> PendingProposals =>
-        _proposals.Where(p => p.Status == "pending").ToList();
 
     private bool _hasAnyFilter =>
         _statusFilter != "all" || _sourceFilter.Length > 0 ||
@@ -369,9 +375,9 @@
     {
         if (firstRender)
         {
-            // Shared SSE event stream (§5.5): todo-updated / voice-proposal-updated
-            // refresh respecting the filters, audio-todo-state keeps the §5.4 chip in
-            // sync. Same wiring as the Work Log tab — no polling here.
+            // Shared SSE event stream (§5.5): todo-updated / request-updated refresh
+            // respecting the filters, audio-todo-state keeps the §5.4 chip in sync.
+            // Same wiring as the Work Log tab — no polling here.
             _ = Task.Run(EventLoopAsync);
         }
     }
@@ -391,13 +397,12 @@
                 NullIfEmpty(_projectFilter),
                 NullIfEmpty(_searchQuery),
                 _disposeCts.Token);
-            var proposalsTask = _api.GetVoiceProposalsAsync("pending", _disposeCts.Token);
+            var requestsTask = ReloadRequestsCoreAsync();
             var stateTask = _api.GetStateAsync(_disposeCts.Token);
 
-            await Task.WhenAll(todosTask, proposalsTask, stateTask);
+            await Task.WhenAll(todosTask, requestsTask, stateTask);
 
             _todos = [.. todosTask.Result];
-            _proposals = [.. proposalsTask.Result];
             if (stateTask.Result is { } state)
             {
                 _state = state; // unreachable backend keeps the last known chip
@@ -446,14 +451,23 @@
         }
     }
 
-    private async Task ReloadProposalsAsync()
+    /// <summary>The band's data source: every proposed `TodoFollowUp` request (stage 02),
+    /// each addressing its todo via <c>sourceRef</c>.</summary>
+    private async Task ReloadRequestsAsync()
+    {
+        await ReloadRequestsCoreAsync();
+        StateHasChanged();
+    }
+
+    private async Task ReloadRequestsCoreAsync()
     {
         if (_api is null)
             return;
 
         try
         {
-            _proposals = [.. await _api.GetVoiceProposalsAsync("pending", _disposeCts.Token)];
+            _requests = [.. await _api.GetRequestsAsync(
+                "TodoFollowUp", "proposed", null, ct: _disposeCts.Token)];
         }
         catch (OperationCanceledException)
         {
@@ -461,7 +475,7 @@
         }
         catch (Exception)
         {
-            // keep the last known proposals — the band simply shows stale state
+            // keep the last known requests — the band simply shows stale state
         }
     }
 
@@ -553,12 +567,10 @@
             }
             else if (todo is not null)
             {
-                // Render immediately — the 201 body already carries ≥1 AI-proposed
-                // action (§5.5). The todo-updated SSE echo reconciles via reload.
-                // m8 (code review phase 5): only insert when the new todo actually
-                // matches the active filters — a quick-add under "done" (or a source/
-                // project filter) must not flash into the list; the SSE reload is the
-                // honest reconciler either way.
+                // Render immediately when the new todo actually matches the active
+                // filters (m8 discipline). The backend awaits the ≥1-proposal
+                // guarantee, so the TodoFollowUp request exists when the 201 lands —
+                // refresh the pipeline band right away; the SSE echo reconciles.
                 var matchesFilters =
                     (_statusFilter is "all" or "open") &&
                     (_sourceFilter == "" || todo.Source == _sourceFilter) &&
@@ -566,6 +578,7 @@
                 if (matchesFilters && !_todos.Any(t => t.Id == todo.Id))
                     _todos.Insert(0, todo);
                 _quickAddTitle = "";
+                await ReloadRequestsAsync();
             }
         }
         catch (OperationCanceledException)
@@ -588,14 +601,12 @@
     private void OpenDetail(TodoDto todo)
     {
         _selectedId = todo.Id;
-        _confirmActionId = null;
         _editTitle = todo.Title;
         _editBody = todo.Body ?? "";
         _editDue = todo.Due ?? "";
         _editProject = todo.Project ?? "";
         _editStatus = todo.Status == "done" ? "done" : "open";
         _saveError = null;
-        _actionError = null;
         _confirmDelete = false;
         StateHasChanged();
     }
@@ -604,7 +615,6 @@
     {
         _selectedId = null;
         _saveError = null;
-        _actionError = null;
         _confirmDelete = false;
         StateHasChanged();
     }
@@ -697,65 +707,7 @@
         }
     }
 
-    // -- §6.8 action execution ("Do it" — the same path the chat confirmation uses) -----------------
-
-    private async Task ExecuteActionAsync(TodoActionDto action)
-    {
-        if (_executingActionId is not null || _api is null)
-            return; // single in-flight execution — the buttons disable meanwhile
-
-        _executingActionId = action.Id;
-        _actionError = null;
-        try
-        {
-            var (result, error) = await _api.ExecuteActionAsync(action.Id, _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _actionError = error;
-            }
-            else if (result is not null)
-            {
-                // Render the outcome onto the todo immediately; the todo-updated SSE
-                // echo reconciles via reload (the backend logs the outcome itself).
-                var index = _todos.FindIndex(t => t.Id == result.TodoId);
-                if (index >= 0)
-                {
-                    _todos[index] = _todos[index] with
-                    {
-                        Actions = [.. _todos[index].Actions.Select(a =>
-                            a.Id == result.ActionId
-                                ? a with
-                                {
-                                    Status = result.Success ? "executed" : "failed",
-                                    ExecutedAt = DateTimeOffset.UtcNow,
-                                    OutcomeText = result.OutcomeText,
-                                    Error = result.Error,
-                                }
-                                : a)],
-                    };
-                }
-
-                if (!result.Success && !string.IsNullOrWhiteSpace(result.Error))
-                    _actionError = result.Error;
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _actionError = Strings.Get("todo.opFailed");
-        }
-        finally
-        {
-            _executingActionId = null;
-            StateHasChanged();
-        }
-    }
-
-    // -- §5.4 voice suggestions (accept / edit / reject) ---------------------------------------------
+    // -- pipeline "Do it" (D1: approve the WHOLE request) -------------------------------------------
 
     private void ToggleSuggestions()
     {
@@ -763,26 +715,56 @@
         StateHasChanged();
     }
 
-    private async Task AcceptProposalAsync(VoiceProposalDto proposal)
-    {
-        if (_proposalBusyId is not null || _api is null)
-            return;
+    /// <summary>The todo's proposed TodoFollowUp request (sourceRef = todo id) —
+    /// drives the per-row "Do it" strip (D2).</summary>
+    private RequestDto? RequestForTodo(TodoDto todo) =>
+        _requests.FirstOrDefault(r => r.SourceRef == todo.Id);
 
-        _proposalBusyId = proposal.Id;
-        _proposalError = null;
+    /// <summary>Draft skills keep the §6.4 two-click vocabulary: the first click only
+    /// arms the confirm (the draft preview lives in Tab 5, which is where a draft is
+    /// reviewed before it becomes real).</summary>
+    private static bool NeedsDraftConfirm(RequestDto request) =>
+        request.Actions.Any(a => a.Status == "proposed" &&
+            (a.Skill == "mail.draft" || a.Skill == "teams.draft"));
+
+    private string DoItLabel(RequestDto request) =>
+        Strings.Get(NeedsDraftConfirm(request) && _confirmApproveId == request.Id
+            ? "todo.confirmDraft"
+            : "todo.doIt");
+
+    private async Task DoItRequestAsync(RequestDto request)
+    {
+        if (_approveBusyId is not null || _api is null)
+            return; // single in-flight approval — the buttons disable meanwhile
+
+        if (NeedsDraftConfirm(request) && _confirmApproveId != request.Id)
+        {
+            _confirmApproveId = request.Id;
+            StateHasChanged();
+            return;
+        }
+
+        _confirmApproveId = null;
+        _approveBusyId = request.Id;
+        _bandError = null;
         try
         {
-            var (result, error) = await _api.AcceptVoiceProposalAsync(proposal.Id, _disposeCts.Token);
+            // D1: approve {actions: null} = EVERY proposed action of the request —
+            // the legacy "accept proposal" semantics. Subset approval with checkboxes
+            // lives ONLY in Tab 5 (the ReviewApp), where the user sees exactly what
+            // they approve.
+            var (approved, error) = await _api.ApproveRequestAsync(
+                request.TaskType, request.Id, null, _disposeCts.Token);
+
             if (error is not null)
             {
-                _proposalError = error;
+                _bandError = error;
             }
-            else
+            else if (approved)
             {
-                // Accepted → a real todo (source=voice) + its proposals exist; the
-                // pending band loses the card, the main list gains the todo.
-                CancelProposalEdit();
-                await ReloadProposalsAsync();
+                // Approved → the executor loop runs it. The card/strip leaves the band
+                // on reload; the outcome (action_executed/failed) rides Tab 5 + SSE.
+                await ReloadRequestsAsync();
                 await ReloadTodosAsync();
             }
         }
@@ -792,111 +774,11 @@
         }
         catch (Exception)
         {
-            _proposalError = Strings.Get("todo.opFailed");
+            _bandError = Strings.Get("todo.opFailed");
         }
         finally
         {
-            _proposalBusyId = null;
-            StateHasChanged();
-        }
-    }
-
-    private async Task RejectProposalAsync(VoiceProposalDto proposal)
-    {
-        if (_proposalBusyId is not null || _api is null)
-            return;
-
-        _proposalBusyId = proposal.Id;
-        _proposalError = null;
-        try
-        {
-            var (rejected, error) = await _api.RejectVoiceProposalAsync(proposal.Id, _disposeCts.Token);
-            if (error is not null)
-            {
-                _proposalError = error;
-            }
-            else if (rejected is not null)
-            {
-                CancelProposalEdit();
-                await ReloadProposalsAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _proposalError = Strings.Get("todo.opFailed");
-        }
-        finally
-        {
-            _proposalBusyId = null;
-            StateHasChanged();
-        }
-    }
-
-    private void BeginProposalEdit(VoiceProposalDto proposal)
-    {
-        if (_editingProposalId == proposal.Id)
-        {
-            CancelProposalEdit();
-            return;
-        }
-
-        _editingProposalId = proposal.Id;
-        _editProposalTitle = proposal.Title;
-        _editProposalNotes = proposal.Notes ?? "";
-        _editProposalDue = proposal.Due ?? "";
-        _proposalError = null;
-        StateHasChanged();
-    }
-
-    private void CancelProposalEdit()
-    {
-        _editingProposalId = null;
-        _proposalError = null;
-        StateHasChanged();
-    }
-
-    private async Task SaveProposalEditAsync()
-    {
-        if (_editingProposalId is null || _proposalBusyId is not null || _api is null)
-            return;
-
-        _proposalBusyId = _editingProposalId;
-        _proposalError = null;
-        try
-        {
-            var (proposal, error) = await _api.EditVoiceProposalAsync(
-                _editingProposalId,
-                new VoiceProposalEditDto(
-                    Title: _editProposalTitle.Trim(),
-                    Notes: _editProposalNotes,
-                    Due: _editProposalDue.Trim()),
-                _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _proposalError = error;
-            }
-            else if (proposal is not null)
-            {
-                CancelProposalEdit();
-                await ReloadProposalsAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _proposalError = Strings.Get("todo.opFailed");
-        }
-        finally
-        {
-            _proposalBusyId = null;
+            _approveBusyId = null;
             StateHasChanged();
         }
     }
@@ -948,13 +830,10 @@
                 await ReloadTodosAsync();
                 break;
 
-            case "voice-proposal-updated":
-                // proposed / accepted / rejected ({action, id, todoId}) — the pending band
-                // only lists pending rows, so decided cards simply drop out and (on
-                // accept) the fresh reload of the todo list picks up the new todo.
-                await ReloadProposalsAsync();
-                if (frame.GetString("action") == "accepted")
-                    await ReloadTodosAsync();
+            case "request-updated":
+                // Pipeline transitions (approved / action_executed / failed / …) —
+                // refresh the band: approved requests drop out, outcomes land in Tab 5.
+                await ReloadRequestsAsync();
                 break;
 
             case "audio-todo-state":
@@ -981,10 +860,11 @@
 
     // -- row fragments ------------------------------------------------------------------------------
 
-    /// <summary>One todo row: status glyph + title + the AI-proposed action strip on the
+    /// <summary>One todo row: status glyph + title + the pipeline action strip on the
     /// second line (§5.5: "every todo shows at least one AI-proposed next action" with
-    /// its "Do it" button), then the source/project/due/attachment badge cluster and the
-    /// detail chevron. Click opens the review/edit panel.</summary>
+    /// its "Do it" — D2: the row's request is resolved by sourceRef), then the
+    /// source/project/due/attachment badge cluster and the detail chevron. Click opens
+    /// the review/edit panel.</summary>
     private RenderFragment TodoRow(TodoDto todo) => @<div class="todo-row @(todo.Id == _selectedId ? "active" : "") @(todo.Status == "done" ? "done" : "")"
          role="button" tabindex="0"
          @onclick="() => OpenDetail(todo)">
@@ -1011,171 +891,73 @@
         </svg>
     </div>;
 
-    /// <summary>The action strip under a todo's title: the FIRST pending proposal with
-    /// its "Do it" button, or the latest executed/failed outcome. §6.8 — the button runs
-    /// the same execution path as the chat confirmation.</summary>
+    /// <summary>The action strip under a todo's title: the todo's FIRST proposed
+    /// pipeline action with "Do it" — D1: this approves the WHOLE request (the same
+    /// handler as the band card). No strip when the todo has no proposed request;
+    /// executed outcomes live in Tab 5 (the request left stage 02).</summary>
     private RenderFragment ActionStrip(TodoDto todo)
     {
-        var pending = todo.Actions.FirstOrDefault(a => a.Status == "pending");
-        if (pending is not null)
-        {
-            var executing = _executingActionId == pending.Id;
-            return @<span class="todo-action-strip @(IsDraft(pending) ? "draft" : "")">
-                <span class="todo-action-label">↳ @ActionLabel(pending)</span>
-                <button type="button" class="todo-doit" disabled="@(_executingActionId is not null)"
-                        @onclick:stopPropagation="true"
-                        @onclick="() => DoItAsync(pending)">@(_executingActionId is not null && !executing ? "…" : DoItLabel(pending))</button>
-                @DraftPreview(pending)
-            </span>;
-        }
-
-        var decided = todo.Actions.LastOrDefault(a => a.Status is "executed" or "failed");
-        if (decided is not null)
-        {
-            var ok = decided.Status == "executed";
-            var text = ok ? decided.OutcomeText : decided.Error;
-            return @<span class="todo-action-strip outcome @(ok ? "ok" : "bad")" title="@(text ?? "")">@(ok ? "✓" : "✗") @Snippet(string.IsNullOrWhiteSpace(text) ? ActionLabel(decided) : text, 90)</span>;
-        }
-
-        return @<span></span>;
-    }
-
-    /// <summary>One pending voice-suggestion card: title + transcript excerpt + due,
-    /// with the §5.4 one-click accept / edit / reject controls (edit expands an inline
-    /// form — PATCH while pending).</summary>
-    private RenderFragment ProposalCard(VoiceProposalDto proposal) => @<div class="todo-suggestion">
-        <div class="todo-suggestion-main">
-            <span class="todo-suggestion-title">🎙 @proposal.Title</span>
-            @if (!string.IsNullOrWhiteSpace(proposal.TranscriptExcerpt))
-            {
-                <span class="todo-suggestion-excerpt" title="@proposal.TranscriptExcerpt">@Snippet(proposal.TranscriptExcerpt, 160)</span>
-            }
-            <span class="todo-suggestion-meta">
-                @if (!string.IsNullOrEmpty(proposal.Due))
-                {
-                    <span class="todo-badge due">📅 @FormatDue(proposal.Due)</span>
-                }
-                <span class="todo-suggestion-time">@FormatDateTime(proposal.CreatedAt)</span>
-            </span>
-        </div>
-        <div class="todo-suggestion-actions">
-            <button type="button" class="todo-btn primary" disabled="@(_proposalBusyId is not null)"
-                    @onclick="() => AcceptProposalAsync(proposal)">✓ @Strings.Get("todo.accept")</button>
-            <button type="button" class="todo-btn"
-                    @onclick="() => BeginProposalEdit(proposal)">✎ @Strings.Get("todo.edit")</button>
-            <button type="button" class="todo-btn" disabled="@(_proposalBusyId is not null)"
-                    @onclick="() => RejectProposalAsync(proposal)">✕ @Strings.Get("todo.reject")</button>
-        </div>
-        @if (_editingProposalId == proposal.Id)
-        {
-            <div class="todo-suggestion-edit">
-                <label class="worklog-field">
-                    <span>@Strings.Get("todo.fieldTitle")</span>
-                    <input class="worklog-input" maxlength="2048" value="@_editProposalTitle"
-                           @oninput='e => _editProposalTitle = e.Value?.ToString() ?? ""' />
-                </label>
-                <label class="worklog-field">
-                    <span>@Strings.Get("todo.fieldBody")</span>
-                    <textarea class="worklog-textarea" rows="2" maxlength="8192" value="@_editProposalNotes"
-                              @oninput='e => _editProposalNotes = e.Value?.ToString() ?? ""'></textarea>
-                </label>
-                <label class="worklog-field">
-                    <span>@Strings.Get("todo.fieldDue")</span>
-                    <input class="worklog-input" type="date" value="@_editProposalDue"
-                           @onchange='e => _editProposalDue = e.Value?.ToString() ?? ""' />
-                </label>
-                @if (_proposalError is not null)
-                {
-                    <p class="worklog-save-error">@_proposalError</p>
-                }
-                <div class="todo-suggestion-edit-actions">
-                    <button type="button" class="todo-btn primary" disabled="@(_proposalBusyId is not null)"
-                            @onclick="SaveProposalEditAsync">@Strings.Get("todo.save")</button>
-                    <button type="button" class="todo-btn" @onclick="CancelProposalEdit">
-                        @Strings.Get("todo.cancel")
-                    </button>
-                </div>
-            </div>
-        }
-    </div>;
-
-    /// <summary>One action inside the detail panel: handler badge + status chip +
-    /// title + outcome/error, with "Do it" while pending.</summary>
-    private RenderFragment ActionItem(TodoActionDto action) => @<div class="todo-action">
-        <div class="todo-action-head">
-            <span class="worklog-badge activity">@HandlerLabel(action.HandlerId)</span>
-            <span class="todo-action-status @action.Status">@ActionStatusLabel(action.Status)</span>
-        </div>
-        @if (!string.IsNullOrWhiteSpace(action.Title))
-        {
-            <div class="todo-action-title">@action.Title</div>
-        }
-        @if (action.Status == "pending")
-        {
-            @DraftPreview(action)
-            <button type="button" class="todo-doit" disabled="@(_executingActionId is not null)"
-                    @onclick="() => DoItAsync(action)">@DoItLabel(action)</button>
-        }
-        else if (action.Status == "executed" && !string.IsNullOrWhiteSpace(action.OutcomeText))
-        {
-            <div class="todo-action-outcome ok">✓ @action.OutcomeText</div>
-        }
-        else if (action.Status == "failed" && !string.IsNullOrWhiteSpace(action.Error))
-        {
-            <div class="todo-action-outcome bad">✗ @action.Error</div>
-        }
-    </div>;
-
-    // -- draft actions: everything that would be written is shown; two clicks ---------------------
-
-    private string? _confirmActionId;
-
-    private static bool IsDraft(TodoActionDto action) => action.HandlerId is "mail.draft" or "teams.draft";
-
-    private string DoItLabel(TodoActionDto action) =>
-        Strings.Get(_confirmActionId == action.Id ? "todo.confirmDraft" : "todo.doIt");
-
-    private async Task DoItAsync(TodoActionDto action)
-    {
-        if (IsDraft(action) && _confirmActionId != action.Id)
-        {
-            _confirmActionId = action.Id;
-            return;
-        }
-        _confirmActionId = null;
-        await ExecuteActionAsync(action);
-    }
-
-    /// <summary>Recipients and the full text exactly as the handler would use them.</summary>
-    private RenderFragment DraftPreview(TodoActionDto action)
-    {
-        if (!IsDraft(action))
+        var request = RequestForTodo(todo);
+        if (request is null)
             return @<text></text>;
 
-        var to = Recipients(action.Context);
-        var mail = action.HandlerId == "mail.draft";
-        var body = mail || !string.IsNullOrWhiteSpace(action.Body) ? action.Body : action.Title;
-        return @<span class="todo-draft-preview">
-            <span>@string.Format(Strings.Get("todo.draftTo"), to.Length > 0 ? to : Strings.Get("todo.draftNoRecipient"))</span>
-            @if (mail)
-            {
-                <span>@string.Format(Strings.Get("todo.draftSubject"), action.Title)</span>
-            }
-            <span class="todo-draft-body">@body</span>
+        var first = request.Actions.FirstOrDefault(a => a.Status == "proposed");
+        var label = first is null
+            ? (request.Subject ?? SkillLabels.ForSkill("NoAction"))
+            : ActionLineLabel(first);
+        return @<span class="todo-action-strip">
+            <span class="todo-action-label">↳ @label</span>
+            <button type="button" class="todo-doit" disabled="@(_approveBusyId is not null && _approveBusyId != request.Id)"
+                    @onclick:stopPropagation="true"
+                    @onclick="() => DoItRequestAsync(request)">@DoItLabel(request)</button>
         </span>;
     }
 
-    private static string Recipients(string? context)
+    /// <summary>One pipeline suggestion card (band): todo title + the proposed action
+    /// rows (skill + summary — NO per-action buttons, D1) + the whole-request "Do it".</summary>
+    private RenderFragment SuggestionCard(RequestDto request) => @<div class="request-suggestion">
+        <div class="request-suggestion-main">
+            <span class="request-suggestion-title">✨ @TodoTitleFor(request)</span>
+            <span class="request-suggestion-meta">
+                @if (!string.IsNullOrWhiteSpace(request.CreatedAt))
+                {
+                    <span class="request-suggestion-time">@FormatInstant(request.CreatedAt)</span>
+                }
+            </span>
+        </div>
+        <div class="request-suggestion-actions">
+            <button type="button" class="todo-btn primary request-doit"
+                    disabled="@(_approveBusyId is not null && _approveBusyId != request.Id)"
+                    @onclick="() => DoItRequestAsync(request)">@DoItLabel(request)</button>
+        </div>
+        <div class="request-suggestion-action-list">
+            @foreach (var action in request.Actions)
+            {
+                <span class="request-suggestion-action">
+                    <span class="request-suggestion-action-skill">@SkillLabels.ForSkill(action.Skill)</span>
+                    @if (!string.IsNullOrWhiteSpace(action.Summary))
+                    {
+                        <span class="request-suggestion-action-summary">@Snippet(action.Summary, 140)</span>
+                    }
+                </span>
+            }
+        </div>
+    </div>;
+
+    /// <summary>Card title: the live todo title when the source todo is still loaded
+    /// (a filter may hide it), else the request subject — which IS the todo title at
+    /// proposal time.</summary>
+    private string TodoTitleFor(RequestDto request) =>
+        _todos.FirstOrDefault(t => t.Id == request.SourceRef)?.Title
+        ?? request.Subject
+        ?? request.Id;
+
+    /// <summary>Compact action label: "Skill: summary" or just the skill.</summary>
+    private static string ActionLineLabel(RequestActionSummaryDto action)
     {
-        try
-        {
-            using var json = System.Text.Json.JsonDocument.Parse(context ?? "{}");
-            return json.RootElement.TryGetProperty("to", out var to) ? to.ToString() : "";
-        }
-        catch (System.Text.Json.JsonException)
-        {
-            return "";
-        }
+        var skill = SkillLabels.ForSkill(action.Skill);
+        var summary = action.Summary?.Trim();
+        return string.IsNullOrEmpty(summary) ? skill : $"{skill}: {Snippet(summary, 90)}";
     }
 
     // -- label + formatting helpers ------------------------------------------------------------------
@@ -1198,37 +980,6 @@
         "screenshot" => "📷",
         "template" => "📄",
         _ => "•",
-    };
-
-    /// <summary>§6.8 handler registry → localized label; unknown handlers show their id.</summary>
-    private static string HandlerLabel(string handlerId) => handlerId switch
-    {
-        "text.copy" => Strings.Get("todo.actionTextCopy"),
-        "todo.schedule_reminder" => Strings.Get("todo.actionScheduleReminder"),
-        "todo.create" => Strings.Get("todo.actionTodoCreate"),
-        "wiki.create_entry" => Strings.Get("todo.actionWikiCreateEntry"),
-        "url.open" => Strings.Get("todo.actionUrlOpen"),
-        "mail.draft" => Strings.Get("todo.actionMailDraft"),
-        "teams.draft" => Strings.Get("todo.actionTeamsDraft"),
-        _ => handlerId,
-    };
-
-    /// <summary>Compact action label for the list strip: "Handler: title" or just the
-    /// handler when the proposal carries no title of its own.</summary>
-    private static string ActionLabel(TodoActionDto action)
-    {
-        var handler = HandlerLabel(action.HandlerId);
-        var title = action.Title?.Trim();
-        return string.IsNullOrEmpty(title) ? handler : $"{handler}: {title}";
-    }
-
-    private static string ActionStatusLabel(string status) => status switch
-    {
-        "pending" => Strings.Get("todo.actionPending"),
-        "executed" => Strings.Get("todo.actionExecuted"),
-        "failed" => Strings.Get("todo.actionFailed"),
-        "rejected" => Strings.Get("todo.actionRejected"),
-        _ => status,
     };
 
     /// <summary>§6.1 attachment METADATA chip text — name (or kind), never bytes.</summary>
@@ -1280,6 +1031,13 @@
 
     private static string FormatDateTime(DateTimeOffset value) =>
         value.ToLocalTime().ToString("d MMM yyyy, HH:mm", CultureInfo.CurrentCulture);
+
+    /// <summary>Formats an ISO-8601 wire timestamp (request CreatedAt/UpdatedAt); the
+    /// raw value renders verbatim when it does not parse.</summary>
+    private static string FormatInstant(string? instant) =>
+        DateTimeOffset.TryParse(instant, CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
+            ? FormatDateTime(value)
+            : instant ?? "";
 
     private static string FormatSize(long bytes) => bytes switch
     {

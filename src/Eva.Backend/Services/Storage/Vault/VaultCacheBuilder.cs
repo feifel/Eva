@@ -550,9 +550,9 @@ public sealed class VaultCacheBuilder
                         cmd.Transaction = tx;
                         cmd.CommandText = """
                             INSERT OR REPLACE INTO requests(id, task_type, path, external_id, status,
-                                priority, subject, created_at, updated_at)
+                                priority, subject, created_at, updated_at, source_ref)
                             VALUES ($id, $taskType, $path, $externalId, $status,
-                                    $priority, $subject, $created, $updated);
+                                    $priority, $subject, $created, $updated, $sourceRef);
                             """;
                         cmd.Parameters.AddWithValue("$id", record.Id);
                         cmd.Parameters.AddWithValue("$taskType", taskType);
@@ -565,6 +565,7 @@ public sealed class VaultCacheBuilder
                             record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
                         cmd.Parameters.AddWithValue("$updated",
                             File.GetLastWriteTimeUtc(metadataPath).ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+                        AddParam(cmd, "$sourceRef", record.Source.Reference);
                         await cmd.ExecuteNonQueryAsync(ct);
                         requests++;
 

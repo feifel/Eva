@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
@@ -79,6 +80,7 @@ public sealed class VoiceTodoProposalService
     private readonly TodoProposalService _todoProposals;
     private readonly EvaEventHub _events;
     private readonly ILogger<VoiceTodoProposalService> _logger;
+    private readonly Func<ILegacyProposalFreeze?>? _freezeFactory;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public VoiceTodoProposalService(
@@ -87,7 +89,8 @@ public sealed class VoiceTodoProposalService
         ITodoService todos,
         TodoProposalService todoProposals,
         EvaEventHub events,
-        ILogger<VoiceTodoProposalService>? logger = null)
+        ILogger<VoiceTodoProposalService>? logger = null,
+        Func<ILegacyProposalFreeze?>? freezeFactory = null)
     {
         _vault = vault;
         _repository = repository;
@@ -95,6 +98,50 @@ public sealed class VoiceTodoProposalService
         _todoProposals = todoProposals;
         _events = events;
         _logger = logger ?? NullLogger<VoiceTodoProposalService>.Instance;
+        // LAZY freeze gate (Phase 10D-2a): a factory, not the service itself — the
+        // migration service depends back on this one (WikiService/VoiceTodoProposalService
+        // ← ILegacyProposalFreeze ← LegacyProposalMigrationService), so resolving it
+        // eagerly at construction would be a DI cycle. null = never frozen (tests/rigs).
+        _freezeFactory = freezeFactory;
+    }
+
+    /// <summary>
+    /// Resolves the freeze gate defensively — NEVER throws and NEVER lets a missing or
+    /// broken factory sink a background write path. Any problem (factory null, factory
+    /// throwing, migration service not registered yet, freeze check throwing) resolves to
+    /// <c>false</c> = NOT frozen = the legacy write proceeds. Failing OPEN is the safe
+    /// direction here: the producers are re-pointed at the request pipeline anyway, so a
+    /// frozen writer only ever fires for a stale caller or a startup-window race, and the
+    /// migration is idempotent (a stray legacy record is consumed on the next run).
+    /// </summary>
+    private async Task<bool> IsLegacyWritesFrozenAsync(CancellationToken ct)
+    {
+        if (_freezeFactory is null)
+            return false;
+
+        ILegacyProposalFreeze? freeze;
+        try
+        {
+            freeze = _freezeFactory(); // may return null until the migration service is registered
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "legacy freeze gate unavailable — treating legacy writes as NOT frozen");
+            return false;
+        }
+
+        if (freeze is null)
+            return false; // fail-open: migration service not registered (yet)
+
+        try
+        {
+            return await freeze.IsLegacyWritesFrozenAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "legacy freeze check failed — treating legacy writes as NOT frozen");
+            return false;
+        }
     }
 
     // -- reads ---------------------------------------------------------------------------
@@ -118,12 +165,27 @@ public sealed class VoiceTodoProposalService
     /// Persists the proposals produced by ONE extraction pass: all of them into the
     /// durable file in a single conflict-checked rewrite + commit, then the cache mirror.
     /// An empty batch is a no-op.
+    ///
+    /// <para><b>FROZEN (Phase 10D-2a):</b> once the request-pipeline migration
+    /// completed, this writer is a safety net that must never fire again — a frozen
+    /// call logs a warning and writes NOTHING (no legacy record, no cache row). The
+    /// extraction path is re-pointed at <c>CreateWithProposalAsync</c>; this guard
+    /// only catches a stale caller or a race during the startup migration window.</para>
     /// </summary>
     public async Task AppendProposalsAsync(
         IReadOnlyList<VoiceProposal> proposals, CancellationToken ct = default)
     {
         if (proposals.Count == 0)
             return;
+
+        if (await IsLegacyWritesFrozenAsync(ct))
+        {
+            _logger.LogWarning(
+                "voice proposal append BLOCKED — the legacy proposal store is FROZEN " +
+                "({Marker} completed); {Count} proposal(s) dropped, nothing written",
+                LegacyProposalMigrationService.MarkerKey, proposals.Count);
+            return;
+        }
 
         await _gate.WaitAsync(ct);
         try
@@ -141,6 +203,126 @@ public sealed class VoiceTodoProposalService
         {
             _gate.Release();
         }
+    }
+
+    // -- migration seams (Phase 10D-2a — used ONLY by LegacyProposalMigrationService) -----
+
+    /// <summary>
+    /// Reads the PENDING proposals from the DURABLE file (<c>voice/proposals.json</c>
+    /// is the source of truth — NOT the cache mirror). The migration enumerates
+    /// through this so a stale/failed cache rebuild can never hide or duplicate
+    /// legacy proposals.
+    /// </summary>
+    public async Task<IReadOnlyList<VoiceProposal>> ReadPendingProposalsForMigrationAsync(
+        CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var (nodes, _) = await ReadProposalsWithHashAsync(ct);
+            var pending = new List<VoiceProposal>();
+            foreach (var node in nodes)
+            {
+                if (FromJsonNode(node) is { } proposal &&
+                    string.Equals(proposal.Status, VoiceProposalStatus.Pending, StringComparison.Ordinal))
+                    pending.Add(proposal);
+            }
+            return pending;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Consumes migrated PENDING proposals: rewrites the durable file WITHOUT the
+    /// given ids (committed, conflict-checked RMW — the accepted/rejected history
+    /// stays) and deletes their cache rows. Idempotent under RMW retry (the removal
+    /// is by id, re-applied to the fresh node list on every attempt).
+    /// </summary>
+    public async Task ConsumeMigratedProposalsAsync(
+        IReadOnlyList<string> ids, CancellationToken ct = default)
+    {
+        if (ids.Count == 0)
+            return;
+
+        var idSet = new HashSet<string>(ids, StringComparer.Ordinal);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            // Review m3 (Phase 10D-2a): TYPE-SAFE id extraction — a corrupt entry
+            // with a numeric id would throw inside the rewrite and sink the consume
+            // (and with it the whole store pass). TryGetString degrades to false, so
+            // the corrupt entry simply survives the rewrite.
+            await RewriteProposalsAsync(nodes => nodes.RemoveAll(node =>
+                node is JsonObject obj &&
+                TryGetString(obj["id"], out var id) &&
+                idSet.Contains(id)), ct);
+
+            try
+            {
+                await _repository.DeleteProposalsAsync(ids, ct);
+            }
+            catch (Exception ex)
+            {
+                // The durable rewrite is authoritative — a cache failure never
+                // invalidates it (§6.7); the rebuild heals the rows.
+                _logger.LogWarning(ex,
+                    "voice proposal cache cleanup failed for {Count} migrated id(s) — the rebuild heals it",
+                    ids.Count);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>Lenient parse of one durable proposals.json entry (null when the
+    /// id/status/title keys are unusable — a corrupt entry is skipped, never sinks
+    /// the migration).</summary>
+    private static VoiceProposal? FromJsonNode(JsonNode node)
+    {
+        if (node is not JsonObject obj)
+            return null;
+        // Review m3 (Phase 10D-2a): TYPE-SAFE extraction — GetValue&lt;string&gt;()
+        // THROWS on a kind mismatch (e.g. a numeric id), which would sink the whole
+        // read and with it the migration. TryGetValue degrades to null instead, so a
+        // corrupt entry is skipped leniently (same pattern as WikiDraftParser.Parse).
+        if (!TryGetString(obj["id"], out var id) ||
+            !TryGetString(obj["status"], out var status) ||
+            !TryGetString(obj["title"], out var title))
+            return null;
+
+        return new VoiceProposal(
+            id,
+            status,
+            title,
+            TryGetString(obj["notes"], out var notes) ? notes : null,
+            TryGetString(obj["due"], out var due) ? due : null,
+            ParseTranscriptIds(obj["transcriptIds"]?.ToJsonString()),
+            TryGetString(obj["transcriptExcerpt"], out var excerpt) ? excerpt : null,
+            TryGetString(obj["todoId"], out var todoId) ? todoId : null,
+            ParseTimestamp(TryGetString(obj["createdAt"], out var createdAt) ? createdAt : null)
+                ?? DateTimeOffset.MinValue,
+            ParseTimestamp(TryGetString(obj["decidedAt"], out var decidedAt) ? decidedAt : null));
+    }
+
+    /// <summary>Type-safe string extraction (review m3): a JsonValue of the WRONG
+    /// kind (number/bool/null/array/object) degrades to false instead of throwing —
+    /// the caller treats the field as absent.</summary>
+    private static bool TryGetString(JsonNode? node, out string value)
+    {
+        if (node is JsonValue { } jsonValue &&
+            jsonValue.TryGetValue<string>(out var extracted) &&
+            !string.IsNullOrEmpty(extracted))
+        {
+            value = extracted;
+            return true;
+        }
+        value = string.Empty;
+        return false;
     }
 
     // -- lifecycle -------------------------------------------------------------------------
@@ -269,8 +451,9 @@ public sealed class VoiceTodoProposalService
         return ToRecord(proposal);
     }
 
-    /// <summary>The todo body of an accepted voice proposal: notes + the transcript excerpt.</summary>
-    private static string? BuildTodoBody(VoiceProposal proposal)
+    /// <summary>The todo body of an accepted voice proposal: notes + the transcript excerpt.
+    /// Public static — the Phase 10D-2a migration reuses it to build the Voice request body.</summary>
+    public static string? BuildTodoBody(VoiceProposal proposal)
     {
         var parts = new List<string>();
         if (!string.IsNullOrWhiteSpace(proposal.Notes))
@@ -379,8 +562,11 @@ public sealed class VoiceTodoProposalService
     {
         for (var i = 0; i < nodes.Count; i++)
         {
+            // Review m3 (Phase 10D-2a): TYPE-SAFE id extraction — see ConsumeMigrated-
+            // ProposalsAsync (a corrupt numeric-id entry must not throw here either).
             if (nodes[i] is JsonObject obj &&
-                obj["id"]?.GetValue<string>() == id)
+                TryGetString(obj["id"], out var existingId) &&
+                existingId == id)
             {
                 nodes[i] = replacement;
                 return;

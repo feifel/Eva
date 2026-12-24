@@ -1,4 +1,5 @@
 using Eva.Backend.Services.Embeddings;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Microsoft.Data.Sqlite;
@@ -8,7 +9,16 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Eva.Backend.Services.Wiki;
 
 /// <summary>Create input (POST /api/wiki — manual entries save DIRECTLY accepted, §5.5).</summary>
-public sealed record WikiCreateInput(string Title, string? Body, IReadOnlyList<string>? Tags, WikiSource Source);
+/// <param name="SourceContext">Optional provenance note (Phase 10D-2a: the
+/// <c>wiki.create_entry</c> handler carries the draft's source_context through to the
+/// accepted entry — §6.7 "inbox proposals preserve their source context"). Capped at
+/// <see cref="WikiLimits.MaxSourceContextLength"/> (truncated, never rejected).</param>
+public sealed record WikiCreateInput(
+    string Title,
+    string? Body,
+    IReadOnlyList<string>? Tags,
+    WikiSource Source,
+    string? SourceContext = null);
 
 /// <summary>
 /// Patch input (PATCH /api/wiki/{id}). Null = leave unchanged; whitespace title/body
@@ -60,6 +70,7 @@ public sealed class WikiService
     private readonly Func<DateTimeOffset> _clock;
     private readonly ILogger<WikiService> _logger;
     private readonly WikiEmbeddingService? _embeddings;
+    private readonly Func<ILegacyProposalFreeze?>? _freezeFactory;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     public WikiService(
@@ -69,7 +80,8 @@ public sealed class WikiService
         WikiOptions? options = null,
         Func<DateTimeOffset>? clock = null,
         ILogger<WikiService>? logger = null,
-        WikiEmbeddingService? embeddings = null)
+        WikiEmbeddingService? embeddings = null,
+        Func<ILegacyProposalFreeze?>? freezeFactory = null)
     {
         _vault = vault;
         _repository = repository;
@@ -78,6 +90,50 @@ public sealed class WikiService
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _logger = logger ?? NullLogger<WikiService>.Instance;
         _embeddings = embeddings; // null when embeddings are disabled → search stays FTS-only
+        // LAZY freeze gate (Phase 10D-2a): a factory, not the service itself — the
+        // migration service depends back on this one (WikiService ← ILegacyProposalFreeze
+        // ← LegacyProposalMigrationService), so resolving it eagerly at construction
+        // would be a DI cycle. null = never frozen (tests/rigs).
+        _freezeFactory = freezeFactory;
+    }
+
+    /// <summary>
+    /// Resolves the freeze gate defensively — NEVER throws and NEVER lets a missing or
+    /// broken factory sink a background write path. Any problem (factory null, factory
+    /// throwing, migration service not registered yet, freeze check throwing) resolves to
+    /// <c>false</c> = NOT frozen = the legacy write proceeds. Failing OPEN is the safe
+    /// direction here: the producers are re-pointed at the request pipeline anyway, so a
+    /// frozen writer only ever fires for a stale caller or a startup-window race, and the
+    /// migration is idempotent (a stray legacy record is consumed on the next run).
+    /// </summary>
+    private async Task<bool> IsLegacyWritesFrozenAsync(CancellationToken ct)
+    {
+        if (_freezeFactory is null)
+            return false;
+
+        ILegacyProposalFreeze? freeze;
+        try
+        {
+            freeze = _freezeFactory(); // may return null until the migration service is registered
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "legacy freeze gate unavailable — treating legacy writes as NOT frozen");
+            return false;
+        }
+
+        if (freeze is null)
+            return false; // fail-open: migration service not registered (yet)
+
+        try
+        {
+            return await freeze.IsLegacyWritesFrozenAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "legacy freeze check failed — treating legacy writes as NOT frozen");
+            return false;
+        }
     }
 
     /// <summary>Payload of the <c>wiki-updated</c> SSE event.</summary>
@@ -151,9 +207,12 @@ public sealed class WikiService
 
     // -- accepted entries: mutations ---------------------------------------------------------
 
-    /// <summary>Manual create → directly ACCEPTED (durable file + commit → cache mirror
-    /// → SSE). §5.5: AI-generated entries must pass through the inbox; this path is
-    /// the manual one only.</summary>
+    /// <summary>Create → directly ACCEPTED (durable file + commit → cache mirror
+    /// → SSE). §5.5: AI-generated entries must pass the review gate — since the
+    /// Phase 10D-2a request-pipeline adoption (lead decision 10D-2a-1) that gate IS
+    /// the request approval (02 → 03), so this path serves BOTH the manual create
+    /// (the UI) AND the <c>wiki.create_entry</c> action handler (the pipeline's
+    /// approved draft) — the legacy inbox gate is frozen (read/migration residual).</summary>
     public async Task<WikiEntry> CreateAsync(WikiCreateInput input, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(input.Title))
@@ -174,7 +233,8 @@ public sealed class WikiService
                 Source: input.Source,
                 Context: false,
                 CreatedAt: now,
-                UpdatedAt: now);
+                UpdatedAt: now,
+                SourceContext: TruncateSourceContext(input.SourceContext));
 
             var path = await _vault.CreateAsync(entry, ct);
             _logger.LogInformation("wiki entry {Id} created at {Path}", entry.Id, path);
@@ -501,12 +561,28 @@ public sealed class WikiService
     /// <summary>
     /// Writes a NEW inbox proposal (the template-3 draft flow's producer side) —
     /// durable file (one commit) + cache mirror + <c>wiki-updated</c> (kind
-    /// <c>inbox_added</c>). Used by <see cref="WikiDraftService"/>; kept here so the
-    /// event/vault discipline lives in one place.
+    /// <c>inbox_added</c>). Kept here so the event/vault discipline lives in one place.
+    ///
+    /// <para><b>FROZEN (Phase 10D-2a):</b> the template-3 flow is re-pointed at the
+    /// request pipeline (<c>WikiDraftService</c> → <c>CreateWithProposalAsync</c>) —
+    /// after the migration this writer is a safety net: a frozen call logs a warning
+    /// and persists NOTHING. The returned proposal is NOT durable in that case (the
+    /// caller must not treat it as persisted); no production caller remains after
+    /// the re-point, the guard only catches a stale caller or a race during the
+    /// startup migration window.</para>
     /// </summary>
     public async Task<WikiInboxProposal> AddInboxProposalAsync(
         WikiInboxProposal proposal, string relativePath, string content, CancellationToken ct = default)
     {
+        if (await IsLegacyWritesFrozenAsync(ct))
+        {
+            _logger.LogWarning(
+                "wiki inbox write BLOCKED — the legacy proposal store is FROZEN " +
+                "({Marker} completed); proposal {Id} NOT persisted",
+                LegacyProposalMigrationService.MarkerKey, proposal.Id);
+            return proposal; // not persisted — the request pipeline is the only wiki producer now
+        }
+
         WikiVaultService.EnsureInboxPath(relativePath);
 
         if (File.Exists(_vault.Resolve(relativePath)))
@@ -849,6 +925,17 @@ public sealed class WikiService
 
     private static string? NormalizeOptional(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>Truncates the provenance note to <see cref="WikiLimits.MaxSourceContextLength"/>
+    /// (Phase 10D-2a — the handler-carried source_context is capped, never rejected:
+    /// provenance must not fail the entry creation).</summary>
+    private static string? TruncateSourceContext(string? value)
+    {
+        var trimmed = NormalizeOptional(value);
+        if (trimmed is null || trimmed.Length <= WikiLimits.MaxSourceContextLength)
+            return trimmed;
+        return string.Concat(trimmed.AsSpan(0, WikiLimits.MaxSourceContextLength), "…");
+    }
 
     private static void CheckLength(string? value, int max, string field)
     {

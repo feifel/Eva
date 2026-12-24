@@ -104,6 +104,20 @@ const getJson = async (url) => {
     return res.json();
 };
 
+// Generic JSON request (any method; undefined body = no body). Defined up here —
+// the todo/requests checks in the API phase consume it too (TDZ: a const used
+// before its declaration throws).
+const sendJson = async (method, url, body) => {
+    const res = await fetch(base + url, {
+        method,
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let json = null;
+    try { json = await res.json(); } catch { /* 204 / empty body */ }
+    return { code: res.status, json };
+};
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // -- 1. chat-stream: full lifecycle over SSE ---------------------------------------
@@ -321,14 +335,58 @@ const startEventSse = () => {
     return { frames, stop: () => ac.abort() };
 };
 
-// -- todo-crud: quick-add carries ≥1 pending proposal; read/edit/done/delete ----------------
+// -- request-pipeline helpers (Phase 10D-2b): the ≥1-proposal guarantee and the wiki
+//    draft flow live in the request pipeline now — these poll /api/requests with
+//    generous budgets so a slow disk (or the accelerated harness scan loops) can
+//    never flake a check. -------------------------------------------------------------------
+const pollRequestBySourceRef = async (taskType, sourceRef, tries = 24) => {
+    for (let i = 0; i < tries; i++) {
+        const list = await getJson(`/api/requests?taskType=${taskType}&sourceRef=${encodeURIComponent(sourceRef)}`);
+        if (Array.isArray(list) && list.length) return list[0];
+        await sleep(250);
+    }
+    return null;
+};
+const pollWikiDraftByToken = async (token, tries = 24) => {
+    for (let i = 0; i < tries; i++) {
+        const list = await getJson('/api/requests?taskType=WikiDraft&limit=50');
+        const hit = (Array.isArray(list) ? list : []).find((r) => (r.subject ?? '').includes(token));
+        if (hit) return hit;
+        await sleep(250);
+    }
+    return null;
+};
+// Waits for a request to reach one of the given statuses. The executor scan loop runs
+// at the harness cadence (requests__executeScanSeconds=2) so `completed` lands within
+// seconds; the budget stays generous for loaded machines.
+const pollRequestStatus = async (taskType, id, statuses, tries = 80) => {
+    for (let i = 0; i < tries; i++) {
+        const detail = await getJson(`/api/requests/${taskType}/${id}`);
+        if (detail && statuses.includes(detail.status)) return detail;
+        await sleep(500);
+    }
+    return null;
+};
+
+// -- todo-crud: quick-add earns a TodoFollowUp request (≥1 proposed action); CRUD -------
 try {
     const problems = [];
     const created = await postJson('/api/todos', { title: `${unique}-crud`, body: 'qa crud body' });
     if (created.code !== 201 || !created.body?.id) throw new Error(`POST /api/todos → HTTP ${created.code}`);
     const todoId = created.body.id;
-    const pending = (created.body.actions || []).filter((a) => a.status === 'pending');
-    if (pending.length === 0) problems.push('201 body carries no pending proposal (§5.5)');
+    // §5.5 proposal guarantee (Phase 10D-2a): the proposals live in the request
+    // pipeline — a TodoFollowUp request born-proposed with sourceRef = the todo id.
+    const req = await pollRequestBySourceRef('TodoFollowUp', todoId);
+    let reqActionCount = 0;
+    if (!req) {
+        problems.push('no TodoFollowUp request for the new todo (sourceRef lookup)');
+    } else {
+        if (req.status !== 'proposed') problems.push(`request status=${req.status} (expected proposed)`);
+        reqActionCount = req.actions?.length ?? 0;
+        if (reqActionCount < 1) problems.push('request carries no proposed action (§5.5)');
+        const detail = await getJson(`/api/requests/TodoFollowUp/${req.id}`);
+        if (detail?.sourceReference !== todoId) problems.push(`detail sourceReference=${JSON.stringify(detail?.sourceReference)} (expected the todo id)`);
+    }
     const got = await getJson(`/api/todos/${todoId}`);
     if (got.id !== todoId) problems.push('GET one mismatch');
     const patched = await patchJson(`/api/todos/${todoId}`, { title: `${unique}-crud-edited` });
@@ -345,38 +403,91 @@ try {
     const afterDel = await fetch(`${base}/api/todos/${todoId}`);
     if (afterDel.status !== 404) problems.push(`GET after delete → HTTP ${afterDel.status}`);
     record('todo-crud', problems.length === 0, problems.length === 0
-        ? `quick-add 201 with ${pending.length} pending proposal → read/PATCH(title)/PATCH(done) 200, invalid status 400, unknown 404, DELETE 204, GET-after-delete 404`
+        ? `quick-add 201 → TodoFollowUp request proposed (sourceRef=todo id, ${reqActionCount} action(s)); read/PATCH(title)/PATCH(done) 200, invalid status 400, unknown 404, DELETE 204, GET-after-delete 404`
         : problems.join('; '));
 } catch (err) {
     record('todo-crud', false, err.message);
 }
 
-// -- todo-doit: execute a headless-safe reminder proposal → outcome + todo-updated SSE ------
+// -- todo-doit: the TodoFollowUp request's reminder proposal → approve → the executor
+//    scan loop runs it (SPECS2 §7) → executed action + request completed + SSE frames ----
 try {
     const created = await postJson('/api/todos', { title: `${unique}-doit`, due: '2027-06-01' });
     if (created.code !== 201) throw new Error(`POST /api/todos → HTTP ${created.code}`);
     const todoId = created.body.id;
-    const action = (created.body.actions || []).find((a) => a.handlerId === 'todo.schedule_reminder' && a.status === 'pending');
-    if (!action) throw new Error(`no pending schedule_reminder proposal on a due-dated todo (actions=${JSON.stringify(created.body.actions?.map((a) => a.handlerId))})`);
+    const req = await pollRequestBySourceRef('TodoFollowUp', todoId);
+    if (!req) throw new Error('no TodoFollowUp request for the due-dated todo');
+    const action = (req.actions || []).find((a) => a.skill === 'todo.schedule_reminder' && a.status === 'proposed');
+    if (!action) throw new Error(`no proposed schedule_reminder action on a due-dated todo (actions=${JSON.stringify(req.actions?.map((a) => a.skill))})`);
 
     const sse = startEventSse();
     await sleep(600);
-    const exec = await postJson(`/api/actions/${action.id}/execute`);
-    if (exec.code !== 200 || exec.body?.success !== true) throw new Error(`execute → HTTP ${exec.code} ${JSON.stringify(exec.body)?.slice(0, 120)}`);
-    if (!/Reminder set/.test(exec.body.outcomeText || '')) throw new Error(`outcome text '${exec.body.outcomeText}'`);
-    const after = await getJson(`/api/todos/${todoId}`);
-    const act = (after.actions || []).find((a) => a.id === action.id);
-    if (act?.status !== 'executed') throw new Error(`action status '${act?.status}' after execute`);
-    if (!act.executedAt) throw new Error('executedAt missing on the executed action');
+    const approve = await sendJson('POST', `/api/requests/TodoFollowUp/${req.id}/approve`, {});
+    if (approve.code !== 200) throw new Error(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
+    const done = await pollRequestStatus('TodoFollowUp', req.id, ['completed', 'failed']);
     await sleep(800);
-    const sseHit = sse.frames.find((f) => f.type === 'todo-updated' && f.payload?.id === todoId);
     sse.stop();
-    record('todo-doit', !!sseHit, sseHit
-        ? `execute → 200 success ("${exec.body.outcomeText}"), action executed + executedAt, todo-updated SSE frame observed`
-        : 'execute succeeded but NO todo-updated SSE frame for the todo');
+    const problems = [];
+    if (!done) problems.push('request never reached a terminal state (executor loop)');
+    else if (done.status !== 'completed') problems.push(`final status=${done.status} (expected completed: ${done.actions?.[0]?.result ?? '?'})`);
+    else {
+        const act = (done.actions || []).find((a) => a.id === action.id);
+        if (act?.status !== 'executed') problems.push(`action status '${act?.status}' after execution`);
+        if (!/Reminder set/.test(act?.result ?? '')) problems.push(`action result '${(act?.result ?? '').slice(0, 80)}' lacks the reminder outcome`);
+    }
+    const sseHit = sse.frames.find((f) => f.type === 'request-updated' && f.payload?.id === req.id);
+    if (!sseHit) problems.push('no request-updated SSE frame for the approved request');
+    record('todo-doit', problems.length === 0, problems.length === 0
+        ? `approve → executor ran todo.schedule_reminder ("${(done.actions?.find((a) => a.id === action.id)?.result ?? '').slice(0, 60)}"), action executed + request completed, request-updated SSE observed`
+        : problems.join('; '));
     await deleteJson(`/api/todos/${todoId}`);
 } catch (err) {
     record('todo-doit', false, err.message);
+}
+
+// -- requests-lifecycle: manual intake → proposer scan loop proposes (MockProvider:
+//    todo.create) → approve → executor scan loop runs it → a real todo appears ----------
+//    (§6.10 end-to-end; both loops run at the harness cadence, no E2E seam needed.)
+//    The ids are exported for the requests-ui browser check (rich completed detail).
+let lifecycleReqId = null;
+let lifecycleSubject = null;
+try {
+    const subject = `${unique}-req-life`;
+    lifecycleSubject = subject;
+    const created = await sendJson('POST', '/api/requests', { taskType: 'General', subject, body: 'manual intake from the QA harness' });
+    const problems = [];
+    if (created.code !== 201 || !created.json?.id) {
+        problems.push(`POST /api/requests → HTTP ${created.code} ${JSON.stringify(created.json)?.slice(0, 120)}`);
+    } else {
+        const reqId = created.json.id;
+        lifecycleReqId = reqId;
+        if (created.json.status !== 'requested') problems.push(`create status=${JSON.stringify(created.json.status)} (expected requested)`);
+        // the proposer scan loop (requests__proposeScanSeconds=3) proposes within seconds
+        let detail = null;
+        for (let i = 0; i < 40 && !detail; i++) {
+            await sleep(500);
+            const d = await getJson(`/api/requests/General/${reqId}`);
+            if (d?.status === 'proposed') detail = d;
+        }
+        if (!detail) problems.push('request never reached proposed (proposer scan loop)');
+        else {
+            const a = detail.actions?.[0];
+            if (a?.skill !== 'todo.create') problems.push(`proposed skill=${JSON.stringify(a?.skill)} (expected todo.create)`);
+            const approve = await sendJson('POST', `/api/requests/General/${reqId}/approve`, {});
+            if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code}`);
+            const done = await pollRequestStatus('General', reqId, ['completed', 'failed']);
+            if (!done || done.status !== 'completed') problems.push(`final status=${done?.status} (expected completed)`);
+            else if (!/Todo created/.test(done.actions?.[0]?.result ?? '')) problems.push(`result '${(done.actions?.[0]?.result ?? '').slice(0, 80)}' lacks the todo.create outcome`);
+        }
+        // the handler created a real todo — findable via the todo list q filter
+        const todos = await getJson(`/api/todos?q=${encodeURIComponent(unique)}`);
+        if (!Array.isArray(todos) || !todos.some((t) => (t.title ?? '').includes(subject))) problems.push('no todo created by the executed todo.create action');
+    }
+    record('requests-lifecycle', problems.length === 0, problems.length === 0
+        ? `manual intake → proposer loop (todo.create) → approve → executor loop → completed; real todo "${subject}" in the list`
+        : problems.join('; '));
+} catch (err) {
+    record('requests-lifecycle', false, err.message);
 }
 
 // -- chat-confirm-bound: "ok, please do this" executes the PENDING action bound to the conv --
@@ -470,16 +581,6 @@ const commitCount = () => {
     try { return parseInt(execSync(`git -C "${vaultDir}" rev-list --count HEAD`, { encoding: 'utf8' }).trim(), 10); }
     catch { return -1; }
 };
-const sendJson = async (method, url, body) => {
-    const res = await fetch(base + url, {
-        method,
-        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    let json = null;
-    try { json = await res.json(); } catch { /* 204 / empty body */ }
-    return { code: res.status, json };
-};
 // A template-3 wiki draft turn: streams the chat, returns the preview + frame facts.
 const wikiDraftTurn = async (text) => {
     const { frames } = await streamChat({ text, templateId: 'wiki-entry' });
@@ -489,21 +590,10 @@ const wikiDraftTurn = async (text) => {
     const done = frames.some((f) => f.type === 'chat-done');
     return { preview, done, error: err ? JSON.stringify(err.payload ?? {}).slice(0, 120) : null };
 };
-// Waits for a NEW inbox proposal id (the draft turn persists it before chat-done, but
-// poll briefly so a slow disk cannot flake the check).
-const newInboxItem = async (beforeIds) => {
-    for (let i = 0; i < 20; i++) {
-        const list = await getJson('/api/wiki/inbox');
-        const fresh = (Array.isArray(list) ? list : []).filter((p) => !beforeIds.has(p.id));
-        if (fresh.length) return fresh[0];
-        await sleep(250);
-    }
-    return null;
-};
-
 const manualToken = uniq('m');
 let manualId = null;
-let draftProposal = null;
+let draftRequest = null;
+let draftRequestToken = null;
 
 try {
     // 6a. wiki-manual-create — POST → 201 + Location; durable file; commit; listable.
@@ -536,113 +626,133 @@ try {
 }
 
 try {
-    // 6b. wiki-inbox-template3 — template-3 draft turn: readable preview + inbox proposal.
-    const before = new Set((await getJson('/api/wiki/inbox')).map((p) => p.id));
+    // 6b. wiki-draft-request — template-3 draft turn: readable preview + a born-proposed
+    //     WikiDraft REQUEST (Phase 10D-2a: the request pipeline is the ONLY wiki producer;
+    //     the legacy inbox is frozen and must stay empty).
     const inboxBefore = dirCount(vaultInboxDir);
+    const inboxApiBefore = (await getJson('/api/wiki/inbox')).length;
     const token = uniq('d');
     const turn = await wikiDraftTurn(`Draft a knowledge entry about ${token} for the wiki test.`);
     const problems = [];
     if (!turn.done) problems.push('no chat-done frame');
     if (turn.error) problems.push(`chat-error: ${turn.error}`);
-    if (!turn.preview.includes('Saved to the **Wiki Inbox**')) problems.push('preview lacks the inbox note');
+    if (!turn.preview.includes('Saved as a **Wiki draft request** for review')) problems.push('preview lacks the request note');
     if (turn.preview.includes('{"title"')) problems.push('raw draft JSON leaked into the preview');
-    draftProposal = await newInboxItem(before);
-    if (!draftProposal) {
-        problems.push('no new inbox proposal after the draft turn');
+    draftRequest = await pollWikiDraftByToken(token);
+    draftRequestToken = token;
+    if (!draftRequest) {
+        problems.push('no WikiDraft request after the draft turn');
     } else {
-        if (draftProposal.source !== 'chat') problems.push(`source=${draftProposal.source} (expected chat)`);
-        if (!draftProposal.title) problems.push('proposal carries no title');
-        if (dirCount(vaultInboxDir) <= inboxBefore) problems.push('no durable inbox file (§6.7 wiki/inbox/)');
+        if (draftRequest.status !== 'proposed') problems.push(`status=${draftRequest.status} (expected proposed)`);
+        const detail = await getJson(`/api/requests/WikiDraft/${draftRequest.id}`);
+        if (detail?.sourceKind !== 'chat') problems.push(`sourceKind=${JSON.stringify(detail?.sourceKind)} (expected chat)`);
+        const a = detail?.actions?.[0];
+        if (!a || a.skill !== 'wiki.create_entry') problems.push(`action skill=${JSON.stringify(a?.skill)} (expected wiki.create_entry)`);
+        // legacy inbox frozen (10D-2a): nothing new may land there — API list + vault dir
+        const inboxApi = (await getJson('/api/wiki/inbox')).length;
+        if (inboxApi !== inboxApiBefore) problems.push(`legacy inbox grew ${inboxApiBefore}→${inboxApi} (freeze violated)`);
+        if (dirCount(vaultInboxDir) > inboxBefore) problems.push('vault wiki/inbox/ grew (legacy writer not frozen)');
+        // the proposal is NOT searchable until the request is approved + executed
         const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(token)}`);
-        if ((search.hits?.length ?? 0) > 0) problems.push('pending proposal IS searchable (§6.8 exclusion violated)');
-        if (!['fts', 'hybrid'].includes(search.searchMode)) problems.push(`searchMode=${JSON.stringify(search.searchMode)}`);
+        if ((search.hits?.length ?? 0) > 0) problems.push('pending request IS searchable (§6.8 exclusion violated)');
     }
-    record('wiki-inbox-template3', problems.length === 0, problems.length === 0
-        ? `template-3 turn → readable preview (no raw JSON) + inbox proposal ${String(draftProposal?.id).slice(0, 8)}… (source=chat, durable file); pending not searchable`
+    record('wiki-draft-request', problems.length === 0, problems.length === 0
+        ? `template-3 turn → readable preview (no raw JSON) + WikiDraft request ${String(draftRequest?.id).slice(0, 8)}… (source=chat, born-proposed); legacy inbox stays empty; pending not searchable`
         : problems.join('; '));
 } catch (err) {
-    record('wiki-inbox-template3', false, err.message);
+    record('wiki-draft-request', false, err.message);
 }
 
 try {
-    // 6c. wiki-inbox-approve — approve moves inbox→accepted as ONE commit; then searchable.
-    if (!draftProposal) throw new Error('no proposal from the template-3 check');
+    // 6c. wiki-draft-approve — approve moves the pointer 02→03 (ONE commit); the executor
+    //     scan loop runs wiki.create_entry → the FINAL accepted entry appears in
+    //     vault/wiki/ (request approval IS the review gate — no inbox, no second gate).
+    if (!draftRequest) throw new Error('no WikiDraft request from the template-3 check');
     const commitsBefore = commitCount();
-    const inboxBefore = dirCount(vaultInboxDir);
-    const approved = await sendJson('POST', `/api/wiki/inbox/${draftProposal.id}/approve`, {});
+    const acceptedBefore = dirCount(vaultWikiDir);
+    const approve = await sendJson('POST', `/api/requests/WikiDraft/${draftRequest.id}/approve`, {});
     const problems = [];
-    if (approved.code !== 200) problems.push(`approve → HTTP ${approved.code} (expected 200)`);
-    const entry = approved.json;
-    if (!entry?.id) {
-        problems.push('approve body carries no entry DTO');
-    } else {
-        const fetched = await getJson(`/api/wiki/${entry.id}`);
-        if (fetched.title !== draftProposal.title) problems.push('approved title differs from proposal (no overrides sent)');
+    if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
+    else if (approve.json?.status !== 'approved') problems.push(`approve body status=${JSON.stringify(approve.json?.status)} (expected approved)`);
+    const done = await pollRequestStatus('WikiDraft', draftRequest.id, ['completed', 'failed']);
+    if (!done) problems.push('request never reached a terminal state (executor loop)');
+    else if (done.status !== 'completed') problems.push(`final status=${done.status} (expected completed: ${done.actions?.[0]?.result ?? '?'})`);
+    else {
+        const act = done.actions?.[0];
+        if (act?.status !== 'executed') problems.push(`action status='${act?.status}' (expected executed)`);
+        if (dirCount(vaultWikiDir) <= acceptedBefore) problems.push('no accepted file appeared under vault/wiki/');
+        if (commitCount() <= commitsBefore) problems.push('no vault commit for the approved draft (§6.8 save=commit)');
+        const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(draftRequestToken ?? '')}`);
+        if (!(search.hits?.length > 0)) problems.push('approved entry not searchable');
     }
-    const inbox = await getJson('/api/wiki/inbox');
-    if (inbox.some((p) => p.id === draftProposal.id)) problems.push('proposal still listed after approve');
-    if (dirCount(vaultInboxDir) >= inboxBefore) problems.push('inbox file not removed by the move');
-    if (commitCount() <= commitsBefore) problems.push('approve made no vault commit (one-commit move, §6.8)');
-    // The approved proposal title carries the draft topic → now searchable.
-    const topicWord = String(draftProposal.title).split(/\s+/).find((w) => w.length >= 6) ?? '';
-    if (topicWord) {
-        const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(topicWord)}`);
-        if (!search.hits?.some((h) => h.id === entry?.id)) problems.push('approved entry not searchable');
-    }
-    record('wiki-inbox-approve', problems.length === 0, problems.length === 0
-        ? `approve → 200 entry ${String(entry?.id).slice(0, 8)}…; inbox file gone, accepted file + commit in vault; searchable afterwards`
+    record('wiki-draft-approve', problems.length === 0, problems.length === 0
+        ? `approve → 200; executor wrote the final accepted entry (+${dirCount(vaultWikiDir) - acceptedBefore} file(s), +${commitCount() - commitsBefore} commit(s)); searchable afterwards`
         : problems.join('; '));
 } catch (err) {
-    record('wiki-inbox-approve', false, err.message);
+    record('wiki-draft-approve', false, err.message);
 }
 
 try {
-    // 6d. wiki-inbox-edit-approve — approve WITH overrides writes the edited record.
-    const before = new Set((await getJson('/api/wiki/inbox')).map((p) => p.id));
+    // 6d. wiki-draft-refine — PATCH rewrites the proposed action (action-NN.md), then
+    //     approve: the accepted entry carries the REFINED title+body (edit&approve).
     const token = uniq('e');
-    await wikiDraftTurn(`Draft a knowledge entry about ${token}.`);
-    const proposal = await newInboxItem(before);
-    if (!proposal) throw new Error('no inbox proposal for the edit&approve check');
-    const editedTitle = `QA Edited ${token}`;
-    const res = await sendJson('POST', `/api/wiki/inbox/${proposal.id}/approve`,
-        { title: editedTitle, body: `Edited body ${token}.` });
+    // The suffix keeps the token inside the MockProvider title (it cuts at the last
+    // space within 80 chars — a trailing token would be dropped; same pattern as the
+    // wiki-draft-request check).
+    await wikiDraftTurn(`Draft a knowledge entry about ${token} for the refine check.`);
+    const req = await pollWikiDraftByToken(token);
+    if (!req) throw new Error('no WikiDraft request for the refine check');
+    const actionId = req.actions?.[0]?.id;
+    if (!actionId) throw new Error('request carries no proposed action');
+    const editedTitle = `QA Refined ${token}`;
+    const payload = `title: "${editedTitle}"\nbody: "Refined body ${token}."`;
+    const refine = await sendJson('PATCH', `/api/requests/WikiDraft/${req.id}/actions/${actionId}`, { summary: editedTitle, payload });
     const problems = [];
-    if (res.code !== 200) problems.push(`edit&approve → HTTP ${res.code} (expected 200)`);
-    if (res.json?.id) {
-        const fetched = await getJson(`/api/wiki/${res.json.id}`);
-        if (fetched.title !== editedTitle) problems.push(`edited title ${JSON.stringify(fetched.title)} not applied`);
-        if (!(fetched.body ?? '').includes(token)) problems.push('edited body not applied');
-    } else {
-        problems.push('approve body carries no entry DTO');
+    if (refine.code !== 200) problems.push(`refine → HTTP ${refine.code} ${JSON.stringify(refine.json)?.slice(0, 120)}`);
+    else if (refine.json?.summary !== editedTitle) problems.push(`refined summary ${JSON.stringify(refine.json?.summary)} not echoed`);
+    const approve = await sendJson('POST', `/api/requests/WikiDraft/${req.id}/approve`, {});
+    if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code}`);
+    const done = await pollRequestStatus('WikiDraft', req.id, ['completed', 'failed']);
+    if (!done || done.status !== 'completed') problems.push(`final status=${done?.status} (expected completed)`);
+    else {
+        const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(token)}`);
+        const hit = search.hits?.[0];
+        if (!hit) problems.push('refined entry not searchable');
+        else {
+            const entry = await getJson(`/api/wiki/${hit.id}`);
+            if (entry.title !== editedTitle) problems.push(`entry title ${JSON.stringify(entry.title)} — refine not applied`);
+            if (!(entry.body ?? '').includes(`Refined body ${token}`)) problems.push('refined body not applied');
+        }
     }
-    record('wiki-inbox-edit-approve', problems.length === 0, problems.length === 0
-        ? `draft → approve {title,body} → 200; accepted entry carries the edited title+body`
+    record('wiki-draft-refine', problems.length === 0, problems.length === 0
+        ? `draft → PATCH action (summary+payload) → approve → 200; accepted entry carries the refined title+body`
         : problems.join('; '));
 } catch (err) {
-    record('wiki-inbox-edit-approve', false, err.message);
+    record('wiki-draft-refine', false, err.message);
 }
 
 try {
-    // 6e. wiki-inbox-discard — discard removes the proposal durably (204 → 404).
-    const before = new Set((await getJson('/api/wiki/inbox')).map((p) => p.id));
+    // 6e. wiki-draft-reject — reject deletes the pointer (02), keeps the data folder,
+    //     flips the status; nothing was ever written to the wiki.
     const token = uniq('x');
-    await wikiDraftTurn(`Draft a knowledge entry about ${token}.`);
-    const proposal = await newInboxItem(before);
-    if (!proposal) throw new Error('no inbox proposal for the discard check');
-    const inboxBefore = dirCount(vaultInboxDir);
-    const res = await sendJson('POST', `/api/wiki/inbox/${proposal.id}/discard`, undefined);
+    // Suffix pattern — see the refine check (the MockProvider title cuts at the
+    // last space; a trailing token would be dropped from the subject).
+    await wikiDraftTurn(`Draft a knowledge entry about ${token} for the reject check.`);
+    const req = await pollWikiDraftByToken(token);
+    if (!req) throw new Error('no WikiDraft request for the reject check');
+    const res = await sendJson('POST', `/api/requests/WikiDraft/${req.id}/reject`, undefined);
     const problems = [];
-    if (res.code !== 204) problems.push(`discard → HTTP ${res.code} (expected 204)`);
-    const gone = await sendJson('GET', `/api/wiki/inbox/${proposal.id}`, undefined);
-    if (gone.code !== 404) problems.push(`GET discarded proposal → HTTP ${gone.code} (expected 404)`);
-    if (dirCount(vaultInboxDir) >= inboxBefore) problems.push('inbox file survived the discard');
+    if (res.code !== 200) problems.push(`reject → HTTP ${res.code} (expected 200)`);
+    else if (res.json?.status !== 'rejected') problems.push(`status=${JSON.stringify(res.json?.status)} (expected rejected)`);
+    const detail = await getJson(`/api/requests/WikiDraft/${req.id}`);
+    if (!detail?.log?.some((l) => l.event === 'request.rejected')) problems.push('no request.rejected log event');
     const search = await getJson(`/api/wiki/search?q=${encodeURIComponent(token)}`);
-    if ((search.hits?.length ?? 0) > 0) problems.push('discarded proposal is searchable');
-    record('wiki-inbox-discard', problems.length === 0, problems.length === 0
-        ? `discard → 204; proposal 404s, inbox file removed from the vault, never searchable`
+    if ((search.hits?.length ?? 0) > 0) problems.push('rejected request is searchable (nothing should have been written)');
+    record('wiki-draft-reject', problems.length === 0, problems.length === 0
+        ? `reject → 200 status=rejected; log carries request.rejected; never searchable, no wiki write`
         : problems.join('; '));
 } catch (err) {
-    record('wiki-inbox-discard', false, err.message);
+    record('wiki-draft-reject', false, err.message);
 }
 
 try {
@@ -849,11 +959,11 @@ try {
             record('worklog-ui', false, err.message);
         }
 
-        // -- Phase-5: TODO tab (§5.5 tab 1) — quick-add, suggestion band, UI accept, "Do it" --
-        // The PENDING voice proposal (left by the bash roundtrip in qa/run.sh §5f) must
-        // render in the §5.4 suggestion band; accepting it through the UI is what turns
-        // it into the source=voice todo asserted via the API. "Do it" runs on a fresh
-        // future-dated todo (schedule_reminder — headless-safe, no side effects).
+        // -- Phase-5: TODO tab (§5.5 tab 1) — quick-add, the TodoFollowUp suggestion
+        // band (Phase 10D-2a), per-row "Do it" = whole-request approve (lead decision
+        // D1). The VOICE request (left PROPOSED by the bash roundtrip in qa/run.sh
+        // §5f) is reviewed in Tab 5 now (the legacy TODO-tab voice band is gone), so
+        // todo-voice-accept below approves it through Tab 5.
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
             const todoTabBtn = page.locator('.eva-tab-btn', { hasText: 'TODO' });
@@ -871,66 +981,158 @@ try {
             await page.waitForSelector('.todo-panel', { timeout: 15000 });
             await page.waitForSelector('.todo-toolbar', { timeout: 15000 });
 
-            // quick-add through the UI (the 201 body carries its own proposal)
+            // quick-add through the UI
             await page.fill('.todo-quickadd', `${unique}-ui`);
             await page.click('.todo-actions .worklog-btn.primary');
             await page.waitForSelector(`.todo-row:has-text("${unique}-ui")`, { timeout: 15000 });
 
-            // §5.4 suggestion band — the pending voice proposal from the E2E roundtrip
-            await page.waitForSelector('.todo-suggestions', { timeout: 15000 });
-            const bandTitle = (await page.textContent('.todo-suggestions-title'))?.trim() || '';
-            const bandCards = await page.locator('.todo-suggestion').count();
+            // §5.5 suggestion band — proposed TodoFollowUp requests (Phase 10D-2a)
+            await page.waitForSelector('.request-suggestions', { timeout: 15000 });
+            const bandTitle = (await page.textContent('.request-suggestions-title'))?.trim() || '';
+            const bandCards = await page.locator('.request-suggestion').count();
             if (bandCards < 1) throw new Error('suggestion band rendered with zero cards');
             await page.screenshot({ path: path.join(outDirArg, 'todo-band-screenshot.png'), fullPage: true });
             shots.todoBand = true;
 
-            // one-click accept through the UI → voice todo in the list + API shape
-            await page.click('.todo-suggestion .todo-btn.primary');
-            await page.waitForSelector('.todo-row:has-text("quarterly")', { timeout: 15000 });
-            // Poll for the pending action instead of a single immediate query: the
-            // created SSE event can surface the row before EnsureProposalsAsync has
-            // attached the proposal (the follow-up updated event converges the UI —
-            // eventual consistency by design; one immediate read just races it).
-            let vt = null;
-            for (let i = 0; i < 40; i++) {
-                const vtList = await getJson('/api/todos?q=quarterly');
-                vt = vtList.find((t) => t.source === 'voice');
-                if (vt && (vt.actions || []).some((a) => a.status === 'pending')) break;
-                await new Promise((r) => setTimeout(r, 500));
-            }
-            const vtProblems = [];
-            if (!vt) vtProblems.push('no source=voice todo after the UI accept');
-            else if (!(vt.actions || []).some((a) => a.status === 'pending')) vtProblems.push('voice todo carries no pending action');
-
-            // "Do it" through the UI on a fresh future-dated todo (reminder proposal)
+            // per-row "Do it" on a due-dated todo (schedule_reminder — headless-safe)
+            // → whole-request approve (D1) → the executor scan loop runs it. No inline
+            // outcome chip anymore (10D-2b): the outcome is visible in Tab 5, so the
+            // check polls the request through the API instead.
             const doit = await postJson('/api/todos', { title: `${unique}-uideit`, due: '2027-06-01' });
             if (doit.code !== 201) throw new Error(`doit todo create → HTTP ${doit.code}`);
             const doitId = doit.body.id;
             await page.waitForSelector(`.todo-row:has-text("${unique}-uideit")`, { timeout: 15000 });
             const doitRow = page.locator('.todo-row', { hasText: `${unique}-uideit` });
             await doitRow.locator('.todo-doit').first().click();
-            await page.waitForSelector(`.todo-row:has-text("${unique}-uideit") .todo-action-strip.outcome.ok`, { timeout: 15000 });
+            const doitReq = await pollRequestBySourceRef('TodoFollowUp', doitId);
+            if (!doitReq) throw new Error('no TodoFollowUp request for the Do it todo');
+            const doitDone = await pollRequestStatus('TodoFollowUp', doitReq.id, ['completed', 'failed'], 60);
+            const uiProblems = [];
+            if (!doitDone || doitDone.status !== 'completed') {
+                uiProblems.push(`Do it → request status '${doitDone?.status}' (expected completed)`);
+            } else {
+                const act = (doitDone.actions || []).find((a) => a.skill === 'todo.schedule_reminder');
+                if (act?.status !== 'executed') uiProblems.push(`Do it action status '${act?.status}' (expected executed)`);
+            }
             await page.screenshot({ path: path.join(outDirArg, 'todo-screenshot.png'), fullPage: true });
             shots.todo = true;
 
-            const uiProblems = vtProblems;
             record('todo-ui', uiProblems.length === 0, uiProblems.length === 0
-                ? `quick-add row rendered, band "${bandTitle}" with ${bandCards} card(s), UI accept → source=voice todo with pending action, UI "Do it" → ✓ outcome strip → todo-screenshot.png + todo-band-screenshot.png`
+                ? `quick-add row rendered, band "${bandTitle}" with ${bandCards} card(s), per-row "Do it" → whole-request approve → executor ran the reminder → completed → todo-screenshot.png + todo-band-screenshot.png`
                 : uiProblems.join('; '));
-            record('todo-voice-accept', vtProblems.length === 0, vtProblems.length === 0
-                ? `§5.4 one-click accept turned the pending voice proposal into a source=voice todo (≥1 pending action)`
-                : vtProblems.join('; '));
             // cleanup (the voice todo stays — DoD evidence; the vault dir is run-isolated)
             await deleteJson(`/api/todos/${doitId}`);
         } catch (err) {
             record('todo-ui', false, err.message);
+        }
+
+        // -- todo-voice-accept: the VOICE request (left PROPOSED by the bash roundtrip)
+        // is reviewed in Tab 5 now (Phase 10D-2a switch-over) — approve it through the
+        // UI → the executor runs todo.create → a source=voice todo appears (§5.4 DoD).
+        try {
+            let voiceReq = null;
+            for (let i = 0; i < 16 && !voiceReq; i++) {
+                const list = await getJson('/api/requests?taskType=Voice&limit=50');
+                voiceReq = (Array.isArray(list) ? list : []).find((r) => (r.subject ?? '').includes('quarterly'));
+                if (!voiceReq) await sleep(500);
+            }
+            if (!voiceReq) throw new Error('no Voice request with the override subject');
+
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            const reqTabBtn = page.locator('.eva-tab-btn', { hasText: 'Requests' });
+            await reqTabBtn.click();
+            let reqTabActive = false;
+            for (let attempt = 0; attempt < 10 && !reqTabActive; attempt++) {
+                if (attempt > 0) await reqTabBtn.click({ trial: false }).catch(() => {});
+                reqTabActive = await page.evaluate(() => {
+                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Requests'));
+                    return !!btn && btn.classList.contains('active');
+                });
+                if (!reqTabActive) await sleep(300);
+            }
+            if (!reqTabActive) throw new Error('Requests tab did not become active — circuit is inert');
+            await page.waitForSelector('.request-panel', { timeout: 15000 });
+            await page.waitForSelector(`.request-panel .request-row:has-text("quarterly")`, { timeout: 15000 });
+
+            // open the detail + "✓ Approve all" (no checkbox subset selected)
+            await page.locator('.request-panel .request-row', { hasText: 'quarterly' }).first().click();
+            await page.waitForSelector('.request-panel .request-approve', { timeout: 10000 });
+            await page.click('.request-panel .request-approve');
+
+            const vtProblems = [];
+            const done = await pollRequestStatus('Voice', voiceReq.id, ['completed', 'failed'], 60);
+            if (!done || done.status !== 'completed') vtProblems.push(`Tab-5 approve → request status '${done?.status}' (expected completed)`);
+            let vt = null;
+            for (let i = 0; i < 40 && !vt; i++) {
+                const vtList = await getJson('/api/todos?q=quarterly');
+                vt = (Array.isArray(vtList) ? vtList : []).find((t) => t.source === 'voice');
+                if (!vt) await sleep(500);
+            }
+            if (!vt) vtProblems.push('no source=voice todo after the Tab-5 approve (§6.7 provenance)');
+            record('todo-voice-accept', vtProblems.length === 0, vtProblems.length === 0
+                ? `Tab 5 approve of the Voice request → executor ran todo.create → source=voice todo "${(vt?.title ?? '').slice(0, 60)}" (§5.4 DoD)`
+                : vtProblems.join('; '));
+        } catch (err) {
             record('todo-voice-accept', false, err.message);
         }
 
-        // -- Phase-6: Wiki tab (§5.5 tab 4) — inbox review through the UI, detail,
-        // context toggle, manual create, search. The fresh proposal is created via the
-        // template-3 API path (same as check 6b); the open panel must pick it up over
-        // SSE (inbox_added) WITHOUT a reload — that is the live-refresh proof.
+        // -- requests-ui: Tab 5 (§5.5 Tab 5 / §6.10 ReviewApp) — stage views, list rows
+        // with status chips, the detail column with action cards + the durable log
+        // trail, and SSE-driven live refresh (an API-created request surfaces WITHOUT
+        // a reload).
+        try {
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            const reqTabBtn2 = page.locator('.eva-tab-btn', { hasText: 'Requests' });
+            await reqTabBtn2.click();
+            let reqTab2Active = false;
+            for (let attempt = 0; attempt < 10 && !reqTab2Active; attempt++) {
+                if (attempt > 0) await reqTabBtn2.click({ trial: false }).catch(() => {});
+                reqTab2Active = await page.evaluate(() => {
+                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Requests'));
+                    return !!btn && btn.classList.contains('active');
+                });
+                if (!reqTab2Active) await sleep(300);
+            }
+            if (!reqTab2Active) throw new Error('Requests tab did not become active — circuit is inert');
+            await page.waitForSelector('.request-panel', { timeout: 15000 });
+            await page.waitForSelector('.request-panel .request-row', { timeout: 15000 });
+            const problems = [];
+            const count = ((await page.textContent('.request-panel .request-count')) ?? '').trim();
+            if (!count) problems.push('request count missing');
+
+            // the completed lifecycle request shows the rich detail: executed action +
+            // ok result + the durable log.jsonl trail. EXACT title match: the handler
+            // created a real todo, whose TodoFollowUp request subject CONTAINS the
+            // lifecycle subject — a hasText substring would click that (proposed) row.
+            if (!lifecycleReqId) throw new Error('no lifecycle request id from the API check');
+            await page.locator('.request-panel .request-row')
+                .filter({ has: page.locator(`.request-row-title:text-is("${lifecycleSubject}")`) })
+                .first().click();
+            await page.waitForSelector('.request-panel .worklog-detail', { timeout: 10000 });
+            await page.waitForSelector('.request-panel .request-action.executed', { timeout: 10000 });
+            const okResults = await page.locator('.request-panel .request-action-result.ok').count();
+            if (okResults < 1) problems.push('executed action shows no ok result');
+            const logEvents = await page.locator('.request-panel .request-log-event').count();
+            if (logEvents < 3) problems.push(`log trail shows ${logEvents} event(s) (expected ≥3)`);
+
+            // SSE live refresh: an API-created request surfaces without a reload
+            const liveSubject = `${unique}-live`;
+            await sendJson('POST', '/api/requests', { taskType: 'General', subject: liveSubject, body: 'live SSE probe' });
+            await page.waitForSelector(`.request-panel .request-row:has-text("${liveSubject}")`, { timeout: 15000 });
+
+            await page.screenshot({ path: path.join(outDirArg, 'requests-screenshot.png'), fullPage: true });
+            shots.requests = true;
+            record('requests-ui', problems.length === 0, problems.length === 0
+                ? `Tab 5: "${count}" listed, lifecycle detail (executed action + ok result + ${logEvents} log events), live row via SSE → requests-screenshot.png`
+                : problems.join('; '));
+        } catch (err) {
+            record('requests-ui', false, err.message);
+        }
+
+        // -- Phase-6: Wiki tab (§5.5 tab 4) — the inbox band is GONE (Phase 10D-2a:
+        // review lives in Tab 5 now); the entry list/search/detail/context toggle and
+        // the manual create must be fully intact. The approved entry used here comes
+        // from the wiki-draft-approve API check (draftRequestToken).
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
             const wikiTabBtn = page.locator('.eva-tab-btn', { hasText: 'Wiki' });
@@ -949,50 +1151,43 @@ try {
             await page.waitForSelector('.wiki-panel .worklog-toolbar', { timeout: 15000 });
 
             const problems = [];
-            // Section 6 consumed every proposal (approve / edit&approve / discard) —
-            // the band must show its designed "inbox zero" strip, not vanish.
-            const inboxEmptySeen = await page.isVisible('.wiki-panel .wiki-inbox-empty');
-            if (!inboxEmptySeen) problems.push('inbox band did not show the inbox-zero strip (expected empty after the section-6 checks)');
+            // the legacy inbox band must not render anymore (10D-2a switch-over)
+            const bandCount = await page.locator('.wiki-panel .todo-suggestions').count();
+            if (bandCount > 0) problems.push(`legacy inbox band still renders in the Wiki tab (${bandCount} node(s))`);
 
-            // Fresh template-3 proposal → the band refreshes over SSE (no reload).
+            // the approved WikiDraft entry (API check wiki-draft-approve) is listed +
+            // openable: search → row → detail body.
             const uiToken = uniq('u');
-            const beforeIds = new Set((await getJson('/api/wiki/inbox')).map((p) => p.id));
-            const turn = await wikiDraftTurn(`Draft a knowledge entry about ${uiToken} for the wiki UI check.`);
-            if (!turn.done) throw new Error(`template-3 draft turn did not complete (error: ${turn.error})`);
-            const proposal = await newInboxItem(beforeIds);
-            if (!proposal) throw new Error('no inbox proposal after the draft turn');
-            await page.waitForSelector(`.wiki-panel .todo-suggestion:has-text("${uiToken}")`, { timeout: 15000 });
+            if (draftRequestToken) {
+                await page.fill('.wiki-panel .wiki-search-input', draftRequestToken);
+                await page.waitForSelector('.wiki-panel .wiki-results-head', { timeout: 15000 });
+                const approvedRows = await page.locator('.wiki-panel .wiki-row').count();
+                if (approvedRows < 1) problems.push(`search for the approved draft token returned ${approvedRows} row(s) (expected ≥1)`);
+                await page.locator('.wiki-panel .wiki-row').first().click();
+                await page.waitForSelector('.wiki-panel .wiki-body', { timeout: 15000 });
+                const bodyText = (await page.textContent('.wiki-panel .wiki-body')) ?? '';
+                if (!bodyText.includes('Mock wiki body')) problems.push(`detail body lacks the approved draft body (got '${bodyText.slice(0, 60)}')`);
 
-            // Edit & approve through the UI: inline form prefetched from the inbox
-            // detail endpoint, approve sends the edited overrides.
-            const card = page.locator('.wiki-panel .todo-suggestion', { hasText: uiToken });
-            await card.locator('.todo-btn', { hasText: 'Edit' }).click();
-            const editedTitle = `QA Wiki UI ${uiToken}`;
-            const inboxTitleInput = card.locator('.todo-suggestion-edit input').first();
-            await inboxTitleInput.fill(editedTitle);
-            await card.locator('.todo-suggestion-edit-actions .todo-btn.primary').click();
-            await page.waitForSelector(`.wiki-panel .wiki-row:has-text("${editedTitle}")`, { timeout: 15000 });
-
-            // Detail: row click opens the body (whitespace-preserving block).
-            await page.locator(`.wiki-panel .wiki-row:has-text("${editedTitle}")`).first().click();
-            await page.waitForSelector('.wiki-panel .wiki-body', { timeout: 15000 });
-            const bodyText = (await page.textContent('.wiki-panel .wiki-body')) ?? '';
-            if (!bodyText.includes('Mock wiki body')) problems.push(`detail body lacks the proposal body (got '${bodyText.slice(0, 60)}')`);
-
-            // §5.5 context toggle in the detail — API is the source of truth.
-            const entries = await getJson('/api/wiki?sort=updated');
-            const target = entries.find((e) => e.title === editedTitle);
-            if (!target) throw new Error('edited entry not found via API after the UI approve');
-            await page.click('.wiki-panel .wiki-context-row .wiki-context-chip');
-            let ctxOn = false;
-            for (let i = 0; i < 30 && !ctxOn; i++) {
-                const fresh = await getJson(`/api/wiki/${target.id}`);
-                ctxOn = fresh.context === true;
-                if (!ctxOn) await sleep(200);
+                // §5.5 context toggle in the detail — API is the source of truth.
+                const found = await getJson(`/api/wiki/search?q=${encodeURIComponent(draftRequestToken)}`);
+                const target = found.hits?.[0];
+                if (!target) problems.push('approved draft entry not findable via API after the UI flow');
+                else {
+                    await page.click('.wiki-panel .wiki-context-row .wiki-context-chip');
+                    let ctxOn = false;
+                    for (let i = 0; i < 30 && !ctxOn; i++) {
+                        const fresh = await getJson(`/api/wiki/${target.id}`);
+                        ctxOn = fresh.context === true;
+                        if (!ctxOn) await sleep(200);
+                    }
+                    if (!ctxOn) problems.push('context chip click did not flip the entry to context=true (API)');
+                }
+            } else {
+                problems.push('no draftRequestToken from the wiki-draft-request check');
             }
-            if (!ctxOn) problems.push('context chip click did not flip the entry to context=true (API)');
 
             // Manual create through the UI form → directly accepted (source=manual).
+            await page.fill('.wiki-panel .wiki-search-input', '');
             await page.click('.wiki-panel .todo-actions .worklog-btn.primary');
             await page.waitForSelector('.wiki-panel .wiki-create', { timeout: 10000 });
             const createTitle = `QA Wiki Create ${uiToken}`;
@@ -1012,18 +1207,18 @@ try {
             const badge = ((await page.textContent('.wiki-panel .wiki-mode-badge')) ?? '').trim();
             if (badge !== 'keyword') problems.push(`search mode badge '${badge}' (expected 'keyword' with embeddings off)`);
             const hitRows = await page.locator('.wiki-panel .wiki-row').count();
-            if (hitRows < 2) problems.push(`search for ${uiToken} returned ${hitRows} row(s) (expected ≥2: the approved + created entry)`);
+            if (hitRows < 1) problems.push(`search for ${uiToken} returned ${hitRows} row(s) (expected ≥1: the created entry)`);
 
             // Final shot in a rich state: list + open detail (ui-reviewer's input).
             await page.fill('.wiki-panel .wiki-search-input', '');
-            await page.waitForSelector(`.wiki-panel .wiki-row:has-text("${editedTitle}")`, { timeout: 15000 });
-            await page.locator(`.wiki-panel .wiki-row:has-text("${editedTitle}")`).first().click();
+            await page.waitForSelector(`.wiki-panel .wiki-row:has-text("${createTitle}")`, { timeout: 15000 });
+            await page.locator(`.wiki-panel .wiki-row:has-text("${createTitle}")`).first().click();
             await page.waitForSelector('.wiki-panel .wiki-body', { timeout: 10000 });
             await page.screenshot({ path: path.join(outDirArg, 'wiki-screenshot.png'), fullPage: true });
             shots.wiki = true;
 
             record('wiki-ui', problems.length === 0, problems.length === 0
-                ? `inbox-zero strip, SSE-delivered proposal card, edit&approve → accepted row, detail body, context toggle (API-verified), manual create (source=manual), search badge 'keyword' → wiki-screenshot.png`
+                ? `inbox band gone (10D-2a), approved draft entry listed + detail body + context toggle (API-verified), manual create (source=manual), search badge 'keyword' → wiki-screenshot.png`
                 : problems.join('; '));
         } catch (err) {
             record('wiki-ui', false, err.message);
@@ -1104,14 +1299,18 @@ try {
                 if (placeholder !== 'Wiki durchsuchen…') problems.push(`search placeholder '${placeholder}' (expected 'Wiki durchsuchen…')`);
                 const newLabel = ((await pageWikiDe.textContent('.wiki-panel .todo-actions .worklog-btn.primary')) ?? '').trim();
                 if (!newLabel.includes('Neuer Eintrag')) problems.push(`new-entry button '${newLabel}' (expected to contain 'Neuer Eintrag')`);
-                const inboxTitle = ((await pageWikiDe.textContent('.wiki-panel .todo-suggestions-title')) ?? '').trim();
-                if (!inboxTitle.includes('Inbox')) problems.push(`inbox title '${inboxTitle}' (expected to contain 'Inbox')`);
+                // the legacy inbox band must be gone (Phase 10D-2a) and the new Tab 5
+                // label must render localized
+                const bandGoneDe = (await pageWikiDe.locator('.wiki-panel .todo-suggestions').count()) === 0;
+                if (!bandGoneDe) problems.push('legacy inbox band still renders on the German Wiki tab');
+                const tabTextsDe = await pageWikiDe.locator('.eva-tab-btn').allTextContents();
+                if (!tabTextsDe.some((t) => t.includes('Anfragen'))) problems.push(`German tab bar misses the localized Requests label (tabs: ${JSON.stringify(tabTextsDe)})`);
                 const seeded = await pageWikiDe.locator('.wiki-panel .wiki-row', { hasText: 'QA Deutsch Wiki' }).count();
                 if (seeded === 0) problems.push('seeded wiki row missing');
                 await pageWikiDe.screenshot({ path: path.join(outDirArg, 'wiki-german-screenshot.png'), fullPage: true });
                 shots.wikiGerman = true;
                 record('wiki-german', problems.length === 0, problems.length === 0
-                    ? `German Wiki tab: localized placeholder + create/inbox labels, seeded row rendered → wiki-german-screenshot.png`
+                    ? `German Wiki tab: localized placeholder + create label, inbox band gone, localized Requests tab label, seeded row rendered → wiki-german-screenshot.png`
                     : problems.join('; '));
                 await pageWikiDe.close();
             } catch (err) {

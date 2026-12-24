@@ -1,4 +1,5 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Requests;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -8,7 +9,7 @@ namespace Eva.Backend.Services.Wiki;
 /// <param name="RenderedTemplate">The template body ALREADY rendered
 /// (TemplateRenderer — {wiki_context}/{text}/{screenshot}/{prompt} substituted).</param>
 /// <param name="UserText">The raw turn text.</param>
-/// <param name="SourceContext">Provenance note for the inbox proposal (conversation
+/// <param name="SourceContext">Provenance note for the draft request (conversation
 /// id + attachment summary) — capped by the writer at
 /// <see cref="WikiLimits.MaxSourceContextLength"/>.</param>
 public sealed record WikiDraftRequest(string RenderedTemplate, string? UserText, string? SourceContext = null);
@@ -16,26 +17,34 @@ public sealed record WikiDraftRequest(string RenderedTemplate, string? UserText,
 /// <summary>The result of one wiki draft turn.</summary>
 /// <param name="Parsed">True when the LLM answer passed the strict parse (confidence
 /// 1.0); false when the deterministic fallback fired (confidence null).</param>
+/// <param name="RequestId">The born-proposed <c>WikiDraft</c> request of this turn
+/// (§6.10, Phase 10D-2a — the proposal lives in <c>02-AiActionProposals</c>, NOT in
+/// the legacy wiki inbox; the review gate is the request approval).</param>
 public sealed record WikiDraftOutcome(
     WikiDraft Draft,
     string Preview,
     bool Parsed,
     double? Confidence,
-    string InboxId,
-    string InboxPath);
+    string RequestId);
 
 /// <summary>
 /// The template-3 pipeline (§5.5 tab 4: "LLM drafts a Markdown knowledge entry →
-/// preview → save as a pending proposal in the Wiki inbox"): calls the configured
-/// <see cref="ILlmProvider"/> with the strict-JSON draft prompt, parses the answer
-/// (or falls back deterministically), writes the inbox proposal durably (ONE commit,
-/// <c>wiki/inbox/</c> only, prefix-verified) and returns the readable preview the
-/// chat client renders.
+/// preview → save as a proposal"): calls the configured <see cref="ILlmProvider"/>
+/// with the strict-JSON draft prompt, parses the answer (or falls back
+/// deterministically) and persists the draft as a BORN-PROPOSED <c>WikiDraft</c>
+/// request (§6.10, Phase 10D-2a: <c>02-AiActionProposals</c>, action
+/// <c>wiki.create_entry</c>, source.reference = the draft id) — then returns the
+/// readable preview the chat client renders.
+///
+/// <para><b>Phase 10D-2a (structural re-point):</b> the legacy <c>wiki/inbox/</c>
+/// proposal is GONE — the request approval (02 → 03) IS the review gate, and the
+/// <c>wiki.create_entry</c> handler writes the FINAL accepted entry on execution
+/// (lead decision 10D-2a-1: no double review, no entries nobody approves).</para>
 ///
 /// Bounded by contract (Phase-5 review M2 pattern): the LLM leg runs on a linked CTS
 /// capped at <see cref="DefaultLlmTimeout"/> (15 s) — a hung provider costs at most
-/// that long before the deterministic fallback STILL creates the inbox proposal. A
-/// wiki draft turn never hangs the chat and never ends without a proposal.
+/// that long before the deterministic fallback STILL creates the request. A wiki
+/// draft turn never hangs the chat and never ends without a proposal.
 /// </summary>
 public sealed class WikiDraftService
 {
@@ -44,20 +53,20 @@ public sealed class WikiDraftService
     public static readonly TimeSpan DefaultLlmTimeout = TimeSpan.FromSeconds(15);
 
     private readonly ILlmProvider _provider;
-    private readonly WikiService _wiki;
+    private readonly RequestPipelineService _requests;
     private readonly ILogger<WikiDraftService> _logger;
     private readonly TimeSpan _llmTimeout;
     private readonly Func<DateTimeOffset> _clock;
 
     public WikiDraftService(
         ILlmProvider provider,
-        WikiService wiki,
+        RequestPipelineService requests,
         ILogger<WikiDraftService>? logger = null,
         TimeSpan? llmTimeout = null,
         Func<DateTimeOffset>? clock = null)
     {
         _provider = provider;
-        _wiki = wiki;
+        _requests = requests;
         _logger = logger ?? NullLogger<WikiDraftService>.Instance;
         _llmTimeout = llmTimeout ?? DefaultLlmTimeout;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
@@ -109,52 +118,60 @@ public sealed class WikiDraftService
         }
 
         // Belt-and-braces caps on the fallback path (a provider could return an
-        // oversized raw answer; the inbox file must stay bounded).
+        // oversized raw answer; the request payload must stay bounded).
         draft = draft with
         {
             Title = Cap(draft.Title, WikiLimits.MaxTitleLength),
             Body = Cap(draft.Body.Trim(), WikiLimits.MaxBodyLength),
         };
 
-        var now = _clock();
-        var proposalId = Guid.NewGuid().ToString("N");
+        // The draft identity — source.reference of the request (stable address for
+        // the review bands / idempotence probes).
+        var draftId = Guid.NewGuid().ToString("N");
         var sourceContext = Cap(request.SourceContext, WikiLimits.MaxSourceContextLength);
 
-        var proposal = new WikiInboxProposal(
-            proposalId,
-            draft.Title,
-            draft.Body,
-            draft.Tags,
-            Source: "chat", // §5.5 sources: template-3 originates in chat
-            SourceContext: sourceContext,
-            Confidence: parsed ? 1.0 : null, // null = deterministic fallback (documented)
-            CreatedAt: now,
-            UpdatedAt: now);
+        // The wiki.create_entry action payload — flat YAML (the executor bridge
+        // rebuilds the handler context from it; newlines survive via Frontmatter.Quote
+        // escaping, lead decision 10D-2a-2). Tags ride comma-joined (ParseTags reads
+        // them back); source_context carries the provenance note through to the
+        // accepted entry (§6.7).
+        var payload = RequestActionPayload.Build(
+        [
+            new KeyValuePair<string, string?>("title", draft.Title),
+            new KeyValuePair<string, string?>("body", draft.Body),
+            new KeyValuePair<string, string?>("tags",
+                draft.Tags.Count > 0 ? string.Join(",", draft.Tags) : null),
+            new KeyValuePair<string, string?>("source_context", sourceContext),
+        ]);
 
-        var relativePath = WikiInboxFile.BuildPath(
-            proposalId, draft.Title, now, _wiki.VaultRoot);
-        var content = WikiInboxFile.Serialize(
-            proposalId,
-            draft.Title,
-            draft.Tags,
-            proposal.Source,
-            draft.Body,
-            now,
-            updated: now,
-            sourceContext: proposal.SourceContext,
-            confidence: proposal.Confidence);
+        // Born-proposed WikiDraft request (ONE commit — §6.10 Phase 10D-2a): the
+        // proposal lands directly in 02-AiActionProposals; the request approval is the
+        // review gate and execution writes the FINAL accepted entry (no inbox, no
+        // second gate). source.kind "chat" mirrors the §5.5 template-3 origin.
+        var record = await _requests.CreateWithProposalAsync(
+            new CreateRequestInput(
+                TaskType: "WikiDraft",
+                Subject: draft.Title,
+                Body: draft.Body,
+                Priority: null,
+                ExternalId: "wiki-draft:" + draftId,
+                Participants: null,
+                Source: new RequestSource("chat", draftId, null)),
+            [new ProposeActionInput(
+                Services.Actions.ActionHandlerIds.WikiCreateEntry, draft.Title, payload)],
+            model: _provider.Info.Id,
+            ct: ct);
 
-        // Durable (one commit) + cache mirror + wiki-updated(inbox_added) — the event
-        // and mirror discipline lives in WikiService.
-        await _wiki.AddInboxProposalAsync(proposal, relativePath, content, ct);
+        _logger.LogInformation(
+            "wiki draft turn → WikiDraft request {RequestId} ({Parsed})",
+            record.Id, parsed ? "parsed" : "fallback");
 
         return new WikiDraftOutcome(
             draft,
             WikiDraftFallback.BuildPreview(draft.Title, draft.Body),
             parsed,
-            proposal.Confidence,
-            proposalId,
-            relativePath);
+            parsed ? 1.0 : null,
+            record.Id);
     }
 
     private static string Cap(string? value, int max) =>

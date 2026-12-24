@@ -224,6 +224,31 @@ public sealed class VoiceTodoRepository : CacheRepositoryBase
     }
 
     /// <summary>
+    /// Deletes proposal rows by id (Phase 10D-2a migration consumption: the migrated
+    /// PENDING proposals leave the legacy store for good — accepted/rejected rows are
+    /// never addressed by this). Returns the number of rows removed.
+    /// </summary>
+    public async Task<int> DeleteProposalsAsync(IReadOnlyList<string> ids, CancellationToken ct = default)
+    {
+        if (ids.Count == 0)
+            return 0;
+
+        await using var conn = Open();
+        await using var tx = conn.BeginTransaction();
+        var removed = 0;
+        foreach (var id in ids)
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "DELETE FROM voice_proposals WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", id);
+            removed += await cmd.ExecuteNonQueryAsync(ct);
+        }
+        await tx.CommitAsync(ct);
+        return removed;
+    }
+
+    /// <summary>
     /// Titles of the most recent proposals (ANY status) — the extraction pass's dedupe
     /// set: a re-spoken "remind me about X" must not spawn a second proposal while the
     /// first one is still pending/accepted/rejected.

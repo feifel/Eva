@@ -48,7 +48,7 @@
   "audio.error.noDevice": "Kein Audiogerät gefunden",
   "audio.error.deviceLost": "Audiogerät getrennt – warte darauf",
   "audio.error.failed": "Audioaufnahme fehlgeschlagen",
-  "tooltip.audioTodo": "Audio→TODO — laufende Aufnahme macht aus deiner Sprache Todo-Vorschläge (im TODO-Tab annehmen oder verwerfen)",
+  "tooltip.audioTodo": "Audio→TODO — laufende Aufnahme macht aus deiner Sprache Todo-Vorschläge (im Anfragen-Tab prüfen)",
   "tooltip.audioTodo.capturing": "Audio→TODO hört zu — sprich, um Todo-Vorschläge zu erstellen; erneut klicken zum Stoppen",
   "recording.audioTodo.on": "Audio→TODO an — sprich los, um Todo-Vorschläge zu erstellen",
   "recording.audioTodo.off": "Audio→TODO aus",

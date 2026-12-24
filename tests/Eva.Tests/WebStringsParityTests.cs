@@ -26,7 +26,7 @@ public sealed class WebStringsParityTests
 
         foreach (var (key, enValue) in en)
         {
-            // e.g. todo.suggestionsPending keeps {0} in both languages
+            // e.g. request.suggestionsPendingMany keeps {0} in both languages
             Assert.Equal(
                 string.Join("|", Placeholders(enValue)),
                 string.Join("|", Placeholders(de[key])),
@@ -40,6 +40,7 @@ public sealed class WebStringsParityTests
         // The Phase 5 TODO-tab contract: the panel renders these keys directly, so a
         // missing key would surface as the raw key string in the UI (§10).
         var en = EmbeddedSet("en");
+        var de = EmbeddedSet("de");
 
         foreach (var key in new[]
         {
@@ -51,12 +52,12 @@ public sealed class WebStringsParityTests
             "todo.opFailed", "todo.detail", "todo.detailHint", "todo.created", "todo.updated",
             "todo.due", "todo.overdue", "todo.attachment", "todo.attachmentKindImage",
             "todo.fieldTitle", "todo.fieldBody", "todo.fieldDue", "todo.save", "todo.saveFailed",
-            "todo.cancel", "todo.delete", "todo.deleteConfirm", "todo.actions", "todo.doIt",
-            "todo.actionPending", "todo.actionExecuted", "todo.actionFailed", "todo.actionRejected",
+            "todo.cancel", "todo.delete", "todo.deleteConfirm", "todo.doIt",
+            "todo.confirmDraft",
             "todo.actionTextCopy", "todo.actionScheduleReminder", "todo.actionTodoCreate",
-            "todo.actionWikiCreateEntry", "todo.actionUrlOpen", "todo.suggestions",
-            "todo.suggestionsPending", "todo.suggestionsToggle", "todo.accept", "todo.reject",
-            "todo.edit", "todo.audioOn", "todo.audioTooltip", "notification.reminder",
+            "todo.actionWikiCreateEntry", "todo.actionUrlOpen", "todo.actionMailDraft",
+            "todo.actionTeamsDraft",
+            "todo.audioOn", "todo.audioTooltip", "notification.reminder",
         })
         {
             Assert.True(en.ContainsKey(key), $"Strings-en.json is missing '{key}'");
@@ -64,6 +65,20 @@ public sealed class WebStringsParityTests
 
         // The old Phase 1 placeholder copy is gone — the tab is real now.
         Assert.False(en.ContainsKey("todo.placeholder"));
+
+        // Phase 10D-2b: the legacy proposal surfaces (todo `actions:` strip + voice
+        // suggestion band) are retired — their keys must not linger in either set.
+        foreach (var key in new[]
+        {
+            "todo.actions", "todo.actionPending", "todo.actionExecuted", "todo.actionFailed",
+            "todo.actionRejected", "todo.suggestions", "todo.suggestionsPending",
+            "todo.suggestionsToggle", "todo.accept", "todo.reject", "todo.edit",
+            "todo.draftTo", "todo.draftSubject", "todo.draftNoRecipient",
+        })
+        {
+            Assert.False(en.ContainsKey(key), $"Strings-en.json still carries dead key '{key}'");
+            Assert.False(de.ContainsKey(key), $"Strings-de.json still carries dead key '{key}'");
+        }
     }
 
     [Fact]
@@ -82,8 +97,7 @@ public sealed class WebStringsParityTests
             "wiki.tagAny", "wiki.sort", "wiki.sortUpdated", "wiki.sortCreated",
             "wiki.sortTitle", "wiki.newEntry", "wiki.newEntryTitle", "wiki.fieldTitle",
             "wiki.fieldTags", "wiki.fieldTagsPlaceholder", "wiki.fieldBody", "wiki.create",
-            "wiki.cancel", "wiki.retry", "wiki.inbox", "wiki.inboxPending",
-            "wiki.inboxToggle", "wiki.inboxEmpty", "wiki.inboxLoadFailed",
+            "wiki.cancel", "wiki.retry",
             "wiki.searching", "wiki.searchFailed", "wiki.searchResults",
             "wiki.searchModeFts", "wiki.searchModeFtsHint", "wiki.searchModeHybrid",
             "wiki.searchModeHybridHint", "wiki.searchEmpty", "wiki.empty",
@@ -93,9 +107,8 @@ public sealed class WebStringsParityTests
             "wiki.contextOn", "wiki.contextOff", "wiki.contextTooltipOn",
             "wiki.contextTooltipOff", "wiki.body", "wiki.save", "wiki.edit",
             "wiki.delete", "wiki.deleteConfirm", "wiki.opFailed", "wiki.saveFailed",
-            "wiki.titleRequired", "wiki.conflictHint", "wiki.approve",
-            "wiki.editApprove", "wiki.discard", "wiki.discardConfirm",
-            "wiki.confidenceTooltip", "wiki.sourceManual", "wiki.sourceChat",
+            "wiki.titleRequired", "wiki.conflictHint",
+            "wiki.sourceManual", "wiki.sourceChat",
             "wiki.sourceTodo", "wiki.sourceScreenshot",
         })
         {
@@ -106,6 +119,56 @@ public sealed class WebStringsParityTests
         // The Phase-1 placeholder copy is gone — the tab is real now.
         Assert.False(en.ContainsKey("wiki.placeholder"));
         Assert.False(de.ContainsKey("wiki.placeholder"));
+
+        // Phase 10D-2b: the wiki inbox band is retired — `wiki/inbox/` was replaced by
+        // the request pipeline (WikiDraft requests are reviewed in Tab 5).
+        foreach (var key in new[]
+        {
+            "wiki.inbox", "wiki.inboxPending", "wiki.inboxToggle", "wiki.inboxEmpty",
+            "wiki.inboxLoadFailed", "wiki.approve", "wiki.editApprove", "wiki.discard",
+            "wiki.discardConfirm", "wiki.confidenceTooltip",
+        })
+        {
+            Assert.False(en.ContainsKey(key), $"Strings-en.json still carries dead key '{key}'");
+            Assert.False(de.ContainsKey(key), $"Strings-de.json still carries dead key '{key}'");
+        }
+    }
+
+    [Fact]
+    public void Strings_RequestsTabKeys_ExistInBothLanguages()
+    {
+        // The Phase 10D-2b Requests-tab contract (§5.5 tab 5 / §6.10 ReviewApp):
+        // RequestsPanel + the TODO pipeline band render these keys directly, so a
+        // missing key would surface as the raw key string in the UI (§10). The three
+        // placeholder-style keys carry {0}/{1} and are checked by the parity test.
+        var en = EmbeddedSet("en");
+        var de = EmbeddedSet("de");
+
+        foreach (var key in new[]
+        {
+            "tab.requests",
+            "request.stage", "request.stageAll", "request.stageQueue", "request.stageReview",
+            "request.stageExecuting", "request.stageTerminal",
+            "request.taskType", "request.taskTypeAny", "request.status", "request.statusAll",
+            "request.statusRequested", "request.statusProposed", "request.statusApproved",
+            "request.statusCompleted", "request.statusFailed", "request.statusRejected",
+            "request.actionExecuted", "request.count", "request.empty", "request.emptyFiltered",
+            "request.retry", "request.loading", "request.notFound", "request.detailHint",
+            "request.detail", "request.created", "request.updated", "request.priority",
+            "request.source", "request.participants", "request.body", "request.actions",
+            "request.actionsHint", "request.actionsEmpty", "request.log", "request.logEmpty",
+            "request.logActions", "request.approveAll", "request.approveSelected",
+            "request.reject", "request.rejectConfirm", "request.retryAction", "request.payload",
+            "request.refine", "request.fieldSummary", "request.fieldPayload", "request.save",
+            "request.cancel", "request.approvedAt", "request.executedAt", "request.opFailed",
+            "request.skillNoAction", "request.suggestions",
+            "request.suggestionsPendingOne", "request.suggestionsPendingMany",
+            "request.suggestionsToggle",
+        })
+        {
+            Assert.True(en.ContainsKey(key), $"Strings-en.json is missing '{key}'");
+            Assert.True(de.ContainsKey(key), $"Strings-de.json is missing '{key}'");
+        }
     }
 
     private static Dictionary<string, string> EmbeddedSet(string language)

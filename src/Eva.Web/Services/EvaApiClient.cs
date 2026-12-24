@@ -260,79 +260,119 @@ public sealed class EvaApiClient : IDisposable
         return (true, null);
     }
 
-    /// <summary>
-    /// POST /api/actions/{actionId}/execute — the "Do it" path (§6.8). A 200 carries the
-    /// outcome (success OR handler failure); 400/404/409 carry the error text.
-    /// </summary>
-    public async Task<(ActionExecutionDto? Result, string? Error)> ExecuteActionAsync(
-        string actionId,
+    // -- Request pipeline (§6.10 / SPECS2, Phase 10) ----------------------------------------
+    //    The ReviewApp surface (Tab 5) and the TODO pipeline band consume these. The
+    //    legacy proposal stores (todo `actions:`, `voice/proposals.json`, `wiki/inbox/`)
+    //    are retired by the 10D-2a migration — every AI-proposed action is a pipeline
+    //    action now (single contract, §3).
+
+    /// <summary>GET /api/requests — list across task types (empty filters omitted;
+    /// <see cref="BuildQuery"/> drops them, the backend treats them as absent too).
+    /// <paramref name="statusFilter"/> is the wire status; <paramref name="sourceRef"/>
+    /// addresses one source object's requests (e.g. a todo's TodoFollowUp request).</summary>
+    public async Task<IReadOnlyList<RequestDto>> GetRequestsAsync(
+        string? taskType,
+        string? statusFilter,
+        string? sourceRef,
+        int limit = 200,
         CancellationToken ct = default)
     {
-        using var response = await _rest.PostAsync(
-            $"/api/actions/{Uri.EscapeDataString(actionId)}/execute", content: null, ct);
-
-        if (!response.IsSuccessStatusCode)
-            return (null, await ReadErrorAsync(response, ct));
-
-        var result = await response.Content.ReadFromJsonAsync<ActionExecutionDto>(Json, ct);
-        return (result, null);
-    }
-
-    /// <summary>GET /api/voice/proposals?status= — voice todo proposals (§5.4).</summary>
-    public async Task<IReadOnlyList<VoiceProposalDto>> GetVoiceProposalsAsync(
-        string? status,
-        CancellationToken ct = default)
-    {
-        var url = "/api/voice/proposals?" + BuildQuery(("status", status));
-        var result = await _rest.GetFromJsonAsync<List<VoiceProposalDto>>(url, Json, ct);
+        var url = "/api/requests?" + BuildQuery(
+            ("taskType", taskType), ("status", statusFilter), ("sourceRef", sourceRef)) +
+            $"&limit={limit}";
+        var result = await _rest.GetFromJsonAsync<List<RequestDto>>(url, Json, ct);
         return result ?? [];
     }
 
-    /// <summary>POST /api/voice/proposals/{id}/accept — creates the real todo
-    /// (source=voice) + its proposals; 409 when the proposal is no longer pending.</summary>
-    public async Task<(VoiceProposalAcceptResultDto? Result, string? Error)> AcceptVoiceProposalAsync(
+    /// <summary>GET /api/requests/{taskType}/{id} — the detail view (state + actions +
+    /// log.jsonl trail); null when unknown (404). The route carries the task type:
+    /// request ids are unique per task type per day (§6.10), not globally.</summary>
+    public async Task<RequestDetailDto?> GetRequestAsync(
+        string taskType,
+        string id,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.GetAsync(
+            $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(id)}", ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<RequestDetailDto>(Json, ct);
+    }
+
+    /// <summary>POST /api/requests/{taskType}/{id}/approve — approve the SUBSET
+    /// <paramref name="actionIds"/> (null/empty = every proposed action); 400/409 carry
+    /// the error text (illegal transition / vault conflict).</summary>
+    public async Task<(bool Approved, string? Error)> ApproveRequestAsync(
+        string taskType,
+        string id,
+        IReadOnlyList<string>? actionIds,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(id)}/approve",
+            JsonContent.Create(new RequestApproveDto(actionIds), options: Json),
+            ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (false, await ReadErrorAsync(response, ct));
+
+        return (true, null);
+    }
+
+    /// <summary>POST /api/requests/{taskType}/{id}/reject — reject the whole request
+    /// (pointer deleted, data kept as the audit record).</summary>
+    public async Task<(bool Rejected, string? Error)> RejectRequestAsync(
+        string taskType,
         string id,
         CancellationToken ct = default)
     {
         using var response = await _rest.PostAsync(
-            $"/api/voice/proposals/{Uri.EscapeDataString(id)}/accept", content: null, ct);
+            $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(id)}/reject",
+            content: null, ct);
 
         if (!response.IsSuccessStatusCode)
-            return (null, await ReadErrorAsync(response, ct));
+            return (false, await ReadErrorAsync(response, ct));
 
-        var result = await response.Content.ReadFromJsonAsync<VoiceProposalAcceptResultDto>(Json, ct);
-        return (result, null);
+        return (true, null);
     }
 
-    /// <summary>POST /api/voice/proposals/{id}/reject — drops a pending proposal.</summary>
-    public async Task<(VoiceProposalDto? Proposal, string? Error)> RejectVoiceProposalAsync(
+    /// <summary>PATCH /api/requests/{taskType}/{id}/actions/{actionId} — refine one
+    /// proposed action (rewrite of <c>action-NN.md</c>; null = keep).</summary>
+    public async Task<(bool Refined, string? Error)> RefineRequestActionAsync(
+        string taskType,
         string id,
-        CancellationToken ct = default)
-    {
-        using var response = await _rest.PostAsync(
-            $"/api/voice/proposals/{Uri.EscapeDataString(id)}/reject", content: null, ct);
-
-        if (!response.IsSuccessStatusCode)
-            return (null, await ReadErrorAsync(response, ct));
-
-        var proposal = await response.Content.ReadFromJsonAsync<VoiceProposalDto>(Json, ct);
-        return (proposal, null);
-    }
-
-    /// <summary>PATCH /api/voice/proposals/{id} — edit a pending proposal (null keep / "" clear).</summary>
-    public async Task<(VoiceProposalDto? Proposal, string? Error)> EditVoiceProposalAsync(
-        string id,
-        VoiceProposalEditDto patch,
+        string actionId,
+        RequestActionRefineDto patch,
         CancellationToken ct = default)
     {
         using var response = await _rest.PatchAsync(
-            $"/api/voice/proposals/{Uri.EscapeDataString(id)}", JsonContent.Create(patch, options: Json), ct);
+            $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(id)}/actions/{Uri.EscapeDataString(actionId)}",
+            JsonContent.Create(patch, options: Json),
+            ct);
 
         if (!response.IsSuccessStatusCode)
-            return (null, await ReadErrorAsync(response, ct));
+            return (false, await ReadErrorAsync(response, ct));
 
-        var proposal = await response.Content.ReadFromJsonAsync<VoiceProposalDto>(Json, ct);
-        return (proposal, null);
+        return (true, null);
+    }
+
+    /// <summary>POST /api/requests/{taskType}/{id}/retry — manual retry of a FAILED
+    /// request (failed → approved, one commit; the executor loop picks it up).</summary>
+    public async Task<(bool Retried, string? Error)> RetryRequestAsync(
+        string taskType,
+        string id,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(id)}/retry",
+            content: null, ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (false, await ReadErrorAsync(response, ct));
+
+        return (true, null);
     }
 
     // -- Wiki (§5.5 tab 4, Phase 6) ------------------------------------------------------
@@ -445,59 +485,6 @@ public sealed class EvaApiClient : IDisposable
         var url = $"/api/wiki/search?q={Uri.EscapeDataString(query)}&limit={limit}";
         var result = await _rest.GetFromJsonAsync<WikiSearchResponseDto>(url, Json, ct);
         return result ?? new WikiSearchResponseDto([], "fts");
-    }
-
-    /// <summary>GET /api/wiki/inbox — pending proposals (list shape, no bodies).</summary>
-    public async Task<IReadOnlyList<WikiInboxItemDto>> GetWikiInboxAsync(CancellationToken ct = default)
-    {
-        var result = await _rest.GetFromJsonAsync<List<WikiInboxItemDto>>("/api/wiki/inbox", Json, ct);
-        return result ?? [];
-    }
-
-    /// <summary>GET /api/wiki/inbox/{id} — the proposal WITH its Markdown body (the
-    /// edit-&-approve editor prefills from here); null when unknown (404).</summary>
-    public async Task<WikiInboxDetailDto?> GetWikiInboxDetailAsync(string id, CancellationToken ct = default)
-    {
-        using var response = await _rest.GetAsync($"/api/wiki/inbox/{Uri.EscapeDataString(id)}", ct);
-        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
-            return null;
-
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<WikiInboxDetailDto>(Json, ct);
-    }
-
-    /// <summary>POST /api/wiki/inbox/{id}/approve — moves the proposal into the
-    /// accepted wiki (200 entry body); <paramref name="overrides"/> carry the
-    /// edit-&-approve values (nulls keep the proposal's).</summary>
-    public async Task<(WikiEntryDto? Entry, string? Error)> ApproveWikiInboxAsync(
-        string id,
-        WikiApproveDto? overrides,
-        CancellationToken ct = default)
-    {
-        using var response = await _rest.PostAsync(
-            $"/api/wiki/inbox/{Uri.EscapeDataString(id)}/approve",
-            JsonContent.Create(overrides ?? new WikiApproveDto(), options: Json),
-            ct);
-
-        if (!response.IsSuccessStatusCode)
-            return (null, await ReadErrorAsync(response, ct));
-
-        var entry = await response.Content.ReadFromJsonAsync<WikiEntryDto>(Json, ct);
-        return (entry, null);
-    }
-
-    /// <summary>POST /api/wiki/inbox/{id}/discard — drops a pending proposal (204).</summary>
-    public async Task<(bool Discarded, string? Error)> DiscardWikiInboxAsync(
-        string id,
-        CancellationToken ct = default)
-    {
-        using var response = await _rest.PostAsync(
-            $"/api/wiki/inbox/{Uri.EscapeDataString(id)}/discard", content: null, ct);
-
-        if (!response.IsSuccessStatusCode)
-            return (false, await ReadErrorAsync(response, ct));
-
-        return (true, null);
     }
 
     /// <summary>

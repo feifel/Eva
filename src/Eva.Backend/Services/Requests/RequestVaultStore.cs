@@ -341,6 +341,119 @@ public sealed class RequestVaultStore
         }
     }
 
+    /// <summary>
+    /// Creates a request BORN-PROPOSED (Phase 10D-2a — the producer path: voice
+    /// extraction, wiki drafts, todo follow-ups already know their action): the data
+    /// folder (metadata.json with <c>status: proposed</c> FROM BIRTH, request.md, the
+    /// action-NN.md files, proposal.md, log.jsonl with <c>request.created</c> +
+    /// <c>proposal.created</c>, attachments/), the pointer written DIRECTLY into
+    /// <c>02-AiActionProposals</c> — all in ONE Git commit.
+    ///
+    /// <para>This bypasses the requested→proposed proposer loop on purpose: a crash
+    /// between a plain create and a separate propose would leave an orphan in
+    /// <c>01-Requests</c> that the generic proposer loop would re-propose with the
+    /// WRONG skill (it has none of the producer's extraction context). Born-proposed
+    /// removes that window entirely — one commit, no intermediate state.</para>
+    /// </summary>
+    public async Task<(RequestRecord Record, string DataPath, IReadOnlyList<RequestActionRecord> Actions)>
+        CreateProposedRequestAsync(
+            RequestRecord record,
+            string? body,
+            IReadOnlyList<ProposeActionInput> actions,
+            string? model,
+            CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var taskType = TaskTypeNames.EnsureValid(record.TaskType);
+            var id = await AllocateIdAsync(taskType, record.CreatedAt, ct);
+            var dataPath = DataFolderPath(taskType, record.CreatedAt, SequenceOf(id));
+            record = record with { Id = id, TaskType = taskType, DataPath = dataPath, Status = RequestStatus.Proposed };
+
+            await WriteUncommittedAsync(
+                $"{dataPath}/metadata.json", RequestMetadataFile.Serialize(record), ct);
+            await WriteUncommittedAsync(
+                $"{dataPath}/request.md", RequestDescriptionFile.Serialize(record, body), ct);
+
+            // Action files — proposed status from birth (the proposal.md references them).
+            var written = new List<RequestActionRecord>(actions.Count);
+            for (var i = 0; i < actions.Count; i++)
+            {
+                var action = actions[i];
+                var actionId = RequestActionFile.BuildId(i + 1);
+                var actionRecord = new RequestActionRecord(
+                    actionId, action.Skill.Trim(), RequestActionStatus.Proposed,
+                    action.Summary?.Trim(), action.Payload,
+                    null, null, null);
+                await WriteUncommittedAsync(
+                    $"{dataPath}/{actionId}.md", RequestActionFile.Serialize(actionRecord), ct);
+                written.Add(actionRecord);
+            }
+
+            await WriteUncommittedAsync(
+                $"{dataPath}/proposal.md", SerializeProposal(record.CreatedAt, written, model), ct);
+
+            // log.jsonl — the creation line + the proposal line in ONE write (the file
+            // is created here; AppendLogEventAsync's read-repair semantics are for the
+            // incremental appends).
+            var logSb = new StringBuilder();
+            logSb.Append(RequestLogLine.Serialize(RequestLogEvent.Created(record.CreatedAt))).Append('\n');
+            logSb.Append(RequestLogLine.Serialize(
+                RequestLogEvent.Proposed(record.CreatedAt, written.Select(a => a.Id).ToList()))).Append('\n');
+            await WriteUncommittedAsync($"{dataPath}/log.jsonl", logSb.ToString(), ct);
+
+            Directory.CreateDirectory(_vault.Resolve($"{dataPath}/attachments"));
+
+            // The pointer is BORN in 02-AiActionProposals — its location IS the status
+            // (§6.10); no 01 pointer ever exists for this request.
+            var pointerPath = WorkflowPointerPath(taskType, RequestStage.Proposed, id + PointerExtension);
+            await WriteUncommittedAsync(
+                pointerPath, CanonicalPointerContent(dataPath) + "\n", ct);
+
+            // ONE transition commit (same discipline as CreateRequestAsync — routed
+            // through VaultStore.CommitPendingAsync under the vault's _writeLock).
+            await GitCommitAsync($"requests: create+propose {id} ({taskType})", ct);
+            _logger.LogInformation(
+                "request {Id} created+proposed in {TaskType} at {Path} ({Actions} actions)",
+                id, taskType, dataPath, written.Count);
+            return (record, dataPath, written);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Renders <c>proposal.md</c> (§3.5): frontmatter + the proposed action list.
+    /// Shared by <see cref="RequestPipelineService.ProposeAsync"/> (requested → proposed
+    /// transition) and <see cref="CreateProposedRequestAsync"/> (born-proposed) — one
+    /// format, one place.
+    /// </summary>
+    public static string SerializeProposal(
+        DateTimeOffset proposedAt, IReadOnlyList<RequestActionRecord> actions, string? model)
+    {
+        var sb = new StringBuilder();
+        sb.Append("---\n");
+        sb.Append("proposedAt: ").Append(proposedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+        // Provenance (§3.5 model: <model-id>) — the LLM path names its provider model,
+        // the deterministic seam keeps the 10B marker.
+        sb.Append("model: ").Append(string.IsNullOrWhiteSpace(model)
+            ? "deterministic-pipeline-core"
+            : model.Trim()).Append('\n');
+        sb.Append("confidence: high\n");
+        sb.Append("---\n");
+        sb.Append('\n').Append("## Proposed Actions").Append('\n');
+        foreach (var action in actions)
+        {
+            sb.Append('\n').Append("### ").Append(action.Id).Append('\n');
+            sb.Append("- **skill:** ").Append(action.Skill).Append('\n');
+            sb.Append("- **summary:** ").Append(action.Summary ?? "(none)").Append('\n');
+        }
+        return sb.ToString();
+    }
+
     // -- metadata (conflict-checked RMW) ------------------------------------------------------------
 
     /// <summary>

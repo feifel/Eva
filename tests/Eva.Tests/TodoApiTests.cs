@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Eva.Backend.Api;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
@@ -96,20 +97,25 @@ public sealed class TodoApiTests : IDisposable
 
         // §5.5: "every todo shows at least one AI-proposed next action" — the proposal
         // hook fires on quick-add and the MockProvider answers with a valid
-        // deterministic proposal (§13, no models). The todo carries a due date, so the
+        // deterministic proposal (§13, no models). Phase 10D-2a: the proposal now
+        // lands as a born-proposed TodoFollowUp REQUEST (sourceRef = the todo id) —
+        // the legacy todo_actions entry is gone. The todo carries a due date, so the
         // mock proposes the reminder (09:00 UTC on the due date).
-        var proposal = Assert.Single(dto.Actions);
-        Assert.Equal("todo.schedule_reminder", proposal.HandlerId);
-        Assert.StartsWith("Mock:", proposal.Title, StringComparison.Ordinal);
-        Assert.Equal("pending", proposal.Status);
-        using (var context = JsonDocument.Parse(proposal.Context!))
-        {
-            var dueAt = context.RootElement.GetProperty("dueAt").GetString()!;
-            Assert.StartsWith(due + "T09:00:00", dueAt, StringComparison.Ordinal);
-        }
+        Assert.Empty(dto.Actions);
+        var requests = _factory.Services.GetRequiredService<RequestPipelineService>();
+        var followUps = await requests.ListAsync("TodoFollowUp", "proposed", dto.Id, 0, 50);
+        var followUp = Assert.Single(followUps);
+        var detail = await requests.GetAsync("TodoFollowUp", followUp.Id);
+        Assert.NotNull(detail);
+        var action = Assert.Single(detail!.Actions);
+        Assert.Equal("todo.schedule_reminder", action.Skill);
+        Assert.StartsWith("Mock:", action.Summary, StringComparison.Ordinal);
+        Assert.Equal(RequestActionStatus.Proposed, action.Status);
+        Assert.Contains("dueAt", action.Payload ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains(due + "T09:00:00", action.Payload ?? string.Empty, StringComparison.Ordinal);
 
         // Durable: one commit per todo mutation (§6.7 "Todos/Wiki: on save") …
-        // …plus one for the proposal attachment.
+        // …plus one for the born-proposed request (request.md + action-01.md, ONE commit).
         Assert.Equal(baseline + 2, await Vault.Git.CommitCountAsync());
         // …and the cache mirror agrees.
         var row = await Repository.GetAsync(dto.Id);

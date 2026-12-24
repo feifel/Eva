@@ -2,15 +2,15 @@
 @using System.Globalization
 @inject NavigationManager NavigationManager
 
-@* §5.5 tab 4 — LLM Wiki: the inbox review band (approve / edit & approve / discard),
-   the accepted-entry list with FTS/hybrid search + tag filter + the §5.5 chat-context
-   (grounding) toggle, the manual-create form and the always-present detail column
-   (read / edit with optimistic concurrency / delete). Style + structure mirror the
-   TODO tab (same toolbar rhythm, the same amber "needs your attention" band family,
-   the same detail-column vocabulary). THIN CLIENT: every rendered value comes from
-   the backend API; the only local state is UI state (filters, selection, edit drafts,
-   toolbar messages) — live updates ride the shared SSE stream (wiki-updated), no
-   polling here. *@
+@* §5.5 tab 4 — LLM Wiki: the accepted-entry list with FTS/hybrid search + tag filter +
+   the §5.5 chat-context (grounding) toggle, the manual-create form and the always-present
+   detail column (read / edit with optimistic concurrency / delete). The inbox review band
+   is GONE — `wiki/inbox/` was retired by the 10D-2a migration: AI-generated entries enter
+   the request pipeline as `WikiDraft` requests and are reviewed in Tab 5 (Requests).
+   Style + structure mirror the TODO tab (same toolbar rhythm, same detail-column
+   vocabulary). THIN CLIENT: every rendered value comes from the backend API; the only
+   local state is UI state (filters, selection, edit drafts, toolbar messages) — live
+   updates ride the shared SSE stream (wiki-updated), no polling here. *@
 
 <div class="wiki-panel">
 
@@ -59,8 +59,9 @@
     </div>
 
     @* Manual create (§5.5 tab 4: manual entries save DIRECTLY accepted — AI-generated
-       entries must pass through the inbox). Inline form card, same field vocabulary as
-       the todo quick-add/suggestion editors. *@
+       entries pass through the request pipeline as `WikiDraft` requests, reviewed in
+       Tab 5 since the 10D-2a inbox retirement). Inline form card, same field vocabulary
+       as the todo quick-add. *@
     @if (_creating)
     {
         <section class="wiki-create">
@@ -99,43 +100,6 @@
             </div>
         </section>
     }
-
-    @* Inbox band (§5.5 tab 4: AI-generated proposals live here until reviewed — the
-       same amber "needs your attention" family as the §5.4 voice-suggestion band).
-       Always rendered: an empty inbox shows a designed "inbox zero" strip, so the
-       review gate stays discoverable instead of vanishing. *@
-    <section class="todo-suggestions">
-        <div class="todo-suggestions-head">
-            <span class="todo-suggestions-title">📥 @Strings.Get("wiki.inbox")</span>
-            @if (_inbox.Count > 0)
-            {
-                <span class="todo-suggestions-count">@string.Format(CultureInfo.InvariantCulture, Strings.Get("wiki.inboxPending"), _inbox.Count)</span>
-            }
-            @if (_inbox.Count > 0)
-            {
-                <button type="button" class="todo-suggestions-toggle"
-                        aria-expanded="@(_inboxCollapsed ? "false" : "true")"
-                        title="@Strings.Get("wiki.inboxToggle")"
-                        @onclick="ToggleInbox">
-                    @(_inboxCollapsed ? "▸" : "▾")
-                </button>
-            }
-        </div>
-        @if (_inbox.Count == 0)
-        {
-            <div class="wiki-inbox-empty">
-                <span class="wiki-inbox-empty-icon" aria-hidden="true">📭</span>
-                <span>@Strings.Get("wiki.inboxEmpty")</span>
-            </div>
-        }
-        else if (!_inboxCollapsed)
-        {
-            @foreach (var proposal in _inbox)
-            {
-                @InboxCard(proposal)
-            }
-        }
-    </section>
 
     <div class="worklog-body">
         <div class="worklog-timeline">
@@ -401,18 +365,6 @@
     private bool _deletePending;
     private bool _contextPending;
 
-    // -- inbox review band -------------------------------------------------------------------
-    private List<WikiInboxItemDto> _inbox = [];
-    private bool _inboxCollapsed;
-    private string? _busyInboxId;
-    private string? _inboxError;
-    private string? _confirmDiscardId;
-    private string? _loadingInboxEditId;
-    private string? _editingInboxId;
-    private string _editInboxTitle = "";
-    private string _editInboxTags = "";
-    private string _editInboxBody = "";
-
     private static bool _stringsLoaded;
 
     private bool HasSearch => _searchQuery.Trim().Length > 0;
@@ -455,9 +407,7 @@
         if (_api is null)
             return;
 
-        var entriesTask = ReloadEntriesCoreAsync();
-        var inboxTask = ReloadInboxCoreAsync();
-        await Task.WhenAll(entriesTask, inboxTask);
+        await ReloadEntriesCoreAsync();
         StateHasChanged();
     }
 
@@ -491,34 +441,6 @@
         catch (Exception)
         {
             _loadFailed = true; // keep the last rendered data; the error block owns the view
-        }
-    }
-
-    private async Task ReloadInboxAsync()
-    {
-        if (_api is null)
-            return;
-
-        await ReloadInboxCoreAsync();
-        StateHasChanged();
-    }
-
-    private async Task ReloadInboxCoreAsync()
-    {
-        if (_api is null)
-            return;
-
-        try
-        {
-            _inbox = [.. await _api.GetWikiInboxAsync(_disposeCts.Token)];
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch (Exception)
-        {
-            // keep the last known proposals — the band simply shows stale state
         }
     }
 
@@ -995,170 +917,6 @@
         }
     }
 
-    // -- inbox review band (§5.5: approve / edit & approve / discard) ---------------------------------
-
-    private void ToggleInbox()
-    {
-        _inboxCollapsed = !_inboxCollapsed;
-        StateHasChanged();
-    }
-
-    private async Task ApproveInboxAsync(WikiInboxItemDto proposal, WikiApproveDto? overrides)
-    {
-        if (_busyInboxId is not null || _api is null)
-            return;
-
-        _busyInboxId = proposal.Id;
-        _inboxError = null;
-        try
-        {
-            var (entry, error) = await _api.ApproveWikiInboxAsync(
-                proposal.Id, overrides, _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _inboxError = error;
-            }
-            else
-            {
-                // Approved → the proposal leaves the band and the entry joins the
-                // accepted list (searchable + available as chat context from now on).
-                CancelInboxEdit();
-                _confirmDiscardId = null;
-                await ReloadInboxAsync();
-                await ReloadEntriesAsync();
-                if (entry is not null)
-                    ReplaceEntry(entry); // render immediately; the SSE echo reconciles
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch (Exception)
-        {
-            _inboxError = Strings.Get("wiki.opFailed");
-        }
-        finally
-        {
-            _busyInboxId = null;
-            StateHasChanged();
-        }
-    }
-
-    /// <summary>"Edit &amp; approve" — prefills the inline editor from the inbox DETAIL
-    /// endpoint (the list shape carries no body), then approve sends the overrides.</summary>
-    private async Task BeginInboxEditAsync(WikiInboxItemDto proposal)
-    {
-        if (_api is null)
-            return;
-
-        if (_editingInboxId == proposal.Id)
-        {
-            CancelInboxEdit();
-            return;
-        }
-
-        _loadingInboxEditId = proposal.Id;
-        _editingInboxId = null;
-        _inboxError = null;
-        StateHasChanged();
-
-        try
-        {
-            var detail = await _api.GetWikiInboxDetailAsync(proposal.Id, _disposeCts.Token);
-            if (detail is null)
-            {
-                _inboxError = Strings.Get("wiki.inboxLoadFailed");
-                return;
-            }
-
-            _editingInboxId = proposal.Id;
-            _editInboxTitle = detail.Title;
-            _editInboxTags = string.Join(", ", detail.Tags);
-            _editInboxBody = detail.Body ?? "";
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch (Exception)
-        {
-            _inboxError = Strings.Get("wiki.inboxLoadFailed");
-        }
-        finally
-        {
-            _loadingInboxEditId = null;
-            StateHasChanged();
-        }
-    }
-
-    private void CancelInboxEdit()
-    {
-        _editingInboxId = null;
-        _inboxError = null;
-        StateHasChanged();
-    }
-
-    private async Task SaveInboxEditAsync(WikiInboxItemDto proposal)
-    {
-        var title = _editInboxTitle.Trim();
-        if (title.Length == 0 || _busyInboxId is not null)
-            return;
-
-        await ApproveInboxAsync(proposal, new WikiApproveDto(
-            Title: title,
-            Tags: ParseTags(_editInboxTags),
-            Body: _editInboxBody));
-    }
-
-    /// <summary>Discard is destructive (§5.5 review gate) — two-step confirm like the
-    /// todo/template delete.</summary>
-    private async Task DiscardInboxClickAsync(WikiInboxItemDto proposal)
-    {
-        if (_busyInboxId is not null || _api is null)
-            return;
-
-        if (_confirmDiscardId != proposal.Id)
-        {
-            _confirmDiscardId = proposal.Id;
-            StateHasChanged();
-            return;
-        }
-
-        _busyInboxId = proposal.Id;
-        _inboxError = null;
-        try
-        {
-            var (discarded, error) = await _api.DiscardWikiInboxAsync(
-                proposal.Id, _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _inboxError = error;
-            }
-            else if (discarded)
-            {
-                CancelInboxEdit();
-                _confirmDiscardId = null;
-                await ReloadInboxAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch (Exception)
-        {
-            _inboxError = Strings.Get("wiki.opFailed");
-        }
-        finally
-        {
-            _busyInboxId = null;
-            StateHasChanged();
-        }
-    }
-
     // -- shared SSE event stream (no polling) ----------------------------------------------------------
 
     private async Task EventLoopAsync()
@@ -1202,13 +960,14 @@
         if (frame.Type != "wiki-updated")
             return;
 
-        // Payload: {kind, id, title} — kind ∈ created | updated | deleted |
-        // inbox_added | inbox_approved | inbox_discarded. Every kind refreshes the
-        // inbox + the accepted list; the open detail re-resolves (or closes when the
-        // entry itself was deleted). In search mode the hits re-run too — a stale
-        // result set after a remote mutation would be a lie.
+        // Payload: {kind, id, title} — kind ∈ created | updated | deleted (the
+        // context toggle rides "updated"; the legacy inbox_* kinds can still be
+        // emitted by the frozen inbox service — this panel simply refreshes, the
+        // band is gone). Every kind refreshes the accepted list; the open detail
+        // re-resolves (or closes when the entry itself was deleted). In search mode
+        // the hits re-run too — a stale result set after a remote mutation would be
+        // a lie.
         var kind = frame.GetString("kind");
-        await ReloadInboxCoreAsync();
         await ReloadEntriesCoreAsync();
         if (HasSearch && !string.IsNullOrWhiteSpace(_searchQuery))
             await RunSearchAsync(_searchQuery);
@@ -1278,74 +1037,6 @@
                 ? Strings.Get("wiki.contextOn")
                 : Strings.Get("wiki.contextOff"))
     </button>;
-
-    /// <summary>One pending inbox proposal: title + source badge + confidence + tags +
-    /// created-at, with the §5.5 review controls (Approve / Edit &amp; approve /
-    /// Discard-with-confirm). The edit form expands inline from the inbox detail
-    /// endpoint and approves with the edited overrides.</summary>
-    private RenderFragment InboxCard(WikiInboxItemDto proposal) => @<div class="todo-suggestion">
-        <div class="todo-suggestion-main">
-            <span class="todo-suggestion-title">📥 @proposal.Title</span>
-            <span class="todo-suggestion-meta">
-                <span class="todo-badge source" title="@SourceLabel(proposal.Source)">@SourceGlyph(proposal.Source) @SourceLabel(proposal.Source)</span>
-                @if (proposal.Confidence is { } confidence)
-                {
-                    <span class="wiki-confidence" title="@Strings.Get("wiki.confidenceTooltip")">@FormattableString.Invariant($"{confidence * 100:0.#}%")</span>
-                }
-                @foreach (var tag in proposal.Tags)
-                {
-                    <span class="wiki-tag-chip">@tag</span>
-                }
-                <span class="todo-suggestion-time">@FormatDateTime(proposal.CreatedAt)</span>
-            </span>
-        </div>
-        <div class="todo-suggestion-actions">
-            <button type="button" class="todo-btn primary" disabled="@(_busyInboxId is not null)"
-                    @onclick="() => ApproveInboxAsync(proposal, null)">✓ @Strings.Get("wiki.approve")</button>
-            <button type="button" class="todo-btn"
-                    @onclick="() => BeginInboxEditAsync(proposal)">✎ @Strings.Get("wiki.editApprove")</button>
-            <button type="button" class="todo-btn" disabled="@(_busyInboxId is not null)"
-                    @onclick="() => DiscardInboxClickAsync(proposal)">✕ @(_confirmDiscardId == proposal.Id ? Strings.Get("wiki.discardConfirm") : Strings.Get("wiki.discard"))</button>
-        </div>
-        @if (_loadingInboxEditId == proposal.Id)
-        {
-            <div class="todo-suggestion-edit">
-                <p class="worklog-detail-hint">@Strings.Get("wiki.loading")</p>
-            </div>
-        }
-        @if (_editingInboxId == proposal.Id)
-        {
-            <div class="todo-suggestion-edit">
-                <label class="worklog-field">
-                    <span>@Strings.Get("wiki.fieldTitle")</span>
-                    <input class="worklog-input" maxlength="2048" value="@_editInboxTitle"
-                           @oninput='e => _editInboxTitle = e.Value?.ToString() ?? ""' />
-                </label>
-                <label class="worklog-field">
-                    <span>@Strings.Get("wiki.fieldTags")</span>
-                    <input class="worklog-input" value="@_editInboxTags"
-                           @oninput='e => _editInboxTags = e.Value?.ToString() ?? ""' />
-                </label>
-                <label class="worklog-field">
-                    <span>@Strings.Get("wiki.fieldBody")</span>
-                    <textarea class="worklog-textarea" rows="6" maxlength="65536" value="@_editInboxBody"
-                              @oninput='e => _editInboxBody = e.Value?.ToString() ?? ""'></textarea>
-                </label>
-                @if (_inboxError is not null)
-                {
-                    <p class="worklog-save-error">@_inboxError</p>
-                }
-                <div class="todo-suggestion-edit-actions">
-                    <button type="button" class="todo-btn primary"
-                            disabled="@(_busyInboxId is not null || string.IsNullOrWhiteSpace(_editInboxTitle))"
-                            @onclick="() => SaveInboxEditAsync(proposal)">✓ @Strings.Get("wiki.approve")</button>
-                    <button type="button" class="todo-btn" @onclick="CancelInboxEdit">
-                        @Strings.Get("wiki.cancel")
-                    </button>
-                </div>
-            </div>
-        }
-    </div>;
 
     // -- label + formatting helpers --------------------------------------------------------------------
 

@@ -4,11 +4,12 @@
 @using System.Globalization
 @inject NavigationManager NavigationManager
 
-@* §5.5 maximized view — four tabs (TODO / Work Log / Chat / Wiki). The last tab is
-   remembered in localStorage; ?chat=<conversationId> deep-links straight into the Chat
-   tab (used by the widget flyout's "Open in maximized view"). All panels stay mounted
-   (inactive ones hidden) so an in-flight chat stream and the SSE event loop survive tab
-   switches. *@
+@* §5.5 maximized view — five tabs (TODO / Work Log / Chat / Wiki / Requests). The last
+   tab is remembered in localStorage; ?chat=<conversationId> deep-links straight into the
+   Chat tab (widget flyout "Open in maximized view") and ?taskType=<Type> into the
+   Requests tab (§5.6: a counter tile lands on the Requests tab filtered to its task
+   type). All panels stay mounted (inactive ones hidden) so an in-flight chat stream and
+   the SSE event loop survive tab switches. *@
 
 <PageTitle>Eva</PageTitle>
 
@@ -40,6 +41,12 @@
 
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "wiki"))">
         <WikiPanel />
+    </div>
+
+    @* §5.5 tab 5 / §6.10 ReviewApp — the request pipeline's review surface (all task
+       types). Mounted always, like the other panels. *@
+    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "requests"))">
+        <RequestsPanel InitialTaskType="@TaskTypeFilter" />
     </div>
 </div>
 
@@ -78,6 +85,7 @@
         ("worklog", "📝", "tab.worklog"),
         ("chat", "💬", "tab.chat"),
         ("wiki", "📚", "tab.wiki"),
+        ("requests", "🗂", "tab.requests"),
     ];
 
     private record Tab(string Id, string Glyph, string Label);
@@ -106,6 +114,11 @@
     [SupplyParameterFromQuery(Name = "project")]
     public string? ProjectFilter { get; set; }
 
+    /// <summary>Deep link (§5.6 counter tiles, §6.10 ReviewApp): /?taskType=WikiDraft
+    /// opens the Requests tab pre-filtered to that task type.</summary>
+    [SupplyParameterFromQuery(Name = "taskType")]
+    public string? TaskTypeFilter { get; set; }
+
     private static bool _stringsLoaded;
 
     protected override async Task OnInitializedAsync()
@@ -118,10 +131,13 @@
 
         _tabs = _tabDefs.Select(t => new Tab(t.Id, t.Glyph, Strings.Get(t.LabelKey))).ToArray();
 
-        // §5.5: remember the last tab (localStorage); a ?chat= deep link wins.
+        // §5.5: remember the last tab (localStorage); a ?chat= deep link wins, then
+        // ?taskType= (Requests tab) and ?project= (TODO tab).
         _activeTab = !string.IsNullOrEmpty(_pendingChatId)
             ? "chat"
-            : !string.IsNullOrEmpty(ProjectFilter) ? "todo" : await LoadLastTabAsync();
+            : !string.IsNullOrEmpty(TaskTypeFilter) ? "requests"
+            : !string.IsNullOrEmpty(ProjectFilter) ? "todo"
+            : await LoadLastTabAsync();
 
         if (!_tabs.Any(t => t.Id == _activeTab))
             _activeTab = DefaultTab;

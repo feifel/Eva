@@ -18,7 +18,8 @@ public sealed record RequestRow(
     string? Priority,
     string? Subject,
     string? CreatedAt,
-    string? UpdatedAt);
+    string? UpdatedAt,
+    string? SourceRef = null);
 
 /// <summary>
 /// A cached pipeline action (<c>request_actions</c>, §6.7 schema v7) — the mirror of one
@@ -55,7 +56,7 @@ public sealed record SkillRow(
 public sealed class RequestRepository : CacheRepositoryBase
 {
     private const string RequestSelectColumns = """
-        SELECT id, task_type, path, external_id, status, priority, subject, created_at, updated_at
+        SELECT id, task_type, path, external_id, status, priority, subject, created_at, updated_at, source_ref
         FROM requests
         """;
 
@@ -78,11 +79,15 @@ public sealed class RequestRepository : CacheRepositoryBase
 
     /// <summary>
     /// Filtered, paginated list (newest-first). Null filters are no-ops; the caller
-    /// validates the filter values before calling.
+    /// validates the filter values before calling. <paramref name="sourceRef"/> matches
+    /// the cached <c>source_ref</c> (the <c>metadata.json source.reference</c> value)
+    /// exactly (Phase 10D-2a — the 10D-2b review bands address requests by their source
+    /// reference, e.g. a todo id or a transcript id).
     /// </summary>
     public async Task<IReadOnlyList<RequestRow>> QueryAsync(
         string? taskType,
         string? status,
+        string? sourceRef,
         int offset,
         int limit,
         CancellationToken ct = default)
@@ -100,6 +105,11 @@ public sealed class RequestRepository : CacheRepositoryBase
             sql.Append(" AND status = $status");
             cmd.Parameters.AddWithValue("$status", status);
         }
+        if (sourceRef is not null)
+        {
+            sql.Append(" AND source_ref = $sourceRef");
+            cmd.Parameters.AddWithValue("$sourceRef", sourceRef);
+        }
         sql.Append(" ORDER BY created_at DESC, id DESC LIMIT $limit OFFSET $offset;");
         cmd.Parameters.AddWithValue("$limit", limit);
         cmd.Parameters.AddWithValue("$offset", offset);
@@ -112,20 +122,65 @@ public sealed class RequestRepository : CacheRepositoryBase
         return rows;
     }
 
+    /// <summary>
+    /// The most recent <c>subject</c> values of a task type (newest-first, capped) —
+    /// the voice-extraction dedupe window over Voice requests (Phase 10D-2a: re-spoken
+    /// utterances must not duplicate an existing Voice request).
+    /// </summary>
+    public async Task<IReadOnlyList<string>> QueryRecentSubjectsAsync(
+        string taskType, int limit, CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT subject FROM requests
+            WHERE task_type = $taskType AND subject IS NOT NULL
+            ORDER BY created_at DESC, id DESC LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$taskType", taskType);
+        cmd.Parameters.AddWithValue("$limit", limit);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var subjects = new List<string>();
+        while (await reader.ReadAsync(ct))
+            subjects.Add(reader.GetString(0));
+        return subjects;
+    }
+
+    /// <summary>
+    /// True when a request of <paramref name="taskType"/> already carries
+    /// <paramref name="sourceRef"/> (any status) — the producer idempotence check
+    /// (Phase 10D-2a: one TodoFollowUp request per todo, one Voice request per source
+    /// reference). Backed by the cached <c>source_ref</c> column (no vault scan).
+    /// </summary>
+    public async Task<bool> ExistsBySourceRefAsync(
+        string taskType, string sourceRef, CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT 1 FROM requests
+            WHERE task_type = $taskType AND source_ref = $sourceRef LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$taskType", taskType);
+        cmd.Parameters.AddWithValue("$sourceRef", sourceRef);
+        return await cmd.ExecuteScalarAsync(ct) is not null;
+    }
+
     public async Task UpsertAsync(RequestRow row, CancellationToken ct = default)
     {
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO requests(id, task_type, path, external_id, status, priority, subject,
-                created_at, updated_at)
+                created_at, updated_at, source_ref)
             VALUES ($id, $taskType, $path, $externalId, $status, $priority, $subject,
-                    $created, $updated)
+                    $created, $updated, $sourceRef)
             ON CONFLICT(task_type, id) DO UPDATE SET
               path = excluded.path,
               external_id = excluded.external_id, status = excluded.status,
               priority = excluded.priority, subject = excluded.subject,
-              created_at = excluded.created_at, updated_at = excluded.updated_at;
+              created_at = excluded.created_at, updated_at = excluded.updated_at,
+              source_ref = excluded.source_ref;
             """;
         cmd.Parameters.AddWithValue("$id", row.Id);
         cmd.Parameters.AddWithValue("$taskType", row.TaskType);
@@ -136,6 +191,7 @@ public sealed class RequestRepository : CacheRepositoryBase
         AddParam(cmd, "$subject", row.Subject);
         AddParam(cmd, "$created", row.CreatedAt);
         AddParam(cmd, "$updated", row.UpdatedAt);
+        AddParam(cmd, "$sourceRef", row.SourceRef);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -159,6 +215,45 @@ public sealed class RequestRepository : CacheRepositoryBase
             """;
         cmd.Parameters.AddWithValue("$taskType", taskType);
         cmd.Parameters.AddWithValue("$requestId", requestId);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var rows = new List<RequestActionRow>();
+        while (await reader.ReadAsync(ct))
+            rows.Add(new RequestActionRow(
+                reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                reader.GetString(4),
+                Nullable(reader, 5), Nullable(reader, 6), Nullable(reader, 7), Nullable(reader, 8)));
+        return rows;
+    }
+
+    /// <summary>
+    /// Bulk variant for the LIST view (Phase 10D-2b): one query for a whole page of
+    /// requests — the (task_type, request_id) PAIR is the key because request ids are
+    /// only unique WITHIN a task type (§6.10). Empty keys → empty result.
+    /// </summary>
+    public async Task<IReadOnlyList<RequestActionRow>> GetActionsByKeysAsync(
+        IReadOnlyList<(string TaskType, string RequestId)> keys, CancellationToken ct = default)
+    {
+        if (keys.Count == 0)
+            return [];
+
+        await using var conn = Open();
+        var sql = new System.Text.StringBuilder(
+            "SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome " +
+            "FROM request_actions WHERE ");
+        for (var i = 0; i < keys.Count; i++)
+        {
+            if (i > 0) sql.Append(" OR ");
+            sql.Append($"(task_type = $tt{i} AND request_id = $rid{i})");
+        }
+        sql.Append(" ORDER BY task_type, request_id, id;");
+
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql.ToString();
+        for (var i = 0; i < keys.Count; i++)
+        {
+            cmd.Parameters.AddWithValue($"$tt{i}", keys[i].TaskType);
+            cmd.Parameters.AddWithValue($"$rid{i}", keys[i].RequestId);
+        }
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var rows = new List<RequestActionRow>();
         while (await reader.ReadAsync(ct))
@@ -211,7 +306,7 @@ public sealed class RequestRepository : CacheRepositoryBase
     private static RequestRow ReadRequest(SqliteDataReader r) => new(
         r.GetString(0), r.GetString(1), r.GetString(2),
         Nullable(r, 3), r.GetString(4), Nullable(r, 5), Nullable(r, 6),
-        Nullable(r, 7), Nullable(r, 8));
+        Nullable(r, 7), Nullable(r, 8), Nullable(r, 9));
 
     private static void AddParam(SqliteCommand cmd, string name, string? value) =>
         cmd.Parameters.AddWithValue(name, (object?)value ?? DBNull.Value);

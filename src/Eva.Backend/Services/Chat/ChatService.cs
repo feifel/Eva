@@ -415,10 +415,13 @@ public sealed class ChatService
     /// <summary>
     /// The deterministic wiki-draft turn: render the template (with {wiki_context}),
     /// run the bounded draft pipeline (LLM → strict parse → deterministic fallback),
-    /// persist the inbox proposal durably and stream ONE readable preview message —
-    /// the raw draft JSON never reaches the client. The assistant message is persisted
-    /// once (same vault-first discipline as every turn); wiki-updated(inbox_added) is
-    /// emitted by <see cref="WikiDraftService"/> through <see cref="WikiService"/>.
+    /// create the BORN-PROPOSED <c>WikiDraft</c> REQUEST durably (Phase 10D-2a — the
+    /// request pipeline is the only wiki producer now; the legacy inbox is frozen) and
+    /// stream ONE readable preview message — the raw draft JSON never reaches the
+    /// client. The assistant message is persisted once (same vault-first discipline as
+    /// every turn); the <c>request-updated</c>(proposed) event is emitted by
+    /// <see cref="Eva.Backend.Services.Requests.RequestPipelineService"/> from
+    /// <see cref="WikiDraftService"/>.
     /// </summary>
     private async IAsyncEnumerable<ChatStreamEvent> StreamWikiDraftAsync(
         ConversationRecord conversation,

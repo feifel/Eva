@@ -1,5 +1,6 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Chat;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
@@ -68,6 +69,12 @@ internal sealed class WikiChatRig : IDisposable
     public ConversationStore Conversations { get; }
     public TemplateStore Templates { get; }
 
+    // Request pipeline (Phase 10D-2a) — the template-3 draft flow lands as a
+    // born-proposed WikiDraft request; the chat tests need the real pipeline.
+    public RequestVaultStore RequestStore { get; }
+    public RequestRepository RequestRepository { get; }
+    public RequestPipelineService Requests { get; }
+
     public WikiChatRig()
     {
         Directory.CreateDirectory(Root);
@@ -79,6 +86,11 @@ internal sealed class WikiChatRig : IDisposable
         WikiRepository = new WikiRepository(Cache);
         WikiVaultService = new WikiVaultService(Vault, WikiRepository);
         WikiService = new WikiService(WikiVaultService, WikiRepository, Hub);
+
+        RequestStore = new RequestVaultStore(Vault);
+        RequestRepository = new RequestRepository(Cache);
+        Requests = new RequestPipelineService(RequestStore, RequestRepository, Hub,
+            new RequestOptions());
 
         Conversations = new ConversationStore(new ConversationRepository(Cache), Vault);
         Templates = new TemplateStore(new TemplateRepository(Cache), Vault);

@@ -300,6 +300,19 @@ public sealed class TodoRepository : CacheRepositoryBase
     }
 
     /// <summary>
+    /// All PENDING actions across ALL todos (oldest first) — the Phase 10D-2a
+    /// migration enumerates the legacy proposal surface (the <c>actions:</c>
+    /// frontmatter of the todo files) through the cache mirror.
+    /// </summary>
+    public async Task<IReadOnlyList<TodoActionRow>> GetPendingActionsAsync(CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = ActionsSelect + " WHERE status = 'pending' ORDER BY created_at;";
+        return await ReadActionsAsync(cmd, ct);
+    }
+
+    /// <summary>
     /// The MOST RECENT pending action bound to a conversation (§5.5: the chat
     /// confirmation "ok, please do this" executes the newest proposal of THIS
     /// conversation — never an unbound one). Null when nothing is pending.

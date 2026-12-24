@@ -25,6 +25,9 @@ public sealed record RequestE2eProposeDto(IReadOnlyList<RequestE2eActionDto>? Ac
 public sealed record RequestE2eActionDto(string? Skill, string? Summary, string? Payload);
 
 /// <summary>GET /api/requests list item.</summary>
+/// <param name="SourceRef">The <c>metadata.json source.reference</c> value (Phase
+/// 10D-2a — additive; the 10D-2b bands group list items by their source object).
+/// Null for manual intake without an externalId-derived reference.</param>
 public sealed record RequestDto(
     string Id,
     string TaskType,
@@ -34,6 +37,7 @@ public sealed record RequestDto(
     string? Subject,
     string? CreatedAt,
     string? UpdatedAt,
+    string? SourceRef,
     IReadOnlyList<RequestActionSummaryDto> Actions);
 
 /// <summary>Action summary embedded in the list view.</summary>

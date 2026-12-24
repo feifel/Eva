@@ -257,6 +257,13 @@ try
     builder.Services.AddSingleton<TodoProposalService>(sp => new TodoProposalService(
         sp.GetRequiredService<ILlmProvider>(),
         sp.GetRequiredService<ITodoService>(),
+        // Phase 10D-2a: the ≥1-proposal guarantee now targets the REQUEST PIPELINE —
+        // a TodoFollowUp request born-proposed in 02-AiActionProposals (source.reference
+        // = the todo id). The legacy todo_actions frontmatter store is no longer written
+        // by this producer (the shared AddActionAsync seam stays alive for the manual
+        // action API + handlers — deliberately not frozen).
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<RequestRepository>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoProposalService>(),
         sp.GetRequiredService<M365Options>()));
 
@@ -265,8 +272,11 @@ try
         sp.GetRequiredService<TodoProposalService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoCreateActionHandler>()));
     builder.Services.AddSingleton<IActionHandler, TodoReminderActionHandler>();
+    // wiki.create_entry now writes the FINAL ACCEPTED entry directly (lead decision
+    // 10D-2a-1: the request approval IS the review gate) — the handler depends on the
+    // WikiService (durable + mirror + SSE), not the raw VaultStore.
     builder.Services.AddSingleton<IActionHandler>(sp => new WikiInboxActionHandler(
-        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<WikiService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiInboxActionHandler>()));
     builder.Services.AddSingleton<IActionHandler>(sp => new TextCopyActionHandler(
         sp.GetRequiredService<IClipboardProvider>()));
@@ -318,10 +328,17 @@ try
         sp.GetRequiredService<WikiOptions>(),
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiService>(),
         // null when embeddings are disabled → the hybrid leg is structurally absent.
-        embeddings: sp.GetService<WikiEmbeddingService>()));
+        embeddings: sp.GetService<WikiEmbeddingService>(),
+        // LAZY freeze gate (Phase 10D-2a): GetService (never RequiredService) + the
+        // factory is only CALLED at write time — resolving it eagerly here would be a DI
+        // cycle (WikiService ← ILegacyProposalFreeze ← LegacyProposalMigrationService ←
+        // WikiService). The service's own guard fails OPEN on any problem.
+        freezeFactory: () => sp.GetService<ILegacyProposalFreeze>()));
     builder.Services.AddSingleton<WikiDraftService>(sp => new WikiDraftService(
         sp.GetRequiredService<ILlmProvider>(),
-        sp.GetRequiredService<WikiService>(),
+        // Phase 10D-2a: the template-3 draft turn now lands as a born-proposed WikiDraft
+        // request (02-AiActionProposals) instead of a legacy wiki/inbox proposal.
+        sp.GetRequiredService<RequestPipelineService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiDraftService>()));
 
     // -- Request pipeline core (§6.10, Phase 10B + 10C + 10D) --------------------------------------------
@@ -409,6 +426,29 @@ try
         sp.GetRequiredService<RequestOptions>().ExecuteScanSeconds,
         enabled: sp.GetRequiredService<RequestOptions>().ExecuteLoopEnabled,
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestExecutorLoopService>()));
+
+    // -- Legacy proposal migration + freeze (§6.10, Phase 10D-2a) ---------------------------------
+    //    One-time, idempotent migration of the PENDING legacy proposals (voice/proposals.json,
+    //    wiki/inbox/, todo actions: frontmatter) into the request pipeline, then FREEZE of the
+    //    two producer-only legacy writers (WikiService.AddInboxProposalAsync +
+    //    VoiceTodoProposalService.AppendProposalsAsync → warn + no-op). Runs once at startup,
+    //    AFTER the vault rebuild (the todo/wiki legacy enumeration reads the rebuilt cache) —
+    //    see the reconcile task below. It is ALSO the ILegacyProposalFreeze that the two
+    //    writers consult LAZILY (freezeFactory) — resolving it eagerly in their registrations
+    //    would be a DI cycle, so it is bound here and pulled on demand at write time.
+    builder.Services.AddSingleton(sp => new LegacyProposalMigrationService(
+        sp.GetRequiredService<SettingsRepository>(),
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<RequestRepository>(),
+        sp.GetRequiredService<VoiceTodoProposalService>(),
+        sp.GetRequiredService<WikiService>(),
+        sp.GetRequiredService<WikiVaultService>(),
+        sp.GetRequiredService<WikiRepository>(),
+        sp.GetRequiredService<TodoVaultService>(),
+        sp.GetRequiredService<TodoRepository>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<LegacyProposalMigrationService>()));
+    builder.Services.AddSingleton<ILegacyProposalFreeze>(
+        sp => sp.GetRequiredService<LegacyProposalMigrationService>());
 
     // -- Wiki embeddings (§6.7 contract, Phase 6 Unit 2) -------------------------------------------
     //    DEFAULT OFF — matches the vision:enabled=false precedent (§13: the app runs
@@ -525,7 +565,10 @@ try
         sp.GetRequiredService<ITodoService>(),
         sp.GetRequiredService<TodoProposalService>(),
         sp.GetRequiredService<EvaEventHub>(),
-        sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoProposalService>()));
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoProposalService>(),
+        // LAZY freeze gate (Phase 10D-2a) — see the WikiService registration for the
+        // cycle rationale; the service's guard fails OPEN on any problem.
+        freezeFactory: () => sp.GetService<ILegacyProposalFreeze>()));
     builder.Services.AddSingleton(sp => new AudioTodoService(
         sp.GetRequiredService<IAudioCaptureProvider>(),
         sp.GetRequiredService<IMicrophoneCapture>(),
@@ -540,10 +583,13 @@ try
     builder.Services.AddHostedService(sp => sp.GetRequiredService<AudioTodoService>());
     builder.Services.AddHostedService(sp => new VoiceTodoExtractionService(
         sp.GetRequiredService<VoiceTodoRepository>(),
-        sp.GetRequiredService<VoiceTodoProposalService>(),
         sp.GetRequiredService<ILlmProvider>(),
         sp.GetRequiredService<VoiceTodoOptions>(),
-        sp.GetRequiredService<EvaEventHub>(),
+        // Phase 10D-2a: extraction now persists BORN-PROPOSED Voice requests directly
+        // (CreateWithProposalAsync → 02-AiActionProposals); the legacy voice/proposals.json
+        // store is frozen (consumed once by LegacyProposalMigrationService).
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<RequestRepository>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoExtractionService>()));
 
     // Counters are refreshed by the scheduler (§5.6); /api/state only reads the cache.
@@ -654,6 +700,34 @@ try
             var builderCache = app.Services.GetRequiredService<VaultCacheBuilder>();
             var result = await builderCache.RebuildFromVaultAsync();
             Log.Information("Eva cache ready (vault rebuild: {Records} records hashed)", result.RecordsHashed);
+
+            // §6.10 (Phase 10D-2a): one-time migration of the PENDING legacy proposals into
+            // the request pipeline + freeze of the legacy writers. AFTER the vault rebuild
+            // (the todo/wiki legacy enumeration reads the rebuilt cache) and BEFORE the
+            // StartupRebuildSignal completes (so tests/waiters observe the post-migration
+            // state). NON-FATAL: a failure leaves the stores unfrozen and the next startup
+            // retries — consumption makes every step re-runnable. The producers are already
+            // re-pointed at the pipeline, so this only consumes pre-existing legacy records.
+            // Kill-switch (requests:legacyMigration:enabled, default true): the API test
+            // factory disables it so the legacy lifecycle surface stays seedable/unfrozen.
+            if (app.Services.GetRequiredService<RequestOptions>().LegacyMigrationEnabled)
+            {
+                try
+                {
+                    var migration = app.Services.GetRequiredService<LegacyProposalMigrationService>();
+                    var (voice, wiki, todos) = await migration.MigratePendingAsync();
+                    if (voice + wiki + todos > 0)
+                        Log.Information(
+                            "Legacy proposal migration: {Voice} voice, {Wiki} wiki inbox, {Todos} todo action(s) " +
+                            "moved into the request pipeline — legacy writers frozen",
+                            voice, wiki, todos);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex,
+                        "Legacy proposal migration failed — legacy stores stay unfrozen, will retry on the next startup");
+                }
+            }
         }
         catch (Exception ex)
         {

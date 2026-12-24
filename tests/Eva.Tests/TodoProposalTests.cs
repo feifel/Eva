@@ -2,6 +2,7 @@ using System.Text.Json;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Llm;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.Todos;
 
 namespace Eva.Tests;
@@ -104,14 +105,22 @@ public sealed class TodoProposalTests : IDisposable
         var attached = await _rig.Proposals.EnsureProposalsAsync(todo.Id);
         Assert.Equal(1, attached);
 
-        // A second Ensure must NOT duplicate — a live pending proposal is left alone.
+        // A second Ensure must NOT duplicate — the existing TodoFollowUp request is
+        // found via sourceRef and left alone.
         var again = await _rig.Proposals.EnsureProposalsAsync(todo.Id);
         Assert.Equal(0, again);
 
+        // Phase 10D-2a: the proposal lives as a born-proposed TodoFollowUp REQUEST
+        // (sourceRef = the todo id), NOT as a legacy todo_actions entry.
+        var requests = await _rig.Requests.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
+        var request = Assert.Single(requests);
+        var detail = await _rig.Requests.GetAsync("TodoFollowUp", request.Id);
+        var action = Assert.Single(detail!.Actions);
+        Assert.Equal(RequestActionStatus.Proposed, action.Status);
+
+        // The todo itself carries no legacy pending action anymore.
         var updated = await _rig.Service.GetAsync(todo.Id);
-        Assert.NotNull(updated);
-        var action = Assert.Single(updated!.Actions);
-        Assert.Equal(TodoActionStatus.Pending, action.Status);
+        Assert.Empty(updated!.Actions);
     }
 
     [Fact]
@@ -127,40 +136,54 @@ public sealed class TodoProposalTests : IDisposable
     {
         // A proposal service wired to the REAL MockProvider (not the stub) — the
         // marker-dispatched mock path must produce a valid, attachable proposal.
-        var proposals = new TodoProposalService(new MockLlmProvider(), _rig.Service);
+        var proposals = new TodoProposalService(new MockLlmProvider(), _rig.Service,
+            _rig.Requests, _rig.RequestRepository);
         var todo = await _rig.Service.CreateAsync(new TodoCreateInput("Demo the pipeline"));
 
         var attached = await proposals.EnsureProposalsAsync(todo.Id);
         Assert.Equal(1, attached);
 
-        var updated = await _rig.Service.GetAsync(todo.Id);
-        var action = Assert.Single(updated!.Actions);
-        Assert.Equal(TodoActionStatus.Pending, action.Status);
-        Assert.StartsWith("Mock:", action.Title, StringComparison.Ordinal);
-        Assert.Equal(ActionHandlerIds.TextCopy, action.HandlerId);
+        // Phase 10D-2a: the proposal is a born-proposed TodoFollowUp REQUEST whose action
+        // carries the Mock marker (skill text.copy) — never a legacy todo_actions entry.
+        var requests = await _rig.Requests.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
+        var request = Assert.Single(requests);
+        var detail = await _rig.Requests.GetAsync("TodoFollowUp", request.Id);
+        var action = Assert.Single(detail!.Actions);
+        Assert.Equal(ActionHandlerIds.TextCopy, action.Skill);
+        Assert.StartsWith("Mock:", action.Summary, StringComparison.Ordinal);
 
-        // The mock proposal is EXECUTABLE end-to-end through the real pipeline.
-        var result = await _rig.Execution.ExecuteAsync(action.Id);
-        Assert.Equal(ActionExecutionStatus.Completed, result.Status);
-        Assert.True(result.Success);
+        // The mock proposal is EXECUTABLE end-to-end: seed the skill contracts, approve
+        // the request (02→03), run the real executor → the text lands on the clipboard.
+        await _rig.Seeder.SeedDefaultsAsync();
+        await _rig.Requests.ApproveAsync("TodoFollowUp", request.Id, null);
+        var outcome = await _rig.RequestExecutor.ExecutePointerAsync(
+            "TodoFollowUp", request.Id + "-action-01");
+        Assert.Equal(ExecuteOutcomeStatus.Executed, outcome.Status);
+        Assert.Equal(RequestStatus.Completed, outcome.Record!.Status); // last action terminal
         Assert.NotEmpty(_rig.Clipboard.Copied);
     }
 
     [Fact]
     public async Task MockProvider_DueTodo_ProposesReminder()
     {
-        var proposals = new TodoProposalService(new MockLlmProvider(), _rig.Service);
+        var proposals = new TodoProposalService(new MockLlmProvider(), _rig.Service,
+            _rig.Requests, _rig.RequestRepository);
         var todo = await _rig.Service.CreateAsync(new TodoCreateInput("Renew soon", Due: "2030-06-01"));
 
         await proposals.EnsureProposalsAsync(todo.Id);
 
-        var updated = await _rig.Service.GetAsync(todo.Id);
-        var action = Assert.Single(updated!.Actions);
-        Assert.Equal(ActionHandlerIds.TodoScheduleReminder, action.HandlerId);
+        // Phase 10D-2a: the reminder proposal is a request action (flat-YAML payload),
+        // not a legacy todo_actions entry.
+        var requests = await _rig.Requests.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
+        var request = Assert.Single(requests);
+        var detail = await _rig.Requests.GetAsync("TodoFollowUp", request.Id);
+        var action = Assert.Single(detail!.Actions);
+        Assert.Equal(ActionHandlerIds.TodoScheduleReminder, action.Skill);
 
-        var context = TodoActionContext.Parse(action.Context!);
-        Assert.True(TodoActionContext.TryGetDueAt(context, out var dueAt));
-        Assert.Equal(new DateTimeOffset(2030, 6, 1, 9, 0, 0, TimeSpan.Zero), dueAt);
+        // The dueAt (09:00 UTC on the due date — the fallback convention) rides in the payload.
+        var payload = action.Payload ?? string.Empty;
+        Assert.Contains("dueAt", payload, StringComparison.Ordinal);
+        Assert.Contains("2030-06-01", payload, StringComparison.Ordinal);
     }
 
     [Fact]

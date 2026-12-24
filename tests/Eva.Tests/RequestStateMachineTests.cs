@@ -192,7 +192,7 @@ public sealed class RequestStateMachineTests : IDisposable
     // -- approve subset semantics -----------------------------------------------------------------------------
 
     [Fact]
-    public async Task Approve_Subset_OnlyApprovedActionsGetPointers_OthersStayProposed()
+    public async Task Approve_Subset_OnlyApprovedActionsGetPointers_OthersFlipToRejected()
     {
         var created = await Service.CreateAsync(new CreateRequestInput("Mails", "Subset", null, null, null, null));
         await Service.ProposeAsync("Mails", created.Id,
@@ -213,21 +213,44 @@ public sealed class RequestStateMachineTests : IDisposable
         var found = await _rig.Store.FindPointerAsync("Mails", created.Id);
         Assert.Equal(RequestStage.Approved, found!.Value.Stage);
 
-        // Unselected actions keep their status in the data folder (permanent record).
+        // Subset semantics (review MAJOR): the unselected actions flip to REJECTED in
+        // the SAME transition — they can never be acted on afterwards (the request has
+        // moved past proposed). The data folder stays the permanent record.
         var dataPath = DataPathOf(created);
         var a1 = await _rig.Store.ReadActionAsync(dataPath, "action-01");
         var a2 = await _rig.Store.ReadActionAsync(dataPath, "action-02");
         var a3 = await _rig.Store.ReadActionAsync(dataPath, "action-03");
-        Assert.Equal(RequestActionStatus.Proposed, a1!.Status);
+        Assert.Equal(RequestActionStatus.Rejected, a1!.Status);
         Assert.Equal(RequestActionStatus.Approved, a2!.Status);
         Assert.NotNull(a2.ApprovedAt);
-        Assert.Equal(RequestActionStatus.Proposed, a3!.Status);
+        Assert.Equal(RequestActionStatus.Rejected, a3!.Status);
 
         // Cache mirror agrees (no stale statuses).
         var cached = await _rig.Repository.GetActionsAsync("Mails", created.Id);
-        Assert.Equal("proposed", cached[0].Status);
+        Assert.Equal("rejected", cached[0].Status);
         Assert.Equal("approved", cached[1].Status);
-        Assert.Equal("proposed", cached[2].Status);
+        Assert.Equal("rejected", cached[2].Status);
+
+        // The durable trail carries BOTH events: request.approved (the selection) and
+        // action.declined (the leftovers) — one commit boundary, auditable afterwards.
+        var log = await _rig.Store.ReadLogAsync(dataPath);
+        var approvedEvt = Assert.Single(log, e => e.Event == "request.approved");
+        Assert.Equal(["action-02"], approvedEvt.Actions);
+        var declinedEvt = Assert.Single(log, e => e.Event == "action.declined");
+        Assert.Equal(["action-01", "action-03"], declinedEvt.Actions);
+    }
+
+    [Fact]
+    public async Task Approve_WholeRequest_NoDeclinedEvent_NothingOrphaned()
+    {
+        var created = await Service.CreateAsync(new CreateRequestInput("Mails", "Whole", null, null, null, null));
+        await Service.ProposeAsync("Mails", created.Id, [Action(), Action()]);
+
+        await Service.ApproveAsync("Mails", created.Id, null); // null = all proposed
+
+        var log = await _rig.Store.ReadLogAsync(DataPathOf(created));
+        Assert.Contains(log, e => e.Event == "request.approved");
+        Assert.DoesNotContain(log, e => e.Event == "action.declined"); // no remainder → no decline
     }
 
     [Fact]

@@ -8,13 +8,19 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Eva.Backend.Services.Requests;
 
 /// <summary>Manual-intake input (POST /api/requests — the manual adapter path, §6.10).</summary>
+/// <param name="Source">Provenance for the created request (§6.10
+/// <c>metadata.json source{kind,reference,url}</c>). Null (the manual-intake and the
+/// pre-10D-2a default) → <c>source.kind = "manual"</c>, <c>reference = externalId</c>.
+/// The 10D-2a producers (voice extraction, wiki drafts, todo follow-ups) pass their
+/// own kind/reference so the <c>sourceRef</c> list filter can address them.</param>
 public sealed record CreateRequestInput(
     string TaskType,
     string Subject,
     string? Body,
     string? Priority,
     string? ExternalId,
-    IReadOnlyList<string>? Participants);
+    IReadOnlyList<string>? Participants,
+    RequestSource? Source = null);
 
 /// <summary>One proposed action (the deterministic proposal core — the LLM proposer of
 /// Phase 10C fills this from the model; 10B ships the transition itself).</summary>
@@ -121,21 +127,7 @@ public sealed class RequestPipelineService
     /// </summary>
     public async Task<RequestRecord> CreateAsync(CreateRequestInput input, CancellationToken ct = default)
     {
-        var taskType = TaskTypeNames.EnsureValid(input.TaskType);
-        if (string.IsNullOrWhiteSpace(input.Subject))
-            throw new ArgumentException("subject is required");
-        if (input.Subject.Length > RequestLimits.MaxSubjectLength)
-            throw new ArgumentException($"subject exceeds {RequestLimits.MaxSubjectLength} characters");
-        if (input.Body is { Length: > RequestLimits.MaxBodyLength })
-            throw new ArgumentException($"body exceeds {RequestLimits.MaxBodyLength} characters");
-        var priority = RequestVocabulary.NormalizePriority(input.Priority);
-
-        var participants = NormalizeParticipants(input.Participants);
-        var externalId = string.IsNullOrWhiteSpace(input.ExternalId)
-            ? "manual:" + Guid.NewGuid().ToString("N")
-            : input.ExternalId.Trim();
-        if (externalId.Length > RequestLimits.MaxExternalIdLength)
-            throw new ArgumentException($"externalId exceeds {RequestLimits.MaxExternalIdLength} characters");
+        var (taskType, priority, participants, externalId) = ValidateCreateInput(input);
 
         await _gate.WaitAsync(ct);
         try
@@ -145,7 +137,7 @@ public sealed class RequestPipelineService
                 Id: string.Empty, // the store allocates yyyy-MM-dd-#####
                 TaskType: taskType,
                 ExternalId: externalId,
-                Source: new RequestSource("manual", externalId, null),
+                Source: input.Source ?? new RequestSource("manual", externalId, null),
                 CreatedAt: now,
                 Status: RequestStatus.Requested,
                 Priority: priority,
@@ -174,15 +166,117 @@ public sealed class RequestPipelineService
         }
     }
 
+    /// <summary>
+    /// Producer path (Phase 10D-2a): creates a request BORN-PROPOSED — data folder
+    /// (metadata status=proposed from birth, request.md, log.jsonl with
+    /// <c>request.created</c> + <c>proposal.created</c>), the action-NN.md files,
+    /// proposal.md and the <c>02-AiActionProposals</c> pointer, all in ONE commit
+    /// (<see cref="RequestVaultStore.CreateProposedRequestAsync"/>). Bypasses the
+    /// requested→proposed proposer loop on purpose: the producer already knows its
+    /// action (its own extraction), and a crash between a plain create and a separate
+    /// propose would leave a 01-orphan the generic proposer would re-propose with the
+    /// WRONG skill. Mirrors the cache + emits <c>request-updated</c> (kind
+    /// <c>proposed</c>) — ONE event for the whole transition.
+    /// </summary>
+    public async Task<RequestRecord> CreateWithProposalAsync(
+        CreateRequestInput input,
+        IReadOnlyList<ProposeActionInput> actions,
+        string? model = null,
+        CancellationToken ct = default)
+    {
+        if (actions is null || actions.Count == 0)
+            throw new ArgumentException("at least one action is required");
+        if (actions.Count > RequestLimits.MaxActions)
+            throw new ArgumentException($"too many actions (max {RequestLimits.MaxActions})");
+        foreach (var action in actions)
+        {
+            if (string.IsNullOrWhiteSpace(action.Skill))
+                throw new ArgumentException("every action needs a skill");
+            if (action.Summary is { Length: > RequestLimits.MaxSummaryLength })
+                throw new ArgumentException($"action summary exceeds {RequestLimits.MaxSummaryLength} characters");
+            if (action.Payload is { Length: > RequestLimits.MaxPayloadLength })
+                throw new ArgumentException($"action payload exceeds {RequestLimits.MaxPayloadLength} characters");
+        }
+
+        var (taskType, priority, participants, externalId) = ValidateCreateInput(input);
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var now = _clock();
+            var record = new RequestRecord(
+                Id: string.Empty, // the store allocates yyyy-MM-dd-#####
+                TaskType: taskType,
+                ExternalId: externalId,
+                Source: input.Source ?? new RequestSource("manual", externalId, null),
+                CreatedAt: now,
+                Status: RequestStatus.Proposed, // born-proposed — the store pins it
+                Priority: priority,
+                Subject: RequestText.OneLine(input.Subject),
+                Participants: participants,
+                DataPath: string.Empty);
+
+            var (created, _, written) = await _store.CreateProposedRequestAsync(
+                record, input.Body, actions, model, ct);
+            _logger.LogInformation(
+                "request {Id} created+proposed ({TaskType}, {Actions} actions, model {Model})",
+                created.Id, taskType, written.Count, model ?? "(default)");
+
+            await MirrorRequestAsync(created, ct);
+            await MirrorActionsAsync(created, written, ct);
+            Publish("proposed", created);
+            return created;
+        }
+        catch
+        {
+            await AbortTransitionAsync("create-with-proposal", "<new>");
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Shared create-input validation (manual intake AND the born-proposed producer
+    /// path): task type, subject/body limits, priority, participants, externalId.
+    /// </summary>
+    private static (string TaskType, string Priority, IReadOnlyList<string> Participants, string ExternalId)
+        ValidateCreateInput(CreateRequestInput input)
+    {
+        var taskType = TaskTypeNames.EnsureValid(input.TaskType);
+        if (string.IsNullOrWhiteSpace(input.Subject))
+            throw new ArgumentException("subject is required");
+        if (input.Subject.Length > RequestLimits.MaxSubjectLength)
+            throw new ArgumentException($"subject exceeds {RequestLimits.MaxSubjectLength} characters");
+        if (input.Body is { Length: > RequestLimits.MaxBodyLength })
+            throw new ArgumentException($"body exceeds {RequestLimits.MaxBodyLength} characters");
+        var priority = RequestVocabulary.NormalizePriority(input.Priority);
+
+        var participants = NormalizeParticipants(input.Participants);
+        var externalId = string.IsNullOrWhiteSpace(input.ExternalId)
+            ? "manual:" + Guid.NewGuid().ToString("N")
+            : input.ExternalId.Trim();
+        if (externalId.Length > RequestLimits.MaxExternalIdLength)
+            throw new ArgumentException($"externalId exceeds {RequestLimits.MaxExternalIdLength} characters");
+
+        return (taskType, priority, participants, externalId);
+    }
+
     // -- reads -----------------------------------------------------------------------------------------
 
     /// <summary>
     /// Filtered, paginated list (newest-first). Null/whitespace filters are absent
     /// (Phase-4 rule); invalid status values throw <see cref="ArgumentException"/> (400).
+    /// <paramref name="sourceRef"/> matches <c>metadata.json source.reference</c>
+    /// exactly (Phase 10D-2a — the 10D-2b review bands address requests by their source
+    /// reference, e.g. a todo id or a transcript id).
     /// </summary>
     public async Task<IReadOnlyList<RequestRow>> ListAsync(
         string? taskType,
         string? status,
+        string? sourceRef,
         int offset,
         int limit,
         CancellationToken ct = default)
@@ -195,8 +289,31 @@ public sealed class RequestPipelineService
         if (!string.IsNullOrWhiteSpace(status))
             normalizedStatus = RequestVocabulary.ToWire(RequestVocabulary.ParseStatus(status));
 
-        return await _repository.QueryAsync(normalizedTaskType, normalizedStatus,
+        var normalizedSourceRef = string.IsNullOrWhiteSpace(sourceRef) ? null : sourceRef.Trim();
+
+        return await _repository.QueryAsync(normalizedTaskType, normalizedStatus, normalizedSourceRef,
             Math.Max(0, offset), Math.Clamp(limit, 1, 200), ct);
+    }
+
+    /// <summary>
+    /// Action rows for a LIST page (Phase 10D-2b): the TODO band, the per-row strips
+    /// and Tab 5's rows render each request's proposed actions — ONE bulk cache query
+    /// per page (never per row), grouped by the (task_type, request_id) key. The cache
+    /// mirror is the source for list views by design (the DETAIL view keeps the
+    /// vault-first self-heal); a missing mirror degrades to an empty action list,
+    /// exactly like a request without actions.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<(string TaskType, string RequestId), IReadOnlyList<RequestActionRow>>> GetActionsForAsync(
+        IReadOnlyList<RequestRow> rows, CancellationToken ct = default)
+    {
+        if (rows.Count == 0)
+            return new Dictionary<(string, string), IReadOnlyList<RequestActionRow>>();
+
+        var actions = await _repository.GetActionsByKeysAsync(
+            rows.Select(r => (r.TaskType, r.Id)).ToList(), ct);
+        return actions
+            .GroupBy(a => (a.TaskType, a.RequestId))
+            .ToDictionary(g => g.Key, g => (IReadOnlyList<RequestActionRow>)g.ToList());
     }
 
     /// <summary>
@@ -222,7 +339,8 @@ public sealed class RequestPipelineService
                 found.Id, found.TaskType, found.DataPath, found.ExternalId,
                 RequestVocabulary.ToWire(found.Status), found.Priority, found.Subject,
                 found.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
-                found.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+                found.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                found.Source.Reference);
         }
 
         var actions = await LoadActionsAsync(row.Path, ct);
@@ -286,7 +404,7 @@ public sealed class RequestPipelineService
             }
 
             await _store.WriteDataFileAsync(dataPath, "proposal.md",
-                SerializeProposal(now, written, model), ct);
+                RequestVaultStore.SerializeProposal(now, written, model), ct);
             await _store.AppendLogEventAsync(dataPath,
                 RequestLogEvent.Proposed(now, written.Select(a => a.Id).ToList()),
                 commitMessage: string.Empty, commit: false, ct: ct);
@@ -330,7 +448,15 @@ public sealed class RequestPipelineService
     /// <c>status: approved</c> + <c>approvedAt</c> on each, appends
     /// <c>request.approved</c>, flips the metadata status, replaces the 02 pointer with
     /// one <c>&lt;id&gt;-action-NN.ptr</c> per approved action in 03 — one commit
-    /// boundary. Rejected action files stay in the data folder with their status.
+    /// boundary.
+    ///
+    /// <para><b>Subset semantics (review MAJOR):</b> when an explicit subset is
+    /// approved, the REMAINING proposed actions are flipped to <c>rejected</c> in this
+    /// SAME transition (logged as <c>action.declined</c>). They cannot be left
+    /// <c>proposed</c>: the request has moved to approved→completed, and every
+    /// per-action transition (approve / reject / refine) requires the proposed status —
+    /// so leftovers would be orphaned and unresolvable forever. A whole-request approve
+    /// (null/empty ids) selects everything and leaves no remainder.</para>
     /// </summary>
     public async Task<RequestRecord> ApproveAsync(
         string taskType,
@@ -380,6 +506,30 @@ public sealed class RequestPipelineService
             await _store.AppendLogEventAsync(dataPath,
                 RequestLogEvent.Approved(now, approved.Select(a => a.Id).ToList()),
                 commitMessage: string.Empty, commit: false, ct: ct);
+
+            // Subset approve (review MAJOR): the remaining proposed actions flip to
+            // rejected in this SAME transition — they would otherwise stay orphaned
+            // forever (request → approved→completed; per-action transitions require
+            // proposed). Whole-request approve (null/empty ids) leaves no remainder.
+            if (actionIds is { Count: > 0 })
+            {
+                var declined = proposed
+                    .Where(p => !selected.Any(s => s.Id == p.Id))
+                    .ToList();
+                if (declined.Count > 0)
+                {
+                    foreach (var action in declined)
+                    {
+                        await _store.WriteActionAsync(dataPath,
+                            action with { Status = RequestActionStatus.Rejected },
+                            commitMessage: string.Empty, commit: false, ct: ct);
+                    }
+                    await _store.AppendLogEventAsync(dataPath,
+                        RequestLogEvent.ActionDeclined(now, declined.Select(a => a.Id).ToList()),
+                        commitMessage: string.Empty, commit: false, ct: ct);
+                }
+            }
+
             await UpdateStatusAsync(record, dataPath, RequestStatus.Approved,
                 commit: false, ct: ct);
 
@@ -1031,7 +1181,8 @@ public sealed class RequestPipelineService
         record.Id, record.TaskType, record.DataPath, record.ExternalId,
         RequestVocabulary.ToWire(record.Status), record.Priority, record.Subject,
         record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
-        record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+        record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+        record.Source.Reference);
 
     /// <summary>
     /// Bounded vault fallback for a cache miss: scans <c>requests/*/Data/*/*/*/</c> for a
@@ -1158,29 +1309,5 @@ public sealed class RequestPipelineService
                 result.Add(trimmed);
         }
         return result;
-    }
-
-    /// <summary>Renders <c>proposal.md</c> (§3.5): frontmatter + the proposed action list.</summary>
-    private static string SerializeProposal(
-        DateTimeOffset proposedAt, IReadOnlyList<RequestActionRecord> actions, string? model)
-    {
-        var sb = new StringBuilder();
-        sb.Append("---\n");
-        sb.Append("proposedAt: ").Append(proposedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
-        // Provenance (§3.5 model: <model-id>) — the LLM path names its provider model,
-        // the deterministic seam keeps the 10B marker.
-        sb.Append("model: ").Append(string.IsNullOrWhiteSpace(model)
-            ? "deterministic-pipeline-core"
-            : model.Trim()).Append('\n');
-        sb.Append("confidence: high\n");
-        sb.Append("---\n");
-        sb.Append('\n').Append("## Proposed Actions").Append('\n');
-        foreach (var action in actions)
-        {
-            sb.Append('\n').Append("### ").Append(action.Id).Append('\n');
-            sb.Append("- **skill:** ").Append(action.Skill).Append('\n');
-            sb.Append("- **summary:** ").Append(action.Summary ?? "(none)").Append('\n');
-        }
-        return sb.ToString();
     }
 }
