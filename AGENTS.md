@@ -351,6 +351,29 @@ yourself.
   — additive only, legacy stores untouched), then 10C skills+proposer, 10D review UI +
   migration switch-over (pending legacy proposals move into request data folders here),
   10E adapters/attachments/counters, 10F harness+QA.
+- **Phase 10B done (2026-12-24): request pipeline core (additive).** New
+  `Services/Requests/`: domain model + file-format parsers (`RequestRecords.cs`); vault
+  store (pointer workflow 01/02/03 with atomic moves + traversal guards,
+  `Data/yyyy/MM/dd/#####` folders, `metadata.json`/`request.md`/append-only `log.jsonl`
+  with half-line truncation/`action-NN.md`, per-type-per-day ID allocation with restart
+  scan, expectedHash RMW); state machine (transition table, approve subset, reject,
+  refine, deterministic executor seam, SSE `request-updated`, E2E gate `requests:e2e`
+  default off); cache schema **v7** (`requests`/`request_actions`/`skills` with
+  **composite keys `(task_type, id)`** — the sequence is per type per day, so the §6.7
+  sketch said `id PRIMARY KEY`; §6.7 corrected + §16 row; API routes carry
+  `{taskType}`); rebuild-from-vault (status derived from pointer location); REST+SSE API
+  (`/api/requests…`, foreign-origin 403, 400/404/409 shapes). Review: FIX-THEN-SHIP —
+  M1 (git commit outside `VaultStore._writeLock` → `index.lock` race; now via
+  `CommitPendingAsync`, lock order `_gate → _writeLock` documented) + 5 MINORs (JsonDocument
+  leak, tolerant parse on corrupt `taskType` — rebuild survives, `ExecuteApprovedAsync`
+  admits `Approved` only per SPECS2 §7.3 retry path, hostile frontmatter ids → 4xx shapes,
+  `VaultException` catches on propose/execute) + NIT cluster (pointer-move hash,
+  commit-boundary guarantee, dead code removed, docs); +5 regression tests. Build 0/0;
+  xUnit **1046 passed / 0 failed / 22 skipped**; harness `phase10b-linux` **70/0/5 QA PASS**
+  (first run 3 XTEST fails — session locked; clean re-run after unlock). Legacy stores
+  untouched (switch-over is 10D). **10C backlog:** frontmatter-id-vs-filename reconcile
+  (cross-file write risk); uncommitted writes after a throw (compensating pattern?).
+  Next: **10C skills + proposer**.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run

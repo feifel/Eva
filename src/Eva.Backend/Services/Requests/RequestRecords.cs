@@ -1,0 +1,712 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Eva.Backend.Services.Storage.Vault;
+using Microsoft.Extensions.Configuration;
+
+namespace Eva.Backend.Services.Requests;
+
+/// <summary>
+/// Request workflow status (§6.10/SPECS2 §3.3). The pointer's location IS the status:
+/// <c>requested</c> (pointer in 01-Requests), <c>proposed</c> (02-AiActionProposals),
+/// <c>approved</c> (03-ApprovedActions). <c>completed</c>/<c>rejected</c>/<c>failed</c>
+/// are terminal — the pointer is deleted, the data folder is the permanent record.
+/// </summary>
+public enum RequestStatus
+{
+    Requested,
+    Proposed,
+    Approved,
+    Completed,
+    Rejected,
+    Failed,
+}
+
+/// <summary>Action status inside a request data folder (§6.10/SPECS2 §3.6):
+/// <c>proposed | approved | rejected | executed | failed</c>.</summary>
+public enum RequestActionStatus
+{
+    Proposed,
+    Approved,
+    Rejected,
+    Executed,
+    Failed,
+}
+
+/// <summary>§6.10 workflow stage = the pointer's workflow folder.</summary>
+public enum RequestStage
+{
+    /// <summary><c>01-Requests</c> — collector's backlog.</summary>
+    Requested,
+    /// <summary><c>02-AiActionProposals</c> — awaiting review.</summary>
+    Proposed,
+    /// <summary><c>03-ApprovedActions</c> — awaiting execution.</summary>
+    Approved,
+}
+
+/// <summary>Provenance of a request (§6.10 <c>metadata.json source{kind,reference,url}</c>).</summary>
+public sealed record RequestSource(string Kind, string? Reference, string? Url);
+
+/// <summary>
+/// One request's CURRENT state (§6.10 <c>metadata.json</c> — no history; the event trail
+/// lives in <c>log.jsonl</c>). Everything except <see cref="Status"/> is immutable after
+/// creation. <paramref name="DataPath"/> is the vault-relative data folder
+/// (<c>requests/&lt;Type&gt;/Data/yyyy/MM/dd/#####</c>).
+/// </summary>
+public sealed record RequestRecord(
+    string Id,
+    string TaskType,
+    string? ExternalId,
+    RequestSource Source,
+    DateTimeOffset CreatedAt,
+    RequestStatus Status,
+    string Priority,
+    string Subject,
+    IReadOnlyList<string> Participants,
+    string DataPath,
+    string? Hash = null);
+
+/// <summary>
+/// One proposed/executed action of a request (§6.10 <c>action-NN.md</c>).
+/// <paramref name="Payload"/> is the raw YAML payload block, <paramref name="Result"/>
+/// the executor-filled Result section text.
+/// </summary>
+public sealed record RequestActionRecord(
+    string Id,
+    string Skill,
+    RequestActionStatus Status,
+    string? Summary,
+    string? Payload,
+    DateTimeOffset? ApprovedAt,
+    DateTimeOffset? ExecutedAt,
+    string? Result,
+    string? Hash = null);
+
+/// <summary>
+/// One <c>log.jsonl</c> line (§6.10/SPECS2 §3.7) — the append-only event trail, the
+/// single source of truth. Actors: <c>collector | proposer | user | executor</c>;
+/// events dotted (<c>request.created</c>, <c>proposal.created</c>, <c>request.approved</c>,
+/// <c>request.rejected</c>, <c>action.executed</c>, …). Null fields are omitted on write.
+/// </summary>
+public sealed record RequestLogEvent(
+    DateTimeOffset At,
+    string Actor,
+    string Event,
+    IReadOnlyList<string>? Actions = null,
+    string? Action = null,
+    string? Result = null,
+    string? Detail = null)
+{
+    public const string ActorCollector = "collector";
+    public const string ActorProposer = "proposer";
+    public const string ActorUser = "user";
+    public const string ActorExecutor = "executor";
+
+    public static RequestLogEvent Created(DateTimeOffset at, string actor = ActorCollector) =>
+        new(at, actor, "request.created");
+
+    public static RequestLogEvent Proposed(DateTimeOffset at, IReadOnlyList<string> actions) =>
+        new(at, ActorProposer, "proposal.created", Actions: actions);
+
+    public static RequestLogEvent Approved(DateTimeOffset at, IReadOnlyList<string> actions) =>
+        new(at, ActorUser, "request.approved", Actions: actions);
+
+    public static RequestLogEvent Rejected(DateTimeOffset at, IReadOnlyList<string> actions) =>
+        new(at, ActorUser, "request.rejected", Actions: actions);
+
+    public static RequestLogEvent ActionRefined(DateTimeOffset at, string action) =>
+        new(at, ActorUser, "action.refined", Action: action);
+
+    public static RequestLogEvent ActionExecuted(DateTimeOffset at, string action, string result, string? detail = null) =>
+        new(at, ActorExecutor, "action.executed", Action: action, Result: result, Detail: detail);
+
+    public static RequestLogEvent Completed(DateTimeOffset at) =>
+        new(at, ActorExecutor, "request.completed");
+}
+
+/// <summary>
+/// Per-task-type collection configuration (§6.10/SPECS2 §5.1.2 —
+/// <c>requests/&lt;Type&gt;/config.json</c>). Parsed/validated here; the ADAPTERS that
+/// consume it land in Phase 10E (config-driven collection is out of 10B scope).
+/// </summary>
+public sealed record TaskTypeConfig(
+    string TaskType,
+    string Adapter,
+    int? PollIntervalMinutes,
+    IReadOnlyDictionary<string, string> Settings)
+{
+    /// <summary>Adapter engine names (§6.10/SPECS2 §5.1).</summary>
+    public static readonly IReadOnlyList<string> Adapters = ["graph", "jira", "gitlab", "manual", "custom"];
+
+    public static TaskTypeConfig? TryParse(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return null;
+
+            var taskType = RequestMetadataFile.TryGetString(doc.RootElement, "taskType");
+            var adapter = RequestMetadataFile.TryGetString(doc.RootElement, "adapter");
+            if (taskType is null || adapter is null || !Adapters.Contains(adapter))
+                return null;
+
+            int? poll = null;
+            if (doc.RootElement.TryGetProperty("pollIntervalMinutes", out var pollNode) &&
+                pollNode.ValueKind == JsonValueKind.Number && pollNode.TryGetInt32(out var pollValue) &&
+                pollValue > 0)
+                poll = pollValue;
+
+            var settings = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (doc.RootElement.TryGetProperty("settings", out var settingsNode) &&
+                settingsNode.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in settingsNode.EnumerateObject())
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                        settings[prop.Name] = prop.Value.GetString()!;
+            }
+
+            return new TaskTypeConfig(taskType, adapter, poll, settings);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+}
+
+/// <summary>
+/// Request id format (§6.10/SPECS2 §3.2): <c>yyyy-MM-dd-#####</c> — the creation date
+/// (local time) plus a zero-padded, monotonically increasing sequence PER TASK TYPE PER
+/// DAY starting at 00001. Action pointer files append <c>-action-NN</c>.
+/// </summary>
+public static class RequestIds
+{
+    public const int SequenceWidth = 5;
+
+    /// <summary>Renders <c>yyyy-MM-dd-#####</c>.</summary>
+    public static string Format(DateTimeOffset date, int sequence)
+    {
+        if (sequence < 1)
+            throw new ArgumentOutOfRangeException(nameof(sequence), "sequence starts at 00001");
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{date:yyyy-MM-dd}-{sequence.ToString().PadLeft(SequenceWidth, '0')}");
+    }
+
+    /// <summary>
+    /// Parses a request id. Accepts the bare <c>yyyy-MM-dd-#####</c> form; action
+    /// suffixes (<c>-action-NN</c>) are split off first. Returns false on any deviation
+    /// (wrong width, non-numeric sequence, non-existent calendar date, sequence &lt; 1).
+    /// </summary>
+    public static bool TryParse(string id, out DateTimeOffset date, out int sequence)
+    {
+        date = default;
+        sequence = 0;
+        if (string.IsNullOrWhiteSpace(id) || id.Length != 16)
+            return false;
+
+        // yyyy-MM-dd-##### : positions 10..15 are the zero-padded sequence.
+        var datePart = id[..10];
+        var seqPart = id[11..];
+        if (id[10] != '-')
+            return false;
+        if (!int.TryParse(seqPart, NumberStyles.None, CultureInfo.InvariantCulture, out var seq) || seq < 1)
+            return false;
+        if (!DateTimeOffset.TryParseExact(datePart, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out var parsed))
+            return false;
+
+        date = parsed;
+        sequence = seq;
+        return true;
+    }
+
+    /// <summary>True when <paramref name="id"/> is a well-formed request id.</summary>
+    public static bool IsValid(string id) => TryParse(id, out _, out _);
+
+    /// <summary>Builds the action pointer file name suffix (<c>-action-01</c>).</summary>
+    public static string ActionSuffix(int actionNumber) =>
+        string.Create(CultureInfo.InvariantCulture, $"-action-{actionNumber.ToString().PadLeft(2, '0')}");
+
+    /// <summary>True when <paramref name="name"/> (a 2-digit action number,
+    /// <c>01</c>..`99`) addresses a valid action slot.</summary>
+    public static bool IsActionNumber(string name) =>
+        name.Length == 2 &&
+        name[0] is >= '0' and <= '9' &&
+        name[1] is >= '0' and <= '9';
+}
+
+/// <summary>Input caps for the request domain (§9: local API, bounded durable rewrites).</summary>
+public static class RequestLimits
+{
+    public const int MaxSubjectLength = 2 * 1024;
+    public const int MaxBodyLength = 64 * 1024;
+    public const int MaxSummaryLength = 2 * 1024;
+    public const int MaxPayloadLength = 64 * 1024;
+    public const int MaxTaskTypeLength = 64;
+    public const int MaxParticipants = 50;
+    public const int MaxParticipantLength = 320;
+    public const int MaxExternalIdLength = 512;
+
+    /// <summary>Max proposed actions written by one proposal pass (bounded fan-out).</summary>
+    public const int MaxActions = 20;
+}
+
+/// <summary>
+/// Wire vocabulary for the request enums. Parsers throw <see cref="ArgumentException"/>
+/// with a human-readable message on invalid input — endpoints map that to 400 (same
+/// discipline as <c>WikiVocabulary</c>/<c>TodoVocabulary</c>).
+/// </summary>
+public static class RequestVocabulary
+{
+    public static readonly IReadOnlyList<string> Statuses =
+        ["requested", "proposed", "approved", "completed", "rejected", "failed"];
+
+    public static readonly IReadOnlyList<string> ActionStatuses =
+        ["proposed", "approved", "rejected", "executed", "failed"];
+
+    public static readonly IReadOnlyList<string> Priorities = ["low", "normal", "high", "urgent"];
+
+    public static string ToWire(RequestStatus status) => status switch
+    {
+        RequestStatus.Proposed => "proposed",
+        RequestStatus.Approved => "approved",
+        RequestStatus.Completed => "completed",
+        RequestStatus.Rejected => "rejected",
+        RequestStatus.Failed => "failed",
+        _ => "requested",
+    };
+
+    public static RequestStatus ParseStatus(string? value)
+    {
+        var normalized = Normalize(value);
+        return normalized switch
+        {
+            "" or "requested" => RequestStatus.Requested,
+            "proposed" => RequestStatus.Proposed,
+            "approved" => RequestStatus.Approved,
+            "completed" => RequestStatus.Completed,
+            "rejected" => RequestStatus.Rejected,
+            "failed" => RequestStatus.Failed,
+            _ => throw new ArgumentException(
+                $"unknown request status '{value}' (expected one of: {string.Join(", ", Statuses)})"),
+        };
+    }
+
+    public static string ToWire(RequestActionStatus status) => status switch
+    {
+        RequestActionStatus.Approved => "approved",
+        RequestActionStatus.Rejected => "rejected",
+        RequestActionStatus.Executed => "executed",
+        RequestActionStatus.Failed => "failed",
+        _ => "proposed",
+    };
+
+    public static RequestActionStatus ParseActionStatus(string? value)
+    {
+        var normalized = Normalize(value);
+        return normalized switch
+        {
+            "" or "proposed" => RequestActionStatus.Proposed,
+            "approved" => RequestActionStatus.Approved,
+            "rejected" => RequestActionStatus.Rejected,
+            "executed" => RequestActionStatus.Executed,
+            "failed" => RequestActionStatus.Failed,
+            _ => throw new ArgumentException(
+                $"unknown action status '{value}' (expected one of: {string.Join(", ", ActionStatuses)})"),
+        };
+    }
+
+    public static string NormalizePriority(string? value)
+    {
+        var normalized = Normalize(value);
+        return normalized switch
+        {
+            "" or "normal" => "normal",
+            "low" or "high" or "urgent" => normalized,
+            _ => throw new ArgumentException(
+                $"unknown priority '{value}' (expected one of: {string.Join(", ", Priorities)})"),
+        };
+    }
+
+    public static RequestStage ToStage(RequestStatus status) => status switch
+    {
+        RequestStatus.Proposed => RequestStage.Proposed,
+        RequestStatus.Approved => RequestStage.Approved,
+        _ => RequestStage.Requested,
+    };
+
+    private static string Normalize(string? value) => (value ?? string.Empty).Trim().ToLowerInvariant();
+}
+
+/// <summary>Validates task-type folder names (§6.10: PascalCase, one folder per type).</summary>
+public static class TaskTypeNames
+{
+    /// <summary>
+    /// A task type is a single path-safe PascalCase identifier: an ASCII letter followed
+    /// by letters/digits (no separators, no traversal, no case-only variants of each
+    /// other beyond the first character). Used for every vault path built from a
+    /// taskType (§9 — a hostile name can never become a path).
+    /// </summary>
+    public static string EnsureValid(string? taskType)
+    {
+        if (string.IsNullOrWhiteSpace(taskType))
+            throw new ArgumentException("taskType is required");
+        var trimmed = taskType.Trim();
+        if (trimmed.Length > RequestLimits.MaxTaskTypeLength)
+            throw new ArgumentException(
+                $"taskType exceeds {RequestLimits.MaxTaskTypeLength} characters");
+        if (!char.IsAsciiLetterUpper(trimmed[0]))
+            throw new ArgumentException(
+                $"taskType '{taskType}' must be PascalCase (start with an uppercase letter)");
+        foreach (var ch in trimmed[1..])
+        {
+            if (!char.IsAsciiLetterOrDigit(ch))
+                throw new ArgumentException(
+                    $"taskType '{taskType}' contains an invalid character '{ch}' " +
+                    "(allowed: letters and digits after the first character)");
+        }
+        return trimmed;
+    }
+}
+
+/// <summary>Raised when a request transition conflicts with the current durable state
+/// (invalid state-machine step, pointer mismatch, external change) — endpoints map it
+/// to 409, the same shape the vault conflict path uses.</summary>
+public sealed class RequestConflictException(string message) : Exception(message);
+
+// -- durable file formats (§6.10/SPECS2 §3.3–§3.7) ---------------------------------------
+
+/// <summary>
+/// <c>metadata.json</c> serialization (§3.3): current state only, camelCase, UTF-8 no
+/// BOM. Everything except <c>status</c> is immutable after creation — the writer never
+/// re-derives it, the transition code only flips <c>status</c>.
+/// </summary>
+public static class RequestMetadataFile
+{
+    private static readonly JsonSerializerOptions WriteOptions = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true,
+    };
+
+    public static string Serialize(RequestRecord record)
+    {
+        var document = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"] = record.Id,
+            ["taskType"] = record.TaskType,
+            ["externalId"] = record.ExternalId,
+            ["source"] = new Dictionary<string, string?>
+            {
+                ["kind"] = record.Source.Kind,
+                ["reference"] = record.Source.Reference,
+                ["url"] = record.Source.Url,
+            },
+            ["createdAt"] = record.CreatedAt.ToString("O", CultureInfo.InvariantCulture),
+            ["status"] = RequestVocabulary.ToWire(record.Status),
+            ["priority"] = record.Priority,
+            ["subject"] = record.Subject,
+            ["participants"] = record.Participants.ToList(),
+        };
+        return JsonSerializer.Serialize(document, WriteOptions) + "\n";
+    }
+
+    /// <summary>
+    /// Parses a durable <c>metadata.json</c>. Tolerant by contract (the vault may be
+    /// edited externally): missing/unknown values fall back to safe defaults; an
+    /// unparseable document returns null (callers skip the record — the cache never
+    /// sinks the vault, §6.7). A structurally valid document with an INVALID
+    /// <c>taskType</c> (hostile/externally edited folder name, review 10B-MINOR-3)
+    /// also returns null instead of throwing — the rebuild must skip the record, never
+    /// abort over one corrupt file.
+    /// </summary>
+    public static RequestRecord? Parse(string json, string taskType, string fallbackDataPath)
+    {
+        JsonElement root;
+        try
+        {
+            // Clone: the document is disposed at the end of the using — a bare
+            // RootElement would reference freed state (review 10B-MINOR-2: the old
+            // code never disposed it at all).
+            using var doc = JsonDocument.Parse(json);
+            root = doc.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
+        var id = TryGetString(root, "id");
+        if (id is null || !RequestIds.IsValid(id))
+            return null;
+
+        // The taskType is a vault PATH segment (§9) — an invalid one makes the record
+        // untrustworthy; skip it (null) rather than aborting the caller's loop.
+        string validatedTaskType;
+        try
+        {
+            validatedTaskType = TaskTypeNames.EnsureValid(TryGetString(root, "taskType") ?? taskType);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+
+        RequestStatus status;
+        try { status = RequestVocabulary.ParseStatus(TryGetString(root, "status")); }
+        catch (ArgumentException) { status = RequestStatus.Requested; }
+
+        string priority;
+        try { priority = RequestVocabulary.NormalizePriority(TryGetString(root, "priority")); }
+        catch (ArgumentException) { priority = "normal"; }
+
+        var createdAt = TryGetTimestamp(root, "createdAt") ?? DateTimeOffset.MinValue;
+
+        var source = new RequestSource("manual", null, null);
+        if (root.TryGetProperty("source", out var sourceNode) &&
+            sourceNode.ValueKind == JsonValueKind.Object)
+        {
+            source = new RequestSource(
+                TryGetString(sourceNode, "kind") ?? "manual",
+                TryGetString(sourceNode, "reference"),
+                TryGetString(sourceNode, "url"));
+        }
+
+        var participants = new List<string>();
+        if (root.TryGetProperty("participants", out var participantsNode) &&
+            participantsNode.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var element in participantsNode.EnumerateArray())
+                if (element.ValueKind == JsonValueKind.String)
+                    participants.Add(element.GetString()!);
+        }
+
+        return new RequestRecord(
+            id,
+            validatedTaskType,
+            TryGetString(root, "externalId"),
+            source,
+            createdAt,
+            status,
+            priority,
+            TryGetString(root, "subject") ?? string.Empty,
+            participants,
+            fallbackDataPath);
+    }
+
+    internal static string? TryGetString(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var node) && node.ValueKind == JsonValueKind.String
+            ? node.GetString()
+            : null;
+
+    private static DateTimeOffset? TryGetTimestamp(JsonElement element, string property) =>
+        TryGetString(element, property) is { } raw &&
+        DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsed)
+            ? parsed
+            : null;
+}
+
+/// <summary>
+/// <c>request.md</c> serialization (§3.4): human/LLM-readable description with the
+/// metadata header, the body and (empty in 10B — attachments land in 10E) the
+/// attachments section.
+/// </summary>
+public static class RequestDescriptionFile
+{
+    public static string Serialize(RequestRecord record, string? body)
+    {
+        var sb = new StringBuilder();
+        sb.Append("# Request ").Append(record.Id).Append('\n').Append('\n');
+        sb.Append("- **Type:** ").Append(record.TaskType).Append('\n');
+        if (record.Participants.Count > 0)
+            sb.Append("- **From:** ").Append(string.Join(", ", record.Participants)).Append('\n');
+        sb.Append("- **Subject:** ").Append(record.Subject).Append('\n');
+        sb.Append("- **Received:** ")
+          .Append(record.CreatedAt.ToString("O", CultureInfo.InvariantCulture)).Append('\n');
+        sb.Append('\n').Append("## Body").Append('\n').Append('\n');
+        sb.Append(string.IsNullOrWhiteSpace(body) ? "_(no description)_" : body.Trim()).Append('\n');
+        return sb.ToString();
+    }
+}
+
+/// <summary>
+/// <c>action-NN.md</c> serialization (§3.6): YAML frontmatter (id/skill/status/
+/// approvedAt/executedAt) + Summary + Payload (fenced YAML block) + Result sections.
+/// </summary>
+public static class RequestActionFile
+{
+    public static string Serialize(RequestActionRecord action)
+    {
+        var sb = new StringBuilder();
+        sb.Append("---\n");
+        sb.Append("id: ").Append(action.Id).Append('\n');
+        sb.Append("skill: ").Append(Frontmatter.Quote(action.Skill)).Append('\n');
+        sb.Append("status: ").Append(RequestVocabulary.ToWire(action.Status)).Append('\n');
+        sb.Append("approvedAt: ").Append(FormatTimestamp(action.ApprovedAt)).Append('\n');
+        sb.Append("executedAt: ").Append(FormatTimestamp(action.ExecutedAt)).Append('\n');
+        sb.Append("---\n");
+        sb.Append('\n').Append("## Summary").Append('\n');
+        sb.Append(string.IsNullOrWhiteSpace(action.Summary) ? "_(no summary)_" : action.Summary.Trim()).Append('\n');
+        sb.Append('\n').Append("## Payload").Append('\n');
+        if (string.IsNullOrWhiteSpace(action.Payload))
+        {
+            sb.Append("_(no payload)_").Append('\n');
+        }
+        else
+        {
+            sb.Append("```yaml").Append('\n').Append(action.Payload.Trim()).Append('\n').Append("```").Append('\n');
+        }
+        sb.Append('\n').Append("## Result").Append('\n');
+        sb.Append(string.IsNullOrWhiteSpace(action.Result) ? "<!-- Filled in by the Executor after execution -->" : action.Result.Trim()).Append('\n');
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Parses a durable <c>action-NN.md</c>. Tolerant: missing frontmatter falls back to
+    /// the file-name id; unknown status → proposed; sections are extracted by heading.
+    /// </summary>
+    public static RequestActionRecord Parse(string content, string fallbackId)
+    {
+        var (fields, body) = Frontmatter.Parse(content);
+        var id = Frontmatter.Get(fields, "id") ?? fallbackId;
+
+        RequestActionStatus status;
+        try { status = RequestVocabulary.ParseActionStatus(Frontmatter.Get(fields, "status")); }
+        catch (ArgumentException) { status = RequestActionStatus.Proposed; }
+
+        return new RequestActionRecord(
+            id,
+            Frontmatter.Get(fields, "skill") ?? "unknown",
+            status,
+            ExtractSection(body, "Summary"),
+            ExtractPayload(body),
+            ParseTimestamp(Frontmatter.Get(fields, "approvedAt")),
+            ParseTimestamp(Frontmatter.Get(fields, "executedAt")),
+            ExtractSection(body, "Result"));
+    }
+
+    /// <summary>Builds the action file id (<c>action-01</c>) for action number NN.</summary>
+    public static string BuildId(int actionNumber) =>
+        string.Create(CultureInfo.InvariantCulture, $"action-{actionNumber.ToString().PadLeft(2, '0')}");
+
+    /// <summary>
+    /// Extracts the <c>## {name}</c> section text from an action-file body (up to the
+    /// next heading or end); the placeholder markers and the executor comment are
+    /// normalized to null.
+    /// </summary>
+    private static string? ExtractSection(string body, string name)
+    {
+        var lines = body.Replace("\r\n", "\n").Split('\n');
+        var header = "## " + name;
+        var found = false;
+        var section = new List<string>();
+        foreach (var line in lines)
+        {
+            if (!found)
+            {
+                if (line.Trim().Equals(header, StringComparison.Ordinal))
+                    found = true;
+                continue;
+            }
+            if (line.StartsWith("## ", StringComparison.Ordinal))
+                break;
+            section.Add(line);
+        }
+        if (!found)
+            return null;
+
+        var text = string.Join("\n", section).Trim();
+        return text is "" or "_(no summary)_" or "_(no payload)_" or
+               "<!-- Filled in by the Executor after execution -->"
+            ? null
+            : text;
+    }
+
+    /// <summary>Extracts the fenced YAML block under <c>## Payload</c> (fences stripped).</summary>
+    private static string? ExtractPayload(string body)
+    {
+        var section = ExtractSection(body, "Payload");
+        if (section is null)
+            return null;
+
+        var lines = section.Split('\n');
+        if (lines.Length >= 2 &&
+            lines[0].TrimStart().StartsWith("```", StringComparison.Ordinal) &&
+            lines[^1].Trim() == "```")
+            return string.Join("\n", lines[1..^1]).Trim();
+        return section;
+    }
+
+    private static string FormatTimestamp(DateTimeOffset? value) =>
+        value?.ToString("O", CultureInfo.InvariantCulture) ?? "null";
+
+    private static DateTimeOffset? ParseTimestamp(string? value) =>
+        string.IsNullOrWhiteSpace(value) || value == "null"
+            ? null
+            : DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture,
+                  DateTimeStyles.RoundtripKind, out var parsed)
+                ? parsed
+                : null;
+}
+
+/// <summary>
+/// <c>log.jsonl</c> line serialization (§3.7): one compact JSON object per line,
+/// camelCase, null fields omitted (the worklog JSONL policy).
+/// </summary>
+public static class RequestLogLine
+{
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    public static string Serialize(RequestLogEvent evt) => JsonSerializer.Serialize(evt, Options);
+
+    /// <summary>Parses one line (null when unusable — a half-written line fails here
+    /// and is truncated on the next write access, §6.10).</summary>
+    public static RequestLogEvent? Parse(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+            return null;
+        try
+        {
+            var evt = JsonSerializer.Deserialize<RequestLogEvent>(line, Options);
+            return evt is null || evt.At == default || string.IsNullOrWhiteSpace(evt.Event)
+                ? null
+                : evt;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+}
+
+/// <summary>
+/// Request pipeline configuration (§6.9 layering: appsettings defaults &lt; user
+/// config.json &lt; env <c>requests__*</c>).
+/// </summary>
+public sealed record RequestOptions
+{
+    /// <summary>
+    /// Config-gated E2E seam (§13, <c>voicetodo:e2e</c> precedent): when true,
+    /// <c>POST /api/requests/{id}/propose</c> and <c>/execute</c> expose the
+    /// deterministic proposer/executor path so the QA harness can run the whole
+    /// pipeline without models or adapters. DEFAULT FALSE — production config never
+    /// enables it.
+    /// </summary>
+    public bool E2eEnabled { get; init; }
+
+    public static RequestOptions Bind(IConfiguration configuration)
+    {
+        var options = new RequestOptions();
+        var section = configuration.GetSection("requests:e2e");
+        if (bool.TryParse(section["enabled"], out var enabled) && enabled)
+            options = options with { E2eEnabled = true };
+        return options;
+    }
+}

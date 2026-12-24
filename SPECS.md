@@ -536,14 +536,17 @@ CREATE TABLE counters (
 
 -- Phase 10 (schema v7): request pipeline & skills (§6.10)
 CREATE TABLE requests (
-  id TEXT PRIMARY KEY, task_type TEXT NOT NULL, path TEXT NOT NULL,
+  id TEXT NOT NULL, task_type TEXT NOT NULL, path TEXT NOT NULL,
   external_id TEXT, status TEXT NOT NULL,       -- requested | proposed | approved | completed | rejected | failed
-  priority TEXT, subject TEXT, created_at TEXT, updated_at TEXT
+  priority TEXT, subject TEXT, created_at TEXT, updated_at TEXT,
+  PRIMARY KEY (task_type, id)                   -- the sequence is per task type per day (§6.10): id alone is NOT unique
 );
 CREATE TABLE request_actions (
-  id TEXT PRIMARY KEY, request_id TEXT REFERENCES requests(id),
+  id TEXT NOT NULL, task_type TEXT NOT NULL, request_id TEXT NOT NULL,
   skill TEXT NOT NULL, status TEXT NOT NULL,    -- proposed | approved | rejected | executed | failed
-  summary TEXT, approved_at TEXT, executed_at TEXT, outcome TEXT
+  summary TEXT, approved_at TEXT, executed_at TEXT, outcome TEXT,
+  PRIMARY KEY (task_type, request_id, id),      -- action-NN is unique only within a request
+  FOREIGN KEY (task_type, request_id) REFERENCES requests(task_type, id)
 );
 CREATE TABLE skills (
   name TEXT PRIMARY KEY, path TEXT NOT NULL, purpose TEXT, when_to_use TEXT,
@@ -1030,6 +1033,7 @@ Eva/
 | **Counter tiles count the `01-Requests` backlog (Phase 10, §5.6)** | User decision 2026-12-24: counter policy follows the number of pointer files in the task type's `01-Requests` folder — one source of truth, no drift between "unread" (Graph aggregate) and "awaiting processing" (pipeline). Adapters still fetch per item (graph/jira); the tile is derived from the vault, not from a separate aggregate query. Semantic change vs. Phase 9 (mail tile was `unreadItemCount`): a mail stops counting once proposed, and a failed adapter shows the last known backlog stale |
 | **Roadmap renumbered: Phase 10 = Requests pipeline & skills, JIRA → 11, Polish → 12 (Phase 10)** | The pipeline lands before JIRA so JIRA becomes the first config-driven adapter — proving §6.10's extensibility criterion (new task type = `config.json` + `Skill.md`, no code) with a real source. Phase 10 is cross-platform (Linux-verified with mock/fake adapters); real Graph/Jira traffic is Windows-verified in Phase 11 |
 | **Incoming attachments enter the vault early, with limits + path validation (Phase 10, §6.10/§15 risk 14)** | User decision 2026-12-24: attachments (SPECS2 §3.4.1) ship with the pipeline, not deferred — sanitized names, `-1`/`-2` collision suffixes, per-type size limit (default 25 MB → placeholder note), executor-side path validation (no traversal/absolute/`..`), permanent audit record. Privacy line kept explicit: §6.1 RAM-only stays scoped to screen captures and microphone audio; incoming attachments are user data like any vault record |
+| **Request cache keys are composite `(task_type, id)` — §6.7 sketch corrected (Phase 10, §6.7/§6.10)** | The §6.7 v7 sketch had `requests.id TEXT PRIMARY KEY` (global uniqueness), but the binding file contract allocates the sequence **per task type per day** (SPECS2 §3.2; §6.10) — the same `yyyy-MM-dd-#####` id can exist under two task types, and `action-NN` ids are unique only within a request. The file contract wins: `requests` is keyed `PRIMARY KEY (task_type, id)`, `request_actions` keyed `(task_type, request_id, id)` with a composite FK, and the API routes carry the type (`/api/requests/{taskType}/{id}…`). The vault layout is unchanged and the cache stays disposable/rebuildable — only the mirror's key follows the namespace the vault actually uses |
 
 ---
 

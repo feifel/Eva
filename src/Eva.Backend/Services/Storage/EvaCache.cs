@@ -29,8 +29,14 @@ public sealed class EvaCache : IDisposable
     ///     model identity never re-embeds. §6.7 index identity (model/revision/SHA/dims)
     ///     lives in the `settings` table (`wiki_embeddings_identity`); a mismatch clears
     ///     ALL vectors so old and new never mix.
+    /// 6 = Phase 8/9: `counters` gains `source` (who produced the value).
+    /// 7 = Phase 10B (Request pipeline, §6.10): `requests`, `request_actions` and
+    ///     `skills` land — the cache mirror of the request pipeline (pointer workflow
+    ///     folders + data folders + vault skill contracts). Additive: the legacy
+    ///     proposal mirrors (`wiki_inbox`, `voice_proposals`, `todo_actions`) are only
+    ///     RETIRED in Phase 10D — 10B ships alongside them untouched.
     /// </summary>
-    public const int SchemaVersion = 6;
+    public const int SchemaVersion = 7;
 
     public string ConnectionString { get; }
 
@@ -109,6 +115,11 @@ public sealed class EvaCache : IDisposable
                 add.CommandText = "ALTER TABLE counters ADD COLUMN source TEXT;";
                 await add.ExecuteNonQueryAsync(ct);
             }
+            // v7 (Phase 10B, §6.10): `requests`/`request_actions`/`skills` are pure
+            // ADDITIVE tables — they arrive through SchemaStatements (IF NOT EXISTS) on
+            // every initialization, so a pre-existing v6 database needs no reshaping.
+            // The legacy proposal mirrors are retired in Phase 10D, NOT here (10B is
+            // additive: Todo/Wiki/voice stores stay untouched).
 
             await using var set = conn.CreateCommand();
             set.CommandText = $"PRAGMA user_version = {SchemaVersion};";
@@ -493,6 +504,76 @@ public sealed class EvaCache : IDisposable
         WikiEntriesAuSql,
     ];
 
+    // -- request pipeline schema (v7, Phase 10B, §6.10) ---------------------------------------
+    //    Columns EXACTLY per the §6.7 schema-v7 block: the cache mirror of the request
+    //    pipeline (vault = source of truth; every row maps to a durable record id and is
+    //    regenerated from the vault). Additive — no legacy table is touched (the mirrors
+    //    are retired in Phase 10D). No FTS over requests in 10B (the §6.10 surfaces are
+    //    stage views over the workflow pointers, not free-text search).
+
+    /// <summary>§6.7 v7: the request table (id/task_type/path/external_id/status/
+    /// priority/subject/created_at/updated_at). The key is COMPOSITE (task_type, id):
+    /// §6.10/SPECS2 §3.2 allocate the sequence per task type per day, so the same
+    /// <c>yyyy-MM-dd-#####</c> id can exist under two task types — id alone is NOT
+    /// globally unique (see §16 decision log).</summary>
+    private const string RequestsTableSql = """
+        CREATE TABLE IF NOT EXISTS requests (
+          id TEXT NOT NULL, task_type TEXT NOT NULL, path TEXT NOT NULL,
+          external_id TEXT, status TEXT NOT NULL,
+          priority TEXT, subject TEXT, created_at TEXT, updated_at TEXT,
+          PRIMARY KEY (task_type, id)
+        );
+        """;
+
+    private const string RequestsTaskTypeSql = """
+        CREATE INDEX IF NOT EXISTS idx_requests_task_type ON requests(task_type);
+        """;
+
+    private const string RequestsStatusSql = """
+        CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
+        """;
+
+    /// <summary>§6.7 v7: pipeline actions of a request (skill/status/summary/
+    /// approved_at/executed_at/outcome). Keyed (task_type, request_id, id) — the
+    /// action id <c>action-NN</c> is unique only WITHIN a request (and request ids
+    /// only within a task type), so the key must carry the full namespace.</summary>
+    private const string RequestActionsTableSql = """
+        CREATE TABLE IF NOT EXISTS request_actions (
+          id TEXT NOT NULL, task_type TEXT NOT NULL, request_id TEXT NOT NULL,
+          skill TEXT NOT NULL, status TEXT NOT NULL,
+          summary TEXT, approved_at TEXT, executed_at TEXT, outcome TEXT,
+          PRIMARY KEY (task_type, request_id, id),
+          FOREIGN KEY (task_type, request_id) REFERENCES requests(task_type, id)
+        );
+        """;
+
+    private const string RequestActionsRequestSql = """
+        CREATE INDEX IF NOT EXISTS idx_request_actions_request_id ON request_actions(request_id);
+        """;
+
+    /// <summary>§6.7 v7: vault skill contracts (<c>skills/&lt;Name&gt;/Skill.md</c>).</summary>
+    private const string SkillsTableSql = """
+        CREATE TABLE IF NOT EXISTS skills (
+          name TEXT PRIMARY KEY, path TEXT NOT NULL, purpose TEXT, when_to_use TEXT,
+          task_types TEXT, implemented_by TEXT NOT NULL
+        );
+        """;
+
+    /// <summary>
+    /// The complete v7 request-pipeline statement set — referenced from
+    /// <see cref="SchemaStatements"/> (fresh databases) and available for a future
+    /// explicit migration (all statements are IF NOT EXISTS, so re-running is safe).
+    /// </summary>
+    public static IReadOnlyList<string> RequestSchemaStatements { get; } =
+    [
+        RequestsTableSql,
+        RequestsTaskTypeSql,
+        RequestsStatusSql,
+        RequestActionsTableSql,
+        RequestActionsRequestSql,
+        SkillsTableSql,
+    ];
+
     /// <summary>
     /// §6.7 "SQLite cache schema draft (v1)". Cache artifacts only — every row maps to a
     /// durable vault record id and can be regenerated from the vault.
@@ -706,6 +787,11 @@ public sealed class EvaCache : IDisposable
         """
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
         """,
+        // -- request pipeline (v7, Phase 10B, §6.10) ---------------------------------
+        //    Additive cache mirror of the request pipeline: requests (data folders),
+        //    request_actions (action-NN.md files) and skills (vault skill contracts).
+        //    Shared definition with a future explicit migration (IF NOT EXISTS).
+        ..RequestSchemaStatements,
         // -- vault reconciliation support (cache artifact; not part of §6.7 draft
         //    but explicitly anticipated by it: "per-record source hash/revision") ---
         """

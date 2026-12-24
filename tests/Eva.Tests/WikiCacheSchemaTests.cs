@@ -123,7 +123,8 @@ public sealed class WikiCacheSchemaTests : IDisposable
         await using var version = conn.CreateCommand();
         version.CommandText = "PRAGMA user_version;";
         Assert.Equal(EvaCache.SchemaVersion, (long)(await version.ExecuteScalarAsync() ?? 0L));
-        Assert.Equal(6, EvaCache.SchemaVersion);
+        // 7 = Phase 10B request pipeline (§6.10: requests/request_actions/skills).
+        Assert.Equal(7, EvaCache.SchemaVersion);
 
         // The migrated table works end-to-end: a fresh write is FTS-searchable immediately.
         var repo = new WikiRepository(cache);

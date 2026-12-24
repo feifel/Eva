@@ -1,0 +1,85 @@
+namespace Eva.Backend.Api;
+
+/// <summary>POST /api/requests body (manual intake, §6.10).</summary>
+public sealed record RequestCreateDto(
+    string TaskType,
+    string Subject,
+    string? Body,
+    string? Priority,
+    string? ExternalId,
+    IReadOnlyList<string>? Participants);
+
+/// <summary>POST /api/requests/{id}/approve body — <see cref="Actions"/> is the approved
+/// SUBSET (null/empty = all proposed actions).</summary>
+public sealed record RequestApproveDto(IReadOnlyList<string>? Actions);
+
+/// <summary>PATCH /api/requests/{id}/actions/{actionId} body (refine — rewrite of
+/// action-NN.md).</summary>
+public sealed record RequestActionRefineDto(string? Summary, string? Payload);
+
+/// <summary>E2E seam body (POST /api/requests/{id}/propose, <c>requests:e2e</c> gated):
+/// deterministic proposal actions; null/empty = one <c>NoAction</c> default.</summary>
+public sealed record RequestE2eProposeDto(IReadOnlyList<RequestE2eActionDto>? Actions);
+
+/// <summary>One E2E proposal action.</summary>
+public sealed record RequestE2eActionDto(string? Skill, string? Summary, string? Payload);
+
+/// <summary>GET /api/requests list item.</summary>
+public sealed record RequestDto(
+    string Id,
+    string TaskType,
+    string? ExternalId,
+    string Status,
+    string? Priority,
+    string? Subject,
+    string? CreatedAt,
+    string? UpdatedAt,
+    IReadOnlyList<RequestActionSummaryDto> Actions);
+
+/// <summary>Action summary embedded in the list view.</summary>
+public sealed record RequestActionSummaryDto(
+    string Id,
+    string Skill,
+    string Status,
+    string? Summary,
+    string? ApprovedAt,
+    string? ExecutedAt);
+
+/// <summary>GET /api/requests/{id} detail — state + actions + the durable event trail.</summary>
+public sealed record RequestDetailDto(
+    string Id,
+    string TaskType,
+    string? ExternalId,
+    string SourceKind,
+    string? SourceReference,
+    string? SourceUrl,
+    string Status,
+    string? Priority,
+    string? Subject,
+    IReadOnlyList<string> Participants,
+    string? CreatedAt,
+    string? UpdatedAt,
+    string? Body,
+    IReadOnlyList<RequestActionDto> Actions,
+    IReadOnlyList<RequestLogEventDto> Log);
+
+/// <summary>One action of the detail view.</summary>
+public sealed record RequestActionDto(
+    string Id,
+    string Skill,
+    string Status,
+    string? Summary,
+    string? Payload,
+    string? ApprovedAt,
+    string? ExecutedAt,
+    string? Result);
+
+/// <summary>One log.jsonl event of the detail view.</summary>
+public sealed record RequestLogEventDto(
+    string At,
+    string Actor,
+    string Event,
+    IReadOnlyList<string>? Actions,
+    string? Action,
+    string? Result,
+    string? Detail);

@@ -77,7 +77,7 @@ public sealed class VaultStore
             await Git.CommitAsync("chore: vault bootstrap (.gitignore, .gitattributes)", ct);
         }
 
-        foreach (var dir in new[] { "wiki", "wiki/inbox", "todos", "conversations", "worklog", "transcripts", "settings", "attachments" })
+        foreach (var dir in new[] { "wiki", "wiki/inbox", "todos", "conversations", "worklog", "transcripts", "settings", "attachments", "requests", "skills" })
             Directory.CreateDirectory(Path.Combine(RootPath, dir));
     }
 
@@ -243,6 +243,7 @@ public sealed class VaultStore
 
             // Atomic: temp file + rename into place, then drop the source — the single
             // commit below covers BOTH paths (add -A sees the rename as delete+add).
+            Directory.CreateDirectory(Path.GetDirectoryName(targetFull)!);
             var tmp = Path.Combine(
                 Path.GetDirectoryName(targetFull)!,
                 $"{Path.GetFileName(targetFull)}.{Guid.NewGuid():N}.tmp");

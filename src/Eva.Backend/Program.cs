@@ -11,6 +11,7 @@ using Eva.Backend.Services.M365;
 using Eva.Backend.Services.Secrets;
 using Eva.Backend.Services.Models;
 using Eva.Backend.Services.Processes;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
@@ -316,6 +317,27 @@ try
         sp.GetRequiredService<ILlmProvider>(),
         sp.GetRequiredService<WikiService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiDraftService>()));
+
+    // -- Request pipeline core (§6.10, Phase 10B) ---------------------------------------------------
+    //    The in-process state machine over the SPECS2 file contract: pointer workflow
+    //    folders (01/02/03) + per-request data folders (metadata.json/request.md/
+    //    log.jsonl/action-NN.md) in the Git vault — vault-first, one commit per
+    //    transition, atomic-rename pointer moves. ADDITIVE: the legacy proposal stores
+    //    (todo actions:/wiki inbox/voice proposals) stay untouched until the 10D
+    //    switch-over. No adapters, no proposer LLM, no executor handlers yet (10C+) —
+    //    the config-gated requests:e2e seam (DEFAULT OFF, §13) exposes the deterministic
+    //    propose/execute path so the pipeline is testable/demoable without models.
+    builder.Services.AddSingleton(sp => RequestOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<RequestRepository>();
+    builder.Services.AddSingleton(sp => new RequestVaultStore(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestVaultStore>()));
+    builder.Services.AddSingleton(sp => new RequestPipelineService(
+        sp.GetRequiredService<RequestVaultStore>(),
+        sp.GetRequiredService<RequestRepository>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<RequestOptions>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestPipelineService>()));
 
     // -- Wiki embeddings (§6.7 contract, Phase 6 Unit 2) -------------------------------------------
     //    DEFAULT OFF — matches the vision:enabled=false precedent (§13: the app runs

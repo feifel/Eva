@@ -43,6 +43,9 @@ public sealed class VaultCacheBuilder
         var voiceProposals = 0;
         var wikiEntries = 0;
         var wikiInbox = 0;
+        var requests = 0;
+        var requestActions = 0;
+        var skills = 0;
         var settingsCount = 0;
         var recordsHashed = 0;
 
@@ -73,6 +76,9 @@ public sealed class VaultCacheBuilder
                      "worklog_entries", "segments", "messages", "conversations",
                      "todo_actions", "todos", "voice_proposals", "transcripts",
                      "wiki_entries", "wiki_inbox", "templates", "record_hashes",
+                     // v7 request pipeline (§6.10): children first — request_actions has
+                     // an FK onto requests, which FK enforcement rejects otherwise.
+                     "request_actions", "requests", "skills",
                  })
         {
             await using var wipe = conn.CreateCommand();
@@ -466,6 +472,204 @@ public sealed class VaultCacheBuilder
             recordsHashed++;
         }
 
+        // -- requests/<Type>/Data/yyyy/MM/dd/#####/ (Phase 10B, §6.10) ----------------------
+        //    The request pipeline mirror: one row per data folder (metadata.json = current
+        //    state) + one row per action-NN.md + the hash rows for external-change
+        //    detection. Status derivation: the POINTER's location IS the status (§6.10) —
+        //    a pointer in 01/02/03 wins; terminal states (no pointer) come from
+        //    metadata.json. Data folders without a parseable metadata.json are skipped
+        //    (the cache never sinks the vault, §6.7).
+        var requestsRoot = Path.Combine(_vault.RootPath, "requests");
+        if (Directory.Exists(requestsRoot))
+        {
+            foreach (var taskTypeDir in Directory.EnumerateDirectories(requestsRoot).OrderBy(d => d, StringComparer.Ordinal))
+            {
+                var taskType = Path.GetFileName(taskTypeDir);
+
+                // Pointer map: requestId → stage status (01→requested, 02→proposed,
+                // 03→approved; action pointers map onto their request).
+                var pointerStatus = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var (folder, status) in new[]
+                         {
+                             ("01-Requests", "requested"),
+                             ("02-AiActionProposals", "proposed"),
+                             ("03-ApprovedActions", "approved"),
+                         })
+                {
+                    var pointerDir = Path.Combine(taskTypeDir, "Workflow", folder);
+                    if (!Directory.Exists(pointerDir))
+                        continue;
+                    foreach (var pointer in Directory.EnumerateFiles(pointerDir, "*.ptr"))
+                    {
+                        var stem = Path.GetFileNameWithoutExtension(pointer);
+                        var actionIdx = stem.IndexOf("-action-", StringComparison.Ordinal);
+                        if (actionIdx > 0)
+                            stem = stem[..actionIdx];
+                        if (Eva.Backend.Services.Requests.RequestIds.IsValid(stem))
+                            pointerStatus[stem] = status;
+                    }
+                }
+
+                var dataRoot = Path.Combine(taskTypeDir, "Data");
+                if (!Directory.Exists(dataRoot))
+                    continue;
+
+                foreach (var dateDir in Directory.EnumerateDirectories(dataRoot).OrderBy(d => d, StringComparer.Ordinal))
+                foreach (var monthDir in Directory.EnumerateDirectories(dateDir).OrderBy(d => d, StringComparer.Ordinal))
+                foreach (var dayDir in Directory.EnumerateDirectories(monthDir).OrderBy(d => d, StringComparer.Ordinal))
+                foreach (var dataFolder in Directory.EnumerateDirectories(dayDir).OrderBy(d => d, StringComparer.Ordinal))
+                {
+                    // The folder name is the 5-digit SEQUENCE (id[11..]) — the full id
+                    // (yyyy-MM-dd-#####) lives in metadata.json, not in the folder name.
+                    var folderName = Path.GetFileName(dataFolder);
+                    if (folderName.Length != Eva.Backend.Services.Requests.RequestIds.SequenceWidth ||
+                        !int.TryParse(folderName, out _))
+                        continue;
+
+                    var metadataPath = Path.Combine(dataFolder, "metadata.json");
+                    if (!File.Exists(metadataPath))
+                        continue;
+
+                    string metadataText;
+                    try { metadataText = await File.ReadAllTextAsync(metadataPath, ct); }
+                    catch (IOException) { continue; }
+
+                    var relativeFolder = ToVaultRelative(dataFolder);
+                    var record = Eva.Backend.Services.Requests.RequestMetadataFile.Parse(
+                        metadataText, taskType, relativeFolder);
+
+                    if (record is not null)
+                    {
+                        // The pointer location is authoritative for non-terminal states
+                        // (§6.10); terminal states (no pointer) fall back to metadata.
+                        // Keyed by the FULL request id — the pointer map stores ids, the
+                        // data-folder name is only the sequence.
+                        var status = pointerStatus.GetValueOrDefault(record.Id,
+                            record.Status.ToString().ToLowerInvariant());
+                        await using var cmd = conn.CreateCommand();
+                        cmd.Transaction = tx;
+                        cmd.CommandText = """
+                            INSERT OR REPLACE INTO requests(id, task_type, path, external_id, status,
+                                priority, subject, created_at, updated_at)
+                            VALUES ($id, $taskType, $path, $externalId, $status,
+                                    $priority, $subject, $created, $updated);
+                            """;
+                        cmd.Parameters.AddWithValue("$id", record.Id);
+                        cmd.Parameters.AddWithValue("$taskType", taskType);
+                        cmd.Parameters.AddWithValue("$path", relativeFolder);
+                        AddParam(cmd, "$externalId", record.ExternalId);
+                        cmd.Parameters.AddWithValue("$status", status);
+                        AddParam(cmd, "$priority", record.Priority);
+                        AddParam(cmd, "$subject", record.Subject);
+                        cmd.Parameters.AddWithValue("$created",
+                            record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+                        cmd.Parameters.AddWithValue("$updated",
+                            File.GetLastWriteTimeUtc(metadataPath).ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+                        await cmd.ExecuteNonQueryAsync(ct);
+                        requests++;
+
+                        await SetHashAsync(ToVaultRelative(metadataPath), metadataText);
+                        recordsHashed++;
+
+                        foreach (var optional in new[] { "request.md", "proposal.md", "log.jsonl" })
+                        {
+                            var optionalPath = Path.Combine(dataFolder, optional);
+                            if (File.Exists(optionalPath))
+                            {
+                                await SetHashAsync(ToVaultRelative(optionalPath),
+                                    await File.ReadAllTextAsync(optionalPath, ct));
+                                recordsHashed++;
+                            }
+                        }
+
+                        // action-NN.md files (the pipeline actions, §6.10) — only for a
+                        // parseable request: request_actions has an FK onto requests(id).
+                        foreach (var actionFile in Directory.EnumerateFiles(dataFolder, "action-*.md")
+                                     .OrderBy(f => f, StringComparer.Ordinal))
+                        {
+                            string actionText;
+                            try { actionText = await File.ReadAllTextAsync(actionFile, ct); }
+                            catch (IOException) { continue; }
+
+                            var action = Eva.Backend.Services.Requests.RequestActionFile.Parse(
+                                actionText, Path.GetFileNameWithoutExtension(actionFile));
+                            await using var actionCmd = conn.CreateCommand();
+                            actionCmd.Transaction = tx;
+                            actionCmd.CommandText = """
+                                INSERT OR REPLACE INTO request_actions(id, task_type, request_id, skill, status,
+                                    summary, approved_at, executed_at, outcome)
+                                VALUES ($id, $taskType, $requestId, $skill, $status,
+                                        $summary, $approvedAt, $executedAt, $outcome);
+                                """;
+                            actionCmd.Parameters.AddWithValue("$id", action.Id);
+                            actionCmd.Parameters.AddWithValue("$taskType", taskType);
+                            actionCmd.Parameters.AddWithValue("$requestId", record.Id);
+                            actionCmd.Parameters.AddWithValue("$skill", action.Skill);
+                            actionCmd.Parameters.AddWithValue("$status",
+                                Eva.Backend.Services.Requests.RequestVocabulary.ToWire(action.Status));
+                            AddParam(actionCmd, "$summary", action.Summary);
+                            AddParam(actionCmd, "$approvedAt",
+                                action.ApprovedAt?.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+                            AddParam(actionCmd, "$executedAt",
+                                action.ExecutedAt?.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+                            AddParam(actionCmd, "$outcome", action.Result);
+                            await actionCmd.ExecuteNonQueryAsync(ct);
+                            requestActions++;
+
+                            await SetHashAsync(ToVaultRelative(actionFile), actionText);
+                            recordsHashed++;
+                        }
+                    }
+                    else
+                    {
+                        _logger.LogWarning("requests: metadata.json in '{Folder}' is unparseable — request skipped", relativeFolder);
+                    }
+                }
+            }
+        }
+
+        // -- skills/<Name>/Skill.md (Phase 10B mirror, §6.10) ---------------------------------
+        //    The cache mirror of the vault skill contracts (discovery/execution is 10C).
+        //    implemented_by is NOT NULL (§6.7) — a Skill.md without one is skipped.
+        var skillsRoot = Path.Combine(_vault.RootPath, "skills");
+        if (Directory.Exists(skillsRoot))
+        {
+            foreach (var skillDir in Directory.EnumerateDirectories(skillsRoot).OrderBy(d => d, StringComparer.Ordinal))
+            {
+                var skillPath = Path.Combine(skillDir, "Skill.md");
+                if (!File.Exists(skillPath))
+                    continue;
+
+                string skillText;
+                try { skillText = await File.ReadAllTextAsync(skillPath, ct); }
+                catch (IOException) { continue; }
+
+                var (fields, _) = Frontmatter.Parse(skillText);
+                var name = Frontmatter.Get(fields, "name") ?? Path.GetFileName(skillDir);
+                var implementedBy = Frontmatter.Get(fields, "implementedBy", "implemented_by");
+                if (implementedBy is not null)
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = """
+                        INSERT OR REPLACE INTO skills(name, path, purpose, when_to_use, task_types, implemented_by)
+                        VALUES ($name, $path, $purpose, $whenToUse, $taskTypes, $implementedBy);
+                        """;
+                    cmd.Parameters.AddWithValue("$name", name);
+                    cmd.Parameters.AddWithValue("$path", ToVaultRelative(skillPath));
+                    AddParam(cmd, "$purpose", Frontmatter.Get(fields, "purpose"));
+                    AddParam(cmd, "$whenToUse", Frontmatter.Get(fields, "whenToUse", "when_to_use"));
+                    AddParam(cmd, "$taskTypes", Frontmatter.Get(fields, "taskTypes", "task_types"));
+                    cmd.Parameters.AddWithValue("$implementedBy", implementedBy);
+                    await cmd.ExecuteNonQueryAsync(ct);
+                    skills++;
+                }
+
+                await SetHashAsync(ToVaultRelative(skillPath), skillText);
+                recordsHashed++;
+            }
+        }
+
         // -- templates/*.json (durable source per TemplateStore layout) ----------------
         var templateDir = Path.Combine(_vault.RootPath, "templates");
         if (Directory.Exists(templateDir))
@@ -546,12 +750,15 @@ public sealed class VaultCacheBuilder
             "Vault rebuild complete: {Worklog} worklog entries, {Segments} segments, {Todos} todos, " +
             "{TodoActions} todo actions, {Conversations} conversations, {Messages} messages, " +
             "{Transcripts} transcripts, {VoiceProposals} voice proposals, " +
-            "{Wiki} wiki entries, {Inbox} inbox, {Settings} settings",
+            "{Wiki} wiki entries, {Inbox} inbox, {Requests} requests, {RequestActions} request actions, " +
+            "{Skills} skills, {Settings} settings",
             worklogEntries, segments, todos, todoActions, conversations, messages,
-            transcripts, voiceProposals, wikiEntries, wikiInbox, settingsCount);
+            transcripts, voiceProposals, wikiEntries, wikiInbox, requests, requestActions,
+            skills, settingsCount);
 
         return new RebuildResult(worklogEntries, todos, todoActions, conversations, messages,
-            wikiEntries, wikiInbox, settingsCount, recordsHashed, transcripts, voiceProposals);
+            wikiEntries, wikiInbox, settingsCount, recordsHashed, transcripts, voiceProposals,
+            requests, requestActions, skills);
     }
 
     /// <summary>

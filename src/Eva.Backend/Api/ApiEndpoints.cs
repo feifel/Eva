@@ -369,6 +369,11 @@ public static class ApiEndpoints
         // Actions: proposal attach + the single execution path ("Do it" / chat confirm) (§6.8).
         api.MapActionEndpoints();
 
+        // Requests: pipeline state machine — list/detail, manual intake, ReviewApp
+        // transitions (approve subset / reject / refine) + the requests:e2e seam (§6.10,
+        // Phase 10B). The legacy proposal stores stay untouched until the 10D switch-over.
+        api.MapRequestEndpoints();
+
         return app;
     }
 

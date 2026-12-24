@@ -116,4 +116,10 @@ public sealed record RebuildResult(
     /// <summary>Transcripts imported from voice/transcripts/*.jsonl (Phase 5 Unit 2).</summary>
     int Transcripts = 0,
     /// <summary>Voice proposals imported from voice/proposals.json (Phase 5 Unit 2).</summary>
-    int VoiceProposals = 0);
+    int VoiceProposals = 0,
+    /// <summary>Requests imported from requests/&lt;Type&gt;/Data/…/metadata.json (Phase 10B).</summary>
+    int Requests = 0,
+    /// <summary>Pipeline actions imported from action-NN.md files (Phase 10B).</summary>
+    int RequestActions = 0,
+    /// <summary>Skills imported from skills/&lt;Name&gt;/Skill.md (Phase 10B).</summary>
+    int Skills = 0);
