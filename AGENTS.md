@@ -322,7 +322,12 @@ yourself.
   xUnit passed / 15 skipped; harness 89 pass / 3 skip.
   **Verified by the user on real Graph:** mail and Teams unread counters show plausible
   values. Not yet verified: popup on token expiry, M365 chat, drafts. No local API key
-  (user-accepted for this test mode). Linux not re-run since this change.
+  (user-accepted for this test mode).
+  **Linux re-verification (2026-12-24):** build 0/0; xUnit **988 passed / 0 failed /
+  22 skipped** (all Windows-only); harness `tokenmode-linux` **70 pass / 0 fail /
+  5 skip — QA PASS** (the tokenmode popup driver is Windows-only by design; the
+  endpoint's API surface is covered by `M365TestTokenTests` + the existing
+  `m365-default-off` check). No sidecar changes.
 - **Linux re-verification of Phases 8+9 (2026-12-23):** build 0/0; xUnit **974 passed /
   0 failed / 22 skipped** (all Windows-only, incl. the new `WindowsCaptureRealTests`);
   sidecar pytest 18 passed (ffmpeg-missing fix is Linux-neutral). Harness first run
