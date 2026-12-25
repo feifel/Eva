@@ -109,7 +109,7 @@ public sealed class VoiceApiTests
         Assert.Equal(HttpStatusCode.OK, stop.StatusCode);
         var transcript = await stop.Content.ReadFromJsonAsync<TranscriptionResult>();
         Assert.Equal("fake sidecar transcript", transcript!.Text);
-        Assert.Equal("en", transcript.Language);
+        Assert.Equal("auto", transcript.Language); // STT default (Wave 1 addendum)
         Assert.Equal(1.23, transcript.DurationSeconds);
 
         var after = await _client.GetFromJsonAsync<VoiceStateDto>("/api/voice/state");
@@ -188,7 +188,7 @@ public sealed class VoiceApiTests
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var root = doc.RootElement;
         Assert.Equal("fake sidecar transcript", root.GetProperty("text").GetString());
-        Assert.Equal("en", root.GetProperty("language").GetString());
+        Assert.Equal("auto", root.GetProperty("language").GetString()); // STT default (Wave 1 addendum)
         Assert.Equal(1.23, root.GetProperty("duration_s").GetDouble());
     }
 

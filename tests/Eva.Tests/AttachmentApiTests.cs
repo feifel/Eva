@@ -347,7 +347,7 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("fake sidecar transcript", body.GetProperty("text").GetString()); // FakeSidecarStub default
-        Assert.Equal("en", body.GetProperty("language").GetString());
+        Assert.Equal("auto", body.GetProperty("language").GetString()); // STT default (Wave 1 addendum)
         Assert.Equal(1.23, body.GetProperty("duration_s").GetDouble());
         // Additive honesty field (2026-12-25): the ● recording of an AUDIBLE fake capture
         // is never flagged silent — the flag exists so a SILENT capture can say so.

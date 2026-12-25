@@ -38,15 +38,19 @@ def test_health_reports_loaded_after_use(client):
 
 # --- GET /v1/models -------------------------------------------------------------
 
-def test_v1_models_lists_voices_and_capabilities(client):
+def test_v1_models_lists_voices_and_capabilities(client, engines):
     r = client.get("/v1/models")
     assert r.status_code == 200
     body = r.json()
     assert body["object"] == "list"
     stt = body["stt"]
-    assert stt["model"] == "large-v3-turbo"
+    # Wave 1: the model label reflects the ACTIVE engine (this fixture injects
+    # the fake) — no hardcoded whisper default anymore.
+    stt_engine, _ = engines
+    assert stt["model"] == stt_engine.model
     assert stt["compute_type"] == "int8"
-    assert "en" in stt["languages"] and "de" in stt["languages"]
+    # Wave 1: "auto" (engine language detection) joined the contract languages.
+    assert {"en", "de", "auto"} <= set(stt["languages"])
     tts = body["tts"]
     voice_ids = {v["id"] for v in tts["voices"]}
     assert {"nina", "omar"} <= voice_ids  # §6.5: EN default + German voice
@@ -74,7 +78,45 @@ def test_transcription_language_de(client):
     assert r.status_code == 200
     body = r.json()
     assert body["language"] == "de"
-    assert "Testtext" in body["text"]  # fake engine honors the language
+    assert "Testtext" in body["text"]
+
+
+def test_transcription_auto_echoes_engine_detection(client, engines):
+    # Wave 1: language="auto" is accepted; when the engine reports a detected
+    # language, the response carries it instead of "auto".
+    stt_engine, _ = engines
+    stt_engine.detected_language = "de"
+    r = client.post("/v1/audio/transcriptions",
+                    files={"file": ("t.wav", make_wav(), "audio/wav")},
+                    data={"language": "auto"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["language"] == "de"
+    assert stt_engine.calls[-1] == (stt_engine.calls[-1][0], "auto")
+
+
+def test_transcription_auto_without_detection_keeps_auto(client, engines):
+    # Honesty: an engine that detected nothing must not invent a language —
+    # the response keeps "auto".
+    stt_engine, _ = engines
+    stt_engine.detected_language = None
+    r = client.post("/v1/audio/transcriptions",
+                    files={"file": ("t.wav", make_wav(), "audio/wav")},
+                    data={"language": "auto"})
+    assert r.status_code == 200
+    assert r.json()["language"] == "auto"
+
+
+def test_transcription_explicit_language_never_reports_detection(client, engines):
+    # A detected language is reported ONLY for "auto" requests — an explicit
+    # en/de must come back verbatim even when the engine "heard" something.
+    stt_engine, _ = engines
+    stt_engine.detected_language = "de"
+    r = client.post("/v1/audio/transcriptions",
+                    files={"file": ("t.wav", make_wav(), "audio/wav")},
+                    data={"language": "en"})
+    assert r.status_code == 200
+    assert r.json()["language"] == "en"  # fake engine honors the language
 
 
 def test_transcription_missing_file_is_4xx(client):

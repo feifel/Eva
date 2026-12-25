@@ -19,8 +19,19 @@ public sealed record VoiceSttOptions
     private static readonly HashSet<string> KnownDevices =
         new(StringComparer.OrdinalIgnoreCase) { "auto", "cuda", "cpu" };
 
+    private static readonly HashSet<string> KnownEngines =
+        new(StringComparer.OrdinalIgnoreCase) { "nemotron", "whisper" };
+
     /// <summary>Requested STT device: <c>auto</c> (default) | <c>cuda</c> | <c>cpu</c>.</summary>
     public string Device { get; init; } = "auto";
+
+    /// <summary>
+    /// STT engine (Wave 1, 2026-12-25): <c>nemotron</c> (default — Nemotron 3.5
+    /// ASR streaming 0.6B, community ONNX export, CPU-only, built-in language
+    /// detection) | <c>whisper</c> (faster-whisper large-v3-turbo fallback).
+    /// Forwarded to the sidecar as <c>EVA_STT_ENGINE</c>.
+    /// </summary>
+    public string Engine { get; init; } = "nemotron";
 
     /// <summary>
     /// Explicit ctranslate2 compute type (<c>int8</c>, <c>float16</c>, …);
@@ -30,10 +41,22 @@ public sealed record VoiceSttOptions
     public string? ComputeType { get; init; }
 
     /// <summary>
-    /// Binds <c>voice:stt</c>. Fail-fast on an unknown device — a typo'd device
-    /// must not surface as a sidecar spawn error minutes later on first use.
-    /// The compute type is passed through as-is (validated by the sidecar
-    /// against ctranslate2's supported set).
+    /// STT default language (§10, Wave 1 addendum 2026-12-25): <c>auto</c>
+    /// (default — the engine detects EN vs DE and the sidecar response reports
+    /// the DETECTED code; validated against
+    /// <see cref="VoiceService.SupportedSttLanguages"/>) | <c>en</c> |
+    /// <c>de</c>. Used whenever a request does not carry an explicit language
+    /// (Talk without a per-recording pick, uploads, attachment transcription,
+    /// Audio→TODO). TTS is NOT affected — it always speaks a concrete language
+    /// (<see cref="VoiceSidecarOptions.DefaultLanguage"/>).
+    /// </summary>
+    public string DefaultLanguage { get; init; } = "auto";
+
+    /// <summary>
+    /// Binds <c>voice:stt</c>. Fail-fast on an unknown device, engine or
+    /// language — a typo'd value must not surface as a sidecar spawn error
+    /// minutes later on first use. The compute type is passed through as-is
+    /// (validated by the sidecar against ctranslate2's supported set).
     /// </summary>
     public static VoiceSttOptions Bind(IConfiguration configuration)
     {
@@ -47,10 +70,30 @@ public sealed record VoiceSttOptions
             throw new InvalidOperationException(
                 $"invalid voice:stt:device '{device}'; supported: auto, cuda, cpu");
 
+        var engine = (section["engine"] ?? string.Empty).Trim();
+        if (engine.Length == 0)
+            engine = "nemotron";
+        else if (!KnownEngines.Contains(engine))
+            throw new InvalidOperationException(
+                $"invalid voice:stt:engine '{engine}'; supported: nemotron, whisper");
+
+        // Wave 1 addendum (2026-12-25): the STT default language — validated
+        // against the sidecar contract's supported list (en/de/auto).
+        var defaultLanguage = (section["defaultLanguage"] ?? string.Empty).Trim();
+        if (defaultLanguage.Length == 0)
+            defaultLanguage = "auto";
+        else if (!VoiceService.SupportedSttLanguages.Contains(defaultLanguage,
+                     StringComparer.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"invalid voice:stt:defaultLanguage '{defaultLanguage}'; " +
+                $"supported: {string.Join(", ", VoiceService.SupportedSttLanguages)}");
+
         var computeType = (section["computeType"] ?? string.Empty).Trim();
         return new VoiceSttOptions
         {
             Device = device.ToLowerInvariant(),
+            Engine = engine.ToLowerInvariant(),
+            DefaultLanguage = defaultLanguage.ToLowerInvariant(),
             ComputeType = computeType.Length == 0 ? null : computeType,
         };
     }

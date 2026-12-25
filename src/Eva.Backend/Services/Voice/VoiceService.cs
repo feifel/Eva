@@ -26,8 +26,17 @@ public sealed record SpeakOutcome(
 /// </summary>
 public sealed class VoiceService
 {
-    /// <summary>Languages the sidecar contract accepts (§10: EN default, DE selectable).</summary>
+    /// <summary>Languages the sidecar contract accepts for TTS (§10: EN default, DE selectable).
+    /// "auto" is an STT-only concept — TTS always speaks a concrete language.</summary>
     public static readonly IReadOnlyList<string> SupportedLanguages = ["en", "de"];
+
+    /// <summary>
+    /// STT languages the sidecar contract accepts (§10: EN default, DE selectable).
+    /// Wave 1 (2026-12-25): <c>auto</c> — the engine detects the language itself
+    /// (Nemotron's language-ID prompt; faster-whisper's native detection) and the
+    /// sidecar response then reports the DETECTED code instead of "auto".
+    /// </summary>
+    public static readonly IReadOnlyList<string> SupportedSttLanguages = ["en", "de", "auto"];
 
     /// <summary>Voices the sidecar exposes (§6.5; Libra-TTS's 8 fixed voices).</summary>
     public static readonly IReadOnlyList<string> KnownVoices =
@@ -53,10 +62,12 @@ public sealed class VoiceService
 
     /// <summary>
     /// STT language selected when the current recording was armed (m10, §6.5
-    /// "configurable"); null → <see cref="DefaultLanguage"/>. Mutated only under
-    /// <see cref="_sessionGate"/>.
+    /// "configurable"); null → <see cref="SttDefaultLanguage"/>. Mutated only
+    /// under <see cref="_sessionGate"/>.
     /// </summary>
     private string? _recordingLanguage;
+
+    private readonly VoiceSttOptions _sttOptions;
 
     public VoiceService(
         IMicrophoneCapture capture,
@@ -64,6 +75,7 @@ public sealed class VoiceService
         VoiceSidecarClient client,
         IAudioPlayback playback,
         VoiceSidecarOptions options,
+        VoiceSttOptions sttOptions,
         ILogger<VoiceService> logger)
     {
         _capture = capture;
@@ -71,6 +83,7 @@ public sealed class VoiceService
         _client = client;
         _playback = playback;
         _options = options;
+        _sttOptions = sttOptions;
         _log = logger;
     }
 
@@ -88,12 +101,23 @@ public sealed class VoiceService
 
     public string DefaultLanguage => _options.DefaultLanguage;
 
+    /// <summary>
+    /// STT default language (Wave 1 addendum, 2026-12-25): <c>auto</c> unless
+    /// configured to <c>en</c>/<c>de</c> (<c>voice:stt:defaultLanguage</c>).
+    /// With <c>auto</c> the engine detects the language and the sidecar
+    /// response reports the DETECTED code. TTS keeps the concrete
+    /// <see cref="DefaultLanguage"/> (en/de only — "auto" is not speakable).
+    /// </summary>
+    public string SttDefaultLanguage => _sttOptions.DefaultLanguage;
+
     // -- Talk flow (§5.2): record → STT → transcript -------------------------------
 
     /// <summary>
     /// Starts microphone capture. <paramref name="language"/> optionally selects the STT
     /// language for the upcoming transcription (m10, §6.5 "configurable"; null →
-    /// <see cref="DefaultLanguage"/>) — validated against the sidecar's supported list.
+    /// <see cref="SttDefaultLanguage"/> — Wave 1 addendum: <c>auto</c> detection by
+    /// default, NOT the shared TTS default) — validated against the sidecar's
+    /// supported list.
     /// Throws <see cref="InvalidOperationException"/> when a recording is already in
     /// progress (the endpoint maps that to 409).
     /// </summary>
@@ -116,7 +140,7 @@ public sealed class VoiceService
             _recordingActive = true;
             _recordingLanguage = string.IsNullOrWhiteSpace(language) ? null : language.Trim();
             _log.LogInformation("voice recording started (cap {Cap}s, language {Language})",
-                VoiceSidecarOptions.RecordCap.TotalSeconds, _recordingLanguage ?? DefaultLanguage);
+                VoiceSidecarOptions.RecordCap.TotalSeconds, _recordingLanguage ?? SttDefaultLanguage);
         }
         finally
         {
@@ -146,7 +170,9 @@ public sealed class VoiceService
             if (!_recordingActive)
                 throw new InvalidOperationException("No recording in progress");
             _recordingActive = false;
-            language = _recordingLanguage ?? DefaultLanguage; // m10: per-recording selection
+            // Wave 1 addendum (2026-12-25): no per-recording pick → the STT
+            // default (auto — engine detection), NOT the shared TTS default.
+            language = _recordingLanguage ?? SttDefaultLanguage; // m10: per-recording selection
             _recordingLanguage = null;
             result = await _capture.StopAsync(ct).ConfigureAwait(false);
         }
@@ -207,16 +233,19 @@ public sealed class VoiceService
         _client.TranscribeAsync(wav.ToArray(), language, ct);
 
     /// <summary>
-    /// On-demand STT of RAM-only audio (the ▾ "Speech to text" attachment seam): the same
-    /// honesty gate as the Talk stop path — a silent attachment surfaces as
-    /// <see cref="TranscriptionResult.Silent"/> (no sidecar call) instead of a misleading
-    /// empty transcript. <paramref name="language"/> null/blank → <see cref="DefaultLanguage"/>.
+    /// On-demand STT of RAM-only audio (the ▾ "Speech to text" attachment seam):
+    /// the same honesty gate as the Talk stop path — a silent attachment
+    /// surfaces as <see cref="TranscriptionResult.Silent"/> (no sidecar call)
+    /// instead of a misleading empty transcript. <paramref name="language"/>
+    /// null/blank → <see cref="SttDefaultLanguage"/> (Wave 1 addendum: auto by
+    /// default — NOT the shared TTS default).
     /// </summary>
     public async Task<TranscriptionResult> TranscribeAudioAsync(
         byte[] wav, string? language, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(wav);
-        var resolvedLanguage = string.IsNullOrWhiteSpace(language) ? DefaultLanguage : language.Trim();
+        var resolvedLanguage = string.IsNullOrWhiteSpace(language)
+            ? SttDefaultLanguage : language.Trim();
 
         var analysis = WavSilence.Analyze(wav);
         if (analysis.IsSilent)
@@ -402,8 +431,10 @@ public sealed class VoiceService
 
     public static void ValidateLanguage(string? language)
     {
-        if (language is not null && !SupportedLanguages.Contains(language.Trim(), StringComparer.OrdinalIgnoreCase))
-            throw new ArgumentException($"unsupported language '{language}'; supported: {string.Join(", ", SupportedLanguages)}");
+        // STT validation (§6.5): "auto" accepted since Wave 1 — the sidecar
+        // detects the language and reports the detected code in the response.
+        if (language is not null && !SupportedSttLanguages.Contains(language.Trim(), StringComparer.OrdinalIgnoreCase))
+            throw new ArgumentException($"unsupported language '{language}'; supported: {string.Join(", ", SupportedSttLanguages)}");
     }
 
     /// <summary>WAV duration from the header (fmt + data chunks); best effort for responses.</summary>

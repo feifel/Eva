@@ -19,7 +19,8 @@ public sealed class AudioTodoSystemAudioTests : IDisposable
 
     private AudioTodoService Service(ScriptedCapture capture) => new(
         capture, new FakeAudioCaptureProvider(), new VoiceSidecarClient(StubVoiceSidecarHost.FixedUrl, _rig.SidecarStub),
-        new VoiceSidecarOptions { PythonPath = "python", AppPath = "app.py" }, new VoiceTodoOptions(),
+        new VoiceSidecarOptions { PythonPath = "python", AppPath = "app.py" }, new VoiceSttOptions(),
+        new VoiceTodoOptions(),
         _rig.Transcripts, _rig.State, _rig.Hub, optIn: new SystemAudioOptIn(_optIn));
 
     private static async Task Until(Func<bool> condition)

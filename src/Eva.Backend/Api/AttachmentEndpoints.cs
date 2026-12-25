@@ -290,7 +290,9 @@ public static class AttachmentEndpoints
                 // writes the audio (or the transcript) to disk. The gated path measures the
                 // energy FIRST — a silent capture (muted mic / wrong default device) answers
                 // {silent:true} instead of a misleading empty transcript (2026-12-25 fix).
-                var transcript = await voice.TranscribeAudioAsync(data, voice.DefaultLanguage, ct)
+                // Wave 1 addendum (2026-12-25): STT language default is auto
+                // (engine detection) — the shared DefaultLanguage stays TTS-only.
+                var transcript = await voice.TranscribeAudioAsync(data, voice.SttDefaultLanguage, ct)
                     .ConfigureAwait(false);
 
                 // §6.1 Wave 3a: transcribing an attachment is a user interaction —

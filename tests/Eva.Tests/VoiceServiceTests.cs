@@ -16,13 +16,15 @@ public sealed class VoiceServiceTests
         IMicrophoneCapture capture,
         FakeSidecarStub stub,
         IAudioPlayback? playback = null,
-        VoiceSidecarOptions? options = null)
+        VoiceSidecarOptions? options = null,
+        VoiceSttOptions? sttOptions = null)
     {
         var host = new StubVoiceSidecarHost();
         var client = new VoiceSidecarClient(_ => Task.FromResult(StubVoiceSidecarHost.FixedUrl), stub);
         return new VoiceService(capture, host, client,
             playback ?? new NoAudioPlayback(),
             options ?? DefaultOptions(),
+            sttOptions ?? new VoiceSttOptions(), // default: auto detection (Wave 1 addendum)
             Microsoft.Extensions.Logging.Abstractions.NullLogger<VoiceService>.Instance);
     }
 
@@ -99,7 +101,7 @@ public sealed class VoiceServiceTests
         var result = await service.StopRecordingAsync();
 
         Assert.Equal("fake sidecar transcript", result.Text);
-        Assert.Equal("en", result.Language); // default language from options
+        Assert.Equal("auto", result.Language); // STT default (Wave 1 addendum): engine detection
         Assert.Equal(1.23, result.DurationSeconds);
         Assert.False(result.Silent); // an audible capture is never flagged
         Assert.False(service.IsRecording);
@@ -158,22 +160,48 @@ public sealed class VoiceServiceTests
 
         Assert.False(result.Silent);
         Assert.Equal("fake sidecar transcript", result.Text);
-        Assert.Equal("en", result.Language); // null → the configured default
+        Assert.Equal("auto", result.Language); // null → the STT default (auto detection)
         Assert.Equal(1, stub.RequestCount);
     }
 
     [Fact]
-    public async Task Stop_UsesConfiguredDefaultLanguage()
+    public async Task Stop_UsesSttDefaultLanguage_WhenConfigured()
     {
         var capture = new SpyMicrophoneCapture();
         var stub = new FakeSidecarStub();
-        var service = MakeService(capture, stub, options: DefaultOptions() with { DefaultLanguage = "de" });
+        // voice:stt:defaultLanguage=de → Talk without a per-recording pick uses it.
+        var service = MakeService(capture, stub,
+            sttOptions: new VoiceSttOptions { DefaultLanguage = "de" });
 
         await service.StartRecordingAsync();
-        await service.StopRecordingAsync();
+        var result = await service.StopRecordingAsync();
 
-        var body = Encoding.UTF8.GetString(Assert.Single(stub.RequestBodies));
-        Assert.Contains("de", body);
+        // The stub echoes the language it received — proof of what reached the sidecar.
+        Assert.Equal("de", result.Language);
+    }
+
+    [Fact]
+    public async Task Stop_SharedTtsDefault_DoesNotLeakIntoStt()
+    {
+        var capture = new SpyMicrophoneCapture();
+        var stub = new FakeSidecarStub();
+        // The shared (TTS) default is "de" but the STT default is auto: Talk
+        // must send "auto" — the two defaults are independent since Wave 1.
+        var service = MakeService(capture, stub,
+            options: DefaultOptions() with { DefaultLanguage = "de" });
+
+        await service.StartRecordingAsync();
+        var result = await service.StopRecordingAsync();
+
+        Assert.Equal("auto", result.Language); // not "de" — no TTS-default leak
+    }
+
+    [Fact]
+    public void SttDefaultLanguage_DefaultsToAuto_AndIsIndependentOfTtsDefault()
+    {
+        var service = MakeService(new SpyMicrophoneCapture(), new FakeSidecarStub());
+        Assert.Equal("auto", service.SttDefaultLanguage);
+        Assert.Equal("en", service.DefaultLanguage); // TTS default unchanged (§10)
     }
 
     /// <summary>
@@ -300,12 +328,19 @@ public sealed class VoiceServiceTests
     [Theory]
     [InlineData("en")]
     [InlineData("de")]
+    [InlineData("auto")] // Wave 1: STT language detection (Nemotron language-ID)
     public void ValidateLanguage_Supported_Pass(string language) =>
         VoiceService.ValidateLanguage(language);
 
     [Fact]
     public void ValidateLanguage_Unsupported_Throws() =>
         Assert.Throws<ArgumentException>(() => VoiceService.ValidateLanguage("fr"));
+
+    [Fact]
+    public void ValidateSpeakInput_RejectsAuto_TtsSpeaksConcreteLanguagesOnly() =>
+        // "auto" is an STT-only concept — TTS always voices a concrete language.
+        Assert.Throws<ArgumentException>(() =>
+            VoiceService.ValidateSpeakInput("hi", null, "auto", null));
 
     [Theory]
     [InlineData(0.5)]

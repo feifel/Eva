@@ -100,7 +100,7 @@ internal sealed class VoiceTodoTestRig : IDisposable
         var client = new VoiceSidecarClient(StubVoiceSidecarHost.FixedUrl, SidecarStub);
         var voiceOptions = new VoiceSidecarOptions { PythonPath = "python", AppPath = "app.py" };
         AudioTodo = new AudioTodoService(
-            capture, capture, client, voiceOptions, captureOptions, Transcripts, State, Hub);
+            capture, capture, client, voiceOptions, new VoiceSttOptions(), captureOptions, Transcripts, State, Hub);
     }
 
     public void Dispose()
@@ -269,7 +269,7 @@ public sealed class VoiceTodoTests
                     async () => await rig.VoiceRepo.SearchTranscriptsAsync("quarterly", 10),
                     h => h.Count > 0, TimeSpan.FromSeconds(15), "the transcript");
                 Assert.Equal("remind me to review the quarterly report", hits[0].Text);
-                Assert.Equal("en", hits[0].Language);
+                Assert.Equal("auto", hits[0].Language); // STT default (Wave 1 addendum): sidecar echo
                 Assert.Null(hits[0].ExtractedAt); // watermark untouched until extraction runs
 
                 // SSE: voice-transcript + the audio-todo-state flips.
@@ -370,7 +370,7 @@ public sealed class VoiceTodoTests
         Assert.False(rig.AudioTodo.Capturing);
         Assert.False(rig.State.AudioRecording);
         Assert.Null(rig.AudioTodo.SttAvailable); // never probed until the first enable
-        Assert.Equal("en", rig.AudioTodo.Language); // §10: English default
+        Assert.Equal("auto", rig.AudioTodo.Language); // STT default (Wave 1 addendum): auto-detection
 
         // Toggling the already-off feature is a no-op (no probe, no loop).
         var snapshot = await rig.AudioTodo.SetEnabledAsync(false);

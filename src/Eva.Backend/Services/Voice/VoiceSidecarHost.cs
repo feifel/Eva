@@ -83,10 +83,13 @@ public sealed class VoiceSidecarHost : IVoiceSidecarHost
             // the child-process environment (CLI flags stay process-level). A null
             // compute type UNSETS any inherited value → the sidecar's per-device
             // default (cpu → int8, cuda → float16) applies deterministically.
+            // Wave 1 (2026-12-25): EVA_STT_ENGINE selects the STT engine
+            // (nemotron default | whisper fallback) — same env channel.
             EnvironmentVariables = new Dictionary<string, string?>
             {
                 ["EVA_STT_DEVICE"] = sttOptions.Device,
                 ["EVA_STT_COMPUTE_TYPE"] = sttOptions.ComputeType,
+                ["EVA_STT_ENGINE"] = sttOptions.Engine,
             },
             HealthPath = "/health",
             UseApiKey = false, // loopback + dynamic port is the §6.5 baseline (see class docs)

@@ -60,4 +60,77 @@ public sealed class VoiceSttOptionsTests
         Assert.Contains("voice:stt:device", ex.Message);
         Assert.Contains("auto, cuda, cpu", ex.Message);
     }
+
+    // -- Wave 1 (2026-12-25): voice:stt:engine — nemotron (default) | whisper ----
+
+    [Fact]
+    public void Engine_DefaultsToNemotron()
+    {
+        Assert.Equal("nemotron", Bind().Engine);
+    }
+
+    [Fact]
+    public void Engine_CaseInsensitiveAndTrimmed()
+    {
+        Assert.Equal("whisper", Bind(("voice:stt:engine", "  Whisper ")).Engine);
+    }
+
+    [Fact]
+    public void BlankEngine_FallsBackToDefault()
+    {
+        Assert.Equal("nemotron", Bind(("voice:stt:engine", "   ")).Engine);
+    }
+
+    [Theory]
+    [InlineData("gpu")]
+    [InlineData("ctranslate2")]
+    public void InvalidEngine_ThrowsFailFast(string engine)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => Bind(("voice:stt:engine", engine)));
+        Assert.Contains("voice:stt:engine", ex.Message);
+        Assert.Contains("nemotron, whisper", ex.Message);
+    }
+
+    // -- Wave 1 addendum (2026-12-25): voice:stt:defaultLanguage ------------------
+
+    [Fact]
+    public void DefaultLanguage_DefaultsToAuto()
+    {
+        Assert.Equal("auto", Bind().DefaultLanguage);
+    }
+
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    [InlineData("AUTO")]
+    public void DefaultLanguage_AcceptsContractLanguages_CaseInsensitive(string language)
+    {
+        var options = Bind(("voice:stt:defaultLanguage", language));
+        Assert.Equal(language.ToLowerInvariant(), options.DefaultLanguage);
+    }
+
+    [Fact]
+    public void DefaultLanguage_CaseInsensitiveAndTrimmed()
+    {
+        Assert.Equal("de", Bind(("voice:stt:defaultLanguage", "  DE ")).DefaultLanguage);
+    }
+
+    [Fact]
+    public void BlankDefaultLanguage_FallsBackToAuto()
+    {
+        Assert.Equal("auto", Bind(("voice:stt:defaultLanguage", "   ")).DefaultLanguage);
+    }
+
+    [Theory]
+    [InlineData("auto-detect")]
+    [InlineData("german")]
+    [InlineData("x")]
+    public void InvalidDefaultLanguage_ThrowsFailFast(string language)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => Bind(("voice:stt:defaultLanguage", language)));
+        Assert.Contains("voice:stt:defaultLanguage", ex.Message);
+        Assert.Contains("en, de, auto", ex.Message);
+    }
 }

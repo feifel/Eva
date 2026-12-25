@@ -28,7 +28,7 @@ public sealed class VoiceStreamingTests
     private static VoiceService MakeService(FakeSidecarStub stub, IAudioPlayback playback) =>
         new(new UnusedMicrophoneCapture(), new StubVoiceSidecarHost(),
             new VoiceSidecarClient(_ => Task.FromResult(StubVoiceSidecarHost.FixedUrl), stub),
-            playback, Options(), NullLogger<VoiceService>.Instance);
+            playback, Options(), new VoiceSttOptions(), NullLogger<VoiceService>.Instance);
 
     /// <summary>A sidecar stub whose /v1/audio/speech streaming response emits
     /// <paramref name="chunkCount"/> complete WAV chunks, each released only on

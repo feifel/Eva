@@ -4,7 +4,10 @@ Endpoints:
   GET  /health                     liveness + loaded/unloaded model state
                                    (+ active STT device/compute, §6.5)
   GET  /v1/models                  available voices / capabilities
-  POST /v1/audio/transcriptions    multipart (file=WAV, language=en|de) → STT
+  POST /v1/audio/transcriptions    multipart (file=WAV, language=en|de|auto) →
+                                   STT (engine per EVA_STT_ENGINE: nemotron
+                                   default since Wave 1, whisper fallback;
+                                   "auto" = engine language detection)
   POST /v1/audio/speech            JSON {input, voice, language, speed} → WAV;
                                    with header `X-Eva-Stream: 1` the response
                                    is CHUNKED sentence-by-sentence (§6.5
@@ -29,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -43,11 +47,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartParser
 
 import wavutil
-from stt import FakeSttEngine, SttEngine, WhisperSttEngine
+from stt import FakeSttEngine, NemotronSttEngine, SttEngine, WhisperSttEngine
 from tts import FakeTtsEngine, LibraTtsEngine, TtsEngine, split_sentences
 from versions import (
+    ENV_STT_ENGINE,
     LIBRA_TTS_SAMPLE_RATE,
     SIDECAR_VERSION,
+    STT_DEFAULT_ENGINE,
+    STT_ENGINES,
     SUPPORTED_STT_LANGUAGES,
     SUPPORTED_TTS_LANGUAGES,
     TTS_DEFAULT_LANGUAGE,
@@ -75,6 +82,30 @@ def _error(message: str, err_type: str = "invalid_request_error",
     })
 
 
+def _resolve_stt_engine_name(value: str | None) -> str:
+    """STT engine selection (Wave 1): arg > EVA_STT_ENGINE env > default.
+
+    The .NET backend forwards ``voice:stt:engine`` (VoiceSttOptions.Engine) as
+    EVA_STT_ENGINE — the child-process environment is the sidecar's config
+    channel (§6.5, same as EVA_STT_DEVICE). Default: nemotron (user request);
+    faster-whisper stays the fallback.
+    """
+    raw = (value if value is not None
+           else os.environ.get(ENV_STT_ENGINE, STT_DEFAULT_ENGINE)).strip().lower()
+    if raw not in STT_ENGINES:
+        raise ValueError(
+            f"invalid STT engine '{raw}' ({ENV_STT_ENGINE}); "
+            f"supported: {', '.join(STT_ENGINES)}")
+    return raw
+
+
+def _default_stt_engine() -> SttEngine:
+    """Build the production STT engine from the resolved setting."""
+    if _resolve_stt_engine_name(None) == "whisper":
+        return WhisperSttEngine()
+    return NemotronSttEngine()
+
+
 class SpeechRequest(BaseModel):
     """POST /v1/audio/speech body (§6.5)."""
 
@@ -90,7 +121,9 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
     inject fakes. Importing this module has no side effects."""
 
     engines = {
-        "stt": stt if stt is not None else WhisperSttEngine(),
+        # Wave 1: default engine = Nemotron ASR (EVA_STT_ENGINE / --stt-engine
+        # select; faster-whisper is the fallback). Tests inject fakes.
+        "stt": stt if stt is not None else _default_stt_engine(),
         "tts": tts if tts is not None else LibraTtsEngine(),
     }
 
@@ -186,7 +219,10 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
             "object": "list",
             "data": [{"id": name} for name in TTS_VOICES],
             "stt": {
-                "model": WHISPER_MODEL_SIZE,
+                # Wave 1: engine-dependent model label (Nemotron default,
+                # faster-whisper fallback) — reported generically via the
+                # engine's `model` attribute.
+                "model": getattr(stt, "model", WHISPER_MODEL_SIZE),
                 "compute_type": getattr(stt, "active_compute_type", None),
                 "device": getattr(stt, "active_device", None),
                 "languages": list(SUPPORTED_STT_LANGUAGES),
@@ -236,9 +272,22 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
             len(samples), sample_rate, duration, language)
         stt_audio, stt_rate = wavutil.to_stt_input(samples, sample_rate)
         _ensure_loaded("stt")
-        text = engines["stt"].transcribe(stt_audio, stt_rate, language)
-        logger.info("transcription result: %d chars, language=%s", len(text), language)
-        return {"text": text, "language": language, "duration_s": duration}
+        stt_engine = engines["stt"]
+        # M1 review fix: detection is PER REQUEST (SttResult) — never read it
+        # back off the engine; a concurrent transcribe() could have clobbered
+        # any shared attribute between the call and the read.
+        result = stt_engine.transcribe(stt_audio, stt_rate, language)
+        # Wave 1 ("auto"): report the DETECTED language instead of echoing
+        # "auto" (Nemotron: <xx-XX> tag; faster-whisper: info.language).
+        # Engines that detected nothing, or an explicit en/de request, keep
+        # the requested value.
+        reported_language = language
+        if language == "auto" and result.detected_language:
+            reported_language = result.detected_language
+        logger.info("transcription result: %d chars, language=%s",
+                    len(result.text), reported_language)
+        return {"text": result.text, "language": reported_language,
+                "duration_s": duration}
 
     # --- POST /v1/audio/speech -------------------------------------------------
 
@@ -337,6 +386,10 @@ def main(argv: Optional[list[str]] = None) -> None:
                         help="CPU threads for inference (default: library default)")
     parser.add_argument("--engines", choices=("real", "fake"), default="real",
                         help="'fake' runs the HTTP contract with stub engines (smoke)")
+    parser.add_argument("--stt-engine", choices=STT_ENGINES, default=None,
+                        help="STT engine for --engines real: nemotron (default, "
+                             "Wave 1) or whisper (fallback); overrides "
+                             f"{ENV_STT_ENGINE}")
     parser.add_argument("--download-root", default=None,
                         help="model cache directory (default: library default)")
     args = parser.parse_args(argv)
@@ -344,9 +397,13 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.engines == "fake":
         app = create_app(stt=FakeSttEngine(), tts=FakeTtsEngine())
     else:
-        app = create_app(stt=WhisperSttEngine(cpu_threads=args.threads,
-                                              download_root=args.download_root),
-                         tts=LibraTtsEngine(threads=args.threads))
+        if _resolve_stt_engine_name(args.stt_engine) == "whisper":
+            stt_engine: SttEngine = WhisperSttEngine(cpu_threads=args.threads,
+                                                     download_root=args.download_root)
+        else:
+            stt_engine = NemotronSttEngine(cpu_threads=args.threads,
+                                           download_root=args.download_root)
+        app = create_app(stt=stt_engine, tts=LibraTtsEngine(threads=args.threads))
 
     import uvicorn
 

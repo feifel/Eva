@@ -10,8 +10,8 @@ contract** without core changes (§6.5); microphone capture never lives here
 | Endpoint | Form | Purpose |
 |---|---|---|
 | `GET /health` | JSON | liveness + which models are loaded |
-| `GET /v1/models` | JSON | available voices / capabilities |
-| `POST /v1/audio/transcriptions` | multipart: `file` (WAV), `language` (default `en`, `de` selectable) | STT → `{"text", "language", "duration_s"}` |
+| `GET /v1/models` | JSON | available voices / capabilities (+ active STT engine) |
+| `POST /v1/audio/transcriptions` | multipart: `file` (WAV), `language` (default `en`, `de` or `auto` selectable) | STT → `{"text", "language", "duration_s"}` — `auto` → the engine detects the language and the response reports the DETECTED code |
 | `POST /v1/audio/speech` | JSON: `{"input", "voice", "language", "speed"}` | TTS → 24 kHz mono WAV stream; with `X-Eva-Stream: 1` → **chunked, one WAV per sentence** (§6.5 streaming TTS) |
 
 Error responses use a uniform shape: `{"error": {"message": ..., "type": ...}}`
@@ -22,10 +22,14 @@ Error responses use a uniform shape: `{"error": {"message": ..., "type": ...}}`
 ```
 sidecar/voice/
 ├── app.py              FastAPI app factory + CLI entry (binds 127.0.0.1 only)
-├── stt.py              SttEngine seam: WhisperSttEngine (faster-whisper) + FakeSttEngine
+├── stt.py              SttEngine seam: NemotronSttEngine (default, Wave 1) +
+│                       WhisperSttEngine (fallback) + FakeSttEngine
+├── nemotron_onnx_streaming.py  VENDORED streaming engine (Apache-2.0; pinned
+│                       upstream commit — vendor/nemotron-onnx-streaming/)
 ├── tts.py              TtsEngine seam: LibraTtsEngine (ONNX/CPU) + FakeTtsEngine
 ├── wavutil.py          WAV decode/encode helpers (stdlib+numpy; ffmpeg fallback)
 ├── versions.py         pinned model revisions & capability lists
+├── vendor/             third-party attribution (nemotron-onnx-streaming/)
 ├── requirements.txt    pinned runtime deps (incl. Libra-TTS commit + SHA256)
 ├── requirements-dev.txt  pytest + httpx (TestClient)
 ├── pytest.ini          `-m "not real"` by default; `real` marker opts in
@@ -47,12 +51,15 @@ python3 -m venv .venv
 ## First run (model weights — do this once)
 
 The REAL engines download their weights from Hugging Face on **first use**:
-faster-whisper `large-v3-turbo` int8 (~1.6 GB, HF
-`mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ the pinned revision in
-`versions.py`) and Libra-TTS ONNX (~1 GB, HF `Ekam/Libra-TTS`). Until they
-are cached, the first Talk / Read-aloud call pays a one-time download
-(measured cold start on the dev box: ~142 s STT, ~90 s TTS — see "Latency"
-below); afterwards the models load from the local cache in ~2–6 s.
+Nemotron 3.5 ASR streaming 0.6B fp16 ONNX (~1.3 GB, HF
+`codavidgarcia/nemotron-3.5-asr-streaming-0.6b-onnx` @ the pinned revision in
+`versions.py` — Wave 1 default engine), faster-whisper `large-v3-turbo` int8
+(~1.6 GB, HF `mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ the pinned revision
+in `versions.py` — fallback engine) and Libra-TTS ONNX (~1 GB, HF
+`Ekam/Libra-TTS`). Until they are cached, the first Talk / Read-aloud call
+pays a one-time download (measured cold start on the dev box: ~142 s STT,
+~90 s TTS — see "Latency" below); afterwards the models load from the local
+cache in ~2–6 s.
 
 To keep the first real Talk responsive, pre-download the weights before
 demos/qa:
@@ -70,8 +77,10 @@ never touch the network or these weights.)
 ## Running manually
 
 ```bash
-# real engines (downloads ~1.6 GB Whisper + ~1 GB Libra-TTS on first use)
-.venv/bin/python app.py --port 5095
+# real engines (downloads ~1.3 GB Nemotron + ~1.6 GB Whisper + ~1 GB
+# Libra-TTS on first use; --stt-engine picks which STT runs)
+.venv/bin/python app.py --port 5095                      # nemotron (default)
+.venv/bin/python app.py --port 5095 --stt-engine whisper # fallback engine
 
 # fake engines — exercises the full HTTP contract without any model download
 .venv/bin/python app.py --port 5095 --engines fake
@@ -86,7 +95,8 @@ curl -s -X POST http://127.0.0.1:5095/v1/audio/speech \
 
 Flags: `--port` (default 5095; the .NET host passes a dynamic one),
 `--threads` (CPU inference threads; default = ctranslate2/ONNX default, i.e.
-all cores — 16 on the dev box), `--engines real|fake`, `--download-root`.
+all cores — 16 on the dev box), `--engines real|fake`, `--stt-engine
+nemotron|whisper` (default; overrides `EVA_STT_ENGINE`), `--download-root`.
 
 ## Configuration (environment variables)
 
@@ -97,8 +107,13 @@ concerns). These come from the `voice:stt` config section (`VoiceSttOptions`):
 
 | Env var | Config key | Values | Default |
 |---|---|---|---|
+| `EVA_STT_ENGINE` | `voice:stt:engine` | `nemotron` \| `whisper` | `nemotron` (Wave 1) |
 | `EVA_STT_DEVICE` | `voice:stt:device` | `auto` \| `cuda` \| `cpu` | `auto` |
 | `EVA_STT_COMPUTE_TYPE` | `voice:stt:computeType` | any ctranslate2 compute type (`int8`, `float16`, …) | per device: `int8` (cpu), `float16` (cuda) |
+
+**Engine note (Wave 1):** `EVA_STT_ENGINE` selects the STT engine at startup — `nemotron` (Nemotron 3.5 ASR streaming 0.6B, community fp16 ONNX export; **CPU-only by design** — the sidecar always forces `CPUExecutionProvider` because the dev box GPU belongs to Strata, §8) or `whisper` (faster-whisper large-v3-turbo, the fallback). `EVA_STT_DEVICE`/`EVA_STT_COMPUTE_TYPE` apply to the whisper path; the Nemotron path is cpu/fp16 by construction. `/v1/models` reports the active engine.
+
+**STT default language (Wave 1 addendum):** the sidecar takes the language PER REQUEST (`en` | `de` | `auto`, default `en` in the contract). Which one the backend sends when the user picked nothing is a BACKEND setting — `voice:stt:defaultLanguage` = `auto` (default) | `en` | `de` (`VoiceSttOptions`): with `auto` the engine detects the language and the response reports the DETECTED code (kept `auto` when no tag was emitted — honest, never invented). TTS is unaffected (concrete languages only). Measured caveat: Nemotron's `<xx-XX>` tag is sparse on SHORT utterances (probe: 2/7; ≥2-sentence utterances detect reliably; whisper's native detection is reliable for EN+DE) — transcript quality is unaffected either way.
 
 Device resolution happens at model-load time (§6.5):
 
@@ -143,6 +158,8 @@ released on shutdown (graceful SIGTERM via uvicorn lifespan).
 |---|---|
 | faster-whisper | 1.2.1 (ctranslate2 4.9.4), model `large-v3-turbo`, device per §6.5 seam (`auto`/`cuda`/`cpu`; **cpu/int8 on the dev box**) |
 | Whisper weights | HF `mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ `0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf` (passed as `revision=` to `WhisperModel`) |
+| Nemotron 3.5 ASR (Wave 1 default) | community fp16 ONNX export of `nvidia/nemotron-3.5-asr-streaming-0.6b`; engine code vendored from github.com/codavidgarcia/nemotron-3.5-asr-streaming-onnx @ commit `fe19096c852a957af1362c8facb2957b8f606c57` (Apache-2.0 — see `vendor/nemotron-onnx-streaming/`) |
+| Nemotron weights | HF `codavidgarcia/nemotron-3.5-asr-streaming-0.6b-onnx` @ `ae46ba711456c2d71f17d1c6d6f5ac2ba65077aa` (OpenMDW-1.1; ~1.3 GB, downloaded at the pinned revision; CPU-only `CPUExecutionProvider`) |
 | Libra-TTS | 0.1.2 @ GitHub commit `700cd13010f71a99f0ae8e84910351fcafff9fe7` (archive SHA256 `a5beead3…be2` in requirements.txt), ONNX backend |
 | Python | 3.12 (dev box), numpy 2.5.5, onnxruntime 1.32.0 |
 
@@ -168,6 +185,8 @@ speed/body, sentence splitting (EN/DE punctuation, `10:30` guard, empties,
 whitespace collapse) and the streaming endpoint shape (chunked per-sentence
 WAVs, non-streaming default unchanged). Real-engine tests are marked `real`
 and deselected by default (`pytest.ini`).
+
+Wave 1 coverage: `tests/test_nemotron_stt.py` (hermetic — the vendored engine and `snapshot_download` are stubbed: pinned-revision download, CPU-only provider enforcement, per-request prompt selection, `<xx-XX>` tag normalization, never-logs-audio diagnostics) plus `auto`-language contract tests; `tests/test_real_engines.py` gains a Nemotron fixture (auto-detection on real TTS audio, EN + DE).
 
 ## Latency (dev box: 16-core CPU, idle load — measured 2026-12-21)
 

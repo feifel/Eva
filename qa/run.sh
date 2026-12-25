@@ -743,8 +743,8 @@ if code != "200":
 probs = []
 if t.get("text") != "This is a deterministic test transcript.":
     probs.append(f"text='{t.get('text')}' (expected the fake-STT transcript)")
-if t.get("language") != "en":
-    probs.append(f"language='{t.get('language')}'")
+if t.get("language") != "auto":
+    probs.append(f"language='{t.get('language')}' (expected 'auto' — STT default, Wave 1 addendum)")
 d = t.get("duration_s")
 if not (isinstance(d, (int, float)) and 1.8 <= d <= 2.3):
     probs.append(f"duration_s={d} (expected ~2.0 — the fake capture's synthetic length)")
@@ -754,7 +754,7 @@ PY
 vs_end=$(curl -sf "$BASE_URL/api/voice/state" 2>/dev/null)
 end_rec=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("recording"))' <<< "$vs_end" 2>/dev/null || echo "?")
 if [[ "$rs_res" == "ok" && "$mid_rec" == "True" && "$rt_res" == "ok" && "$end_rec" == "False" ]]; then
-    add_check "voice-talk-flow" "true" "record/start 200 (cap 120 s) → state recording=true → record/stop 200 {fake transcript, ~2 s} → state recording=false (§5.2)"
+    add_check "voice-talk-flow" "true" "record/start 200 (cap 120 s) → state recording=true → record/stop 200 {fake transcript, language='auto' (STT default — Wave 1 addendum), ~2 s} → state recording=false (§5.2)"
 else
     add_check "voice-talk-flow" "false" "start=$rs_res mid=$mid_rec stop=${rt_res#fail:} end=$end_rec"
 fi
@@ -1781,10 +1781,11 @@ if txt_tr_code != "400": probs.append(f"non-audio-transcribe={txt_tr_code} (expe
 if unk_code != "404": probs.append(f"unknown-transcribe={unk_code} (expected 404)")
 try:
     b = json.load(open(tr_path, encoding="utf-8"))
-    # fake sidecar (§13): EN default language → deterministic text; shape {text,language,duration_s}
+    # fake sidecar (§13): STT default language is "auto" (Wave 1 addendum) — the
+    # stub echoes it; transcript text is deterministic; shape {text,language,duration_s}
     if b.get("text") != "This is a deterministic test transcript.":
         probs.append(f"transcript-text={b.get('text')!r}")
-    if b.get("language") != "en": probs.append(f"language={b.get('language')!r}")
+    if b.get("language") != "auto": probs.append(f"language={b.get('language')!r} (expected 'auto' — STT default)")
     if not isinstance(b.get("duration_s"), (int, float)): probs.append(f"duration_s={b.get('duration_s')!r}")
 except Exception as e:
     probs.append(f"transcribe-body-unreadable ({e})")
@@ -1793,7 +1794,7 @@ print("ok" if not probs else ";".join(probs))
 PY
 )
 if [[ "$stt_res" == "ok" ]]; then
-    add_check "speech-to-text-api" "true" "▾ Speech to text seam: audio attachment → POST /api/attachments/{id}/transcribe → 200 {text='This is a deterministic test transcript.',language='en',duration_s} (fake sidecar §13); non-audio → 400 honest hint; unknown id → 404 (§5.2, §6.1 RAM-only)"
+    add_check "speech-to-text-api" "true" "▾ Speech to text seam: audio attachment → POST /api/attachments/{id}/transcribe → 200 {text='This is a deterministic test transcript.',language='auto',duration_s} (fake sidecar §13; STT default 'auto' — Wave 1 addendum); non-audio → 400 honest hint; unknown id → 404 (§5.2, §6.1 RAM-only)"
 else
     add_check "speech-to-text-api" "false" "$stt_res"
 fi

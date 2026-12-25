@@ -895,6 +895,7 @@ try
         sp.GetRequiredService<IMicrophoneCapture>(),
         sp.GetRequiredService<VoiceSidecarClient>(),
         sp.GetRequiredService<VoiceSidecarOptions>(),
+        sp.GetRequiredService<VoiceSttOptions>(),
         sp.GetRequiredService<VoiceTodoOptions>(),
         sp.GetRequiredService<TranscriptVaultService>(),
         sp.GetRequiredService<EvaStateService>(),

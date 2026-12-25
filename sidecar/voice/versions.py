@@ -45,8 +45,60 @@ STT_DEFAULT_COMPUTE_TYPES = {"cpu": "int8", "cuda": "float16"}
 # the Strata-occupied dev box on cpu, §6.5/§8).
 STT_MIN_CUDA_FREE_VRAM_MIB = 3072
 # Languages accepted by the sidecar contract (SPECS.md §10: EN default, DE
-# selectable). Extend here if more are ever required.
-SUPPORTED_STT_LANGUAGES = ("en", "de")
+# selectable). "auto" (Wave 1) asks the engine to DETECT the language — the
+# Nemotron engine does this natively (language-ID prompt + <xx-XX> tag); the
+# response then reports the detected code instead of "auto". Extend here if
+# more are ever required.
+SUPPORTED_STT_LANGUAGES = ("en", "de", "auto")
+
+# --- STT engine selection (Wave 1, 2026-12-25: Nemotron ASR default) ----------
+#
+# `voice:stt:engine` in the .NET config (VoiceSttOptions.Engine) is forwarded
+# to the sidecar as EVA_STT_ENGINE (child-process environment — the same
+# config channel as EVA_STT_DEVICE, §6.5). Default: nemotron (user request,
+# Wave 1); faster-whisper stays the fallback engine.
+STT_ENGINES = ("nemotron", "whisper")
+STT_DEFAULT_ENGINE = "nemotron"
+ENV_STT_ENGINE = "EVA_STT_ENGINE"
+
+# --- STT: Nemotron 3.5 ASR streaming 0.6B — community ONNX export (Wave 1) ----
+#
+# HF repo: fp16 ONNX export of nvidia/nemotron-3.5-asr-streaming-0.6b
+# (FastConformer-RNNT, cache-aware streaming, 40 locales, built-in language
+# ID). WER 0.0137 vs the PyTorch reference, ~3.8x realtime on CPU. Weights:
+# NVIDIA OpenMDW-1.1; engine code (vendored in nemotron_onnx_streaming.py):
+# Apache-2.0 @ github.com/codavidgarcia/nemotron-3.5-asr-streaming-onnx
+# commit fe19096c852a957af1362c8facb2957b8f606c57 — see
+# vendor/nemotron-onnx-streaming/ATTRIBUTION.md.
+NEMOTRON_HF_REPO = "codavidgarcia/nemotron-3.5-asr-streaming-0.6b-onnx"
+# Exact HF revision (main @ pin time 2026-12-25) — snapshot_download(revision=)
+# keeps the weight set reproducible, same discipline as the Whisper pin above.
+NEMOTRON_HF_REVISION = "ae46ba711456c2d71f17d1c6d6f5ac2ba65077aa"
+# Only these files are downloaded (~2.5 GB): the fp16 320 ms encoder pair
+# (first + steady), decoder, joiner, vocabulary + metadata, and the two
+# license/attribution files OpenMDW-1.1 requires alongside the weights. Demo
+# assets (gifs/pngs/README) are deliberately excluded.
+NEMOTRON_HF_ALLOW_PATTERNS = (
+    "encoder_320ms_first_fp16.onnx",
+    "encoder_320ms_first_fp16.onnx.data",
+    "encoder_320ms_fp16.onnx",
+    "encoder_320ms_fp16.onnx.data",
+    "decoder.onnx",
+    "joiner.onnx",
+    "tokens.txt",
+    "nemotron_onnx_config.json",
+    "LICENSE-OpenMDW-1.1",
+    "NOTICE",
+)
+# 320 ms is the latency/accuracy sweet spot of the export (RTF 0.26 fp32 vs
+# 0.65 at 80 ms — model card). The engine accepts 80/160/320/560/1120.
+NEMOTRON_CHUNK_MS = 320
+# fp16: near-lossless (WER 0.0137), halves download/RAM vs fp32; on CPU it
+# does not accelerate vs fp32 (model card) — the win would be GPU-only, which
+# Eva never uses (§8).
+NEMOTRON_PRECISION = "fp16"
+# Label reported by /health + /v1/models (engine `model` attribute).
+NEMOTRON_MODEL_LABEL = "nemotron-3.5-asr-streaming-0.6b-onnx"
 
 # --- TTS: Libra-TTS (SPECS.md §6.5; §15 risk 5: pin the revision) ------------
 

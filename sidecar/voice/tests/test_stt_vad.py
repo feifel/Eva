@@ -72,9 +72,9 @@ AUDIO = np.full(16_000, 0.01, dtype=np.float32)  # 1 s @ 16 kHz, quiet-ish
 def test_vad_pass_text_returned_single_call(scripted_model):
     scripted_model.script = {True: [" hello", " world "]}
     engine = make_engine()
-    text = engine.transcribe(AUDIO, 16_000, "en")
+    result = engine.transcribe(AUDIO, 16_000, "en")
 
-    assert text == "hello world"  # segments joined + stripped
+    assert result.text == "hello world"  # segments joined + stripped
     assert len(scripted_model.calls) == 1
     assert scripted_model.calls[0]["vad_filter"] is True
 
@@ -84,9 +84,9 @@ def test_vad_pass_text_returned_single_call(scripted_model):
 def test_empty_vad_pass_falls_back_to_no_vad(scripted_model):
     scripted_model.script = {True: [], False: ["recovered quiet speech"]}
     engine = make_engine()
-    text = engine.transcribe(AUDIO, 16_000, "en")
+    result = engine.transcribe(AUDIO, 16_000, "en")
 
-    assert text == "recovered quiet speech"
+    assert result.text == "recovered quiet speech"
     assert [c["vad_filter"] for c in scripted_model.calls] == [True, False]
     # both passes see the SAME audio and language
     assert {c["n_samples"] for c in scripted_model.calls} == {16_000}
@@ -107,9 +107,9 @@ def test_fallback_passes_keep_beam_size_greedy(scripted_model):
 def test_genuinely_empty_both_passes_returns_empty(scripted_model):
     scripted_model.script = {True: [], False: []}
     engine = make_engine()
-    text = engine.transcribe(AUDIO, 16_000, "en")
+    result = engine.transcribe(AUDIO, 16_000, "en")
 
-    assert text == ""
+    assert result.text == ""
     assert [c["vad_filter"] for c in scripted_model.calls] == [True, False]
 
 
@@ -118,7 +118,7 @@ def test_vad_only_whitespace_counts_as_empty_and_falls_back(scripted_model):
     # whitespace/stripped-empty result must NOT mask as success.
     scripted_model.script = {True: ["", "  "], False: ["real text"]}
     engine = make_engine()
-    text = engine.transcribe(AUDIO, 16_000, "en")
+    result = engine.transcribe(AUDIO, 16_000, "en")
 
-    assert text == "real text"
+    assert result.text == "real text"
     assert [c["vad_filter"] for c in scripted_model.calls] == [True, False]

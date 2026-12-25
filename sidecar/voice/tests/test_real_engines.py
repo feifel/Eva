@@ -30,9 +30,91 @@ def real_client():
     from fastapi.testclient import TestClient
 
     from app import create_app
+    from stt import WhisperSttEngine
+    from tts import LibraTtsEngine
 
-    with TestClient(create_app()) as client:  # real Whisper + Libra engines
+    # Wave 1 (2026-12-25): nemotron became the DEFAULT engine — pin whisper
+    # explicitly so this fixture keeps testing the fallback engine it always did.
+    with TestClient(create_app(stt=WhisperSttEngine(),
+                               tts=LibraTtsEngine())) as client:
         yield client
+
+
+@pytest.fixture(scope="module")
+def nemotron_client():
+    """Wave 1 default engine: Nemotron 3.5 ASR streaming 0.6B (ONNX, CPU-only)."""
+    from fastapi.testclient import TestClient
+
+    from app import create_app
+    from stt import NemotronSttEngine
+    from tts import LibraTtsEngine
+
+    with TestClient(create_app(stt=NemotronSttEngine(),
+                               tts=LibraTtsEngine())) as client:
+        yield client
+
+
+def test_real_nemotron_transcription_shape(nemotron_client):
+    t0 = time.perf_counter()
+    r = nemotron_client.post("/v1/audio/transcriptions",
+                             files={"file": ("tone.wav", make_wav(seconds=2.0),
+                                             "audio/wav")})
+    cold = time.perf_counter() - t0
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert set(body) == {"text", "language", "duration_s"}
+    assert body["language"] == "en"  # explicit request → echoed
+    assert 1.8 <= body["duration_s"] <= 2.2
+    print(f"nemotron STT cold (2s tone, includes model load): {cold:.2f}s")
+
+
+def test_real_nemotron_auto_detects_language(nemotron_client):
+    """Wave 1 DoD: TTS-generated EN + DE audio transcribed with language=auto
+    comes back with the DETECTED language code (not "auto") and plausible text.
+
+    Utterance choice is measured, not arbitrary (2026-12-25): the model emits
+    its <xx-XX> language tag only sporadically on SHORT utterances (short DE
+    phrases frequently produce no tag — see the detection probe in the Wave-1
+    proof, /tmp/opencode/nemotron-proof/). Utterances long enough (≥2 sentences,
+    ~8–20 s) detect reliably. Whisper's native auto-detection has no such
+    sparsity — use the whisper engine when reliable detection is required.
+    """
+    # Real TTS speech (not a synthetic tone): EN via nina, DE via omar.
+    en_r = nemotron_client.post("/v1/audio/speech",
+                                json={"input": "Hello, this is a test of the "
+                                               "automatic speech recognition "
+                                               "system. The weather today is "
+                                               "quite pleasant, and the team "
+                                               "is ready to ship.",
+                                      "voice": "nina", "language": "en"})
+    de_r = nemotron_client.post("/v1/audio/speech",
+                                json={"input": "Guten Tag, dies ist eine "
+                                               "laengere Testaufnahme fuer die "
+                                               "automatische Spracherkennung. "
+                                               "Wir testen, ob das Sprachmodell "
+                                               "laengere Aeusserungen korrekt "
+                                               "erkennt und ob es die Sprache "
+                                               "identifizieren kann. Dies ist "
+                                               "der zweite Satz einer laengeren "
+                                               "Aeusserung.",
+                                      "voice": "omar", "language": "de"})
+    assert en_r.status_code == 200 and de_r.status_code == 200
+
+    for label, wav, expected in (("en", en_r.content, "en"),
+                                 ("de", de_r.content, "de")):
+        t0 = time.perf_counter()
+        r = nemotron_client.post("/v1/audio/transcriptions",
+                                 files={"file": (f"{label}.wav", wav, "audio/wav")},
+                                 data={"language": "auto"})
+        elapsed = time.perf_counter() - t0
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["language"] == expected, (
+            f"{label}: expected detected language '{expected}', "
+            f"got '{body['language']}' (text={body['text']!r})")
+        assert body["text"].strip(), f"{label}: empty transcript"
+        print(f"nemotron auto {label}: {elapsed:.2f}s → "
+              f"{body['text'][:80]!r}")
 
 
 def test_real_transcription_shape(real_client):

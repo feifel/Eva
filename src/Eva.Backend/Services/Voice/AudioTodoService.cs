@@ -21,7 +21,8 @@ namespace Eva.Backend.Services.Voice;
 /// (null = none yet).</param>
 /// <param name="SttAvailable">Outcome of the latest sidecar health probe / transcription
 /// (null = never probed — the toggle has not run yet).</param>
-/// <param name="Language">STT language in use (config default, §10: en, de selectable).</param>
+/// <param name="Language">STT language in use — the STT default (voice:stt:defaultLanguage;
+/// Wave 1 addendum: <c>auto</c> = engine detection unless configured to en/de, §10).</param>
 public sealed record AudioTodoStateSnapshot(
     bool Enabled,
     bool Capturing,
@@ -82,6 +83,7 @@ public sealed class AudioTodoService : BackgroundService
     private readonly IMicrophoneCapture _microphone;
     private readonly VoiceSidecarClient _client;
     private readonly VoiceSidecarOptions _voiceOptions;
+    private readonly VoiceSttOptions _sttOptions;
     private readonly VoiceTodoOptions _options;
     private readonly TranscriptVaultService _transcripts;
     private readonly EvaStateService _state;
@@ -106,6 +108,7 @@ public sealed class AudioTodoService : BackgroundService
         IMicrophoneCapture microphone,
         VoiceSidecarClient client,
         VoiceSidecarOptions voiceOptions,
+        VoiceSttOptions sttOptions,
         VoiceTodoOptions options,
         TranscriptVaultService transcripts,
         EvaStateService state,
@@ -119,6 +122,7 @@ public sealed class AudioTodoService : BackgroundService
         _microphone = microphone;
         _client = client;
         _voiceOptions = voiceOptions;
+        _sttOptions = sttOptions;
         _options = options;
         _transcripts = transcripts;
         _state = state;
@@ -187,8 +191,13 @@ public sealed class AudioTodoService : BackgroundService
     /// <summary>Latest STT health outcome (null = never probed).</summary>
     public bool? SttAvailable { get { lock (_chunkStateLock) return _sttAvailable; } }
 
-    /// <summary>STT language (§10: config default en, de selectable).</summary>
-    public string Language => _voiceOptions.DefaultLanguage;
+    /// <summary>
+    /// STT language in use — the STT default (Wave 1 addendum, 2026-12-25:
+    /// <c>auto</c> detection unless configured to en/de), NOT the shared TTS
+    /// default. With <c>auto</c>, a chunk's persisted language is the language
+    /// the sidecar DETECTED (its response language), falling back to this.
+    /// </summary>
+    public string Language => _sttOptions.DefaultLanguage;
 
     /// <summary>Current snapshot (GET /api/state audioTodo block + toggle responses).</summary>
     public AudioTodoStateSnapshot Snapshot()

@@ -133,8 +133,10 @@ public static class VoiceEndpoints
             {
                 // The client resolves the base URL through the sidecar host, which
                 // lazy-starts the process on first use (§6.5).
+                // Wave 1 addendum (2026-12-25): no language in the form → the
+                // STT default (auto detection), NOT the shared TTS default.
                 var transcript = await voice.TranscribeAsync(buffer.GetBuffer().AsMemory(0, (int)buffer.Length),
-                    form.Language ?? voice.DefaultLanguage, ct);
+                    form.Language ?? voice.SttDefaultLanguage, ct);
 
                 // §6.1 Wave 3a (review m6): an uploaded-audio transcription is a user
                 // interaction — TEXT-FREE label (transcript content stays out of the

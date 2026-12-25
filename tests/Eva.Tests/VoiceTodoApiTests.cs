@@ -44,7 +44,7 @@ public sealed class VoiceTodoApiTests
         Assert.NotNull(state);
         Assert.False(state!.AudioTodo.Enabled);       // default OFF (§13: never capture unasked)
         Assert.False(state.AudioTodo.Capturing);
-        Assert.Equal("en", state.AudioTodo.Language); // §10: English default
+        Assert.Equal("auto", state.AudioTodo.Language); // STT default (Wave 1 addendum)
         // sttAvailable is the STICKY outcome of the latest health probe: null on a host
         // that never probed, true/false afterwards — never a crash, always honest.
         Assert.True(state.AudioTodo.SttAvailable is null or true);
