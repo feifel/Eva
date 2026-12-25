@@ -42,10 +42,15 @@ public sealed record VoiceSidecarOptions
 
     /// <summary>
     /// Pre-buffer cushion (milliseconds of PCM) the streaming Read-aloud accumulates
-    /// before it starts the continuous player (Wave 2, §6.5 gaplessness). 750 ms keeps
-    /// the device fed through momentary synthesis jitter once RTF &gt; 1; the first-audio
-    /// delay it introduces is the accepted trade for gapless playback. <c>0</c> starts
-    /// the player on the first chunk (lowest latency, no cushion).
+    /// before it starts the continuous player (Wave 2/3, §6.5 gaplessness). With
+    /// frame-level 320 ms chunks (Wave 3) the cushion genuinely gates the first
+    /// flush and absorbs momentary synthesis jitter. Honest limit (measured
+    /// 2026-12-25, §16): Libra-TTS on CPU runs at RTF ≈ 0.9–1.0, so the cushion
+    /// cannot accumulate a growing lead — per-utterance transitions (~0.9 s:
+    /// prompt build + encode + first frame) still surface as short gaps; raising
+    /// this value only delays the first audio, it does not close them. 750 ms is
+    /// the accepted start-latency/cushion trade; <c>0</c> starts the player on
+    /// the first chunk (lowest latency, no cushion).
     /// </summary>
     public int PlaybackPrebufferMs { get; init; } = 750;
 

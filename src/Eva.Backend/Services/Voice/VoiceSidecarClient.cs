@@ -67,10 +67,10 @@ public sealed class VoiceSidecarClient
 {
     /// <summary>
     /// m2 (review follow-up, CR 2026-12-25): cap for a single streaming WAV chunk.
-    /// Sentences are input-bounded, so 64 MB per sentence is generous; a hostile or
-    /// oversized <c>riffSize</c> is rejected cleanly (502) BEFORE buffering — no
-    /// unbounded buffer growth, no int overflow (the chunk size is computed as
-    /// <see cref="long"/>).
+    /// Chunks are single ≥ 320 ms frame blocks (tens of KB), so 64 MB per chunk is
+    /// generous; a hostile or oversized <c>riffSize</c> is rejected cleanly (502)
+    /// BEFORE buffering — no unbounded buffer growth, no int overflow (the chunk
+    /// size is computed as <see cref="long"/>).
     /// </summary>
     internal const int MaxStreamChunkBytes = 64 * 1024 * 1024;
 
@@ -155,12 +155,12 @@ public sealed class VoiceSidecarClient
 
     /// <summary>
     /// POST /v1/audio/speech with <c>X-Eva-Stream: 1</c> — §6.5 streaming TTS
-    /// (CR 2026-12-25). The sidecar splits the input into sentences and streams
-    /// ONE COMPLETE WAV chunk per sentence (24 kHz mono), chunked transfer-encoding,
-    /// as soon as it is synthesized. This method frames the byte stream by the
-    /// RIFF structure and invokes <paramref name="onChunk"/> with each sentence
-    /// WAV, in order, as soon as it arrives — the caller starts playback of chunk
-    /// N while the sidecar is still synthesizing N+1.
+    /// (CR 2026-12-25). The sidecar streams ONE COMPLETE WAV chunk per ≥ 320 ms
+    /// frame block (24 kHz mono), chunked transfer-encoding, as soon as it is
+    /// generated. This method frames the byte stream by the RIFF structure and
+    /// invokes <paramref name="onChunk"/> with each block WAV, in order, as soon
+    /// as it arrives — the caller starts playback of block N while the sidecar
+    /// is still generating N+1.
     /// </summary>
     /// <exception cref="VoiceSidecarException">Non-success status (502) or a
     /// malformed/truncated stream.</exception>

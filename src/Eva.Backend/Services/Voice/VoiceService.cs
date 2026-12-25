@@ -301,21 +301,23 @@ public sealed class VoiceService
     }
 
     /// <summary>
-    /// Streaming Read-aloud (§6.5 CR 2026-12-25, Wave 2 rework): the sidecar splits
-    /// the input into sentences and streams ONE COMPLETE WAV chunk per sentence
-    /// (chunked transfer-encoding) while it is still synthesizing the next.
+    /// Streaming Read-aloud (§6.5 CR 2026-12-25, Wave 2 rework + Wave 3
+    /// frame-level blocks): the sidecar streams ONE COMPLETE WAV chunk per
+    /// ≥320 ms audio block (chunked transfer-encoding) while later frames are
+    /// still being synthesized — this backend is chunk-agnostic and just feeds
+    /// whatever the sidecar sends.
     ///
     /// Wave 2 (gapless): when a continuous stream player is available
     /// (<see cref="IAudioPlayback.OpenStream"/>, e.g. <c>pw-cat</c> on Linux), the
-    /// per-sentence PCM is fed into ONE long-lived player — pre-buffered by
+    /// PCM is fed into ONE long-lived player — pre-buffered by
     /// <see cref="VoiceSidecarOptions.PlaybackPrebufferMs"/> so the device never
-    /// starves — removing the per-sentence spawn/teardown boundary pause of the old
+    /// starves — removing the per-spawn/teardown boundary pause of the old
     /// <see cref="IAudioPlayback.PlayAsync"/> + WaitUntilIdle sequence. When no
-    /// continuous player exists it falls back to the legacy per-sentence path
+    /// continuous player exists it falls back to the legacy per-chunk path
     /// (sequenced, no overlap). Libra-TTS is single-instance, so synthesis is
     /// strictly sequential either way.
     ///
-    /// With <paramref name="play"/> false the per-sentence PCM payloads are
+    /// With <paramref name="play"/> false the chunk PCM payloads are
     /// concatenated into ONE WAV — the existing passthrough contract shape
     /// (tests / later browser path).
     ///

@@ -10,9 +10,9 @@ Endpoints:
                                    "auto" = engine language detection)
   POST /v1/audio/speech            JSON {input, voice, language, speed} → WAV;
                                    with header `X-Eva-Stream: 1` the response
-                                   is CHUNKED sentence-by-sentence (§6.5
-                                   streaming TTS: one complete WAV chunk per
-                                   sentence, sent as soon as it is ready)
+                                   is CHUNKED (§6.5 streaming TTS: one
+                                   complete WAV chunk per ≥ 320 ms audio
+                                   block, sent as soon as it is ready)
 
 Design rules:
   * Stateless, HTTP-only — replaceable by a future .NET implementation
@@ -37,6 +37,7 @@ import sys
 from contextlib import asynccontextmanager
 from typing import Optional
 
+import anyio
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -303,7 +304,8 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                 "languages": list(SUPPORTED_TTS_LANGUAGES),
                 "default_language": TTS_DEFAULT_LANGUAGE,
                 "sample_rate": LIBRA_TTS_SAMPLE_RATE,
-                # §6.5 streaming TTS: X-Eva-Stream: 1 → chunked per-sentence WAVs.
+                # §6.5 streaming TTS: X-Eva-Stream: 1 → chunked WAV blocks
+                # (one complete WAV chunk per ≥ 320 ms audio block).
                 "streaming": True,
                 "loaded": engines["tts"].loaded,
             },
@@ -368,9 +370,9 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                          f"supported: {', '.join(SUPPORTED_TTS_LANGUAGES)}")
 
         # §6.5 streaming TTS (CR 2026-12-25): `X-Eva-Stream: 1` opts into a
-        # chunked response — one COMPLETE WAV chunk per sentence, sent as soon
-        # as it is ready (clients start playing sentence N while N+1 is still
-        # being synthesized). Protocol decision: chunked transfer-encoding of
+        # chunked response — one COMPLETE WAV chunk per ≥ 320 ms frame block,
+        # sent as soon as it is ready (clients start playing block N while N+1
+        # is still being generated). Protocol decision: chunked transfer-encoding of
         # whole WAV chunks rather than multipart/x-mixed-replace — every chunk
         # is independently decodable (tests + clients frame by the RIFF header),
         # and .NET's HttpContent has no built-in multipart-RESPONSE reader, so
@@ -389,48 +391,85 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                 "X-Language": req.language,
             })
 
-        sentences = split_sentences(req.input)
-        if not sentences:
+        if not split_sentences(req.input):
             raise _error("input contains no synthesizable sentences")
 
-        def synthesize_chunk(sentence: str) -> np.ndarray:
-            audio = engines["tts"].synthesize(sentence, req.voice, req.language, req.speed)
-            audio = np.asarray(audio, dtype=np.float32).reshape(-1)
-            if audio.size == 0:
-                raise ValueError("synthesis produced no audio")
-            return audio
+        # CR 2026-12-25 frame-level streaming: blocks of ≥ 320 ms come from
+        # engine.stream() while later frames are still being generated — no
+        # per-sentence wait. Each block is still ONE COMPLETE WAV chunk (the
+        # client frames by the RIFF header and feeds the PCM into one
+        # continuous player — VoiceService.SpeakStreamAsync). Synthesis stays
+        # strictly sequential: the engine holds its lock for the generator's
+        # whole lifetime (§6.5, Libra-TTS is single-instance).
+        tts_engine = engines["tts"]
+        stream_fn = getattr(tts_engine, "stream", None)
+        if not callable(stream_fn):  # engines without stream(): one block per sentence
+            def stream_fn(text, voice, language, speed):
+                for sentence in split_sentences(text):
+                    yield tts_engine.synthesize(sentence, voice, language, speed)
 
-        # The FIRST sentence is synthesized eagerly (this endpoint runs in a
+        def next_block(iterator) -> np.ndarray | None:
+            for audio in iterator:
+                audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+                if audio.size:
+                    return audio
+            return None
+
+        # The FIRST block is fetched eagerly (this endpoint runs in a
         # threadpool), so a load/synthesis failure still answers a clean 503
-        # before any response byte went out. Everything after streams: the
-        # client plays chunk N while chunk N+1 is being converted. Libra-TTS is
-        # single-instance — synthesis stays strictly sequential (no parallelism,
-        # §6.5): each chunk is awaited before the next starts.
+        # before any response byte went out.
         _ensure_loaded("tts")
+        blocks = None
         try:
-            first_wav = wavutil.encode_wav_16bit_mono(
-                synthesize_chunk(sentences[0]), LIBRA_TTS_SAMPLE_RATE)
+            blocks = stream_fn(req.input, req.voice, req.language, req.speed)
+            first = next_block(blocks)
+            if first is None:
+                raise ValueError("synthesis produced no audio")
+            first_wav = wavutil.encode_wav_16bit_mono(first, LIBRA_TTS_SAMPLE_RATE)
         except Exception as exc:  # noqa: BLE001 — surface as 503, not a crash
-            logger.exception("streaming TTS failed on the first sentence")
+            close = getattr(blocks, "close", None)
+            if callable(close):
+                close()  # frees the engine lock
+            logger.exception("streaming TTS failed on the first block")
             raise _error(f"speech synthesis failed: {exc}",
                          "service_unavailable_error", 503) from exc
 
         async def chunks():
-            yield first_wav
-            for position, sentence in enumerate(sentences[1:], start=2):
-                try:
-                    audio = await run_in_threadpool(
-                        synthesize_chunk, sentence)
-                except Exception:  # noqa: BLE001 — abort honestly, logged
-                    # Headers (200) are already out; we cannot rewrite the
-                    # status. Aborting the generator drops the connection, which
-                    # the client detects as a truncated stream — better than
-                    # silently pretending the missing sentences were spoken.
-                    logger.exception(
-                        "streaming TTS failed mid-stream at sentence %d/%d: %r",
-                        position, len(sentences), sentence)
-                    raise
-                yield wavutil.encode_wav_16bit_mono(audio, LIBRA_TTS_SAMPLE_RATE)
+            position = 1
+            try:
+                yield first_wav
+                while True:
+                    position += 1
+                    try:
+                        audio = await run_in_threadpool(next_block, blocks)
+                    except Exception:  # noqa: BLE001 — abort honestly, logged
+                        # Headers (200) are already out; we cannot rewrite the
+                        # status. Aborting the generator drops the connection, which
+                        # the client detects as a truncated stream — better than
+                        # silently pretending the missing audio was spoken.
+                        logger.exception("streaming TTS failed mid-stream at block %d",
+                                         position)
+                        raise
+                    if audio is None:
+                        return
+                    yield wavutil.encode_wav_16bit_mono(audio, LIBRA_TTS_SAMPLE_RATE)
+            finally:
+                # Client disconnect / error: close the engine generator so its
+                # lock is released (a no-op once it is exhausted).
+                # Review M1 (CR 2026-12-25): on client disconnect the response
+                # scope is CANCELLED — an unshielded `await` in here is killed
+                # at its first checkpoint, so close() would never run and the
+                # engine lock would only be freed implicitly when CPython GC
+                # collects the generator (fragile: one retained traceback
+                # reference would hold the lock forever). The shield makes the
+                # cleanup cancellation-proof; it is safe because anyio's
+                # run_in_threadpool lets the worker thread finish before the
+                # cancellation takes effect — the generator is suspended at a
+                # yield, so close() can never hit "generator already executing".
+                close = getattr(blocks, "close", None)
+                if callable(close):
+                    with anyio.CancelScope(shield=True):
+                        await run_in_threadpool(close)
 
         return StreamingResponse(chunks(), media_type="audio/wav", headers={
             "X-Sample-Rate": str(LIBRA_TTS_SAMPLE_RATE),
