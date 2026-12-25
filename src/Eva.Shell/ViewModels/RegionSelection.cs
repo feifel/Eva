@@ -17,10 +17,3 @@ public sealed record PixelRegion(int X, int Y, int Width, int Height)
     public (double X, double Y, double Width, double Height) ToLocal(int originX, int originY, double scaling) =>
         ((X - originX) / scaling, (Y - originY) / scaling, Width / scaling, Height / scaling);
 }
-
-/// <summary>The §5.2 region-select overlay.</summary>
-public interface IRegionSelector
-{
-    /// <summary>Returns null when cancelled (Esc / right-click). The overlay is gone on return.</summary>
-    Task<PixelRegion?> SelectAsync();
-}

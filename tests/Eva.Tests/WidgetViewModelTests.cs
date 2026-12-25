@@ -6,27 +6,31 @@ using Eva.Shell.ViewModels;
 namespace Eva.Tests;
 
 /// <summary>
-/// M2 regression (Phase 2 review): WidgetViewModel.SendAsync must not leave the flyout
-/// stuck in "thinking" when the stream ends without a terminal frame (backend 500
-/// mid-turn, restart, connection reset that closes cleanly) — the same recovery the
-/// ChatPanel gets from its finally. All widget dependencies are interfaces and the
-/// Send path never touches the Avalonia dispatcher, so the VM is testable headless.
+/// Wave-4 widget view-model tests (§5.1 redesign): the flyout-recovery contract (a stream
+/// ending without a terminal frame must fail the flyout, never spin), the icon row
+/// (§5.6 counts → green dots → deep links), the ● record → attachment flow, the 📎 popup
+/// remove, the ▾ action payloads (todo/worklog/refine/speak), the + menu and the quick-chat
+/// attachmentIds ride-along. All dependencies are interfaces and the Send path never
+/// touches the Avalonia dispatcher — the VM is testable headless (UiInvoke swapped for a
+/// synchronous executor). Thin-client discipline: the VM triggers API calls and displays
+/// backend results; it owns no business logic.
 /// </summary>
 public sealed class WidgetViewModelTests
 {
+    // -- flyout recovery (kept contract from Phase 2 M2) -------------------------------------
+
     [Fact]
     public async Task Send_StreamEndsWithoutTerminalFrame_FailsFlyoutWithGenericError()
     {
         Strings.Load("en");
         var flyout = new FakeFlyout();
-        var vm = BuildViewModel(flyout, new FakeChatApi(_ => Frames(
+        var vm = Build(flyout, chat: FakeChat.Api(_ => Frames(
             Frame("chat-conversation", """{"conversationId":"c1"}"""),
             Frame("chat-token", """{"text":"hello"}"""))));
         vm.PromptText = "hi";
 
-        await vm.SendCommand.ExecuteAsync(null);
+        await vm.QuickSendCommand.ExecuteAsync(null);
 
-        // exactly one failure, with the localized generic error — not an infinite spinner
         Assert.Equal(Strings.Get("chat.errorGeneric"), Assert.Single(flyout.Failures));
         Assert.Equal(0, flyout.CompleteCount);
         Assert.False(vm.IsSending);
@@ -38,12 +42,12 @@ public sealed class WidgetViewModelTests
     {
         Strings.Load("en");
         var flyout = new FakeFlyout();
-        var vm = BuildViewModel(flyout, new FakeChatApi(_ => Frames(
+        var vm = Build(flyout, chat: FakeChat.Api(_ => Frames(
             Frame("chat-conversation", """{"conversationId":"c1"}"""),
             Frame("chat-error", """{"error":"provider exploded"}"""))));
         vm.PromptText = "hi";
 
-        await vm.SendCommand.ExecuteAsync(null);
+        await vm.QuickSendCommand.ExecuteAsync(null);
 
         Assert.Equal(["provider exploded"], flyout.Failures);
         Assert.Equal(0, flyout.CompleteCount);
@@ -55,13 +59,13 @@ public sealed class WidgetViewModelTests
     {
         Strings.Load("en");
         var flyout = new FakeFlyout();
-        var vm = BuildViewModel(flyout, new FakeChatApi(_ => Frames(
+        var vm = Build(flyout, chat: FakeChat.Api(_ => Frames(
             Frame("chat-conversation", """{"conversationId":"c1"}"""),
             Frame("chat-token", """{"text":"hi"}"""),
             Frame("chat-done", """{"conversationId":"c1","messageId":"m1"}"""))));
         vm.PromptText = "hi";
 
-        await vm.SendCommand.ExecuteAsync(null);
+        await vm.QuickSendCommand.ExecuteAsync(null);
 
         Assert.Empty(flyout.Failures);
         Assert.Equal(1, flyout.CompleteCount);
@@ -74,12 +78,12 @@ public sealed class WidgetViewModelTests
     {
         Strings.Load("en");
         var flyout = new FakeFlyout();
-        var vm = BuildViewModel(flyout, new FakeChatApi(StreamBlockedOn));
+        var vm = Build(flyout, chat: FakeChat.Api(StreamBlockedOn));
         vm.PromptText = "hi";
 
         // ExecuteAsync runs SendAsync up to the stream's first await, so the turn is
         // provably in flight when Stop is raised.
-        var send = vm.SendCommand.ExecuteAsync(null);
+        var send = vm.QuickSendCommand.ExecuteAsync(null);
         flyout.RaiseStop(); // Stop in the flyout cancels the turn's CTS
         await send;
 
@@ -88,48 +92,579 @@ public sealed class WidgetViewModelTests
         Assert.False(vm.IsSending);
     }
 
-    // -- Phase 10E-d: counter-tile deep links (SPECS §5.6 + §16 pipeline-backlog row) --------
+    // -- §5.2 attachmentIds ride-along (drop-on-attempt sync) ----------------------------------
 
     [Fact]
-    public void Apply_CounterTiles_PipelineTilesDeepLinkRequestsTab_OtherTilesKeepProjectDeepLink()
+    public async Task Send_CarriesAttachmentIds_AndRefreshesTheListAfterwards()
+    {
+        Strings.Load("en");
+        var flyout = new FakeFlyout();
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "image", DateTimeOffset.UnixEpoch, 4096, "screenshot"));
+        var chat = FakeChat.Api(_ => Frames(Frame("chat-done", "{}")));
+        // drop-on-attempt: the backend consumes the accepted ids once the turn starts
+        chat.OnStreamStart = () => attachments.Items.Clear();
+        var vm = Build(flyout, chat: chat, attachments: attachments);
+
+        await vm.RefreshAttachmentsAsync();
+        Assert.Single(vm.Attachments);
+        vm.PromptText = "what is this?";
+        await vm.QuickSendCommand.ExecuteAsync(null);
+
+        Assert.Equal(["a1"], chat.LastRequest!.AttachmentIds);
+        // the list syncs with the server truth (which consumed the ids)
+        Assert.Empty(vm.Attachments);
+        Assert.Equal("", vm.PromptText);
+    }
+
+    // -- §5.6 icon row: counts → green dots → deep links -----------------------------------------
+
+    [Fact]
+    public void Counts_IconsGreenDotsStableOrderAndDeepLinks()
     {
         Strings.Load("en");
         var browser = new RecordingBrowserLauncher();
-        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()), browser: browser);
+        var vm = Build(new FakeFlyout(), browser: browser);
 
-        vm.Apply(new StateSnapshotDto(
-            "test", DateTimeOffset.UnixEpoch,
-            [
-                new CounterDto("mail", "Mail", 3, false, DateTimeOffset.UnixEpoch),
-                new CounterDto("teams", "Teams", 1, false, DateTimeOffset.UnixEpoch),
-                new CounterDto("jira_new", "JIRA new", 0, false, DateTimeOffset.UnixEpoch),
-            ]));
+        vm.ApplyCounts(new Dictionary<string, int>
+        {
+            ["Teams"] = 2,
+            ["Mails"] = 1,
+            ["GitLab"] = 0,
+            ["CustomType"] = 3,
+        });
+
+        // known types keep the documented order; unknown keys append alphabetically
+        Assert.Equal(
+            ["Mails", "Teams", "GitLab", "CustomType"],
+            vm.RequestIcons.Select(i => i.TaskType).ToList());
+
+        Assert.True(vm.RequestIcons[0].HasBacklog);  // Mails 1 → green dot
+        Assert.True(vm.RequestIcons[1].HasBacklog);  // Teams 2 → green dot
+        Assert.False(vm.RequestIcons[2].HasBacklog); // GitLab 0 → no dot
+        Assert.True(vm.RequestIcons[3].HasBacklog);  // unknown key with backlog → dot
 
         var root = $"http://127.0.0.1:{ShellConfig.DefaultPort}/";
-        foreach (var tile in vm.Counters)
-            tile.OpenCommand!.Execute(null);
+        foreach (var icon in vm.RequestIcons)
+            icon.OpenCommand!.Execute(null);
 
-        Assert.Equal(3, vm.Counters.Count);
-        Assert.Equal(root + "?taskType=Mails", browser.Urls[0]);   // mail  → Requests tab
-        Assert.Equal(root + "?taskType=Teams", browser.Urls[1]);   // teams → Requests tab
-        Assert.Equal(root + "?project=jira_new", browser.Urls[2]); // non-pipeline → TODO list
+        Assert.Equal(root + "?taskType=Mails", browser.Urls[0]);
+        Assert.Equal(root + "?taskType=Teams", browser.Urls[1]);
+        Assert.Equal(root + "?taskType=GitLab", browser.Urls[2]);
+        Assert.Equal(root + "?taskType=CustomType", browser.Urls[3]);
     }
 
-    // -- fixtures ------------------------------------------------------------------------------
+    [Fact]
+    public void Counts_VanishedType_RemovesItsIcon_AndReapplyUpdatesInPlace()
+    {
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout());
 
-    private static WidgetViewModel BuildViewModel(
-        FakeFlyout flyout, IChatApiClient chat, IWindowActions? window = null, ICaptureApiClient? capture = null,
-        IRegionSelector? regions = null, IBrowserLauncher? browser = null) =>
-        new(
-            window ?? new NoopWindowActions(),
+        vm.ApplyCounts(new Dictionary<string, int> { ["Mails"] = 1, ["Teams"] = 0 });
+        vm.ApplyCounts(new Dictionary<string, int> { ["Mails"] = 0 });
+
+        var icon = Assert.Single(vm.RequestIcons);
+        Assert.Equal("Mails", icon.TaskType);
+        Assert.False(icon.HasBacklog); // same icon instance, updated in place
+    }
+
+    // -- §5.4 ● record → attachment ---------------------------------------------------------------
+
+    [Fact]
+    public async Task Record_Start_ArmsRecordingStateWithBackendCap()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi { MaxSeconds = 300 };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        await vm.ToggleRecordCommand.ExecuteAsync(null);
+
+        Assert.True(vm.IsRecording);
+        Assert.Equal(1, attachments.RecordStartCalls);
+        Assert.Equal(300, vm.RecordingMaxSeconds);
+        Assert.Equal(string.Format("Recording… (max {0} s) — click ● to stop", 300), vm.HintText);
+        Assert.Equal("0:00", vm.RecordLabel);
+    }
+
+    [Fact]
+    public async Task Record_Stop_LandsTheClipInTheAttachmentList()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        await vm.ToggleRecordCommand.ExecuteAsync(null);
+        await vm.ToggleRecordCommand.ExecuteAsync(null); // second click stops
+
+        Assert.Equal(1, attachments.RecordStopCalls);
+        Assert.False(vm.IsRecording);
+        var item = Assert.Single(vm.Attachments);
+        Assert.Equal("audio", item.Item.Kind);
+        Assert.Equal("record", item.Item.Source);
+        Assert.Equal(Strings.Get("record.stopped"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task Record_Conflict409_SurfacedHonestAndStateUnchanged()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            RecordStartError = new ApiException(409, "the microphone is owned by another session"),
+        };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        await vm.ToggleRecordCommand.ExecuteAsync(null);
+
+        Assert.False(vm.IsRecording);
+        Assert.Equal("the microphone is owned by another session", vm.HintText);
+    }
+
+    [Fact]
+    public async Task Record_Poll_ExternalEnd_RecoversTheClip()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+        await vm.ToggleRecordCommand.ExecuteAsync(null);
+        attachments.Recording = false; // the cap fired server-side
+
+        await vm.PollRecordingStateOnceAsync();
+        await Task.Delay(60); // the recovery runs fire-and-forget on the UI invoke
+
+        Assert.False(vm.IsRecording);
+        Assert.Equal(1, attachments.RecordStopCalls);
+        Assert.Single(vm.Attachments); // the clip still landed — never dropped
+    }
+
+    [Fact]
+    public async Task Record_StopFailure_RestoresTheHonestRecordingState()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            RecordStopError = new ApiException(500, "backend unreachable"),
+        };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+        await vm.ToggleRecordCommand.ExecuteAsync(null); // start
+        Assert.True(vm.IsRecording);
+
+        await vm.ToggleRecordCommand.ExecuteAsync(null); // stop fails
+
+        // Review MAJOR-1: the stop POST failed but the backend may still be recording —
+        // the UI must NOT claim idle (otherwise the mic stays hot with no way to stop).
+        Assert.Equal(1, attachments.RecordStopCalls);
+        Assert.True(vm.IsRecording);
+        Assert.Equal("backend unreachable", vm.HintText);
+    }
+
+    [Fact]
+    public void Apply_LiveRecordingSnapshot_ReArmsTheIndicator()
+    {
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout());
+
+        // The 5 s state poll knows the truth even when the local stop POST failed
+        // (review MAJOR-1): a live recording re-arms the indicator + the elapsed poll.
+        vm.Apply(new StateSnapshotDto("1", DateTimeOffset.UnixEpoch, [],
+            Recordings: new RecordingsStateDto(true, 12, 600, false)));
+
+        Assert.True(vm.IsRecording);
+        Assert.Equal(12d, vm.RecordingElapsedSeconds);
+        Assert.Equal(600, vm.RecordingMaxSeconds);
+
+        // A dead snapshot must never re-arm.
+        var vm2 = Build(new FakeFlyout());
+        vm2.Apply(new StateSnapshotDto("1", DateTimeOffset.UnixEpoch, [],
+            Recordings: new RecordingsStateDto(false, 0, 600, false)));
+        Assert.False(vm2.IsRecording);
+    }
+
+    // -- 📷 screenshot -----------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Screenshot_501_HonestHint()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi { ScreenshotError = new ApiException(501, "no capture implementation") };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        await vm.TakeScreenshotCommand.ExecuteAsync(null);
+
+        Assert.Equal(Strings.Get("screenshot.unavailable"), vm.HintText);
+        Assert.Empty(vm.Attachments);
+        Assert.False(vm.IsCapturing);
+    }
+
+    [Fact]
+    public async Task Screenshot_503_BackendMessageSurfaced()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi { ScreenshotError = new ApiException(503, "screen capture failed") };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        await vm.TakeScreenshotCommand.ExecuteAsync(null);
+
+        Assert.Equal("screen capture failed", vm.HintText);
+    }
+
+    // -- 📎 popup remove ----------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Attachment_Remove_CallsDeleteAndDropsTheRow()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "image", DateTimeOffset.UnixEpoch, 10, "screenshot"));
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.RemoveAttachmentCommand.ExecuteAsync(vm.Attachments[0]);
+
+        Assert.Equal(["a1"], attachments.Removed);
+        Assert.Empty(vm.Attachments);
+        Assert.True(vm.HasNoAttachments);
+    }
+
+    [Fact]
+    public async Task Attachment_RemoveFailure_KeepsTheRowAndSurfacesTheError()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            RemoveError = new ApiException(500, "backend unreachable"),
+        };
+        attachments.Items.Add(new AttachmentDto("a1", "image", DateTimeOffset.UnixEpoch, 10, "screenshot"));
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.RemoveAttachmentCommand.ExecuteAsync(vm.Attachments[0]);
+
+        // Review MINOR-5: a failed DELETE must not drop the local row (UI would drift
+        // from server truth) — the error is surfaced and the next refresh settles it.
+        Assert.Single(vm.Attachments);
+        Assert.Equal("backend unreachable", vm.HintText);
+    }
+    // -- ▾ Refine with AI -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Refine_ReplacesThePromptText_EditableBeforeSend()
+    {
+        Strings.Load("en");
+        var actions = new FakeActionsApi
+        {
+            RefineResult = new RefineResponseDto("a polished prompt", true, null),
+        };
+        var vm = Build(new FakeFlyout(), actions: actions);
+        vm.PromptText = "rough idea";
+
+        await vm.RefineCommand.ExecuteAsync(null);
+
+        Assert.Equal("a polished prompt", vm.PromptText);
+        Assert.Equal(Strings.Get("action.refine.done"), vm.HintText);
+        Assert.False(vm.IsRefining);
+    }
+
+    [Fact]
+    public async Task Refine_NotRefined_KeepsOriginalAndShowsTheNote()
+    {
+        Strings.Load("en");
+        var actions = new FakeActionsApi
+        {
+            RefineResult = new RefineResponseDto("rough idea", false, "provider busy"),
+        };
+        var vm = Build(new FakeFlyout(), actions: actions);
+        vm.PromptText = "rough idea";
+
+        await vm.RefineCommand.ExecuteAsync(null);
+
+        Assert.Equal("rough idea", vm.PromptText); // the ORIGINAL stays in the input
+        Assert.Equal("provider busy", vm.HintText); // the in-band note is surfaced
+    }
+
+    // -- ▾ Add to Todo list -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Todo_Payload_FirstLineTitleRestBodyAndAttachmentIds()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "image", DateTimeOffset.UnixEpoch, 10, "screenshot"));
+        var actions = new FakeActionsApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments, actions: actions);
+        await vm.RefreshAttachmentsAsync();
+        vm.PromptText = "buy milk\nwith eggs";
+
+        await vm.AddToTodoCommand.ExecuteAsync(null);
+
+        var call = Assert.Single(actions.TodoCalls);
+        Assert.Equal("buy milk", call.Title);
+        Assert.Equal("with eggs", call.Body);
+        Assert.Equal(["a1"], call.Ids);
+        Assert.Equal(Strings.Get("action.todo.added"), vm.HintText);
+        Assert.Equal("", vm.PromptText); // the action consumed the prompt
+    }
+
+    [Fact]
+    public async Task Todo_EmptyPrompt_NoCall_HonestHint()
+    {
+        Strings.Load("en");
+        var actions = new FakeActionsApi();
+        var vm = Build(new FakeFlyout(), actions: actions);
+
+        await vm.AddToTodoCommand.ExecuteAsync(null);
+
+        Assert.Empty(actions.TodoCalls);
+        Assert.Equal(Strings.Get("action.todo.empty"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task Todo_Backend400_AudioIdsSurfaceTheBackendMessage()
+    {
+        Strings.Load("en");
+        var actions = new FakeActionsApi
+        {
+            TodoError = new ApiException(400, "audio attachment needs transcription first"),
+        };
+        var vm = Build(new FakeFlyout(), actions: actions);
+        vm.PromptText = "remember the thing";
+
+        await vm.AddToTodoCommand.ExecuteAsync(null);
+
+        Assert.Equal("audio attachment needs transcription first", vm.HintText);
+        Assert.Equal("remember the thing", vm.PromptText); // a failed action keeps the prompt
+    }
+
+    // -- ▾ Add to worklog (confirm + optional Jira ticket) -------------------------------------------
+
+    [Fact]
+    public async Task Worklog_Confirm_PostsTextAndOptionalTicket()
+    {
+        Strings.Load("en");
+        var actions = new FakeActionsApi();
+        var vm = Build(new FakeFlyout(), actions: actions);
+        vm.PromptText = "fixed the login flow";
+        vm.OpenWorklogConfirmCommand.Execute(null);
+        Assert.True(vm.IsWorklogConfirmOpen);
+        vm.WorklogJiraTicket = "EVA-42";
+
+        await vm.ConfirmWorklogCommand.ExecuteAsync(null);
+
+        var call = Assert.Single(actions.WorklogCalls);
+        Assert.Equal("fixed the login flow", call.Text);
+        Assert.Equal("EVA-42", call.Ticket);
+        Assert.False(vm.IsWorklogConfirmOpen);
+        Assert.Equal("", vm.PromptText);
+        Assert.Equal(Strings.Get("action.worklog.added"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task Worklog_EmptyPrompt_HonestHint_NoCall()
+    {
+        Strings.Load("en");
+        var actions = new FakeActionsApi();
+        var vm = Build(new FakeFlyout(), actions: actions);
+        vm.OpenWorklogConfirmCommand.Execute(null);
+
+        await vm.ConfirmWorklogCommand.ExecuteAsync(null); // no prompt text
+
+        Assert.Empty(actions.WorklogCalls);
+        Assert.False(vm.IsWorklogConfirmOpen);
+        Assert.Equal(Strings.Get("action.worklog.empty"), vm.HintText);
+    }
+
+    // -- ▾ Read aloud DE / EN -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("de")]
+    [InlineData("en")]
+    public async Task Speak_PassesTheRequestedLanguage(string language)
+    {
+        Strings.Load("en");
+        var actions = new FakeActionsApi();
+        var vm = Build(new FakeFlyout(), actions: actions);
+        vm.PromptText = "hello world";
+
+        await vm.SpeakCommand.ExecuteAsync(language);
+
+        var call = Assert.Single(actions.SpeakCalls);
+        Assert.Equal("hello world", call.Input);
+        Assert.Equal(language, call.Language);
+        Assert.Equal(Strings.Get("action.speak.done"), vm.HintText);
+    }
+
+    // -- ◎ bullseye ------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Bullseye_Toggle_StartsAndStops()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        await vm.ToggleBullseyeCommand.ExecuteAsync(null);
+        Assert.True(vm.BullseyeActive);
+        Assert.Equal(1, attachments.BullseyeStartCalls);
+
+        await vm.ToggleBullseyeCommand.ExecuteAsync(null);
+        Assert.False(vm.BullseyeActive);
+        Assert.Equal(1, attachments.BullseyeStopCalls);
+    }
+
+    [Fact]
+    public async Task Bullseye_Conflict409_SurfacedHonest()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            BullseyeError = new ApiException(409, "record is running"),
+        };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        await vm.ToggleBullseyeCommand.ExecuteAsync(null);
+
+        Assert.False(vm.BullseyeActive);
+        Assert.Equal("record is running", vm.HintText);
+    }
+
+    // -- cache pick ------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task CachePick_FiltersAndPicksIntoTheAttachmentList()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            Cache =
+            [
+                new BullseyeCacheItemDto("c1", "image", DateTimeOffset.UnixEpoch, 12, 2048),
+                new BullseyeCacheItemDto("c2", "audio", DateTimeOffset.UnixEpoch, 30, 4096, 8.0),
+            ],
+        };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        await vm.OpenCacheCommand.ExecuteAsync(null); // no filter → all rows
+        Assert.Equal(2, vm.BullseyeCacheRows.Count);
+        Assert.True(vm.IsCacheOpen);
+
+        await vm.OpenCacheCommand.ExecuteAsync("audio"); // filtered
+        var audioOnly = Assert.Single(vm.BullseyeCacheRows);
+        Assert.Equal("audio", audioOnly.Item.Kind);
+
+        audioOnly.PickCommand!.Execute(null);
+        await Task.Delay(60); // the row command is fire-and-forget on purpose
+
+        Assert.Equal(["c2"], attachments.Picked);
+        var attachment = Assert.Single(vm.Attachments);
+        Assert.Equal("cache-pick", attachment.Item.Source);
+    }
+
+    // -- + add menu: clipboard text + §5.3 prompt list ---------------------------------------------------
+
+    [Fact]
+    public async Task ClipboardText_PostsTheTextAndAttaches()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments, clipboard: new FakeClipboard("copied text"));
+
+        await vm.AddClipboardTextCommand.ExecuteAsync(null);
+
+        Assert.Equal(["copied text"], attachments.AddedText);
+        var attachment = Assert.Single(vm.Attachments);
+        Assert.Equal("text", attachment.Item.Kind);
+        Assert.Equal(Strings.Get("clipboard.attached"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task ClipboardText_Empty_HonestHint()
+    {
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout(), clipboard: new FakeClipboard(null));
+
+        await vm.AddClipboardTextCommand.ExecuteAsync(null);
+
+        Assert.Equal(Strings.Get("clipboard.empty"), vm.HintText);
+    }
+
+    [Fact]
+    public void InsertPrompt_AppendsToTheExistingText_AndTheListIsTheSixFixedOnes()
+    {
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout());
+        vm.PromptText = "context:";
+
+        Assert.Equal(6, vm.Prompts.Count); // §5.3 — exactly the fixed list
+
+        vm.InsertPromptCommand.Execute(vm.Prompts[0].Text);
+
+        Assert.Equal("context:\n" + Strings.Get("prompt.translate.de-en"), vm.PromptText);
+    }
+
+    // -- ▾ Send to new chat ------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task NewChat_ConsumesTheStreamThenOpensTheBrowser()
+    {
+        Strings.Load("en");
+        var browser = new RecordingBrowserLauncher();
+        var chat = FakeChat.Api(_ => Frames(Frame("chat-done", "{}")));
+        var vm = Build(new FakeFlyout(), chat: chat, browser: browser);
+        vm.PromptText = "chat this";
+
+        await vm.SendToNewChatCommand.ExecuteAsync(null);
+
+        Assert.Equal(1, chat.StreamCalls);
+        Assert.Null(chat.LastRequest!.ConversationId); // a NEW conversation
+        Assert.Equal("", vm.PromptText);
+        Assert.Equal($"http://127.0.0.1:{ShellConfig.DefaultPort}/", Assert.Single(browser.Urls));
+    }
+
+    [Fact]
+    public async Task NewChat_AdoptsTheNewConversationId_ForTheNextQuickSend()
+    {
+        Strings.Load("en");
+        var chat = FakeChat.Api(_ => Frames(
+            Frame("chat-conversation", """{"conversationId":"conv-new"}"""),
+            Frame("chat-done", "{}")));
+        var vm = Build(new FakeFlyout(), chat: chat);
+        vm.PromptText = "first";
+
+        await vm.SendToNewChatCommand.ExecuteAsync(null);
+
+        // Review MINOR-3: the widget's quick-chat context follows the LATEST conversation —
+        // a ▷ right after must not silently land in the previous one.
+        Assert.Null(chat.LastRequest!.ConversationId);
+
+        vm.PromptText = "second";
+        await vm.QuickSendCommand.ExecuteAsync(null);
+        Assert.Equal("conv-new", chat.LastRequest!.ConversationId);
+    }
+
+    // -- fixtures ---------------------------------------------------------------------------------------
+
+    private static WidgetViewModel Build(
+        FakeFlyout flyout,
+        IChatApiClient? chat = null,
+        FakeAttachmentApi? attachments = null,
+        FakeActionsApi? actions = null,
+        IBrowserLauncher? browser = null,
+        IClipboardService? clipboard = null)
+    {
+        var vm = new WidgetViewModel(
+            new NoopWindowActions(),
             browser ?? new NoopBrowserLauncher(),
             new ShellConfig { ConfigDir = Path.GetTempPath(), Port = ShellConfig.DefaultPort },
             new UnreachableStateApi(),
-            chat,
-            new NullClipboard(),
+            chat ?? FakeChat.Api(_ => Frames()),
+            clipboard ?? new FakeClipboard(null),
             flyout,
-            new UnreachableVoiceApi(),
-            capture, regions);
+            attachments ?? new FakeAttachmentApi(),
+            actions ?? new FakeActionsApi());
+        // Headless: apply async pushes synchronously (no Avalonia dispatcher running).
+        vm.UiInvoke = static action => action();
+        return vm;
+    }
 
     private static ChatFrame Frame(string type, string payloadJson) =>
         new(type, JsonSerializer.Deserialize<JsonElement>(payloadJson), null);
@@ -155,7 +690,6 @@ public sealed class WidgetViewModelTests
 
         public event Action? StopRequested;
 
-        /// <summary>Simulates the flyout's Stop button.</summary>
         public void RaiseStop() => StopRequested?.Invoke();
 
         public void StartTurn() { }
@@ -166,246 +700,184 @@ public sealed class WidgetViewModelTests
         public void Hide() { }
     }
 
+    private sealed class FakeAttachmentApi : IAttachmentApiClient
+    {
+        public List<AttachmentDto> Items { get; } = [];
+        public List<string> Removed { get; } = [];
+        public ApiException? RemoveError { get; set; }
+        public List<string> AddedText { get; } = [];
+        public List<string> Picked { get; } = [];
+        public IReadOnlyList<BullseyeCacheItemDto> Cache { get; set; } = [];
+
+        public int RecordStartCalls { get; private set; }
+        public int RecordStopCalls { get; private set; }
+        public int BullseyeStartCalls { get; private set; }
+        public int BullseyeStopCalls { get; private set; }
+
+        public bool Recording { get; set; }
+        public double Elapsed { get; set; }
+        public int MaxSeconds { get; set; } = 120;
+        public bool BullseyeActive { get; set; }
+
+        public ApiException? RecordStartError { get; set; }
+        public ApiException? RecordStopError { get; set; }
+        public ApiException? ScreenshotError { get; set; }
+        public ApiException? BullseyeError { get; set; }
+
+        public Task<IReadOnlyList<AttachmentDto>> ListAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<AttachmentDto>>(Items.ToArray());
+
+        public Task RemoveAsync(string attachmentId, CancellationToken ct = default)
+        {
+            Removed.Add(attachmentId);
+            if (RemoveError is not null)
+                throw RemoveError;
+            Items.RemoveAll(i => i.Id == attachmentId);
+            return Task.CompletedTask;
+        }
+
+        public Task<AttachmentDto> AddTextAsync(string text, CancellationToken ct = default)
+        {
+            AddedText.Add(text);
+            var item = new AttachmentDto($"t{AddedText.Count}", "text", DateTimeOffset.UnixEpoch,
+                text.Length, "clipboard");
+            Items.Add(item);
+            return Task.FromResult(item);
+        }
+
+        public Task<AttachmentDto> TakeScreenshotAsync(CancellationToken ct = default)
+        {
+            if (ScreenshotError is not null)
+                throw ScreenshotError;
+            var item = new AttachmentDto($"s{Items.Count + 1}", "image", DateTimeOffset.UnixEpoch,
+                4096, "screenshot");
+            Items.Add(item);
+            return Task.FromResult(item);
+        }
+
+        public Task<RecordingsStateDto> GetRecordingStateAsync(CancellationToken ct = default) =>
+            Task.FromResult(new RecordingsStateDto(Recording, Elapsed, MaxSeconds, BullseyeActive));
+
+        public Task<RecordingsStateDto> StartRecordingAsync(CancellationToken ct = default)
+        {
+            RecordStartCalls++;
+            if (RecordStartError is not null)
+                throw RecordStartError;
+            Recording = true;
+            return Task.FromResult(new RecordingsStateDto(true, 0, MaxSeconds, BullseyeActive));
+        }
+
+        public Task<AttachmentDto> StopRecordingAsync(CancellationToken ct = default)
+        {
+            RecordStopCalls++;
+            if (RecordStopError is not null)
+                throw RecordStopError;
+            Recording = false;
+            var item = new AttachmentDto($"r{RecordStopCalls}", "audio", DateTimeOffset.UnixEpoch,
+                8192, "record");
+            Items.Add(item);
+            return Task.FromResult(item);
+        }
+
+        public Task StartBullseyeAsync(CancellationToken ct = default)
+        {
+            BullseyeStartCalls++;
+            if (BullseyeError is not null)
+                throw BullseyeError;
+            BullseyeActive = true;
+            return Task.CompletedTask;
+        }
+
+        public Task StopBullseyeAsync(CancellationToken ct = default)
+        {
+            BullseyeStopCalls++;
+            BullseyeActive = false;
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<BullseyeCacheItemDto>> GetBullseyeCacheAsync(CancellationToken ct = default) =>
+            Task.FromResult(Cache);
+
+        public Task<AttachmentDto> PickFromBullseyeAsync(string cacheItemId, CancellationToken ct = default)
+        {
+            Picked.Add(cacheItemId);
+            var item = new AttachmentDto($"p{cacheItemId}", "image", DateTimeOffset.UnixEpoch,
+                2048, "cache-pick");
+            Items.Add(item);
+            return Task.FromResult(item);
+        }
+    }
+
+    private sealed class FakeActionsApi : IWidgetActionsApiClient
+    {
+        public RefineResponseDto? RefineResult { get; set; } = new("", false, null);
+
+        public List<(string Title, string? Body, IReadOnlyList<string>? Ids)> TodoCalls { get; } = [];
+        public List<(string Text, string? Ticket)> WorklogCalls { get; } = [];
+        public List<(string Input, string Language)> SpeakCalls { get; } = [];
+
+        public ApiException? TodoError { get; set; }
+        public ApiException? WorklogError { get; set; }
+
+        public Task<IReadOnlyDictionary<string, int>> GetRequestCountsAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyDictionary<string, int>>(new Dictionary<string, int>());
+
+        public Task<LlmStatusDto> GetLlmStatusAsync(CancellationToken ct = default) =>
+            Task.FromResult(new LlmStatusDto("mock", "Mock provider",
+                new LlmGitHubStatusDto(false, false, false, false, null, null)));
+
+        public Task<RefineResponseDto> RefineAsync(
+            string text, IReadOnlyList<string>? attachmentIds, CancellationToken ct = default) =>
+            Task.FromResult(RefineResult ?? new RefineResponseDto(text, false, null));
+
+        public Task CreateTodoAsync(
+            string title, string? body, IReadOnlyList<string>? attachmentIds, CancellationToken ct = default)
+        {
+            TodoCalls.Add((title, body, attachmentIds));
+            if (TodoError is not null)
+                throw TodoError;
+            return Task.CompletedTask;
+        }
+
+        public Task CreateWorklogAsync(string text, string? jiraTicket, CancellationToken ct = default)
+        {
+            WorklogCalls.Add((text, jiraTicket));
+            if (WorklogError is not null)
+                throw WorklogError;
+            return Task.CompletedTask;
+        }
+
+        public Task SpeakAsync(string input, string language, CancellationToken ct = default)
+        {
+            SpeakCalls.Add((input, language));
+            return Task.CompletedTask;
+        }
+    }
+
     private sealed class FakeChatApi(
         Func<CancellationToken, IAsyncEnumerable<ChatFrame>> stream) : IChatApiClient
     {
+        /// <summary>Runs when a turn's stream is opened — the backend accepted the turn
+        /// (drop-on-attempt consumption happens here in the tests).</summary>
+        public Action? OnStreamStart { get; set; }
+
+        public int StreamCalls { get; private set; }
         public ChatStreamRequestDto? LastRequest { get; private set; }
 
         public IAsyncEnumerable<ChatFrame> StreamChatAsync(
             ChatStreamRequestDto request, CancellationToken ct = default)
         {
+            StreamCalls++;
             LastRequest = request;
+            OnStreamStart?.Invoke();
             return stream(ct);
         }
     }
 
-    [Fact]
-    public async Task ScreenAttachment_CapturesWithSelfExclusion_RidesOnOneTurn()
+    private static class FakeChat
     {
-        var log = new List<string>();
-        var chat = new FakeChatApi(_ => Frames(Frame("chat-done", "{}")));
-        Strings.Load("en");
-        var vm = BuildViewModel(new FakeFlyout(), chat, new ExcludingWindowActions(log), new FakeCaptureApi(log));
-
-        await vm.AttachScreenCommand.ExecuteAsync(null);
-        Assert.Equal(["exclude", "capture", "restore"], log);
-        Assert.True(vm.HasScreenAttachment);
-
-        vm.PromptText = "what is this?";
-        await vm.SendCommand.ExecuteAsync(null);
-
-        var attachment = Assert.Single(chat.LastRequest!.Attachments!);
-        Assert.Equal(("image", "shot-1"), (attachment.Kind, attachment.AttachmentId));
-        Assert.False(vm.HasScreenAttachment);
-    }
-
-    [Fact]
-    public async Task ScreenAttachment_SecondClickDiscards()
-    {
-        var log = new List<string>();
-        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()), capture: new FakeCaptureApi(log));
-
-        await vm.AttachScreenCommand.ExecuteAsync(null);
-        await vm.AttachScreenCommand.ExecuteAsync(null);
-
-        Assert.Equal(["capture", "discard shot-1"], log);
-        Assert.False(vm.HasScreenAttachment);
-    }
-
-    [Fact]
-    public async Task ScreenAttachment_TakenDuringAStreamingTurn_Survives()
-    {
-        Strings.Load("en");
-        var release = new TaskCompletionSource();
-        async IAsyncEnumerable<ChatFrame> Slow()
-        {
-            yield return Frame("chat-conversation", """{"conversationId":"c1"}""");
-            await release.Task;
-            yield return Frame("chat-done", "{}");
-        }
-
-        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Slow()), capture: new FakeCaptureApi([]));
-        await vm.AttachScreenCommand.ExecuteAsync(null);
-        vm.PromptText = "hi";
-        var send = vm.SendCommand.ExecuteAsync(null);
-        Assert.False(vm.HasScreenAttachment); // the sent shot is consumed
-
-        await vm.AttachScreenCommand.ExecuteAsync(null);
-        release.SetResult();
-        await send;
-
-        Assert.Equal("shot-2", vm.PendingScreenshotId);
-    }
-
-    [Theory]
-    [InlineData(System.Net.HttpStatusCode.Gone, false)]
-    [InlineData(System.Net.HttpStatusCode.InternalServerError, true)] // never consumed → kept
-    public async Task ScreenAttachment_FailedSend_ResetsOnlyWhenExpired(System.Net.HttpStatusCode status, bool kept)
-    {
-        Strings.Load("en");
-        var flyout = new FakeFlyout();
-        var vm = BuildViewModel(flyout, new FakeChatApi(_ => throw new HttpRequestException("server text", null, status)),
-            capture: new FakeCaptureApi([]));
-        await vm.AttachScreenCommand.ExecuteAsync(null);
-        vm.PromptText = "hi";
-
-        await vm.SendCommand.ExecuteAsync(null);
-
-        Assert.Equal(kept, vm.HasScreenAttachment);
-        Assert.Equal(kept ? "server text" : Strings.Get("attach.screen.expired"), Assert.Single(flyout.Failures));
-    }
-
-    [Fact]
-    public async Task Send_IsBlockedWhileACaptureIsRunning()
-    {
-        Strings.Load("en");
-        var gate = new TaskCompletionSource();
-        var chat = new FakeChatApi(_ => Frames(Frame("chat-done", "{}")));
-        var vm = BuildViewModel(new FakeFlyout(), chat, capture: new FakeCaptureApi([], gate.Task));
-        vm.PromptText = "hi";
-
-        var capture = vm.AttachScreenCommand.ExecuteAsync(null);
-        Assert.True(vm.IsBusy);
-        await vm.SendCommand.ExecuteAsync(null);
-        Assert.Null(chat.LastRequest);
-
-        gate.SetResult();
-        await capture;
-        Assert.False(vm.IsBusy);
-    }
-
-    private sealed class FakeRegions(Func<Task<PixelRegion?>> select) : IRegionSelector
-    {
-        public Task<PixelRegion?> SelectAsync() => select();
-    }
-
-    [Fact]
-    public async Task Partial_CapturesTheSelection_BlocksSend_RidesOnOneTurn()
-    {
-        Strings.Load("en");
-        var log = new List<string>();
-        var selection = new TaskCompletionSource<PixelRegion?>();
-        var chat = new FakeChatApi(_ => Frames(Frame("chat-done", "{}")));
-        var vm = BuildViewModel(new FakeFlyout(), chat, new ExcludingWindowActions(log),
-            new FakeCaptureApi(log), new FakeRegions(() => selection.Task));
-        vm.PromptText = "hi";
-
-        var attach = vm.AttachPartialCommand.ExecuteAsync(null);
-        await vm.SendCommand.ExecuteAsync(null);
-        Assert.Null(chat.LastRequest);
-        selection.SetResult(new PixelRegion(-1920, 10, 300, 200));
-        await attach;
-
-        Assert.Equal(["exclude", "region -1920,10 300x200", "restore"], log);
-        Assert.True(vm.HasPartialAttachment);
-        Assert.False(vm.HasScreenAttachment);
-
-        await vm.SendCommand.ExecuteAsync(null);
-        Assert.Equal("shot-1", Assert.Single(chat.LastRequest!.Attachments!).AttachmentId);
-        Assert.False(vm.HasPartialAttachment);
-    }
-
-    [Theory]
-    [InlineData(true, null, false)]  // Esc / right-click
-    [InlineData(true, 3, true)]      // tiny → hint
-    [InlineData(false, 100, true)]   // platform cannot capture → no overlay, hint
-    public async Task Partial_CancelTinyOrUnavailable_CapturesNothing(bool available, int? size, bool hint)
-    {
-        Strings.Load("en");
-        var log = new List<string>();
-        var selected = false;
-        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()),
-            capture: new FakeCaptureApi(log) { Available = available },
-            regions: new FakeRegions(() =>
-            {
-                selected = true;
-                return Task.FromResult(size is { } n ? new PixelRegion(0, 0, n, n) : null);
-            }));
-
-        await vm.AttachPartialCommand.ExecuteAsync(null);
-
-        Assert.Empty(log);
-        Assert.Equal(available, selected);
-        Assert.Equal(hint, vm.HasVoiceHint);
-        Assert.False(vm.IsBusy);
-    }
-
-    [Fact]
-    public async Task Partial_ReplacesAScreenShot_AndTheSecondClickDiscards()
-    {
-        var log = new List<string>();
-        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()), capture: new FakeCaptureApi(log),
-            regions: new FakeRegions(() => Task.FromResult<PixelRegion?>(new PixelRegion(0, 0, 50, 50))));
-
-        await vm.AttachScreenCommand.ExecuteAsync(null);
-        await vm.AttachPartialCommand.ExecuteAsync(null);
-        await vm.AttachPartialCommand.ExecuteAsync(null);
-
-        Assert.Equal(["capture", "region 0,0 50x50", "discard shot-1", "discard shot-2"], log);
-        Assert.Null(vm.PendingScreenshotId);
-    }
-
-    [Fact]
-    public async Task Partial_SelectorThrows_ShowsFailure_AndKeepsThePendingShot()
-    {
-        Strings.Load("en");
-        var log = new List<string>();
-        var vm = BuildViewModel(new FakeFlyout(), new FakeChatApi(_ => Frames()), capture: new FakeCaptureApi(log),
-            regions: new FakeRegions(() => throw new InvalidOperationException("no overlay")));
-        await vm.AttachScreenCommand.ExecuteAsync(null);
-
-        await vm.AttachPartialCommand.ExecuteAsync(null);
-
-        Assert.Equal(Strings.Get("attach.screen.failed"), vm.VoiceHintText);
-        Assert.Equal("shot-1", vm.PendingScreenshotId);
-        Assert.False(vm.IsBusy);
-        Assert.Equal(["capture"], log);
-    }
-
-    private sealed class FakeCaptureApi(List<string> log, Task? gate = null) : ICaptureApiClient
-    {
-        private int _shots;
-
-        public bool Available { get; init; } = true;
-
-        public Task<bool> IsAvailableAsync(CancellationToken ct = default) => Task.FromResult(Available);
-
-        public Task<ScreenCaptureDto?> CaptureRegionAsync(
-            int x, int y, int width, int height, CancellationToken ct = default)
-        {
-            log.Add($"region {x},{y} {width}x{height}");
-            return Task.FromResult<ScreenCaptureDto?>(new ScreenCaptureDto($"shot-{++_shots}", width, height, 100));
-        }
-
-        public async Task<ScreenCaptureDto?> CaptureScreenAsync(CancellationToken ct = default)
-        {
-            log.Add("capture");
-            if (gate is not null)
-                await gate;
-            return new ScreenCaptureDto($"shot-{++_shots}", 10, 10, 100);
-        }
-
-        public Task DiscardAsync(string attachmentId, CancellationToken ct = default)
-        {
-            log.Add("discard " + attachmentId);
-            return Task.CompletedTask;
-        }
-    }
-
-    private sealed class ExcludingWindowActions(List<string> log) : IWindowActions, IDisposable
-    {
-        public void Minimize() { }
-        public void HideToTray() { }
-
-        public void ShowFromTray() { }
-
-        public Task<IDisposable> ExcludeFromCaptureAsync()
-        {
-            log.Add("exclude");
-            return Task.FromResult<IDisposable>(this);
-        }
-
-        public void Dispose() => log.Add("restore");
+        public static FakeChatApi Api(Func<CancellationToken, IAsyncEnumerable<ChatFrame>> stream) =>
+            new FakeChatApi(stream);
     }
 
     private sealed class NoopWindowActions : IWindowActions
@@ -420,7 +892,6 @@ public sealed class WidgetViewModelTests
         public void Open(string url) { }
     }
 
-    /// <summary>Records every opened URL (Phase 10E-d counter-tile deep-link test).</summary>
     private sealed class RecordingBrowserLauncher : IBrowserLauncher
     {
         public List<string> Urls { get; } = [];
@@ -431,23 +902,11 @@ public sealed class WidgetViewModelTests
     private sealed class UnreachableStateApi : IStateApiClient
     {
         public Task<StateSnapshotDto> GetStateAsync(CancellationToken ct = default) =>
-            throw new NotSupportedException("SendAsync must not poll state");
+            throw new NotSupportedException("the widget tests do not poll /api/state");
     }
 
-    private sealed class NullClipboard : IClipboardService
+    private sealed class FakeClipboard(string? text) : IClipboardService
     {
-        public Task<string?> GetTextAsync() => Task.FromResult<string?>(null);
-    }
-
-    private sealed class UnreachableVoiceApi : IVoiceApiClient
-    {
-        public Task<VoiceRecordStartDto> StartRecordingAsync(CancellationToken ct = default) =>
-            throw new NotSupportedException("The Talk flow must not run in chat tests");
-
-        public Task<VoiceTranscriptDto> StopRecordingAsync(CancellationToken ct = default) =>
-            throw new NotSupportedException();
-
-        public Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default) =>
-            throw new NotSupportedException();
+        public Task<string?> GetTextAsync() => Task.FromResult(text);
     }
 }

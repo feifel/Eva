@@ -4,8 +4,8 @@
         x:Class="Eva.Shell.Views.WidgetView"
         x:DataType="vm:WidgetViewModel"
         Title="{Binding AppTitle}"
-        Width="380" Height="260"
-        MinWidth="330" MinHeight="230"
+        Width="430" Height="310"
+        MinWidth="380" MinHeight="240"
         Topmost="True"
         CanResize="True"
         SystemDecorations="None"
@@ -15,213 +15,345 @@
         FontFamily="Inter"
         FontSize="12">
 
-  <!-- §5.1 layout: counter strip + window controls / attachment buttons /
-       one-line prompt + Send / ⛶ Maximized + hint strip.
-       Frameless, always-on-top, dark; drag anywhere that is not an interactive control.
-       (Wave 2b: the template dropdown + manager and the ⏺ Rec / 🎙 Audio→TODO toggles
-       are retired — their routes are gone; Wave 4 owns the replacement capture controls.) -->
-  <!-- Version lives in the root tooltip (spec has no version display) -->
+  <!-- §5.1 Wave-4 layout (the ASCII sketch is binding):
+       Row 0 — request-type icons (green dot = §5.6 backlog) · ◎ bullseye · ✕ hide-to-tray · □ maximized
+       Row 1 — capture column (● record / 📷 screenshot / 📎 attachments / + add)
+               + multi-line prompt (grows with the window) + ▷ quick chat · ▾ actions · ⚙ settings
+       Row 2 — reserved hint strip + resize grip (§5.1: resizable — the prompt grows).
+       Frameless, always-on-top, dark; drag anywhere that is not an interactive control;
+       the bottom-right grip resizes. The Talk button is GONE (§5.4: voice input flows
+       record → attachment → actions). Popups are in-widget overlay cards (deterministic
+       on this WM stack — no overlay-layer/placement quirks; click the dim layer to close). -->
   <Border Classes="widget-root" CornerRadius="10"
           ToolTip.Tip="{Binding VersionText}"
           Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
-    <!-- Rows 0–2 are equal star rows, content vertically centered in each: the spare
-         height of the fixed 380×260 default spreads evenly between the sections instead
-         of inflating the one-line prompt (§5.1). Resize reflows the same way; MinHeight
-         keeps the rhythm tight. Row 3 (footer) is Auto: it sizes to its content —
-         separator + single-line toggles + the reserved hint strip — so it can NEVER
-         clip, at the 260 px default or after a resize (QA-Major-1). -->
-    <Grid RowDefinitions="*,*,*,Auto" Margin="12,10,12,10">
+    <Grid>
 
-      <!-- Row 0 — counter strip (§5.6) + minimize/close. Tiles are inert in Phase 1. -->
-      <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8"
-            VerticalAlignment="Center">
-        <ItemsControl ItemsSource="{Binding Counters}" VerticalAlignment="Center">
-          <ItemsControl.ItemsPanel>
-            <ItemsPanelTemplate>
-              <StackPanel Orientation="Horizontal" Spacing="6"/>
-            </ItemsPanelTemplate>
-          </ItemsControl.ItemsPanel>
-          <ItemsControl.ItemTemplate>
-            <DataTemplate DataType="vm:CounterTileViewModel">
-              <Button Classes="counter-tile"
-                      ToolTip.Tip="{Binding Label}"
-                      Command="{Binding OpenCommand}"
-                      Opacity="{Binding TileOpacity}"
-                      Padding="8,4" CornerRadius="6">
-                <StackPanel Orientation="Horizontal" Spacing="6">
-                  <TextBlock Text="{Binding Glyph}" FontSize="13"/>
-                  <TextBlock Text="{Binding Value}" FontSize="13" FontWeight="SemiBold"/>
-                </StackPanel>
-              </Button>
-            </DataTemplate>
-          </ItemsControl.ItemTemplate>
-        </ItemsControl>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-          <Button Classes="window-btn"
-                  Command="{Binding MinimizeCommand}"
-                  ToolTip.Tip="{Binding TooltipMinimize}"
-                  Content="─"/>
-          <Button Classes="window-btn window-btn-close"
-                  Command="{Binding CloseToTrayCommand}"
-                  ToolTip.Tip="{Binding TooltipClose}"
-                  Content="✕"/>
-        </StackPanel>
-      </Grid>
+      <!-- ============ main content ============ -->
+      <Grid RowDefinitions="Auto,*,Auto" Margin="12,10,12,8">
 
-      <!-- Row 1 — attachment buttons (§5.2). all four are functional.
-           Chip content is a SPLIT layout (glyph TextBlock + label TextBlock, same
-           pattern as the counter tiles): a single mixed "emoji + latin" string made
-           Avalonia's shaper under-measure the run and hard-clip the tail ("✂ Pari").
-           Horizontal gaps come from the WrapPanel Spacing, not chip margins (A5). -->
-      <StackPanel Grid.Row="1" Spacing="10" VerticalAlignment="Center">
-        <Separator Classes="hsep"/>
-        <WrapPanel Orientation="Horizontal">
-          <Button Classes="chip" Classes.attached="{Binding HasPartialAttachment}"
-                  Command="{Binding AttachPartialCommand}"
-                  ToolTip.Tip="{Binding TooltipAttachPartial}">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <TextBlock Text="✂" FontSize="13" VerticalAlignment="Center"/>
-              <TextBlock Text="{Binding AttachPartialLabel}" VerticalAlignment="Center"/>
-            </StackPanel>
-          </Button>
-          <Button Classes="chip" Classes.attached="{Binding HasScreenAttachment}"
-                  Command="{Binding AttachScreenCommand}"
-                  ToolTip.Tip="{Binding TooltipAttachScreen}">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <TextBlock Text="🖥" FontSize="13" VerticalAlignment="Center"/>
-              <TextBlock Text="{Binding AttachScreenLabel}" VerticalAlignment="Center"/>
-            </StackPanel>
-          </Button>
-          <Button Classes="chip" Classes.attached="{Binding HasClipboardAttachment}"
-                  Command="{Binding AttachTextCommand}"
-                  ToolTip.Tip="{Binding TooltipAttachText}">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <TextBlock Text="📋" FontSize="13" VerticalAlignment="Center"/>
-              <TextBlock Text="{Binding AttachTextLabel}" VerticalAlignment="Center"/>
-            </StackPanel>
-          </Button>
-          <!-- 🎤 Talk (§5.2) — functional since Phase 3: click arms backend recording,
-               second click stops + transcribes into the prompt. While recording the chip
-               carries the red "recording" state: ● glyph + backend-reported elapsed.
-               NO-REFLOW (ui-review fix 3): the glyph lives in a fixed 15 px slot (the
-               measured 🎤 advance is 15 px, so the ●↔🎤 swap can never change the chip
-               width — before the slot the chip shrank 73→65 px while recording), the
-               label keeps its MinWidth and the chip carries MinWidth = its measured
-               idle width. The "recording" class itself is set deterministically from
-               code-behind (WidgetView.axaml.cs): the dotted Classes binding did not
-               render in Avalonia 11.3.24, so the red border/fill must not depend on it. -->
-          <Button x:Name="TalkButton" Classes="chip"
-                  MinWidth="73"
-                  Command="{Binding AttachTalkCommand}"
-                  IsEnabled="{Binding IsTalkAvailable}"
-                  ToolTip.Tip="{Binding TalkTooltip}">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <Grid Width="15" VerticalAlignment="Center">
-                <TextBlock Text="🎤" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"
-                           IsVisible="{Binding !IsRecording}"/>
-                <Ellipse Width="9" Height="9" Fill="#FF7A7D" HorizontalAlignment="Center" VerticalAlignment="Center"
-                         IsVisible="{Binding IsRecording}"/>
+        <!-- Row 0 — request-type icon row (§5.1/§5.6) + window controls.
+             Icons are DATA-DRIVEN from GET /api/requests/counts; the green dot is the
+             backlog signal (no count number is rendered — §5.6). Click → the maximized
+             Requests tab filtered to that type. -->
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="6"
+              VerticalAlignment="Center">
+          <ItemsControl ItemsSource="{Binding RequestIcons}" VerticalAlignment="Center">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Orientation="Horizontal" Spacing="4"/>
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate DataType="vm:RequestIconViewModel">
+                <Button Classes="type-icon" Command="{Binding OpenCommand}"
+                        ToolTip.Tip="{Binding TaskType}" Width="30" Height="28">
+                  <Grid>
+                    <TextBlock Text="{Binding Glyph}" FontSize="14"
+                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Ellipse Width="7" Height="7" Fill="#5BD47A"
+                             HorizontalAlignment="Right" VerticalAlignment="Top"
+                             Margin="0,2,3,0" IsVisible="{Binding HasBacklog}"/>
+                  </Grid>
+                </Button>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+            <!-- ◎ bullseye toggle (§5.2): ambient rings; green ● while active. -->
+            <Button Classes="window-btn" Command="{Binding ToggleBullseyeCommand}"
+                    ToolTip.Tip="{Binding TooltipBullseye}">
+              <Grid Width="14" Height="14">
+                <TextBlock Text="◎" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           IsVisible="{Binding !BullseyeActive}"/>
+                <Ellipse Width="9" Height="9" Fill="#5BD47A" HorizontalAlignment="Center" VerticalAlignment="Center"
+                         IsVisible="{Binding BullseyeActive}"/>
               </Grid>
-              <TextBlock Text="{Binding AttachTalkLabel}" VerticalAlignment="Center"
-                         MinWidth="34"/>
-            </StackPanel>
-          </Button>
-        </WrapPanel>
-      </StackPanel>
+            </Button>
+            <!-- ✕ hide-to-tray (NOT close/exit) · □ maximized view (browser). -->
+            <Button Classes="window-btn window-btn-close" Command="{Binding HideToTrayCommand}"
+                    ToolTip.Tip="{Binding TooltipHide}" Content="✕"/>
+            <Button Classes="window-btn" Command="{Binding OpenMaximizedCommand}"
+                    ToolTip.Tip="{Binding TooltipMaximize}" Content="□"/>
+          </StackPanel>
+        </Grid>
 
-      <!-- Row 2 — one-line prompt + Send (§5.1): fixed 32 px control height so the
-           input reads as ONE line; the row no longer stretches into a 3-line box. -->
-      <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8"
-            VerticalAlignment="Center">
-        <!-- ui-review fix 4: while a transcript waits in the prompt the input gets an
-             amber "transcribed" border (matching the hint colour) so the editable
-             transcript state is visible at a glance; the class is set from code-behind
-             (WidgetView.axaml.cs). Border thickness is unchanged → no reflow. -->
-        <TextBox x:Name="PromptBox" Classes="widget-prompt"
-                 Text="{Binding PromptText, Mode=TwoWay}"
-                 Watermark="{Binding PromptPlaceholder}"
-                 Height="32"
-                 TextWrapping="NoWrap"
-                 AcceptsReturn="False"/>
-        <Button Grid.Column="1" Classes="send"
-                Command="{Binding SendCommand}"
-                IsEnabled="{Binding !IsBusy}"
-                ToolTip.Tip="{Binding TooltipSend}"
-                Content="{Binding SendLabel}"
-                Height="32"/>
+        <!-- Row 1 — capture column + multi-line prompt + ▷ ▾ ⚙. -->
+        <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8"
+              Margin="0,8,0,0" VerticalAlignment="Stretch">
+
+          <!-- Capture column (§5.1/§5.2). ● record flips to the red live state with the
+               backend-reported elapsed; 📎 carries the count overlay; + opens the add menu. -->
+          <StackPanel Grid.Column="0" Spacing="6" VerticalAlignment="Top">
+            <Button x:Name="RecordButton" Classes="capture-btn"
+                    Command="{Binding ToggleRecordCommand}"
+                    ToolTip.Tip="{Binding TooltipRecord}" Width="30" Height="30">
+              <TextBlock Text="{Binding RecordLabel}" FontSize="12" FontWeight="SemiBold"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"
+                         TextAlignment="Center"/>
+            </Button>
+            <Button Classes="capture-btn" Command="{Binding TakeScreenshotCommand}"
+                    ToolTip.Tip="{Binding TooltipScreenshot}" Width="30" Height="30"
+                    Content="📷" FontSize="13"/>
+            <Button Classes="capture-btn" Command="{Binding ToggleAttachmentsCommand}"
+                    ToolTip.Tip="{Binding TooltipAttachments}" Width="30" Height="30">
+              <Grid>
+                <TextBlock Text="📎" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <Border Classes="count-badge" IsVisible="{Binding HasAttachments}"
+                        HorizontalAlignment="Right" VerticalAlignment="Top"
+                        Margin="0,1,1,0" Width="13" Height="13" CornerRadius="7">
+                  <TextBlock Text="{Binding AttachmentCountLabel}" FontSize="8" Foreground="#FFFFFF"
+                             HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+              </Grid>
+            </Button>
+            <Button Classes="capture-btn" Command="{Binding ToggleAddMenuCommand}"
+                    ToolTip.Tip="{Binding TooltipAdd}" Width="30" Height="30"
+                    Content="+" FontSize="15" FontWeight="SemiBold"/>
+          </StackPanel>
+
+          <!-- Prompt text area (§5.1): multi-line, GROWS with the window; attachments ride
+               along as RAM ids (§5.2). -->
+          <TextBox x:Name="PromptBox" Grid.Column="1" Classes="widget-prompt"
+                   Text="{Binding PromptText, Mode=TwoWay}"
+                   Watermark="{Binding PromptPlaceholder}"
+                   AcceptsReturn="True"
+                   TextWrapping="Wrap"
+                   HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+
+          <!-- Right controls: ▷ quick chat (flyout response) · ▾ actions (§5.2) · ⚙ settings. -->
+          <StackPanel Grid.Column="2" Spacing="6" VerticalAlignment="Top">
+            <Button Classes="send-round" Command="{Binding QuickSendCommand}"
+                    IsEnabled="{Binding !IsBusy}" ToolTip.Tip="{Binding TooltipSend}"
+                    Width="30" Height="30" Content="▷" FontSize="13"/>
+            <Button Classes="capture-btn" Command="{Binding ToggleActionsCommand}"
+                    ToolTip.Tip="{Binding ActionsTitle}" Width="30" Height="30"
+                    Content="▾" FontSize="13"/>
+            <Button Classes="capture-btn" Command="{Binding ToggleSettingsCommand}"
+                    ToolTip.Tip="{Binding SettingsTitle}" Width="30" Height="30"
+                    Content="⚙" FontSize="13"/>
+          </StackPanel>
+        </Grid>
+
+        <!-- Row 2 — reserved hint strip (fixed height = no-jump property, carried over
+             from the Phase-3 polish) + resize grip (§5.1 resizable). -->
+        <StackPanel Grid.Row="2" Spacing="2">
+          <Separator Classes="hsep"/>
+          <Grid Height="15">
+            <TextBlock x:Name="HintBlock" Text="{Binding HintText}"
+                       Classes="status-voice"
+                       HorizontalAlignment="Left" VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis"
+                       IsVisible="{Binding HasHint}"/>
+            <TextBlock Text="{Binding StatusText}"
+                       Classes="status-offline"
+                       HorizontalAlignment="Left" VerticalAlignment="Center"
+                       IsVisible="{Binding ShowOfflineHint}"/>
+            <TextBlock Text="{Binding IdleHintText}"
+                       Classes="status-idle"
+                       HorizontalAlignment="Left" VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis"
+                       IsVisible="{Binding ShowIdleHint}"/>
+          </Grid>
+          <Grid Height="10">
+            <Border x:Name="ResizeGrip" Classes="resize-grip"
+                    HorizontalAlignment="Right" Width="14" Height="10">
+              <Path Data="M13,2 L3,12 M13,7 L8,12" Stroke="#7A7E8C" StrokeThickness="1.4"/>
+            </Border>
+          </Grid>
+        </StackPanel>
+
       </Grid>
 
-      <!-- Row 3 — footer: ⛶ Maximized (active) + hint strip. (Wave 2b: the ⏺ Rec and
-           🎙 Audio→TODO toggles are retired — their routes are gone; Wave 4 owns the
-           replacement capture controls.)
-           Rec dot and maximize corners are VECTOR icons (PathGeometry/Ellipse): U+23FA
-           rendered as an orange square and U+26F6 had no glyph coverage (tofu box) on
-           this box. Chip glyphs stay split glyph+label (see row 1); emoji 🖥🎤 remain.
+      <!-- ============ popup overlay layer (§5.2 popups) ============
+           In-widget overlay cards instead of Avalonia Popup windows: deterministic on
+           this WM stack, no placement quirks; the dim layer closes on click. -->
+      <Grid IsVisible="{Binding IsAnyPopupOpen}">
+        <Button Classes="popup-dim" Command="{Binding ClosePopupsCommand}"/>
 
-           QA-Major-1: the voice hint used to share THIS row's right column (MaxWidth
-           170) — a live hint squeezed the toggle WrapPanel to ~178 px, the chips
-           wrapped to a hidden second row (Audio→TODO clipped at the window bottom,
-           ⛶ Maximized off-window/unclickable) and the hint itself trimmed at the edge.
-           The hint now owns a FULL-WIDTH strip BELOW the toggles: the toggle row is
-           single-line at every allowed size (≥306 px of content vs ~281 px of chips,
-           and the Auto root row makes any wrap non-fatal anyway), and the strip's
-           FIXED height keeps the footer from jumping between states. -->
-      <StackPanel Grid.Row="3" Spacing="6">
-        <Separator Classes="hsep"/>
-        <WrapPanel Orientation="Horizontal">
-          <Button Classes="chip chip-accent" Command="{Binding OpenMaximizedCommand}">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <Path Width="11" Height="11" Stretch="Uniform"
-                    Data="M1,5 V1 H5 M9,1 H13 V5 M13,9 V13 H9 M5,13 H1 V9"
-                    Stroke="#FFFFFF" StrokeThickness="1.6"/>
-              <TextBlock Text="{Binding ToggleMaximizedLabel}" VerticalAlignment="Center"/>
+        <!-- 📎 attachments popup: metadata-only rows (kind/source/age/size + remove).
+             No inline previews — metadata chips keep the §6.1 privacy discipline airtight. -->
+        <Border Classes="popup-card" IsVisible="{Binding IsAttachmentsOpen}"
+                HorizontalAlignment="Left" VerticalAlignment="Center"
+                Margin="50,0,0,0" MaxWidth="300">
+          <StackPanel Spacing="6" MinWidth="230">
+            <Grid>
+              <TextBlock Text="{Binding AttachmentsTitle}" Classes="popup-title"/>
+              <Button Classes="popup-close" Command="{Binding CloseAttachmentsCommand}" Content="✕"
+                      HorizontalAlignment="Right"/>
+            </Grid>
+            <TextBlock Text="{Binding AttachmentsEmptyLabel}" Classes="popup-empty"
+                       IsVisible="{Binding HasNoAttachments}"/>
+            <ItemsControl ItemsSource="{Binding Attachments}" MaxHeight="190">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate DataType="vm:AttachmentItemViewModel">
+                  <Grid ColumnDefinitions="*,Auto" Margin="0,2" ColumnSpacing="6">
+                    <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"/>
+                    <Button Grid.Column="1" Classes="popup-remove"
+                            Command="{Binding RemoveCommand}"
+                            ToolTip.Tip="{Binding RemoveTooltip}" Content="✕"/>
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </Border>
+
+        <!-- + add menu (§5.2): clipboard text · cache screenshots · cache audio · prompts. -->
+        <Border Classes="popup-card" IsVisible="{Binding IsAddMenuOpen}"
+                HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="50,0,0,46">
+          <StackPanel Spacing="2" MinWidth="190">
+            <Button Classes="menu-item" Command="{Binding AddClipboardTextCommand}"
+                    Content="{Binding AddClipboardLabel}"/>
+            <Button Classes="menu-item" Command="{Binding OpenCacheCommand}" CommandParameter="image"
+                    Content="{Binding AddScreenshotsLabel}"/>
+            <Button Classes="menu-item" Command="{Binding OpenCacheCommand}" CommandParameter="audio"
+                    Content="{Binding AddAudioLabel}"/>
+            <Button Classes="menu-item" Command="{Binding OpenPromptsCommand}"
+                    Content="{Binding AddPromptsLabel}"/>
+          </StackPanel>
+        </Border>
+
+        <!-- §5.3 fixed prompt list — inserted into the prompt area; user edits before send. -->
+        <Border Classes="popup-card" IsVisible="{Binding IsPromptsOpen}"
+                HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="50,0,0,46"
+                MaxWidth="280">
+          <StackPanel Spacing="2" MinWidth="230">
+            <Grid>
+              <TextBlock Text="{Binding AddPromptsLabel}" Classes="popup-title"/>
+              <Button Classes="popup-close" Command="{Binding ClosePromptsCommand}" Content="✕"
+                      HorizontalAlignment="Right"/>
+            </Grid>
+            <ItemsControl ItemsSource="{Binding Prompts}" MaxHeight="200">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate DataType="vm:PromptItemViewModel">
+                  <Button Classes="menu-item"
+                          Command="{Binding InsertCommand}"
+                          HorizontalContentAlignment="Left">
+                    <TextBlock Text="{Binding Text}" TextWrapping="Wrap" MaxWidth="255"/>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </Border>
+
+        <!-- ▾ actions dropdown (§5.2). The item list scrolls inside a bounded height so
+             no action becomes unreachable at the minimum window size (ui-review
+             MUST-FIX: the top-anchored card clipped "Pick from cache" at 380×240). -->
+        <Border Classes="popup-card" IsVisible="{Binding IsActionsOpen}"
+                HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0">
+          <StackPanel Spacing="2" MinWidth="200">
+            <Grid>
+              <TextBlock Text="{Binding ActionsTitle}" Classes="popup-title"/>
+              <Button Classes="popup-close" Command="{Binding CloseActionsCommand}" Content="✕"
+                      HorizontalAlignment="Right"/>
+            </Grid>
+            <ScrollViewer MaxHeight="165" HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+              <StackPanel Spacing="2">
+                <Button Classes="menu-item" Command="{Binding SendToNewChatCommand}"
+                        Content="{Binding ActionNewChatLabel}"/>
+                <Button Classes="menu-item" Command="{Binding QuickSendCommand}"
+                        Content="{Binding ActionQuickChatLabel}"/>
+                <Button Classes="menu-item" Command="{Binding AddToTodoCommand}"
+                        Content="{Binding ActionTodoLabel}"/>
+                <Button Classes="menu-item" Command="{Binding OpenWorklogConfirmCommand}"
+                        Content="{Binding ActionWorklogLabel}"/>
+                <Button Classes="menu-item" Command="{Binding RefineCommand}"
+                        Content="{Binding ActionRefineLabel}"/>
+                <Button Classes="menu-item" Command="{Binding SpeakCommand}" CommandParameter="de"
+                        Content="{Binding ActionSpeakDeLabel}"/>
+                <Button Classes="menu-item" Command="{Binding SpeakCommand}" CommandParameter="en"
+                        Content="{Binding ActionSpeakEnLabel}"/>
+                <Button Classes="menu-item" Command="{Binding OpenCacheCommand}" CommandParameter="{x:Null}"
+                        Content="{Binding ActionPickCacheLabel}"/>
+              </StackPanel>
+            </ScrollViewer>
+          </StackPanel>
+        </Border>
+
+        <!-- ⚙ settings — minimal honest slice: backend state display. The LLM
+             provider-key editor is deliberately NOT built this wave (documented deferral). -->
+        <Border Classes="popup-card" IsVisible="{Binding IsSettingsOpen}"
+                HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
+          <StackPanel Spacing="6" MinWidth="270">
+            <Grid>
+              <TextBlock Text="{Binding SettingsTitle}" Classes="popup-title"/>
+              <Button Classes="popup-close" Command="{Binding CloseSettingsCommand}" Content="✕"
+                      HorizontalAlignment="Right"/>
+            </Grid>
+            <TextBlock Text="{Binding SettingsText}" TextWrapping="Wrap" FontSize="11"/>
+          </StackPanel>
+        </Border>
+
+        <!-- ◎ cache picker ("Pick from cache" / + menu cache entries). -->
+        <Border Classes="popup-card" IsVisible="{Binding IsCacheOpen}"
+                HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
+          <StackPanel Spacing="6" MinWidth="270">
+            <Grid>
+              <TextBlock Text="{Binding CacheTitle}" Classes="popup-title"/>
+              <Button Classes="popup-close" Command="{Binding CloseCacheCommand}" Content="✕"
+                      HorizontalAlignment="Right"/>
+            </Grid>
+            <TextBlock Text="{Binding CacheEmptyLabel}" Classes="popup-empty"
+                       IsVisible="{Binding HasNoCacheRows}"/>
+            <ItemsControl ItemsSource="{Binding BullseyeCacheRows}" MaxHeight="190">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate DataType="vm:BullseyeCacheRowViewModel">
+                  <Grid ColumnDefinitions="*,Auto" Margin="0,2" ColumnSpacing="6">
+                    <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"/>
+                    <Button Grid.Column="1" Classes="popup-pick" Command="{Binding PickCommand}"
+                            ToolTip.Tip="{Binding PickTooltip}" Content="＋"/>
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </Border>
+
+        <!-- ▾ "Add to worklog" confirm — optional Jira ticket field (§6.1). -->
+        <Border Classes="popup-card" IsVisible="{Binding IsWorklogConfirmOpen}"
+                HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
+          <StackPanel Spacing="6" MinWidth="250">
+            <Grid>
+              <TextBlock Text="{Binding WorklogConfirmTitle}" Classes="popup-title"/>
+              <Button Classes="popup-close" Command="{Binding CancelWorklogConfirmCommand}" Content="✕"
+                      HorizontalAlignment="Right"/>
+            </Grid>
+            <TextBox Classes="widget-prompt" Height="28"
+                     Text="{Binding WorklogJiraTicket, Mode=TwoWay}"
+                     Watermark="{Binding WorklogTicketWatermark}"
+                     AcceptsReturn="False" TextWrapping="NoWrap"/>
+            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+              <Button Classes="chip" Command="{Binding CancelWorklogConfirmCommand}"
+                      Content="{Binding CancelLabel}"/>
+              <Button Classes="send" Command="{Binding ConfirmWorklogCommand}"
+                      Content="{Binding WorklogAddLabel}"/>
             </StackPanel>
-          </Button>
-        </WrapPanel>
-        <!-- Hint strip — reserved height, full width: the voice hint (recording /
-             transcribing / speaking / errors), the offline hint and the idle microcopy
-             share it and never coexist (ShowOfflineHint yields to HasVoiceHint; the
-             idle line yields to both). The strip keeps its FIXED 15 px reservation in
-             EVERY state — that reservation is the no-jump property (QA-verified): the
-             footer never moves when the state changes, only the text inside it does.
-             The hint turns red while recording (§5.4 spirit: visible recording
-             indicator); long messages trim with an ellipsis instead of stretching the
-             strip. The "recording" class on the hint is set from code-behind (same
-             deterministic mechanism as the Talk chip — no dotted class bindings). -->
-        <Grid Height="15">
-          <TextBlock x:Name="VoiceHintBlock" Text="{Binding VoiceHintText}"
-                     Classes="status-voice"
-                     HorizontalAlignment="Left" VerticalAlignment="Center"
-                     TextTrimming="CharacterEllipsis"
-                     IsVisible="{Binding HasVoiceHint}"/>
-          <TextBlock Text="{Binding StatusText}"
-                     Classes="status-offline"
-                     HorizontalAlignment="Left" VerticalAlignment="Center"
-                     IsVisible="{Binding ShowOfflineHint}"/>
-          <!-- ui-review fix 5: neutral microcopy fills the idle strip (was dead space);
-               10 px #8A8FA3 = 5.05:1 on #1E2029 — present but never competing with the
-               live states above it. -->
-          <TextBlock Text="{Binding IdleHintText}"
-                     Classes="status-idle"
-                     HorizontalAlignment="Left" VerticalAlignment="Center"
-                     TextTrimming="CharacterEllipsis"
-                     IsVisible="{Binding ShowIdleHint}"/>
-        </Grid>
-      </StackPanel>
+          </StackPanel>
+        </Border>
 
+      </Grid>
     </Grid>
   </Border>
 
   <Window.Styles>
     <!-- Dark widget theme (§5.1) — palette kept here so the view owns its look. -->
-    <Style Selector="Button.counter-tile">
-      <Setter Property="Background" Value="#262A3A"/>
+
+    <!-- Row 0: request-type icons (§5.1/§5.6) — flat icon buttons, hand cursor. -->
+    <Style Selector="Button.type-icon">
+      <Setter Property="Background" Value="Transparent"/>
       <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#E8EAF2"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="0"/>
       <Setter Property="Cursor" Value="Hand"/>
     </Style>
-    <Style Selector="Button.counter-tile:pointerover /template/ ContentPresenter">
+    <Style Selector="Button.type-icon:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#2E3347"/>
     </Style>
 
@@ -245,84 +377,73 @@
       <Setter Property="Background" Value="#B3454E"/>
     </Style>
 
-    <Style Selector="Button.chip">
+    <!-- Capture column + right controls: square 30 px icon buttons. -->
+    <Style Selector="Button.capture-btn">
       <Setter Property="Background" Value="#262A3A"/>
       <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#D6D9E4"/>
       <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="8,4"/>
-      <!-- A5: NO vertical margin on chips (it produced 18–19 px gaps instead of the
-           uniform 10 px row rhythm). Horizontal gap lives in the right margin only,
-           vertical gaps come from the row margins (WrapPanel has no Spacing in 11.3). -->
-      <Setter Property="Margin" Value="0,0,6,0"/>
+      <Setter Property="Padding" Value="0"/>
       <Setter Property="Cursor" Value="Hand"/>
     </Style>
-    <Style Selector="Button.chip:pointerover /template/ ContentPresenter">
+    <Style Selector="Button.capture-btn:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#303549"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
-    <!-- Disabled chips (Talk while Audio→TODO listens — §5.4 mic sharing): the default
-         Avalonia disabled fill (#4B4D54) rendered LIGHTER than the enabled chip
-         (#262A3A) — inverted emphasis, the disabled control was the brightest chip in
-         the row (ui-review phase 5, pixel-sampled ~2.1:1). Disabled state must be the
-         DARKEST and quietest: darker fill, muted label (WCAG-exempt as inactive UI,
-         but the emphasis now reads correctly). -->
-    <Style Selector="Button.chip:disabled">
-      <Setter Property="Background" Value="#1E2029"/>
-      <Setter Property="Foreground" Value="#5A5E6B"/>
-      <!-- Avalonia has no 'Default' cursor token (Cursor.Parse would throw at
-           XAML-load time — killed the whole widget); Arrow undoes the chip's Hand. -->
-      <Setter Property="Cursor" Value="Arrow"/>
-    </Style>
-    <Style Selector="Button.chip:disabled:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#1E2029"/>
-      <Setter Property="Foreground" Value="#5A5E6B"/>
-    </Style>
-    <!-- 🎤 Talk while recording (§5.2/§5.4 spirit): dominant live state — bright red
-         border + reddish fill + white text; the glyph swaps to a red ● with the
-         backend-reported elapsed seconds. ui-review fix 3: the old 1 px #E5484D border
-         was invisible on the dark chip in practice — #FF7A7D (5.65:1 on the fill) reads
-         unambiguously. BorderThickness stays 1 → geometry identical to the idle chip,
-         no reflow. The class is applied from code-behind (the dotted Classes binding
-         did not render on chips carrying a static Classes attribute). -->
-    <Style Selector="Button.chip.recording">
+
+    <!-- ● record while live (§5.4): dominant red state — bright border + reddish fill;
+         the glyph swaps to the backend-reported elapsed (RecordLabel). Class assigned
+         from code-behind (dotted Classes bindings did not render on Avalonia 11.3.24 —
+         see WidgetView.BindStateClasses). BorderThickness stays 1 → no reflow. -->
+    <Style Selector="Button.capture-btn.recording">
       <Setter Property="Background" Value="#38222A"/>
       <Setter Property="BorderBrush" Value="#FF7A7D"/>
-      <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
-    <!-- keep the live tint under hover (the plain chip hover would repaint grey) -->
-    <Style Selector="Button.chip.recording:pointerover /template/ ContentPresenter">
+    <Style Selector="Button.capture-btn.recording:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#4A2C36"/>
     </Style>
-    <Style Selector="Button.chip-accent">
+
+    <!-- 📎 count overlay badge. -->
+    <Style Selector="Border.count-badge">
       <Setter Property="Background" Value="#6C5CE7"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-    </Style>
-    <Style Selector="Button.chip-accent:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#7D6EF0"/>
     </Style>
 
-    <!-- NOTE: class is deliberately NOT "accent" — the Fluent theme ships its own
-         Button.accent (AccentButton) style whose accent-brush background wins over
-         this window style, which painted Send system-blue instead of brand purple. -->
-    <Style Selector="Button.send">
+    <!-- ▷ quick chat — brand purple, the one accent control in the column. -->
+    <Style Selector="Button.send-round">
       <Setter Property="Background" Value="#6C5CE7"/>
       <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="14,4"/>
+      <Setter Property="CornerRadius" Value="15"/>
+      <Setter Property="Padding" Value="0"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Cursor" Value="Hand"/>
     </Style>
-    <Style Selector="Button.send:pointerover /template/ ContentPresenter">
+    <Style Selector="Button.send-round:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#7D6EF0"/>
     </Style>
+    <Style Selector="Button.send-round:disabled">
+      <!-- Visible disabled card (review: #1E2029 = window bg read as a hole in the
+           right column while a send is busy). -->
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="Foreground" Value="#5A5E6B"/>
+      <Setter Property="Cursor" Value="Arrow"/>
+    </Style>
+    <Style Selector="Button.send-round:disabled:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="Foreground" Value="#5A5E6B"/>
+    </Style>
 
-    <!-- One-line prompt (A4): dark palette (§5.1) -->
+    <!-- Watermark legibility (ui-review: the theme placeholder measured ~4.05:1 on the
+           prompt background — below the 4.5:1 bar). #8A8FA3 + Opacity 1 → ~5.8:1. -->
+    <Style Selector="TextBox.widget-prompt /template/ TextBlock#PART_Watermark">
+      <Setter Property="Foreground" Value="#8A8FA3"/>
+      <Setter Property="Opacity" Value="1"/>
+    </Style>
+
+    <!-- Multi-line prompt area (§5.1: grows with the window). -->
     <Style Selector="TextBox.widget-prompt">
       <Setter Property="Background" Value="#121319"/>
       <Setter Property="BorderBrush" Value="#343A4F"/>
@@ -330,14 +451,21 @@
       <Setter Property="CornerRadius" Value="6"/>
       <Setter Property="Foreground" Value="#D6D9E4"/>
       <Setter Property="CaretBrush" Value="#8A8FA3"/>
-      <Setter Property="Padding" Value="9,4"/>
+      <Setter Property="Padding" Value="9,6"/>
     </Style>
-    <!-- ui-review fix 4: while a transcript waits in the prompt (editable before send,
-         §5.2) the input border turns amber — the same colour language as the "Transcript
-         ready" hint (#C9A45C = 6.92:1 on #1E2029). Border thickness unchanged → the
-         prompt row geometry is identical in every state. Class set from code-behind. -->
-    <Style Selector="TextBox.widget-prompt.transcribed">
-      <Setter Property="BorderBrush" Value="#C9A45C"/>
+    <!-- Themed focus border (ui-review SHOULD: the Fluent default cyan clashed with
+         the violet/grey-blue palette). -->
+    <Style Selector="TextBox.widget-prompt:focus">
+      <Setter Property="BorderBrush" Value="#7D6EF0"/>
+    </Style>
+
+    <!-- Resize grip (§5.1 resizable) — the code-behind starts the OS resize drag
+         (BeginResizeDrag) because a frameless window has no WM resize border.
+         Avalonia 11.3 has no diagonal resize cursor — SizeAll is the closest valid
+         member (SizeNorthWestSouthEast does not exist in this version). -->
+    <Style Selector="Border.resize-grip">
+      <Setter Property="Cursor" Value="SizeAll"/>
+      <Setter Property="Background" Value="Transparent"/>
     </Style>
 
     <Style Selector="Separator.hsep">
@@ -348,38 +476,148 @@
 
     <Style Selector="TextBlock.status-offline">
       <Setter Property="Foreground" Value="#C9A45C"/>
-      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="FontSize" Value="11"/>
     </Style>
-
-    <!-- Idle microcopy in the reserved hint strip (ui-review fix 5): neutral grey
-         #8A8FA3 = 5.05:1 on #1E2029 — readable, never competing with live states. -->
     <Style Selector="TextBlock.status-idle">
       <Setter Property="Foreground" Value="#8A8FA3"/>
-      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="FontSize" Value="11"/>
     </Style>
-
-    <!-- Voice footer hint (§5.2 Talk / §5.3 Read-aloud states): amber by default
-         (transcribing, speaking, errors — same hint colour language as offline),
-         red while the recording is live. -->
     <Style Selector="TextBlock.status-voice">
       <Setter Property="Foreground" Value="#C9A45C"/>
-      <Setter Property="FontSize" Value="10"/>
-    </Style>
-    <Style Selector="TextBlock.status-voice.recording">
-      <!-- ui-review fix 1: #E5484D on #1E2029 measured 4.15:1 — below WCAG AA 4.5:1
-           for 10 px text. #FF7A7D measures 6.44:1 on the strip background (5.65:1 even
-           on the chip fill), and 11 px SemiBold keeps the live hint legible at a glance.
-           The amber transcript hint above stays as-is (6.92:1 — fine). -->
-      <Setter Property="Foreground" Value="#FF7A7D"/>
       <Setter Property="FontSize" Value="11"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
 
-    <!-- §5.2 📋 Text chip while clipboard text is attached (accent outline). -->
-    <Style Selector="Button.chip.attached">
-      <Setter Property="BorderBrush" Value="#6C5CE7"/>
+    <!-- Popup overlay layer: dim button (click closes) + floating cards.
+         Avalonia parses 8-digit hex as RRGGBBAA (NOT CSS ARGB) — the intended
+         dark veil is #101218 at alpha AA, i.e. the literal #101218AA (ui-review
+         SHOULD: the previous #AA101218 read as a ~9 % red wash, effectively absent). -->
+    <Style Selector="Button.popup-dim">
+      <Setter Property="Background" Value="#101218AA"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Cursor" Value="Arrow"/>
+      <Setter Property="CornerRadius" Value="10"/>
+      <Setter Property="Padding" Value="0"/>
+    </Style>
+    <Style Selector="Button.popup-dim:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#AA101218"/>
+    </Style>
+
+    <Style Selector="Border.popup-card">
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="BorderBrush" Value="#3D4258"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="10,8"/>
+      <Setter Property="BoxShadow" Value="0 4 14 0 #66000000"/>
+    </Style>
+
+    <Style Selector="TextBlock.popup-title">
+      <Setter Property="Foreground" Value="#E8EAF2"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,2"/>
+    </Style>
+
+    <Style Selector="TextBlock.popup-empty">
+      <Setter Property="Foreground" Value="#8A8FA3"/>
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="Margin" Value="0,4,0,4"/>
+    </Style>
+
+    <Style Selector="Button.popup-close">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#9AA0B4"/>
+      <Setter Property="Width" Value="18"/>
+      <Setter Property="Height" Value="18"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.popup-close:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.popup-remove">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#9AA0B4"/>
+      <Setter Property="Width" Value="18"/>
+      <Setter Property="Height" Value="18"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.popup-remove:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#B3454E"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.popup-pick">
+      <Setter Property="Background" Value="#6C5CE7"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="Width" Value="20"/>
+      <Setter Property="Height" Value="18"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.popup-pick:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#7D6EF0"/>
+    </Style>
+
+    <Style Selector="Button.menu-item">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+      <Setter Property="HorizontalContentAlignment" Value="Left"/>
+      <Setter Property="Padding" Value="8,5"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="CornerRadius" Value="5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.menu-item:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <!-- Worklog-confirm popup buttons (chip / send carry the established looks). -->
+    <Style Selector="Button.chip">
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.chip:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <Style Selector="Button.send">
+      <Setter Property="Background" Value="#6C5CE7"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="12,4"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.send:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#7D6EF0"/>
     </Style>
 
   </Window.Styles>

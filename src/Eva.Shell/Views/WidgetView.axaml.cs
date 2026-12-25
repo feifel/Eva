@@ -10,9 +10,9 @@ using Eva.Shell.ViewModels;
 namespace Eva.Shell.Views;
 
 /// <summary>
-/// Frameless always-on-top widget (§5.1). The code-behind contains ONLY window
-/// plumbing (press-and-move dragging, state-class assignment); all state/commands
-/// live in WidgetViewModel.
+/// Frameless always-on-top widget (§5.1 Wave-4 redesign). The code-behind contains ONLY
+/// window plumbing (press-and-move dragging, the SE resize grip, state-class assignment);
+/// all state/commands live in WidgetViewModel.
 /// </summary>
 public partial class WidgetView : Window
 {
@@ -24,16 +24,24 @@ public partial class WidgetView : Window
 
         // Drag anywhere on the widget chrome that is not an interactive control.
         AddHandler(PointerPressedEvent, OnPointerPressed, RoutingStrategies.Bubble);
+
+        // §5.1 resizable: a frameless window has no WM resize border — the bottom-right
+        // grip starts the OS resize drag (SouthEast corner). Handled=true keeps the
+        // window's move-drag handler from stealing the same gesture.
+        ResizeGrip.PointerPressed += (_, e) =>
+        {
+            if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+                return;
+            e.Handled = true;
+            BeginResizeDrag(WindowEdge.SouthEast, e);
+        };
     }
 
     /// <summary>
-    /// Deterministic state-class sync (ui-review fixes 2–4): the "recording" class on
-    /// the Talk chip + voice hint and the "transcribed" class on the prompt are
-    /// assigned here, NOT via dotted <c>Classes.x="{Binding}"</c> bindings — those did
-    /// not render in Avalonia 11.3.24 on elements that also carry a static
-    /// <c>Classes</c> attribute (pixel-verified: the recording chip in
-    /// qa/out/phase3-final/widget-recording-screenshot.png shows the live ● + elapsed
-    /// but no border/fill). Explicit assignment cannot silently no-op.
+    /// Deterministic state-class sync: the "recording" class on the ● button is assigned
+    /// here, NOT via a dotted <c>Classes.x="{Binding}"</c> binding — those did not render
+    /// in Avalonia 11.3.24 on elements that also carry a static <c>Classes</c> attribute
+    /// (pixel-verified in earlier phases). Explicit assignment cannot silently no-op.
     /// </summary>
     public void BindStateClasses(WidgetViewModel viewModel)
     {
@@ -44,8 +52,7 @@ public partial class WidgetView : Window
 
     private void OnStateVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(WidgetViewModel.IsRecording)
-            or nameof(WidgetViewModel.PromptHasTranscript))
+        if (e.PropertyName == nameof(WidgetViewModel.IsRecording))
             SyncStateClasses();
     }
 
@@ -54,9 +61,7 @@ public partial class WidgetView : Window
         if (_stateVm is null)
             return;
 
-        SetStateClass(TalkButton, "recording", _stateVm.IsRecording);
-        SetStateClass(VoiceHintBlock, "recording", _stateVm.IsRecording);
-        SetStateClass(PromptBox, "transcribed", _stateVm.PromptHasTranscript);
+        SetStateClass(RecordButton, "recording", _stateVm.IsRecording);
     }
 
     private static void SetStateClass(Control control, string className, bool on)

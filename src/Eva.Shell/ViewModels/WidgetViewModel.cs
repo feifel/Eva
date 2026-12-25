@@ -8,40 +8,51 @@ using Eva.Shell.Services;
 namespace Eva.Shell.ViewModels;
 
 /// <summary>
-/// Widget view model (§5.1) — THIN CLIENT: every rendered value arrives via the backend
-/// REST/SSE API; no business logic lives here. Phase 2 brought the one-line prompt to
-/// life (Send streams POST /api/chat/stream into the response flyout, 📋 Text attaches
-/// the clipboard). Phase 3 Unit D activates 🎤 Talk (§5.2: POST /api/voice/record/start →
-/// second click /api/voice/record/stop → transcript lands EDITABLE in the prompt; state
-/// polled from GET /api/voice/state). Wave 2b (CR 2026-12-25) retired the template
-/// dropdown/manager (§5.3) and the ⏺ Rec / 🎙 Audio→TODO toggles — their routes are gone
-/// and the replacement capture controls are a Wave-4 redesign concern. The widget stays
-/// logic-free: it only triggers the API and displays backend results.
+/// Widget view model (§5.1 Wave-4 redesign) — THIN CLIENT: every rendered value arrives
+/// via the backend REST/SSE API; no business logic lives here. The layout is the §5.1
+/// sketch: request-type icon row (green dots = §5.6 backlog), ◎ bullseye / ✕ hide-to-tray
+/// / □ maximized view, the capture column (● record → attachment, 📷 screenshot,
+/// 📎 attachment list popup, + add menu with clipboard text / cache picks / the fixed
+/// §5.3 prompt list), the multi-line prompt area, ▷ quick chat (flyout), ▾ action
+/// dropdown (§5.2) and ⚙ read-only settings. The Talk button is GONE (§5.4: voice input
+/// flows record → attachment → actions); the old counter tiles are replaced by the icon
+/// row (§5.6). All captures happen in the backend — the widget only triggers and displays.
 /// </summary>
 public partial class WidgetViewModel : ObservableObject
 {
-    /// <summary>Counter id → glyph (presentation mapping; ids come from the API).</summary>
-    private static readonly IReadOnlyDictionary<string, string> Glyphs = new Dictionary<string, string>
+    /// <summary>
+    /// Task type → glyph (presentation mapping; the icon set itself comes from
+    /// GET /api/requests/counts — unknown keys render with the generic glyph).
+    /// </summary>
+    private static readonly IReadOnlyDictionary<string, string> TaskTypeGlyphs = new Dictionary<string, string>
     {
-        ["mail"] = "✉",
-        ["teams"] = "💬",
-        ["jira_new"] = "🎫",
-        ["roadmap_ready"] = "🗺",
+        ["Mails"] = "✉",
+        ["Teams"] = "💬",
+        ["ToDo"] = "◆",
+        ["TodoFollowUp"] = "◆", // Phase-10 todo-suggestion type (the ◆ todo family)
+        ["Voice"] = "🎙",       // voice-extraction todos (§6.5)
+        ["JiraTickets"] = "🎫",
+        ["RoadmapReady"] = "🗺",
+        ["GitLab"] = "⎇",
+        ["WorkLogSubmission"] = "📕",
+        ["ToBeDocumented"] = "▦",
+        ["WikiDraft"] = "📝",
     };
 
-    /// <summary>
-    /// Counter id → request task type for tiles whose value is a pipeline backlog count
-    /// (§5.6 / §16 row "Counter tiles = pipeline backlog", Phase 10E-c/d): those tiles
-    /// deep-link to the Requests tab filtered to the task type (<c>?taskType=…</c>), every
-    /// other tile keeps the TODO deep link (<c>?project=…</c>). Presentation-only mapping —
-    /// the API shape is unchanged, so a future pipeline tile must be added HERE (the widget
-    /// stays logic-free; a data-driven variant would need a backend field it doesn't have).
-    /// </summary>
-    private static readonly IReadOnlyDictionary<string, string> PipelineTaskTypes = new Dictionary<string, string>
-    {
-        ["mail"] = "Mails",
-        ["teams"] = "Teams",
-    };
+    /// <summary>Stable display order for the known task types; unknown keys append
+    /// (alphabetical) so the row never reshuffles between polls.</summary>
+    private static readonly IReadOnlyList<string> KnownTaskTypeOrder =
+    [
+        "Mails", "Teams", "ToDo", "TodoFollowUp", "Voice", "GitLab", "WorkLogSubmission",
+        "ToBeDocumented", "RoadmapReady", "JiraTickets", "WikiDraft",
+    ];
+
+    /// <summary>The six fixed §5.3 prompts (key suffix — i18n per language).</summary>
+    private static readonly IReadOnlyList<string> PromptKeys =
+    [
+        "prompt.translate.de-en", "prompt.translate.en-de", "prompt.explain",
+        "prompt.detail", "prompt.fixError", "prompt.summarize",
+    ];
 
     private readonly IWindowActions _window;
     private readonly IBrowserLauncher _browser;
@@ -50,26 +61,28 @@ public partial class WidgetViewModel : ObservableObject
     private readonly IChatApiClient _chat;
     private readonly IClipboardService _clipboard;
     private readonly IChatFlyout _flyout;
-    private readonly IVoiceApiClient _voice;
+    private readonly IAttachmentApiClient _attachments;
+    private readonly IWidgetActionsApiClient _actions;
 
-    /// <summary>
-    /// Voice state polling interval while the Talk recording is live (§5.2: the backend
-    /// watchdog enforces the 120 s cap — the widget must SEE it end, so it mirrors
-    /// GET /api/voice/state instead of trusting a local stopwatch).
-    /// </summary>
-    private const double VoicePollIntervalSeconds = 1.5;
+    /// <summary>Recording-state poll interval while ● record is live (elapsed comes from
+    /// the backend — never a local stopwatch; thin-client discipline).</summary>
+    private const double RecordingPollIntervalSeconds = 1.5;
 
-    /// <summary>Cancellation of the recording-state poll (null when not recording).</summary>
-    private CancellationTokenSource? _voicePollCts;
-
-    /// <summary>Current turn's stream (Stop in the flyout cancels it).</summary>
+    private CancellationTokenSource? _recordingPollCts;
     private CancellationTokenSource? _sendCts;
 
-    /// <summary>Conversation continued across sends within this widget session; the
-    /// Chat tab offers explicit "new conversation" (§5.5).</summary>
+    /// <summary>Conversation continued across quick-chat sends; the Chat tab offers
+    /// explicit "new conversation" (§5.5).</summary>
     private string? _currentConversationId;
 
-    public ObservableCollection<CounterTileViewModel> Counters { get; } = [];
+    /// <summary>Last counts snapshot (settings display + icon rebuild).</summary>
+    private IReadOnlyDictionary<string, int> _counts = new Dictionary<string, int>();
+
+    public ObservableCollection<RequestIconViewModel> RequestIcons { get; } = [];
+
+    public ObservableCollection<AttachmentItemViewModel> Attachments { get; } = [];
+
+    public ObservableCollection<BullseyeCacheRowViewModel> BullseyeCacheRows { get; } = [];
 
     [ObservableProperty]
     private string _promptText = "";
@@ -83,152 +96,179 @@ public partial class WidgetViewModel : ObservableObject
     [ObservableProperty]
     private string _versionText = "";
 
+    // -- live states (§5.4 indicators) -----------------------------------------------------
+
     [ObservableProperty]
     private bool _isSending;
 
-    // -- Voice (§5.2 Talk, §5.3 Read-aloud) — all values are backend truth -----------------
-
-    /// <summary>Talk recording is live (chip shows ● + elapsed; second click stops).</summary>
     [ObservableProperty]
     private bool _isRecording;
 
-    /// <summary>Stop clicked — STT running (lazy sidecar start can take seconds).</summary>
-    [ObservableProperty]
-    private bool _isTranscribing;
-
-    /// <summary>Elapsed recording seconds AS REPORTED BY THE BACKEND (GET /api/voice/state).</summary>
     [ObservableProperty]
     private double _recordingElapsedSeconds;
 
-    /// <summary>Transient footer hint (recording/listening, transcribing, speaking, errors).</summary>
     [ObservableProperty]
-    private string? _voiceHintText;
+    private int _recordingMaxSeconds;
 
-    /// <summary>True while the one-line prompt holds an UNCOMMITTED voice transcript
-    /// (§5.2: editable before send) — drives the amber prompt-border cue (ui-review
-    /// fix 4). Reverts on send, on a template overwrite or when the prompt is cleared;
-    /// the view turns the class on/off via <c>WidgetView.BindStateClasses</c>.</summary>
     [ObservableProperty]
-    private bool _promptHasTranscript;
+    private bool _bullseyeActive;
 
-    /// <summary>Clipboard text attached to the next prompt (§5.2 📋 Text) — null when none.</summary>
-    [ObservableProperty]
-    private string? _pendingClipboardText;
-
-    /// <summary>Backend-held screenshot for the next prompt (§5.2 🖥 Screen) — null when none.</summary>
-    [ObservableProperty]
-    private string? _pendingScreenshotId;
-
-    /// <summary>A screen capture is in flight — Send waits for it.</summary>
     [ObservableProperty]
     private bool _isCapturing;
 
-    partial void OnIsCapturingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+    [ObservableProperty]
+    private bool _isRefining;
 
-    private readonly ICaptureApiClient? _capture;
+    [ObservableProperty]
+    private bool _isSpeaking;
 
-    private readonly IRegionSelector? _regions;
+    /// <summary>A todo/worklog quick-add is in flight (also gates IsBusy).</summary>
+    [ObservableProperty]
+    private bool _isAdding;
 
-    /// <summary>The pending screenshot came from the region overlay (✂ Partial chip).</summary>
-    private bool _pendingIsRegion;
+    // -- popups (exclusive — opening one closes the others) ----------------------------------
 
-    public bool HasScreenAttachment => PendingScreenshotId is not null && !_pendingIsRegion;
+    [ObservableProperty]
+    private bool _isAttachmentsOpen;
 
-    public bool HasPartialAttachment => PendingScreenshotId is not null && _pendingIsRegion;
+    [ObservableProperty]
+    private bool _isAddMenuOpen;
 
-    public string TooltipAttachPartial => Strings.Get(
-        HasPartialAttachment ? "attach.partial.attachedTooltip" : "attach.partial.hint");
+    [ObservableProperty]
+    private bool _isPromptsOpen;
 
-    public string TooltipAttachScreen => Strings.Get(
-        HasScreenAttachment ? "attach.screen.attachedTooltip" : "attach.screen.hint");
+    [ObservableProperty]
+    private bool _isActionsOpen;
 
-    partial void OnPendingScreenshotIdChanged(string? value)
-    {
-        OnPropertyChanged(nameof(HasScreenAttachment));
-        OnPropertyChanged(nameof(AttachScreenLabel));
-        OnPropertyChanged(nameof(TooltipAttachScreen));
-        OnPropertyChanged(nameof(HasPartialAttachment));
-        OnPropertyChanged(nameof(AttachPartialLabel));
-        OnPropertyChanged(nameof(TooltipAttachPartial));
-    }
+    [ObservableProperty]
+    private bool _isSettingsOpen;
 
-    // -- Localized labels (§10) ---------------------------------------------------------
-    public string AppTitle => Strings.Get("app.title");
+    [ObservableProperty]
+    private bool _isCacheOpen;
+
+    [ObservableProperty]
+    private bool _isWorklogConfirmOpen;
+
+    /// <summary>Cache popup filter: null = all, "image" = screenshots, "audio" = mic ring.</summary>
+    [ObservableProperty]
+    private string? _cacheKindFilter;
+
+    [ObservableProperty]
+    private string _worklogJiraTicket = "";
+
+    /// <summary>Active LLM provider for the ⚙ settings popup (null until fetched).</summary>
+    [ObservableProperty]
+    private LlmStatusDto? _llmStatus;
+
+    /// <summary>Transient hint strip (record/refine/speak/errors — honest backend wording).</summary>
+    [ObservableProperty]
+    private string? _hintText;
+
+    // -- derived display ----------------------------------------------------------------------
+
+    public bool HasHint => !string.IsNullOrEmpty(HintText);
+
+    public bool ShowOfflineHint => !IsConnected && !HasHint;
+
+    public bool HasAttachments => Attachments.Count > 0;
+
+    public int AttachmentCount => Attachments.Count;
+
+    public string AttachmentCountLabel => AttachmentCount.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>Send gate: a chat turn, capture, refine, speech or quick-add is in flight.</summary>
+    public bool IsBusy => IsSending || IsCapturing || IsRefining || IsSpeaking || IsAdding;
+
+    /// <summary>● button label: idle glyph vs backend-reported elapsed while live.</summary>
+    public string RecordLabel => IsRecording ? FormatElapsed(RecordingElapsedSeconds) : "●";
+
     public string PromptPlaceholder => Strings.Get("prompt.placeholder");
-    public string SendLabel => Strings.Get("button.send");
-    public string AttachPartialLabel =>
-        Strings.Get(HasPartialAttachment ? "attach.partial.attached" : "attach.partial");
-    public string AttachScreenLabel =>
-        Strings.Get(HasScreenAttachment ? "attach.screen.attached" : "attach.screen");
-    public string AttachTextLabel => string.IsNullOrEmpty(PendingClipboardText)
-        ? Strings.Get("attach.text")
-        : Strings.Get("attach.text.attached");
-    /// <summary>
-    /// 🎤 chip label (§5.2): idle → "Talk", recording → backend-reported elapsed time
-    /// ("0:07"), transcribing → "…". MinWidth in the view keeps the chip from shifting.
-    /// </summary>
-    public string AttachTalkLabel => IsTranscribing
-        ? "…"
-        : IsRecording
-            ? FormatElapsed(RecordingElapsedSeconds)
-            : Strings.Get("attach.talk");
 
-    public string TalkTooltip => IsRecording
-        ? Strings.Get("voice.stop.tooltip")
-        : Strings.Get("voice.talk.tooltip");
+    public string TooltipMaximize => Strings.Get("tooltip.maximize");
 
-    /// <summary>Talk chip gate: not transcribing (bound to IsEnabled in
-    /// WidgetView.axaml — the chip shows "…" while STT runs).</summary>
-    public bool IsTalkAvailable => !IsTranscribing;
+    public string TooltipHide => Strings.Get("tooltip.hide");
 
-    public string ToggleMaximizedLabel => Strings.Get("toggle.maximized");
-    public string TooltipMinimize => Strings.Get("tooltip.minimize");
-    public string TooltipClose => Strings.Get("tooltip.close");
     public string TooltipSend => Strings.Get("tooltip.send");
 
-    public string TooltipAttachText => string.IsNullOrEmpty(PendingClipboardText)
-        ? Strings.Get("attach.text.hint")
-        : Strings.Get("attach.text.attachedTooltip") + "\n" + Snippet(PendingClipboardText);
+    // -- localized labels (§10) ------------------------------------------------------------------
 
-    public bool HasClipboardAttachment => !string.IsNullOrEmpty(PendingClipboardText);
+    public string TooltipBullseye => BullseyeActive
+        ? Strings.Get("bullseye.activeTooltip")
+        : Strings.Get("bullseye.tooltip");
 
-    /// <summary>Send gate: a chat turn or a transcription is in flight.</summary>
-    public bool IsBusy => IsSending || IsTranscribing || IsCapturing;
+    public string TooltipRecord => IsRecording
+        ? Strings.Get("record.stop.tooltip")
+        : Strings.Get("record.tooltip");
 
-    /// <summary>Footer hint visible (§5.4 spirit: the widget shows what voice is doing).</summary>
-    public bool HasVoiceHint => !string.IsNullOrEmpty(VoiceHintText);
+    public string TooltipScreenshot => Strings.Get("screenshot.tooltip");
 
-    /// <summary>Offline hint yields to the voice hint when both would compete for the slot.</summary>
-    public bool ShowOfflineHint => !IsConnected && !HasVoiceHint;
+    public string TooltipAttachments => Strings.Get("attachments.tooltip");
 
-    /// <summary>Idle microcopy for the reserved hint strip (ui-review fix 5): the 15 px
-    /// reservation never changes (the no-jump property), only the text inside it does.</summary>
-    public string IdleHintText => Strings.Get("voice.idleHint");
+    public string TooltipAdd => Strings.Get("add.tooltip");
 
-    /// <summary>Idle microcopy shows only while connected and no voice hint owns the strip.</summary>
-    public bool ShowIdleHint => IsConnected && !HasVoiceHint;
+    public string AttachmentsTitle => Strings.Get("attachments.title");
 
-    partial void OnPendingClipboardTextChanged(string? value)
+    public string AttachmentsEmptyLabel => Strings.Get("attachments.empty");
+
+    public bool HasNoAttachments => Attachments.Count == 0;
+
+    public string CacheEmptyLabel => Strings.Get("cache.empty");
+
+    public bool HasNoCacheRows => BullseyeCacheRows.Count == 0;
+
+    public string ActionsTitle => Strings.Get("actions.title");
+
+    public string SettingsTitle => Strings.Get("settings.title");
+
+    public string CacheTitle => Strings.Get("cache.title");
+
+    public string WorklogConfirmTitle => Strings.Get("worklog.confirmTitle");
+
+    public string WorklogTicketWatermark => Strings.Get("worklog.jiraWatermark");
+
+    public string WorklogAddLabel => Strings.Get("worklog.add");
+
+    public string CancelLabel => Strings.Get("common.cancel");
+
+    public string CloseLabel => Strings.Get("common.close");
+
+    public string ActionNewChatLabel => Strings.Get("action.newChat");
+
+    public string ActionQuickChatLabel => Strings.Get("action.quickChat");
+
+    public string ActionTodoLabel => Strings.Get("action.todo");
+
+    public string ActionWorklogLabel => Strings.Get("action.worklog");
+
+    public string ActionRefineLabel => Strings.Get("action.refine");
+
+    public string ActionSpeakDeLabel => Strings.Get("action.speak.de");
+
+    public string ActionSpeakEnLabel => Strings.Get("action.speak.en");
+
+    public string ActionPickCacheLabel => Strings.Get("action.pickCache");
+
+    public string AddClipboardLabel => Strings.Get("add.clipboard");
+
+    public string AddScreenshotsLabel => Strings.Get("add.screenshotsCache");
+
+    public string AddAudioLabel => Strings.Get("add.audioCache");
+
+    public string AddPromptsLabel => Strings.Get("add.prompts");
+
+    /// <summary>Idle microcopy for the reserved hint strip.</summary>
+    public string IdleHintText => Strings.Get("hint.idle");
+
+    public bool ShowIdleHint => IsConnected && !HasHint;
+
+    /// <summary>True while ANY popup overlay is open (drives the dim layer).</summary>
+    public bool IsAnyPopupOpen => IsAttachmentsOpen || IsAddMenuOpen || IsPromptsOpen
+        || IsActionsOpen || IsSettingsOpen || IsCacheOpen || IsWorklogConfirmOpen;
+
+    partial void OnHintTextChanged(string? value)
     {
-        OnPropertyChanged(nameof(HasClipboardAttachment));
-        OnPropertyChanged(nameof(AttachTextLabel));
-        OnPropertyChanged(nameof(TooltipAttachText));
-    }
-
-    partial void OnIsRecordingChanged(bool value) => NotifyVoiceDependents();
-
-    partial void OnIsTranscribingChanged(bool value) => NotifyVoiceDependents();
-
-    partial void OnRecordingElapsedSecondsChanged(double value)
-        => OnPropertyChanged(nameof(AttachTalkLabel));
-
-    partial void OnVoiceHintTextChanged(string? value)
-    {
-        OnPropertyChanged(nameof(HasVoiceHint));
+        OnPropertyChanged(nameof(HasHint));
         OnPropertyChanged(nameof(ShowOfflineHint));
-        // ShowIdleHint derives from HasVoiceHint too — without this notification the
-        // idle microcopy stays visible while a voice hint shows and the two overlap
-        // in the shared 15 px strip (found in the phase3-polish screenshots).
         OnPropertyChanged(nameof(ShowIdleHint));
     }
 
@@ -238,26 +278,35 @@ public partial class WidgetViewModel : ObservableObject
         OnPropertyChanged(nameof(ShowIdleHint));
     }
 
-    partial void OnPromptTextChanged(string value)
+    partial void OnIsAttachmentsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
+    partial void OnIsAddMenuOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
+    partial void OnIsPromptsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
+    partial void OnIsActionsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
+    partial void OnIsSettingsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
+    partial void OnIsCacheOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
+    partial void OnIsWorklogConfirmOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
+
+    private void NotifyAttachmentsChanged()
     {
-        // Clearing the prompt (manually or after a send) retires the transcript cue —
-        // the amber border reverts to the idle treatment (ui-review fix 4).
-        if (string.IsNullOrEmpty(value))
-            PromptHasTranscript = false;
+        OnPropertyChanged(nameof(HasAttachments));
+        OnPropertyChanged(nameof(AttachmentCount));
+        OnPropertyChanged(nameof(AttachmentCountLabel));
+        OnPropertyChanged(nameof(HasNoAttachments));
     }
 
-    private void NotifyVoiceDependents()
-    {
-        OnPropertyChanged(nameof(AttachTalkLabel));
-        OnPropertyChanged(nameof(TalkTooltip));
-        OnPropertyChanged(nameof(IsBusy));
-        OnPropertyChanged(nameof(IsTalkAvailable));
-    }
+    partial void OnIsSendingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+    partial void OnIsCapturingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+    partial void OnIsRefiningChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+    partial void OnIsSpeakingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+    partial void OnIsAddingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+
+    partial void OnIsRecordingChanged(bool value) => OnPropertyChanged(nameof(RecordLabel));
+
+    partial void OnRecordingElapsedSecondsChanged(double value) => OnPropertyChanged(nameof(RecordLabel));
 
     /// <summary>
-    /// Marshals async voice pushes onto the UI thread. Production wires Avalonia's
-    /// dispatcher; headless tests inject a synchronous executor (the recording poll runs
-    /// on a background task, like StatePollingService — same discipline).
+    /// Marshals async pushes onto the UI thread. Production wires Avalonia's dispatcher;
+    /// headless tests inject a synchronous executor.
     /// </summary>
     public Action<Action> UiInvoke { get; set; } =
         static action => Dispatcher.UIThread.InvokeAsync(action);
@@ -270,12 +319,9 @@ public partial class WidgetViewModel : ObservableObject
         IChatApiClient chat,
         IClipboardService clipboard,
         IChatFlyout flyout,
-        IVoiceApiClient voice,
-        ICaptureApiClient? capture = null,
-        IRegionSelector? regions = null)
+        IAttachmentApiClient attachments,
+        IWidgetActionsApiClient actions)
     {
-        _capture = capture;
-        _regions = regions;
         _window = window;
         _browser = browser;
         _config = config;
@@ -283,52 +329,103 @@ public partial class WidgetViewModel : ObservableObject
         _chat = chat;
         _clipboard = clipboard;
         _flyout = flyout;
-        _voice = voice;
+        _attachments = attachments;
+        _actions = actions;
 
         _flyout.StopRequested += () => _sendCts?.Cancel();
     }
 
-    /// <summary>
-    /// Deep-link URL for a counter tile click (§5.6, Phase 10E-d): pipeline-backlog tiles
-    /// (<see cref="PipelineTaskTypes"/>) open the Requests tab filtered to their task type;
-    /// all other tiles keep the TODO deep link. EvaShell.razor routes both query shapes.
-    /// </summary>
-    private string DeepLinkFor(string counterId) =>
-        PipelineTaskTypes.TryGetValue(counterId, out var taskType)
-            ? _config.MaximizedViewUrl + "?taskType=" + Uri.EscapeDataString(taskType)
-            : _config.MaximizedViewUrl + "?project=" + Uri.EscapeDataString(counterId);
+    // -- window controls ------------------------------------------------------------------------
+
+    [RelayCommand]
+    private void OpenMaximized() => _browser.Open(_config.MaximizedViewUrl);
+
+    /// <summary>✕ — hide to the tray (NOT close/exit; tray Quit is the only shutdown).</summary>
+    [RelayCommand]
+    private void HideToTray()
+    {
+        CloseAllPopups();
+        _window.HideToTray();
+    }
+
+    // -- icon row (§5.6) -------------------------------------------------------------------------
+
+    /// <summary>Applies GET /api/requests/counts: one icon per task type, green dot while
+    /// backlog ≥ 1. Icons are created once, then updated in place (stable order).</summary>
+    public void ApplyCounts(IReadOnlyDictionary<string, int> counts)
+    {
+        _counts = counts;
+
+        var ordered = counts.Keys
+            .OrderBy(k => TaskTypeRank(k))
+            .ThenBy(k => k, StringComparer.Ordinal)
+            .ToList();
+
+        // Remove icons whose task type vanished from the counts.
+        for (var i = RequestIcons.Count - 1; i >= 0; i--)
+        {
+            if (!counts.ContainsKey(RequestIcons[i].TaskType))
+                RequestIcons.RemoveAt(i);
+        }
+
+        foreach (var taskType in ordered)
+        {
+            var icon = RequestIcons.FirstOrDefault(c => c.TaskType == taskType);
+            if (icon is null)
+            {
+                icon = new RequestIconViewModel
+                {
+                    TaskType = taskType,
+                    Glyph = TaskTypeGlyphs.GetValueOrDefault(taskType, "?"),
+                    OpenCommand = new RelayCommand(() => _browser.Open(
+                        _config.MaximizedViewUrl + "?taskType=" + Uri.EscapeDataString(taskType))),
+                };
+                RequestIcons.Add(icon);
+            }
+
+            icon.HasBacklog = counts[taskType] > 0;
+        }
+
+        // Keep the display order of the collection aligned with `ordered`.
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var icon = RequestIcons.FirstOrDefault(c => c.TaskType == ordered[i]);
+            if (icon is not null && RequestIcons.IndexOf(icon) != i)
+                RequestIcons.Move(RequestIcons.IndexOf(icon), i);
+        }
+
+        if (IsSettingsOpen)
+            SettingsText = BuildSettingsText();
+    }
+
+
+    // -- state snapshot (GET /api/state via StatePollingService) -----------------------------------
 
     /// <summary>Applies a GET /api/state snapshot (called on the UI thread).</summary>
     public void Apply(StateSnapshotDto snapshot)
     {
-        // Counters — create tiles on first sight, then update in place.
-        foreach (var counter in snapshot.Counters)
-        {
-            var tile = Counters.FirstOrDefault(c => c.Id == counter.Id);
-            if (tile is null)
-            {
-                tile = new CounterTileViewModel
-                {
-                    Id = counter.Id,
-                    Glyph = Glyphs.GetValueOrDefault(counter.Id, "•"),
-                    OpenCommand = new CommunityToolkit.Mvvm.Input.RelayCommand(
-                        () => _browser.Open(DeepLinkFor(counter.Id))),
-                };
-                Counters.Add(tile);
-            }
-
-            tile.Label = counter.Label;
-            tile.Value = counter.Value?.ToString() ?? "–";
-            tile.IsStale = counter.Stale;
-        }
-
-        // Wave 2b: the snapshot's recording flags / AudioTodo block / templates are no
-        // longer consumed by the widget (toggles + template system retired — Wave 4 owns
-        // the replacement capture controls); unknown JSON fields are ignored on the way in.
-
         IsConnected = true;
         StatusText = "";
         VersionText = snapshot.Version;
+
+        // §5.4 recording indicators mirrored from the state poll (the 1.5 s poll only
+        // runs while recording — this keeps the idle/bullseye flags fresh otherwise).
+        if (snapshot.Recordings is { } recordings)
+        {
+            BullseyeActive = recordings.BullseyeActive;
+
+            // Recovery path (review MAJOR-1): the 5 s state poll knows the truth even
+            // when the local stop POST failed — if the backend is still recording but
+            // the UI went idle (or a recording was started elsewhere), re-arm the
+            // indicator + the 1.5 s elapsed poll so the clip stays recoverable.
+            if (recordings.Recording && !IsRecording)
+            {
+                IsRecording = true;
+                RecordingElapsedSeconds = recordings.ElapsedSeconds;
+                RecordingMaxSeconds = recordings.MaxSeconds;
+                StartRecordingPolling();
+            }
+        }
     }
 
     /// <summary>Backend unreachable — keep last known state, show the subtle hint.</summary>
@@ -338,57 +435,438 @@ public partial class WidgetViewModel : ObservableObject
         StatusText = Strings.Get("status.offline");
     }
 
-    // -- Window controls -----------------------------------------------------------------
+    // -- ◎ bullseye (§5.2/§5.4) ---------------------------------------------------------------------
 
     [RelayCommand]
-    private void Minimize() => _window.Minimize();
+    private async Task ToggleBullseye()
+    {
+        try
+        {
+            if (BullseyeActive)
+            {
+                await _attachments.StopBullseyeAsync();
+                BullseyeActive = false;
+            }
+            else
+            {
+                await _attachments.StartBullseyeAsync();
+                BullseyeActive = true;
+                HintText = Strings.Get("bullseye.active");
+            }
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message;
+        }
+    }
 
-    [RelayCommand]
-    private void CloseToTray() => _window.HideToTray();
+    // -- ● record (§5.4: audio-only → attachment; one mic owner) ------------------------------------
 
-    /// <summary>⛶ Maximized — opens the Blazor UI in the default browser (same API
-    /// surface as the widget consumes).</summary>
-    [RelayCommand]
-    private void OpenMaximized() => _browser.Open(_config.MaximizedViewUrl);
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task ToggleRecord()
+    {
+        // STOP always wins: a live recording must stay stoppable at any time.
+        if (IsRecording)
+        {
+            await StopRecordingAsync();
+            return;
+        }
 
-    // -- Chat (§5.1 one-line prompt + Send, §5.5 tab 3) ------------------------------------
+        try
+        {
+            var state = await _attachments.StartRecordingAsync();
+            IsRecording = true;
+            RecordingElapsedSeconds = state.ElapsedSeconds;
+            RecordingMaxSeconds = state.MaxSeconds;
+            HintText = string.Format(Strings.Get("record.listening"),
+                RecordingMaxSeconds > 0 ? RecordingMaxSeconds : 0);
+            StartRecordingPolling();
+        }
+        catch (Exception ex)
+        {
+            // 409 = another mic owner is active (record vs bullseye vs Talk) — surface honestly.
+            HintText = ex.Message;
+        }
+    }
+
+    private async Task StopRecordingAsync()
+    {
+        StopRecordingPolling();
+        IsRecording = false;
+
+        try
+        {
+            var item = await _attachments.StopRecordingAsync();
+            AddAttachment(item);
+            HintText = Strings.Get("record.stopped");
+        }
+        catch (Exception ex)
+        {
+            // The stop POST failed (network down / 5xx) but the backend may still be
+            // recording — restore the honest UI state so the user can retry the stop
+            // (review MAJOR-1: without this, widget+tray show idle while the mic stays
+            // hot, and the only escape is waiting for the backend cap).
+            IsRecording = true;
+            StartRecordingPolling();
+            HintText = ex.Message;
+        }
+    }
 
     /// <summary>
-    /// Sends the prompt as a chat turn: POST /api/chat/stream, frames land in the
-    /// response flyout. The turn continues <see cref="_currentConversationId"/> when set
-    /// (the widget is a chat window; the Chat tab owns explicit "new conversation").
+    /// Mirrors GET /api/recordings/state every ~1.5 s WHILE recording: elapsed comes from
+    /// the backend (never a local stopwatch); when the backend ends the recording (cap)
+    /// the stop path runs WITHOUT user action so the clip still lands in the list.
+    /// Public so headless tests can drive ticks deterministically.
     /// </summary>
+    public async Task PollRecordingStateOnceAsync(CancellationToken ct = default)
+    {
+        RecordingsStateDto state;
+        try
+        {
+            state = await _attachments.GetRecordingStateAsync(ct);
+        }
+        catch (Exception)
+        {
+            return; // backend briefly unreachable — keep the last known state
+        }
+
+        UiInvoke(() =>
+        {
+            BullseyeActive = state.BullseyeActive;
+            if (!IsRecording)
+                return; // superseded — the user stopped or the flow reset
+
+            RecordingElapsedSeconds = state.ElapsedSeconds;
+            if (!state.Recording)
+            {
+                // External end (cap / stopped elsewhere): leave the recording state and
+                // recover the clip through the shared stop path.
+                _ = StopRecordingAsync();
+            }
+        });
+    }
+
+    private void StartRecordingPolling()
+    {
+        StopRecordingPolling();
+
+        var cts = _recordingPollCts = new CancellationTokenSource();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(RecordingPollIntervalSeconds));
+                while (!cts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await timer.WaitForNextTickAsync(cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    await PollRecordingStateOnceAsync(cts.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // shutdown — nothing to clean up
+            }
+        });
+    }
+
+    /// <summary>Cancel-only stop (the background loop may still be between awaits —
+    /// disposing the CTS there would throw on a fire-and-forget task).</summary>
+    private void StopRecordingPolling()
+    {
+        var cts = _recordingPollCts;
+        _recordingPollCts = null;
+        cts?.Cancel();
+    }
+
+    // -- 📷 screenshot (§5.2) ------------------------------------------------------------------------
+
     [RelayCommand(AllowConcurrentExecutions = false)]
-    private async Task SendAsync()
+    private async Task TakeScreenshot()
+    {
+        IsCapturing = true;
+        try
+        {
+            HintText = null;
+            var item = await _attachments.TakeScreenshotAsync();
+            AddAttachment(item);
+            HintText = Strings.Get("screenshot.added");
+        }
+        catch (ApiException ex) when (ex.StatusCode == 501)
+        {
+            HintText = Strings.Get("screenshot.unavailable");
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message;
+        }
+        finally
+        {
+            IsCapturing = false;
+        }
+    }
+
+    // -- 📎 attachments popup (§5.2) -------------------------------------------------------------------
+
+    [RelayCommand]
+    private async Task ToggleAttachments()
+    {
+        if (IsAttachmentsOpen)
+        {
+            IsAttachmentsOpen = false;
+            return;
+        }
+
+        CloseAllPopups();
+        await RefreshAttachmentsAsync();
+        IsAttachmentsOpen = true;
+    }
+
+    [RelayCommand]
+    private void CloseAttachments() => IsAttachmentsOpen = false;
+
+    /// <summary>Server truth is the only source — rebuild the popup list from the API.</summary>
+    public async Task RefreshAttachmentsAsync()
+    {
+        try
+        {
+            var items = await _attachments.ListAsync();
+            UiInvoke(() =>
+            {
+                Attachments.Clear();
+                foreach (var item in items)
+                    Attachments.Add(Wrap(item));
+                NotifyAttachmentsChanged();
+            });
+        }
+        catch (Exception)
+        {
+            // offline — the popup keeps showing the last known list
+        }
+    }
+
+    private void AddAttachment(AttachmentDto item)
+    {
+        if (Attachments.Any(a => a.Item.Id == item.Id))
+            return;
+
+        Attachments.Insert(0, Wrap(item));
+        NotifyAttachmentsChanged();
+    }
+
+    /// <summary>Row VM with its OWN remove command wired (the popup template binds the
+    /// row, never the widget VM — keeps the DataTemplate clean).</summary>
+    private AttachmentItemViewModel Wrap(AttachmentDto item) => new()
+    {
+        Item = item,
+        RemoveCommand = new RelayCommand(() => _ = RemoveAttachmentAsync(item.Id)),
+    };
+
+    [RelayCommand]
+    private async Task RemoveAttachment(AttachmentItemViewModel? item)
+    {
+        if (item is not null)
+            await RemoveAttachmentAsync(item.Item.Id);
+    }
+
+    private async Task RemoveAttachmentAsync(string attachmentId)
+    {
+        try
+        {
+            await _attachments.RemoveAsync(attachmentId);
+        }
+        catch (ApiException ex) when (ex.StatusCode == 404)
+        {
+            // already gone server-side — the local row is stale, drop it
+        }
+        catch (Exception ex)
+        {
+            // Network/5xx: the row stays (the next popup-open refresh settles it) and
+            // the failure is surfaced — dropping it locally would drift the UI from
+            // server truth (review MINOR-5).
+            HintText = ex.Message;
+            return;
+        }
+
+        var stale = Attachments.FirstOrDefault(a => a.Item.Id == attachmentId);
+        if (stale is not null)
+            Attachments.Remove(stale);
+        NotifyAttachmentsChanged();
+    }
+
+    /// <summary>Click on the popup dim layer (or any popup ✕) closes everything.</summary>
+    [RelayCommand]
+    private void ClosePopups() => CloseAllPopups();
+
+    // -- + add menu (§5.2) ------------------------------------------------------------------------------
+
+    [RelayCommand]
+    private void ToggleAddMenu()
+    {
+        if (IsAddMenuOpen)
+        {
+            IsAddMenuOpen = false;
+            return;
+        }
+
+        CloseAllPopups();
+        IsAddMenuOpen = true;
+    }
+
+    [RelayCommand]
+    private void CloseAddMenu() => IsAddMenuOpen = false;
+
+    [RelayCommand]
+    private void OpenPrompts()
+    {
+        CloseAllPopups();
+        IsPromptsOpen = true;
+    }
+
+    [RelayCommand]
+    private void ClosePrompts() => IsPromptsOpen = false;
+
+    /// <summary>The six fixed §5.3 prompt list — inserted into the prompt area, user
+    /// edits before send. Appended (newline-separated) so existing text survives.</summary>
+    public IReadOnlyList<PromptItemViewModel> Prompts => PromptKeys.Select(key =>
+    {
+        var text = Strings.Get(key);
+        return new PromptItemViewModel
+        {
+            Text = text,
+            InsertCommand = new RelayCommand(() => InsertPrompt(text)),
+        };
+    }).ToList();
+
+    public string AppTitle => Strings.Get("app.title");
+
+    [RelayCommand]
+    private void InsertPrompt(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return;
+
+        PromptText = string.IsNullOrEmpty(PromptText)
+            ? text
+            : PromptText.TrimEnd() + "\n" + text;
+        CloseAllPopups();
+    }
+
+    /// <summary>+ menu "Text from clipboard" → POST /api/attachments/text.</summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task AddClipboardText()
+    {
+        CloseAllPopups();
+
+        var text = await _clipboard.GetTextAsync();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            HintText = Strings.Get("clipboard.empty");
+            return;
+        }
+
+        try
+        {
+            var item = await _attachments.AddTextAsync(text.Trim());
+            AddAttachment(item);
+            HintText = Strings.Get("clipboard.attached");
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message; // cap exceeded → honest 400 wording from the backend
+        }
+    }
+
+    /// <summary>+ menu "Screenshots from cache" / "Audio from cache" / ▾ "Pick from cache".</summary>
+    [RelayCommand]
+    private async Task OpenCache(string? kind)
+    {
+        CacheKindFilter = kind;
+        CloseAllPopups();
+
+        try
+        {
+            var items = await _attachments.GetBullseyeCacheAsync();
+            UiInvoke(() =>
+            {
+                BullseyeCacheRows.Clear();
+                foreach (var item in items.Where(i => kind is null || i.Kind == kind))
+                    BullseyeCacheRows.Add(new BullseyeCacheRowViewModel
+                    {
+                        Item = item,
+                        PickCommand = new RelayCommand(() => _ = PickBullseyeItemCore(item)),
+                    });
+            });
+            OnPropertyChanged(nameof(HasNoCacheRows));
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message;
+        }
+
+        IsCacheOpen = true;
+    }
+
+    [RelayCommand]
+    private void CloseCache() => IsCacheOpen = false;
+
+    /// <summary>Row Pick → the cache item copies into the attachment list (the ring item
+    /// stays — picks are non-destructive, §5.2).</summary>
+    private async Task PickBullseyeItemCore(BullseyeCacheItemDto item)
+    {
+        try
+        {
+            var picked = await _attachments.PickFromBullseyeAsync(item.Id);
+            AddAttachment(picked);
+            HintText = Strings.Get("cache.picked");
+        }
+        catch (Exception ex)
+        {
+            // 409 = mic owner busy, 404 = evicted while the popup was open — honest message.
+            HintText = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task PickBullseyeItem(BullseyeCacheItemDto? item)
+    {
+        if (item is not null)
+            await PickBullseyeItemCore(item);
+    }
+
+    // -- ▷ quick chat (§5.1/§5.2 — response in the flyout) ------------------------------------------------
+
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task QuickSend()
     {
         var text = PromptText?.Trim();
         if (string.IsNullOrEmpty(text) || IsBusy)
             return;
 
-        PromptHasTranscript = false; // sending consumes the transcript cue (ui-review fix 4)
-        VoiceHintText = null; // a new turn supersedes any stale voice hint
-
+        HintText = null;
         IsSending = true;
         _flyout.StartTurn();
         _sendCts = new CancellationTokenSource();
 
-        var sentScreenshot = PendingScreenshotId;
+        var sentIds = AttachmentIdsOrNull();
         var request = new ChatStreamRequestDto(
             Text: text,
             ConversationId: _currentConversationId,
-            Attachments: PendingAttachments());
+            AttachmentIds: sentIds);
 
         var completed = false;
-        var terminal = false; // chat-done | chat-error seen — the flyout reached a terminal state
+        var terminal = false;
         try
         {
-            // SendAsync starts on the UI thread; Avalonia's synchronization context
-            // keeps every continuation (and thus the flyout updates) on the UI thread.
             await foreach (var frame in _chat.StreamChatAsync(request, _sendCts.Token))
             {
-                // The stream started, so the backend consumed the screenshot that was sent.
-                ReleaseSentScreenshot(sentScreenshot);
-
                 switch (frame.Type)
                 {
                     case "chat-conversation":
@@ -418,22 +896,14 @@ public partial class WidgetViewModel : ObservableObject
                 }
             }
 
-            // Stream ended WITHOUT a terminal frame (backend 500 mid-turn, restart,
-            // connection reset that closes cleanly): fail the flyout instead of
-            // leaving it stuck in "thinking" — ChatPanel recovers via its finally,
-            // the widget must apply the same contract.
+            // Stream ended WITHOUT a terminal frame — fail the flyout instead of leaving
+            // it stuck in "thinking" (same contract as ChatPanel's finally).
             if (!terminal)
                 _flyout.Fail(Strings.Get("chat.errorGeneric"));
         }
         catch (OperationCanceledException)
         {
-            // Stop in the flyout — the incomplete turn is not persisted (§ ChatService).
             _flyout.Fail(Strings.Get("flyout.stopped"));
-        }
-        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Gone)
-        {
-            ReleaseSentScreenshot(sentScreenshot);
-            _flyout.Fail(Strings.Get("attach.screen.expired"));
         }
         catch (Exception ex)
         {
@@ -446,366 +916,332 @@ public partial class WidgetViewModel : ObservableObject
             _sendCts = null;
 
             if (completed)
-            {
-                // what you sent is what the backend got — clear the input for the next turn
-                PromptText = "";
-                PendingClipboardText = null;
-            }
+                PromptText = ""; // what you sent is what the backend got
+
+            // §5.2 drop-on-attempt: the backend consumed the accepted ids — sync the list
+            // with the server truth in EVERY case (the failure paths show what remains).
+            await RefreshAttachmentsAsync();
         }
     }
 
-    /// <summary>Resets the chip only if it still shows the screenshot that was sent.</summary>
-    private void ReleaseSentScreenshot(string? sent)
-    {
-        if (sent is not null && PendingScreenshotId == sent)
-            PendingScreenshotId = null;
-    }
+    private IReadOnlyList<string>? AttachmentIdsOrNull() =>
+        Attachments.Count == 0 ? null : Attachments.Select(a => a.Item.Id).ToList();
 
-    private IReadOnlyList<ChatAttachmentRequestDto>? PendingAttachments()
-    {
-        var attachments = new List<ChatAttachmentRequestDto>();
-        if (HasClipboardAttachment)
-            attachments.Add(new ChatAttachmentRequestDto("text", PendingClipboardText));
-        if (PendingScreenshotId is { } screenshot)
-            attachments.Add(new ChatAttachmentRequestDto("image", AttachmentId: screenshot));
-        return attachments.Count == 0 ? null : attachments;
-    }
+    // -- ▾ actions (§5.2) ----------------------------------------------------------------------------------
 
-    // -- Attachments (§5.2) -------------------------------------------------------------------
-
-    /// <summary>📋 Text — toggle: attach the clipboard text to the next prompt, or
-    /// detach it.</summary>
     [RelayCommand]
-    private async Task AttachTextAsync()
+    private void ToggleActions()
     {
-        if (HasClipboardAttachment)
+        if (IsActionsOpen)
         {
-            PendingClipboardText = null;
+            IsActionsOpen = false;
             return;
         }
 
-        var text = await _clipboard.GetTextAsync();
-        if (string.IsNullOrEmpty(text))
-        {
-            StatusText = Strings.Get("attach.text.empty"); // transient hint (cleared by the next poll)
-            return;
-        }
-
-        PendingClipboardText = text.Trim();
+        CloseAllPopups();
+        IsActionsOpen = true;
     }
 
-    /// <summary>✂ Partial — toggle: drag a region on the overlay, the backend crops it.</summary>
+    [RelayCommand]
+    private void CloseActions() => IsActionsOpen = false;
+
+    /// <summary>▾ "Send to new chat": the turn runs in the background (persisted by the
+    /// backend on completion), then the maximized Chats view opens. Attachments ride
+    /// the same RAM ids — they resolve server-side.</summary>
     [RelayCommand(AllowConcurrentExecutions = false)]
-    private async Task AttachPartialAsync()
+    private async Task SendToNewChat()
     {
-        if (_capture is null || _regions is null || IsCapturing)
-            return;
-        if (HasPartialAttachment)
-        {
-            await DiscardScreenshotAsync();
-            return;
-        }
-
-        await CaptureAsync(async () =>
-        {
-            if (!await _capture.IsAvailableAsync())
-            {
-                VoiceHintText = Strings.Get("attach.screen.unavailable");
-                return;
-            }
-
-            var region = await _regions.SelectAsync();
-            if (region is null)
-                return; // cancelled
-            if (region.IsTooSmall)
-            {
-                VoiceHintText = Strings.Get("attach.partial.tooSmall");
-                return;
-            }
-
-            ScreenCaptureDto? shot;
-            using (await _window.ExcludeFromCaptureAsync())
-                shot = await _capture.CaptureRegionAsync(region.X, region.Y, region.Width, region.Height);
-            await AcceptScreenshotAsync(shot, isRegion: true);
-        });
-    }
-
-    /// <summary>🖥 Screen — toggle: the backend captures the screen (Eva's own windows excluded)
-    /// and holds it for the next prompt, or discards it again.</summary>
-    [RelayCommand(AllowConcurrentExecutions = false)]
-    private async Task AttachScreenAsync()
-    {
-        if (_capture is null || IsCapturing)
-            return;
-        if (HasScreenAttachment)
-        {
-            await DiscardScreenshotAsync();
-            return;
-        }
-
-        await CaptureAsync(async () =>
-        {
-            ScreenCaptureDto? shot;
-            using (await _window.ExcludeFromCaptureAsync())
-                shot = await _capture.CaptureScreenAsync();
-            await AcceptScreenshotAsync(shot, isRegion: false);
-        });
-    }
-
-    /// <summary>Runs one capture with Send blocked and failures shown in the hint strip.</summary>
-    private async Task CaptureAsync(Func<Task> capture)
-    {
-        IsCapturing = true;
-        try
-        {
-            VoiceHintText = null;
-            await capture();
-        }
-        catch (Exception)
-        {
-            VoiceHintText = Strings.Get("attach.screen.failed");
-        }
-        finally
-        {
-            IsCapturing = false;
-        }
-    }
-
-    /// <summary>One image per turn: a new shot replaces (and discards) the pending one.</summary>
-    private async Task AcceptScreenshotAsync(ScreenCaptureDto? shot, bool isRegion)
-    {
-        if (shot is null)
-        {
-            VoiceHintText = Strings.Get("attach.screen.unavailable");
-            return;
-        }
-
-        var replaced = PendingScreenshotId;
-        PendingScreenshotId = null;
-        _pendingIsRegion = isRegion;
-        PendingScreenshotId = shot.AttachmentId;
-        if (replaced is not null)
-            await TryDiscardAsync(replaced);
-    }
-
-    private async Task DiscardScreenshotAsync()
-    {
-        var pending = PendingScreenshotId!;
-        PendingScreenshotId = null;
-        await TryDiscardAsync(pending);
-    }
-
-    private async Task TryDiscardAsync(string attachmentId)
-    {
-        try
-        {
-            await _capture!.DiscardAsync(attachmentId);
-        }
-        catch (Exception)
-        {
-            // the backend expires it by itself
-        }
-    }
-
-    /// <summary>
-    /// 🎤 Talk (§5.2): click → POST /api/voice/record/start → the chip flips to the
-    /// RECORDING state (red ● + backend-reported elapsed); a second click stops and
-    /// transcribes. The backend owns recording, the 120 s watchdog and STT — the widget
-    /// only triggers and displays. 409 on start means a recording is already live
-    /// (double click / started elsewhere) → sync to the backend truth.
-    /// </summary>
-    [RelayCommand(AllowConcurrentExecutions = false)]
-    private async Task AttachTalkAsync()
-    {
-        if (IsTranscribing)
+        var text = PromptText?.Trim();
+        if (string.IsNullOrEmpty(text) || IsBusy)
             return;
 
-        // STOP always wins: a live Talk recording must stay stoppable at any time.
-        if (IsRecording)
-        {
-            await StopTalkAsync();
-            return;
-        }
+        CloseAllPopups();
+        HintText = Strings.Get("action.newChat.sending");
+        IsSending = true;
+
+        var sentIds = AttachmentIdsOrNull();
+        var request = new ChatStreamRequestDto(Text: text, AttachmentIds: sentIds);
 
         try
         {
-            var started = await _voice.StartRecordingAsync();
-            BeginRecordingUi(started.MaxDurationSeconds);
-        }
-        catch (VoiceApiException ex) when (ex.StatusCode == 409)
-        {
-            // Already recording — adopt the live recording instead of fighting it.
-            BeginRecordingUi(0);
-        }
-        catch (Exception ex)
-        {
-            // Sidecar/process problems (503), transport errors — surface the message.
-            VoiceHintText = ex.Message;
-        }
-    }
-
-    private void BeginRecordingUi(int maxDurationSeconds)
-    {
-        IsRecording = true;
-        RecordingElapsedSeconds = 0;
-        VoiceHintText = string.Format(CultureInfo.InvariantCulture,
-            Strings.Get("voice.recording"),
-            maxDurationSeconds > 0 ? maxDurationSeconds : 120); // §5.2 cap
-        StartVoicePolling();
-    }
-
-    /// <summary>
-    /// Stops the live recording session and brings the transcript back into the prompt.
-    /// Shared by BOTH stop paths: the second Talk click (§5.2) and the external-end
-    /// recovery in the state poll (M1: after the 120 s watchdog fired the backend KEEPS
-    /// the buffer, so the poll path recovers the transcript here instead of dropping up
-    /// to 2 min of audio). STT lazy-starts the sidecar (the first call can take seconds),
-    /// so this runs behind the "Transcribing…" state; the UI stays responsive (the call
-    /// is async, nothing blocks the dispatcher).
-    /// </summary>
-    private async Task StopTalkAsync()
-    {
-        StopVoicePolling();
-        // The backend ends capture before STT runs — the chip leaves the recording
-        // state right away and shows the (patient) transcribing state instead.
-        IsRecording = false;
-        IsTranscribing = true;
-        VoiceHintText = Strings.Get("voice.transcribing");
-
-        try
-        {
-            var transcript = await _voice.StopRecordingAsync();
-
-            var text = transcript.Text?.Trim();
-            if (!string.IsNullOrEmpty(text))
+            await foreach (var frame in _chat.StreamChatAsync(request, CancellationToken.None))
             {
-                // The transcript lands in the one-line prompt — EDITABLE before send (§5.2).
-                PromptText = text;
-                PromptHasTranscript = true; // amber cue: the transcript waits, uncommitted
-                VoiceHintText = Strings.Get("voice.transcribed");
-            }
-            else
-            {
-                VoiceHintText = Strings.Get("voice.transcribedEmpty");
-            }
-        }
-        catch (VoiceApiException ex) when (ex.StatusCode == 409)
-        {
-            // The backend already finalized/discarded the recording (e.g. the turn was
-            // completed elsewhere) — GET /api/voice/state carries no transcript, so
-            // there is nothing recoverable: tell the user plainly instead of inventing one.
-            VoiceHintText = Strings.Get("voice.recordingEnded");
-        }
-        catch (Exception ex)
-        {
-            // Sidecar/transport failure — capture already stopped server-side.
-            VoiceHintText = ex.Message;
-        }
-        finally
-        {
-            IsTranscribing = false;
-        }
-    }
-
-    // -- recording-state polling (§5.2 watchdog visibility) ---------------------------------
-
-    /// <summary>
-    /// Mirrors GET /api/voice/state every ~1.5 s WHILE recording: elapsed time comes from
-    /// the backend (never a local stopwatch — thin client), and when the backend says the
-    /// recording ended (120 s watchdog, §5.2) the stop path runs WITHOUT user action and
-    /// recovers the transcript (M1: the backend keeps the buffer after the watchdog).
-    /// </summary>
-    private void StartVoicePolling()
-    {
-        StopVoicePolling();
-
-        var cts = _voicePollCts = new CancellationTokenSource();
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(VoicePollIntervalSeconds));
-                while (!cts.IsCancellationRequested)
+                // Background consumption — the Chats tab renders the persisted turn.
+                // Adopt the new conversation id so the widget's quick-chat context
+                // follows the LATEST conversation (review MINOR-3: a ▷ sent right
+                // after would otherwise land in the previous conversation).
+                if (frame.Type == "chat-conversation")
                 {
-                    try
-                    {
-                        await timer.WaitForNextTickAsync(cts.Token);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        return;
-                    }
-
-                    await PollVoiceStateOnceAsync(cts.Token);
+                    var conversationId = frame.GetString("conversationId");
+                    if (!string.IsNullOrEmpty(conversationId))
+                        _currentConversationId = conversationId;
                 }
             }
-            catch (OperationCanceledException)
-            {
-                // shutdown — nothing to clean up
-            }
-        });
+
+            PromptText = "";
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message;
+        }
+        finally
+        {
+            IsSending = false;
+            await RefreshAttachmentsAsync();
+            _browser.Open(_config.MaximizedViewUrl);
+        }
     }
 
-    /// <summary>
-    /// One polling tick: fetch GET /api/voice/state and apply it (elapsed from the
-    /// backend; when the recording ended server-side — 120 s watchdog, §5.2 — run the
-    /// stop path to RECOVER the transcript instead of dropping it; M1: the backend keeps
-    /// the buffer after the watchdog). Public so headless tests can drive ticks
-    /// deterministically instead of waiting on the timer.
-    /// </summary>
-    public async Task PollVoiceStateOnceAsync(CancellationToken ct = default)
+    /// <summary>▾ "Add to Todo list": quick-add from prompt + attachment ids. Screenshot
+    /// attachments persist with the todo; audio is rejected (400) until a transcription
+    /// flow exists — the backend's honest wording surfaces verbatim.</summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task AddToTodo()
     {
-        VoiceStateDto state;
+        if (IsBusy) // concurrent attachment-id consumption — same gate as QuickSend (review MINOR-4)
+            return;
+
+        var text = PromptText?.Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            CloseAllPopups();
+            HintText = Strings.Get("action.todo.empty");
+            return;
+        }
+
+        CloseAllPopups();
+        IsAdding = true;
+
+        // First line → title (backend caps 2 KB), the rest → body.
+        var newline = text.IndexOf('\n');
+        var title = (newline < 0 ? text : text[..newline]).Trim();
+        var body = newline < 0 ? null : text[(newline + 1)..].Trim();
+        if (title.Length > 2000)
+            title = title[..1999] + "…";
+
         try
         {
-            state = await _voice.GetStateAsync(ct);
+            await _actions.CreateTodoAsync(title, string.IsNullOrWhiteSpace(body) ? null : body,
+                AttachmentIdsOrNull());
+            PromptText = "";
+            HintText = Strings.Get("action.todo.added");
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message;
+        }
+        finally
+        {
+            IsAdding = false;
+            await RefreshAttachmentsAsync();
+        }
+    }
+
+    /// <summary>▾ "Add to worklog" — opens the confirm (optional Jira ticket field).</summary>
+    [RelayCommand]
+    private void OpenWorklogConfirm()
+    {
+        CloseAllPopups();
+        WorklogJiraTicket = "";
+        IsWorklogConfirmOpen = true;
+    }
+
+    [RelayCommand]
+    private void CancelWorklogConfirm() => IsWorklogConfirmOpen = false;
+
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task ConfirmWorklog()
+    {
+        if (IsBusy) // same gate as the other send paths (review MINOR-4)
+            return;
+
+        var text = PromptText?.Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            IsWorklogConfirmOpen = false;
+            HintText = Strings.Get("action.worklog.empty");
+            return;
+        }
+
+        IsAdding = true;
+        var ticket = WorklogJiraTicket.Trim();
+
+        try
+        {
+            await _actions.CreateWorklogAsync(text, ticket.Length == 0 ? null : ticket);
+            PromptText = "";
+            WorklogJiraTicket = "";
+            IsWorklogConfirmOpen = false;
+            HintText = Strings.Get("action.worklog.added");
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message;
+        }
+        finally
+        {
+            IsAdding = false;
+        }
+    }
+
+    /// <summary>▾ "Refine with AI": bounded LLM rewrite; the result replaces the prompt
+    /// text EDITABLE. <c>refined:false</c> keeps the original + shows the backend's note
+    /// (in-band 200 — never a second error shape).</summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task Refine()
+    {
+        var text = PromptText?.Trim();
+        if (string.IsNullOrEmpty(text) || IsBusy)
+            return;
+
+        CloseAllPopups();
+        IsRefining = true;
+        HintText = Strings.Get("action.refine.working");
+
+        try
+        {
+            var outcome = await _actions.RefineAsync(text, AttachmentIdsOrNull());
+            PromptText = outcome.Text;
+            HintText = outcome.Refined
+                ? Strings.Get("action.refine.done")
+                : outcome.Note ?? Strings.Get("action.refine.fallback");
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message;
+        }
+        finally
+        {
+            IsRefining = false;
+        }
+    }
+
+    /// <summary>▾ "Read aloud DE / EN": streaming TTS of the prompt text (§6.5).</summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task Speak(string? language)
+    {
+        var text = PromptText?.Trim();
+        if (string.IsNullOrEmpty(text) || IsBusy)
+            return;
+
+        CloseAllPopups();
+        IsSpeaking = true;
+        HintText = string.Format(Strings.Get("action.speak.working"),
+            language == "de" ? Strings.Get("language.de") : Strings.Get("language.en"));
+
+        try
+        {
+            await _actions.SpeakAsync(text, language ?? "en");
+            HintText = Strings.Get("action.speak.done");
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message;
+        }
+        finally
+        {
+            IsSpeaking = false;
+        }
+    }
+
+    // -- ⚙ settings (§5.1 — minimal honest slice; the LLM key editor is a later wave) ------------------
+
+    [RelayCommand]
+    private async Task ToggleSettings()
+    {
+        if (IsSettingsOpen)
+        {
+            IsSettingsOpen = false;
+            return;
+        }
+
+        CloseAllPopups();
+        IsSettingsOpen = true;
+
+        try
+        {
+            LlmStatus = await _actions.GetLlmStatusAsync();
         }
         catch (Exception)
         {
-            return; // backend briefly unreachable — keep the last known state
+            LlmStatus = null; // backend unreachable — the popup shows what it knows
         }
 
-        UiInvoke(() =>
-        {
-            if (!IsRecording)
-                return; // superseded — the user stopped or the flow reset
-
-            RecordingElapsedSeconds = state.ElapsedSeconds;
-            if (!state.Recording)
-            {
-                // External end (watchdog cap / stopped elsewhere): stop polling and run
-                // the shared stop path — it shows "Transcribing…", then lands the
-                // recovered transcript in the prompt (or the plain "ended" hint when the
-                // backend 409s, i.e. the recording is already gone and unrecoverable).
-                // Fire-and-forget on the UI thread: every exception is handled inside.
-                _ = StopTalkAsync();
-            }
-        });
+        SettingsText = BuildSettingsText();
     }
 
-    /// <summary>
-    /// Stops the recording-state poll. The CTS is deliberately NOT disposed here (m9):
-    /// the background loop may still be between a cancellation check and its next
-    /// <c>WaitForNextTickAsync(cts.Token)</c> await, and touching a disposed source
-    /// throws ObjectDisposedException on a fire-and-forget task (unobserved). Cancel
-    /// alone unwinds the loop cleanly; the GC reclaims the source.
-    /// </summary>
-    private void StopVoicePolling()
+    [RelayCommand]
+    private void CloseSettings() => IsSettingsOpen = false;
+
+    [ObservableProperty]
+    private string _settingsText = "";
+
+    private string BuildSettingsText()
     {
-        var cts = _voicePollCts;
-        _voicePollCts = null;
-        cts?.Cancel();
+        var lines = new List<string>();
+
+        if (LlmStatus is { } llm)
+        {
+            var provider = string.Format(Strings.Get("settings.provider"), llm.DisplayName);
+            var auth = llm.GitHub.SignedIn
+                ? string.Format(Strings.Get("settings.signedIn"), llm.GitHub.Login ?? "")
+                : Strings.Get("settings.signedOut");
+            lines.Add(provider + " — " + auth);
+        }
+        else
+        {
+            lines.Add(Strings.Get("settings.unavailable"));
+        }
+
+        lines.Add(IsRecording
+            ? string.Format(Strings.Get("settings.recording.on"), FormatElapsed(RecordingElapsedSeconds))
+            : Strings.Get("settings.recording.off"));
+
+        lines.Add(BullseyeActive
+            ? Strings.Get("settings.bullseye.on")
+            : Strings.Get("settings.bullseye.off"));
+
+        if (_counts.Count > 0)
+        {
+            var backlog = string.Join(" · ", _counts
+                .OrderBy(kv => TaskTypeRank(kv.Key))
+                .Select(kv => $"{kv.Key} {kv.Value}"));
+            lines.Add(string.Format(Strings.Get("settings.backlog"), backlog));
+        }
+
+        lines.Add(Strings.Get("settings.deferred"));
+        return string.Join("\n", lines);
+    }
+
+    private void CloseAllPopups()
+    {
+        IsAttachmentsOpen = false;
+        IsAddMenuOpen = false;
+        IsPromptsOpen = false;
+        IsActionsOpen = false;
+        IsSettingsOpen = false;
+        IsCacheOpen = false;
+        IsWorklogConfirmOpen = false;
+    }
+
+    private static int TaskTypeRank(string taskType)
+    {
+        var idx = -1;
+        for (var i = 0; i < KnownTaskTypeOrder.Count; i++)
+        {
+            if (KnownTaskTypeOrder[i] == taskType)
+            {
+                idx = i;
+                break;
+            }
+        }
+
+        return idx < 0 ? int.MaxValue : idx;
     }
 
     private static string FormatElapsed(double seconds)
     {
         var span = TimeSpan.FromSeconds(Math.Max(0, seconds));
         return span.ToString(@"m\:ss", CultureInfo.InvariantCulture);
-    }
-
-    private static string Snippet(string text, int max = 80)
-    {
-        var trimmed = text.Replace('\n', ' ').Trim();
-        return trimmed.Length <= max ? trimmed : trimmed[..(max - 1)] + "…";
     }
 }

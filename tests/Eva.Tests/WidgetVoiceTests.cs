@@ -6,420 +6,83 @@ using Eva.Shell.ViewModels;
 namespace Eva.Tests;
 
 /// <summary>
-/// Phase 3 Unit D — widget voice UX (§5.2 Talk) at the view-model level with fake
-/// API clients: the Talk flow (start → recording state → second click → transcript
-/// lands EDITABLE in the prompt), the 409/sidecar-error paths, the backend-state poll
-/// that RECOVERS the transcript through the stop path when the 120 s watchdog ends
-/// the recording (M1: the backend keeps the buffer) and the Unit C rendering contract
-/// (a single chat-token frame carrying the FULL Markdown must render as one whole
-/// answer — no word-by-word assumption, no empty-stream race). (Wave 2b: the
-/// read-aloud routing went with the retired template system.)
-/// Thin-client discipline: the VM triggers API calls and displays backend results;
-/// these tests prove it owns no recording/STT logic of its own.
+/// Wave-4 widget voice/recording tests at the view-model level with fake API clients:
+/// the ● record state machine mirrors the BACKEND truth (elapsed from GET
+/// /api/recordings/state — never a local stopwatch; §5.4), the external-end recovery
+/// keeps the clip, and the §10 i18n parity check (every EN key exists in DE with the
+/// same format placeholders; the retired Talk/template/counter keys stay dead).
+/// (Wave 4 removed the Talk button from the widget — voice input flows
+/// record → attachment → actions; the old Talk/STT tests went with it.)
 /// </summary>
 public sealed class WidgetVoiceTests
 {
-    // -- Talk flow (§5.2) -------------------------------------------------------------------
+    // -- §5.4 recording state mirrors the backend ------------------------------------------------
 
     [Fact]
-    public async Task Talk_Start_ArmsRecordingStateWithBackendCap()
+    public async Task Poll_MirrorsBackendElapsed_NeverALocalStopwatch()
     {
         Strings.Load("en");
-        var flyout = new RecordingFlyout();
-        var voice = new FakeVoiceApi();
-        var vm = Build(flyout, new UnusedChatApi(), voice);
+        var attachments = new FakeAttachmentApi { Recording = true, Elapsed = 7.5, MaxSeconds = 300 };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+        await vm.ToggleRecordCommand.ExecuteAsync(null);
+        vm.RecordingElapsedSeconds = 0;
 
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-
-        Assert.Equal(1, voice.StartCalls);
-        Assert.True(vm.IsRecording);
-        Assert.False(vm.IsTranscribing);
-        // the cap is backend data (§5.2: 120 s) — the hint shows it, never hardcodes it.
-        // The hint names the Talk chip explicitly (ui-review fix 2: red ● = live Talk).
-        Assert.Equal(string.Format("Listening… click Talk ● to stop (max {0} s)", 120), vm.VoiceHintText);
-        Assert.Equal("0:00", vm.AttachTalkLabel);
-        Assert.Equal(Strings.Get("voice.stop.tooltip"), vm.TalkTooltip);
-    }
-
-    [Fact]
-    public async Task Talk_SecondClick_StopsAndLandsEditableTranscript()
-    {
-        Strings.Load("en");
-        var flyout = new RecordingFlyout();
-        var voice = new FakeVoiceApi
-        {
-            OnStop = () => Task.FromResult(new VoiceTranscriptDto("buy milk and eggs", "en", 2.5)),
-        };
-        var vm = Build(flyout, new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null); // arm
-        Assert.True(vm.IsRecording);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null); // second click → stop + STT
-
-        Assert.Equal(1, voice.StopCalls);
-        Assert.False(vm.IsRecording);
-        Assert.False(vm.IsTranscribing);
-        // §5.2: the transcript lands in the one-line prompt — editable before send
-        Assert.Equal("buy milk and eggs", vm.PromptText);
-        Assert.True(vm.PromptHasTranscript); // amber cue on while it waits (ui-review fix 4)
-        Assert.Equal(Strings.Get("voice.transcribed"), vm.VoiceHintText);
-        Assert.Equal("Talk", vm.AttachTalkLabel); // chip back to idle
-    }
-
-    [Fact]
-    public async Task Talk_Stop_ShowsTranscribingStateUntilSttReturns()
-    {
-        Strings.Load("en");
-        var flyout = new RecordingFlyout();
-        var gate = new TaskCompletionSource<VoiceTranscriptDto>();
-        var voice = new FakeVoiceApi { OnStop = () => gate.Task };
-        var vm = Build(flyout, new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null); // arm
-
-        // ExecuteAsync runs up to the stop call's first await — STT is provably in flight
-        var stop = vm.AttachTalkCommand.ExecuteAsync(null);
-        Assert.True(vm.IsTranscribing);
-        Assert.False(vm.IsRecording); // polling stopped; capture is on its way out
-        Assert.Equal(Strings.Get("voice.transcribing"), vm.VoiceHintText);
-        Assert.Equal("…", vm.AttachTalkLabel);
-
-        gate.SetResult(new VoiceTranscriptDto("late answer", "en", 4));
-        await stop;
-
-        Assert.False(vm.IsTranscribing);
-        Assert.Equal("late answer", vm.PromptText);
-    }
-
-    [Fact]
-    public async Task Talk_Start_AlreadyRecording409_AdoptsLiveRecording()
-    {
-        Strings.Load("en");
-        var flyout = new RecordingFlyout();
-        var voice = new FakeVoiceApi
-        {
-            OnStart = () => throw new VoiceApiException(409, "A recording is already in progress"),
-        };
-        var vm = Build(flyout, new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-
-        // A recording is live (started elsewhere / double click) — adopt backend truth
-        // instead of showing an error.
-        Assert.True(vm.IsRecording);
-        Assert.Equal(Strings.Get("voice.stop.tooltip"), vm.TalkTooltip);
-        Assert.Contains("max 120 s", vm.VoiceHintText, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task Talk_Start_SidecarDown_ShowsErrorAndStaysIdle()
-    {
-        Strings.Load("en");
-        var flyout = new RecordingFlyout();
-        var voice = new FakeVoiceApi
-        {
-            OnStart = () => throw new VoiceApiException(503, "voice sidecar unavailable: spawn failed"),
-        };
-        var vm = Build(flyout, new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-
-        Assert.False(vm.IsRecording);
-        Assert.Equal("voice sidecar unavailable: spawn failed", vm.VoiceHintText);
-        Assert.Equal("Talk", vm.AttachTalkLabel);
-    }
-
-    [Fact]
-    public async Task Talk_Stop_NotRecording409_ResetsWithEndedHint()
-    {
-        Strings.Load("en");
-        var flyout = new RecordingFlyout();
-        var voice = new FakeVoiceApi
-        {
-            OnStop = () => throw new VoiceApiException(409, "No recording in progress"),
-        };
-        var vm = Build(flyout, new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null); // arm
-        await vm.AttachTalkCommand.ExecuteAsync(null); // stop → backend says it's gone
-
-        Assert.False(vm.IsRecording);
-        Assert.False(vm.IsTranscribing);
-        Assert.Equal(Strings.Get("voice.recordingEnded"), vm.VoiceHintText);
-        Assert.Equal("", vm.PromptText); // nothing invented
-    }
-
-    [Fact]
-    public async Task Talk_Stop_SttFailure_ResetsAndShowsMessage()
-    {
-        Strings.Load("en");
-        var flyout = new RecordingFlyout();
-        var voice = new FakeVoiceApi
-        {
-            OnStop = () => throw new VoiceApiException(502, "voice sidecar failed"),
-        };
-        var vm = Build(flyout, new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-
-        Assert.False(vm.IsRecording);
-        Assert.False(vm.IsTranscribing);
-        Assert.Equal("voice sidecar failed", vm.VoiceHintText);
-    }
-
-    // -- recording-state poll (§5.2 watchdog visibility + M1 transcript recovery) -----------
-
-    [Fact]
-    public async Task Talk_Poll_ReportsBackendElapsed()
-    {
-        Strings.Load("en");
-        var voice = new FakeVoiceApi
-        {
-            State = new VoiceStateDto(true, false, 7, 0.4f, "nina", "en"),
-        };
-        var vm = Build(new RecordingFlyout(), new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.PollVoiceStateOnceAsync();
-
-        Assert.Equal(7, vm.RecordingElapsedSeconds);
-        Assert.Equal("0:07", vm.AttachTalkLabel);
-        Assert.True(vm.IsRecording);
-        Assert.Equal(0, voice.StopCalls); // a live recording is never stopped by a poll
-    }
-
-    [Fact]
-    public async Task Talk_Poll_WatchdogEnded_RecoversTranscriptViaStopPath()
-    {
-        Strings.Load("en");
-        var voice = new FakeVoiceApi
-        {
-            // the 120 s watchdog fired server-side — state says: not recording
-            State = new VoiceStateDto(false, false, 120, 0f, "nina", "en"),
-            // M1: the backend KEEPS the buffer after the watchdog — stop returns it,
-            // so the poll recovers the transcript instead of dropping 2 min of audio.
-            OnStop = () => Task.FromResult(new VoiceTranscriptDto("watchdog recovery", "en", 120)),
-        };
-        var vm = Build(new RecordingFlyout(), new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        Assert.True(vm.IsRecording);
-
-        await vm.PollVoiceStateOnceAsync();
-
-        Assert.Equal(1, voice.StopCalls); // the poll ran the stop path
-        Assert.False(vm.IsRecording);
-        Assert.False(vm.IsTranscribing);
-        Assert.Equal("watchdog recovery", vm.PromptText); // recovered transcript lands EDITABLE
-        Assert.Equal(Strings.Get("voice.transcribed"), vm.VoiceHintText);
-        Assert.Equal("Talk", vm.AttachTalkLabel); // chip back to idle
-    }
-
-    [Fact]
-    public async Task Talk_Poll_WatchdogEnded_Stop409_FallsBackToEndedHint()
-    {
-        Strings.Load("en");
-        var voice = new FakeVoiceApi
-        {
-            State = new VoiceStateDto(false, false, 120, 0f, "nina", "en"),
-            // the backend already finalized/discarded the recording (e.g. the turn
-            // completed elsewhere) — nothing recoverable, no transcript invented.
-            OnStop = () => throw new VoiceApiException(409, "No recording in progress"),
-        };
-        var vm = Build(new RecordingFlyout(), new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.PollVoiceStateOnceAsync();
-
-        Assert.Equal(1, voice.StopCalls);
-        Assert.False(vm.IsRecording);
-        Assert.False(vm.IsTranscribing);
-        Assert.Equal(Strings.Get("voice.recordingEnded"), vm.VoiceHintText);
-        Assert.Equal("", vm.PromptText);
-    }
-
-    [Fact]
-    public async Task Talk_Poll_WatchdogEnded_EmptyTranscript_ShowsEmptyHint()
-    {
-        Strings.Load("en");
-        var voice = new FakeVoiceApi
-        {
-            State = new VoiceStateDto(false, false, 120, 0f, "nina", "en"),
-            OnStop = () => Task.FromResult(new VoiceTranscriptDto("", "en", 120)),
-        };
-        var vm = Build(new RecordingFlyout(), new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.PollVoiceStateOnceAsync();
-
-        Assert.Equal(1, voice.StopCalls);
-        Assert.Equal(Strings.Get("voice.transcribedEmpty"), vm.VoiceHintText);
-        Assert.Equal("", vm.PromptText);
-        Assert.False(vm.IsTranscribing);
-    }
-
-    [Fact]
-    public async Task Talk_Poll_AfterRecovery_LateTickIsNoOp()
-    {
-        Strings.Load("en");
-        var voice = new FakeVoiceApi
-        {
-            State = new VoiceStateDto(false, false, 120, 0f, "nina", "en"),
-            OnStop = () => Task.FromResult(new VoiceTranscriptDto("recovered", "en", 120)),
-        };
-        var vm = Build(new RecordingFlyout(), new UnusedChatApi(), voice);
-
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.PollVoiceStateOnceAsync(); // recovers the transcript
-        await vm.PollVoiceStateOnceAsync(); // late tick — the session is already consumed
-
-        Assert.Equal(1, voice.StopCalls); // no second stop against a dead session
-        Assert.Equal("recovered", vm.PromptText);
-    }
-
-    [Fact]
-    public async Task Talk_Poll_UnreachableBackend_KeepsLastKnownState()
-    {
-        Strings.Load("en");
-        var voice = new FakeVoiceApi();
-        var vm = Build(new RecordingFlyout(), new UnusedChatApi(), voice);
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.PollVoiceStateOnceAsync(); // elapsed 0 applied
-
-        voice.OnGetState = _ => throw new HttpRequestException("down");
-        await vm.PollVoiceStateOnceAsync(); // must not crash, must not reset
+        await vm.PollRecordingStateOnceAsync();
 
         Assert.True(vm.IsRecording);
-        Assert.Equal(0, vm.RecordingElapsedSeconds);
+        Assert.Equal(7.5, vm.RecordingElapsedSeconds); // backend-reported, not a stopwatch
+        Assert.Equal("0:07", vm.RecordLabel); // m\:ss truncates the fraction
     }
 
     [Fact]
-    public async Task Talk_RapidStartStopCycles_PollLifecycleStaysCoherent()
-    {
-        // m9 guard: every second click cancels the recording-state poll while its
-        // background loop may still be awaiting its next tick. The CTS is never
-        // disposed out from under the loop (cancel-only), and the state machine
-        // (chip, hint, transcription flags) must stay coherent through the cycles.
-        Strings.Load("en");
-        var voice = new FakeVoiceApi(); // stop returns the default "transcript"
-        var vm = Build(new RecordingFlyout(), new UnusedChatApi(), voice);
-
-        for (var cycle = 0; cycle < 5; cycle++)
-        {
-            await vm.AttachTalkCommand.ExecuteAsync(null); // arm → starts the poll
-            Assert.True(vm.IsRecording);
-            await vm.AttachTalkCommand.ExecuteAsync(null); // stop → cancels the poll + STT
-            Assert.False(vm.IsRecording);
-            Assert.False(vm.IsTranscribing);
-        }
-
-        Assert.Equal(5, voice.StartCalls);
-        Assert.Equal(5, voice.StopCalls);
-        Assert.Equal("transcript", vm.PromptText); // the last cycle's transcript landed
-        Assert.Equal(Strings.Get("voice.transcribed"), vm.VoiceHintText);
-    }
-
-    [Fact]
-    public void VoiceClientTimeout_MatchesBackendSidecarBudget()
-    {
-        // m2: the first STT lazy-starts the sidecar AND can download model weights —
-        // the widget client must never abort before the backend's own 600 s budget
-        // (VoiceSidecarClient), or a slow first transcription dies client-side.
-        Assert.True(VoiceApiClient.RecommendedClientTimeout >= TimeSpan.FromSeconds(600));
-    }
-
-    // -- Unit C rendering contract: ONE token frame with the FULL Markdown ---------------------
-
-    [Fact]
-    public async Task Send_SingleTokenMarkdownFrame_RendersWholeAnswerOnce()
+    public async Task Poll_ExternalEnd_LeavesTheRecordingStateAndRecoversTheClip()
     {
         Strings.Load("en");
-        var flyout = new RecordingFlyout();
+        var attachments = new FakeAttachmentApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+        await vm.ToggleRecordCommand.ExecuteAsync(null);
 
-        // template #6 answers arrive as ONE token frame with the complete Markdown —
-        // the flyout must render it as one whole answer (no word-by-word assumption,
-        // no empty-stream race): exactly one AppendToken with the verbatim text, then
-        // Complete — never Fail.
-        const string markdown = "# Extracted text\n\n**Bold** and `code` with a list:\n\n- one\n- two";
-        var chat = new FakeChatApi(_ => Frames(
-            Frame("chat-conversation", """{"conversationId":"c1"}"""),
-            Frame("chat-token", JsonSerializer.Serialize(new { text = markdown })),
-            Frame("chat-done", """{"conversationId":"c1","messageId":"m1","source":"screenshot"}""")));
-        var vm = Build(flyout, chat, new FakeVoiceApi());
-        vm.PromptText = "extract";
+        attachments.Recording = false; // the cap fired server-side — the poll must SEE it
+        await vm.PollRecordingStateOnceAsync();
+        await Task.Delay(60); // the recovery runs fire-and-forget on the UI invoke
 
-        await vm.SendCommand.ExecuteAsync(null);
-
-        Assert.Equal(markdown, Assert.Single(flyout.Tokens));
-        Assert.Equal(1, flyout.CompleteCount);
-        Assert.Empty(flyout.Failures);
-        Assert.False(vm.IsSending);
-        Assert.Equal("", vm.PromptText);
+        Assert.False(vm.IsRecording);
+        Assert.Equal(1, attachments.RecordStopCalls);
+        var item = Assert.Single(vm.Attachments);
+        Assert.Equal("audio", item.Item.Kind); // the clip still landed — never dropped
     }
-
-    // -- transcript prompt cue (ui-review fix 4) --------------------------------------------------
 
     [Fact]
-    public async Task TranscriptPromptCue_OnWhileWaiting_OffOnClearOrSend()
+    public async Task Poll_IdleState_StillMirrorsTheBullseyeFlag()
     {
         Strings.Load("en");
-        var voice = new FakeVoiceApi
-        {
-            OnStop = () => Task.FromResult(new VoiceTranscriptDto("buy milk", "en", 1)),
-        };
-        var chat = new FakeChatApi(_ => Frames(
-            Frame("chat-done", """{"conversationId":"c1","messageId":"m1"}""")));
-        var vm = Build(new RecordingFlyout(), chat, voice);
+        var attachments = new FakeAttachmentApi { Recording = false, BullseyeActive = true };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
 
-        // transcript lands → cue ON (the prompt border turns amber in the view)
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        Assert.Equal("buy milk", vm.PromptText);
-        Assert.True(vm.PromptHasTranscript);
+        await vm.PollRecordingStateOnceAsync();
 
-        // user clears the prompt → cue OFF
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        Assert.True(vm.PromptHasTranscript);
-        vm.PromptText = "";
-        Assert.False(vm.PromptHasTranscript);
-
-        // send consumes the transcript → cue OFF
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        await vm.AttachTalkCommand.ExecuteAsync(null);
-        Assert.True(vm.PromptHasTranscript);
-        await vm.SendCommand.ExecuteAsync(null);
-        Assert.False(vm.PromptHasTranscript);
-        Assert.Equal("", vm.PromptText);
+        Assert.True(vm.BullseyeActive); // ◎ stays visible without an active ● record
+        Assert.False(vm.IsRecording);
+        Assert.Equal(0, attachments.RecordStopCalls); // no recovery without a live record
     }
-
-    // -- hint-strip exclusivity (phase3-polish screenshot defect) --------------------------------
 
     [Fact]
-    public void VoiceHint_Set_RaisesShowIdleHintNotification_MicrocopyNeverOverlaps()
+    public async Task Record_StopWhilePolling_DoesNotDoubleFinalize()
     {
         Strings.Load("en");
-        var vm = Build(new RecordingFlyout(), new UnusedChatApi(), new FakeVoiceApi());
-        // Fresh VM is connected with no hint → the idle microcopy owns the strip.
-        Assert.True(vm.ShowIdleHint);
+        var attachments = new FakeAttachmentApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+        await vm.ToggleRecordCommand.ExecuteAsync(null);
 
-        var notified = new List<string?>();
-        vm.PropertyChanged += (_, e) => notified.Add(e.PropertyName);
+        await vm.ToggleRecordCommand.ExecuteAsync(null); // user stops (poll may still tick)
+        await vm.PollRecordingStateOnceAsync();           // a late tick must not re-stop
 
-        vm.VoiceHintText = "Listening…";
-        Assert.False(vm.ShowIdleHint);                                  // derived state…
-        Assert.Contains(nameof(vm.ShowIdleHint), notified);             // …and the view hears it
-        Assert.True(vm.HasVoiceHint);
-        Assert.False(vm.ShowOfflineHint);
-
-        vm.VoiceHintText = null;
-        Assert.True(vm.ShowIdleHint);
-        Assert.Contains(nameof(vm.ShowIdleHint), notified);
+        Assert.Equal(1, attachments.RecordStopCalls);
+        Assert.Single(vm.Attachments);
+        Assert.False(vm.IsRecording);
     }
 
-    // -- i18n parity (§10): en/de key sets and format placeholders must not drift -------------
+    // -- i18n parity (§10): en/de key sets and format placeholders must not drift ------------------
 
     [Fact]
     public void Strings_EnDe_KeepKeyAndPlaceholderParity()
@@ -427,38 +90,77 @@ public sealed class WidgetVoiceTests
         var en = EmbeddedSet("en");
         var de = EmbeddedSet("de");
 
+        Assert.NotEmpty(en);
+        Assert.True(en.Count > 80, $"expected the full Wave-4 key set, got {en.Count}");
         Assert.Equal(
             en.Keys.OrderBy(k => k, StringComparer.Ordinal),
             de.Keys.OrderBy(k => k, StringComparer.Ordinal));
 
         foreach (var (key, enValue) in en)
         {
-            // e.g. voice.recording keeps {0} in both languages
+            // e.g. record.listening keeps {0} in both languages
             Assert.Equal(
                 string.Join("|", Placeholders(enValue)),
                 string.Join("|", Placeholders(de[key])),
                 ignoreCase: true);
         }
 
-        // Wave 2b (CR 2026-12-25): the template system and the ⏺ Rec / 🎙 Audio→TODO
-        // toggles are REMOVED — their keys must not linger in either set.
+        // Wave 4 (CR 2026-12-25): the Talk button, the template system and the old
+        // counter tiles are REMOVED — their keys must not linger in either set.
         Assert.DoesNotContain(en.Keys, k => k.StartsWith("template.", StringComparison.Ordinal));
         Assert.DoesNotContain(de.Keys, k => k.StartsWith("template.", StringComparison.Ordinal));
-        Assert.DoesNotContain(en.Keys.Concat(de.Keys), k => k == "tooltip.templateManager");
         foreach (var key in new[]
         {
+            // template manager (Wave 2b)
+            "tooltip.templateManager",
+            // old counter tiles / toggles
             "toggle.rec", "tooltip.rec", "toggle.audio", "toggle.audio.system",
             "tooltip.audioTodo", "tooltip.audioTodo.capturing", "tooltip.audioTodo.capturingSystem",
             "recording.audioTodo.on", "recording.audioTodo.off", "recording.audioTodo.failed",
             "recording.screen.on", "recording.screen.off", "recording.screen.failed",
-            "voice.talk.audioBlocked", "audio.error.accessDenied", "audio.error.noDevice",
-            "audio.error.deviceLost", "audio.error.failed", "tray.tooltip.listening",
-            "voice.speaking", "voice.spoken",
+            "tray.tooltip.listening",
+            // Talk flow (Wave 4 — voice input now flows record → attachment → actions)
+            "attach.talk", "voice.talk.tooltip", "voice.stop.tooltip", "voice.recording",
+            "voice.transcribing", "voice.transcribed", "voice.transcribedEmpty",
+            "voice.recordingEnded", "voice.idleHint", "voice.speaking", "voice.spoken",
+            "voice.talk.audioBlocked",
+            // old one-attachment chips (replaced by the §5.2 attachment list)
+            "attach.partial", "attach.partial.attached", "attach.partial.hint",
+            "attach.partial.attachedTooltip", "attach.partial.tooSmall",
+            "attach.screen", "attach.screen.attached", "attach.screen.hint",
+            "attach.screen.attachedTooltip", "attach.screen.expired", "attach.screen.failed",
+            "attach.screen.unavailable", "attach.text", "attach.text.attached", "attach.text.hint",
+            "attach.text.attachedTooltip", "attach.text.empty",
+            "overlay.region.hint",
+            // window controls renamed in the §5.1 redesign
+            "toggle.maximized", "tooltip.minimize", "tooltip.close", "button.send",
+            // audio error keys (the backend owns capture wording now)
+            "audio.error.accessDenied", "audio.error.noDevice", "audio.error.deviceLost",
+            "audio.error.failed",
         })
         {
             Assert.False(en.ContainsKey(key), $"EN still carries the retired key {key}");
             Assert.False(de.ContainsKey(key), $"DE still carries the retired key {key}");
         }
+    }
+
+    // -- fixtures -------------------------------------------------------------------------------
+
+    private static WidgetViewModel Build(FakeFlyout flyout, FakeAttachmentApi attachments)
+    {
+        var vm = new WidgetViewModel(
+            new NoopWindowActions(),
+            new NoopBrowserLauncher(),
+            new ShellConfig { ConfigDir = Path.GetTempPath(), Port = ShellConfig.DefaultPort },
+            new UnreachableStateApi(),
+            new UnusedChatApi(),
+            new NullClipboard(),
+            flyout,
+            attachments,
+            new UnusedActionsApi());
+        // Headless: apply async pushes synchronously (no Avalonia dispatcher running).
+        vm.UiInvoke = static action => action();
+        return vm;
     }
 
     private static Dictionary<string, string> EmbeddedSet(string language)
@@ -477,105 +179,109 @@ public sealed class WidgetVoiceTests
             .OrderBy(v => v, StringComparer.Ordinal)
             .ToArray();
 
-    // -- fixtures -------------------------------------------------------------------------------
-
-    private static WidgetViewModel Build(
-        RecordingFlyout flyout, IChatApiClient chat, FakeVoiceApi voice)
+    private sealed class FakeFlyout : IChatFlyout
     {
-        var vm = new WidgetViewModel(
-            new NoopWindowActions(),
-            new NoopBrowserLauncher(),
-            new ShellConfig { ConfigDir = Path.GetTempPath(), Port = ShellConfig.DefaultPort },
-            new UnreachableStateApi(),
-            chat,
-            new NullClipboard(),
-            flyout,
-            voice);
-        // Headless: apply async pushes synchronously (no Avalonia dispatcher running).
-        vm.UiInvoke = static action => action();
-        return vm;
-    }
-
-    private static ChatFrame Frame(string type, string payloadJson) =>
-        new(type, JsonSerializer.Deserialize<JsonElement>(payloadJson), null);
-
-    private static async IAsyncEnumerable<ChatFrame> Frames(params ChatFrame[] frames)
-    {
-        foreach (var frame in frames)
-            yield return frame;
-    }
-
-    private sealed class FakeVoiceApi : IVoiceApiClient
-    {
-        public int StartCalls { get; private set; }
-        public int StopCalls { get; private set; }
-
-        public VoiceStateDto State { get; set; } = new(true, false, 0, 0f, "nina", "en");
-
-        public Func<Task<VoiceRecordStartDto>>? OnStart { get; set; }
-        public Func<Task<VoiceTranscriptDto>>? OnStop { get; set; }
-        public Func<CancellationToken, Task<VoiceStateDto>>? OnGetState { get; set; }
-
-        public Task<VoiceRecordStartDto> StartRecordingAsync(CancellationToken ct = default)
-        {
-            StartCalls++;
-            return OnStart?.Invoke() ?? Task.FromResult(new VoiceRecordStartDto(true, 120, false));
-        }
-
-        public Task<VoiceTranscriptDto> StopRecordingAsync(CancellationToken ct = default)
-        {
-            StopCalls++;
-            return OnStop?.Invoke() ?? Task.FromResult(new VoiceTranscriptDto("transcript", "en", 1.5));
-        }
-
-        public Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default) =>
-            OnGetState?.Invoke(ct) ?? Task.FromResult(State);
-    }
-
-    /// <summary>Flyout double that records every appended token (rendering assertions).</summary>
-    private sealed class RecordingFlyout : IChatFlyout
-    {
-        public List<string> Tokens { get; } = [];
         public List<string> Failures { get; } = [];
         public int CompleteCount { get; private set; }
 
         public event Action? StopRequested;
 
-        /// <summary>Simulates the flyout's Stop button (parity with WidgetViewModelTests).</summary>
         public void RaiseStop() => StopRequested?.Invoke();
 
         public void StartTurn() { }
         public void SetConversation(string conversationId) { }
-        public void AppendToken(string text) => Tokens.Add(text);
+        public void AppendToken(string text) { }
         public void Complete() => CompleteCount++;
         public void Fail(string message) => Failures.Add(message);
         public void Hide() { }
     }
 
-    private sealed class FakeChatApi(
-        Func<CancellationToken, IAsyncEnumerable<ChatFrame>> stream) : IChatApiClient
+    private sealed class FakeAttachmentApi : IAttachmentApiClient
     {
-        public int StreamCalls { get; private set; }
+        public List<AttachmentDto> Items { get; } = [];
 
+        public int RecordStartCalls { get; private set; }
+        public int RecordStopCalls { get; private set; }
+
+        public bool Recording { get; set; }
+        public double Elapsed { get; set; }
+        public int MaxSeconds { get; set; } = 120;
+        public bool BullseyeActive { get; set; }
+
+        public Task<IReadOnlyList<AttachmentDto>> ListAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<AttachmentDto>>(Items.ToArray());
+
+        public Task RemoveAsync(string attachmentId, CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task<AttachmentDto> AddTextAsync(string text, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task<AttachmentDto> TakeScreenshotAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task<RecordingsStateDto> GetRecordingStateAsync(CancellationToken ct = default) =>
+            Task.FromResult(new RecordingsStateDto(Recording, Elapsed, MaxSeconds, BullseyeActive));
+
+        public Task<RecordingsStateDto> StartRecordingAsync(CancellationToken ct = default)
+        {
+            RecordStartCalls++;
+            Recording = true;
+            return Task.FromResult(new RecordingsStateDto(true, 0, MaxSeconds, BullseyeActive));
+        }
+
+        public Task<AttachmentDto> StopRecordingAsync(CancellationToken ct = default)
+        {
+            RecordStopCalls++;
+            Recording = false;
+            var item = new AttachmentDto($"r{RecordStopCalls}", "audio", DateTimeOffset.UnixEpoch,
+                8192, "record");
+            Items.Add(item);
+            return Task.FromResult(item);
+        }
+
+        public Task StartBullseyeAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task StopBullseyeAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task<IReadOnlyList<BullseyeCacheItemDto>> GetBullseyeCacheAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<BullseyeCacheItemDto>>([]);
+
+        public Task<AttachmentDto> PickFromBullseyeAsync(string cacheItemId, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+    }
+
+    /// <summary>Chat client that must never run in the recording-only paths.</summary>
+    private sealed class UnusedChatApi : IChatApiClient
+    {
         public IAsyncEnumerable<ChatFrame> StreamChatAsync(
             ChatStreamRequestDto request, CancellationToken ct = default)
         {
-            StreamCalls++;
-            return stream(ct);
+            throw new InvalidOperationException("the chat stream must not run here");
         }
     }
 
-    /// <summary>Chat client that must never run in the voice-only paths.</summary>
-    private sealed class UnusedChatApi : IChatApiClient
+    /// <summary>Actions client that must never run in the recording-only paths.</summary>
+    private sealed class UnusedActionsApi : IWidgetActionsApiClient
     {
-        public int StreamCalls { get; private set; }
+        public Task<IReadOnlyDictionary<string, int>> GetRequestCountsAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException();
 
-        public IAsyncEnumerable<ChatFrame> StreamChatAsync(
-            ChatStreamRequestDto request, CancellationToken ct = default)
-        {
-            StreamCalls++;
-            throw new InvalidOperationException("the chat stream must not run here");
-        }
+        public Task<LlmStatusDto> GetLlmStatusAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task<RefineResponseDto> RefineAsync(
+            string text, IReadOnlyList<string>? attachmentIds, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task CreateTodoAsync(
+            string title, string? body, IReadOnlyList<string>? attachmentIds, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task CreateWorklogAsync(string text, string? jiraTicket, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task SpeakAsync(string input, string language, CancellationToken ct = default) =>
+            throw new NotSupportedException();
     }
 
     private sealed class NoopWindowActions : IWindowActions
@@ -593,7 +299,7 @@ public sealed class WidgetVoiceTests
     private sealed class UnreachableStateApi : IStateApiClient
     {
         public Task<StateSnapshotDto> GetStateAsync(CancellationToken ct = default) =>
-            throw new NotSupportedException("the voice tests do not poll /api/state");
+            throw new NotSupportedException("the recording tests do not poll /api/state");
     }
 
     private sealed class NullClipboard : IClipboardService

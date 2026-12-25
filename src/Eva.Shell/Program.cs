@@ -30,20 +30,18 @@ public static class Program
             client.BaseAddress = config.BaseUrl;
             client.Timeout = TimeSpan.FromMinutes(10);
         });
-        // Voice (§5.2 Talk): record/stop/state. Stop runs STT and lazy-starts the
-        // sidecar (the first call can download model weights — minutes), so the timeout
-        // matches the backend's 600 s sidecar budget (m2, see
-        // VoiceApiClient.RecommendedClientTimeout); the UI shows a "transcribing…"
-        // state meanwhile.
-        services.AddHttpClient<IVoiceApiClient, VoiceApiClient>(client =>
+        // Wave 4 (§5.2/§5.4): the RAM attachment list, ● record and ◎ bullseye.
+        services.AddHttpClient<IAttachmentApiClient, AttachmentApiClient>(client =>
         {
             client.BaseAddress = config.BaseUrl;
-            client.Timeout = VoiceApiClient.RecommendedClientTimeout;
+            client.Timeout = TimeSpan.FromMinutes(2);
         });
-        services.AddHttpClient<ICaptureApiClient, CaptureApiClient>(client =>
+        // ▾ actions + icon row: counts, refine, todo/worklog quick-add, read-aloud.
+        // Refine runs a bounded LLM call; speak streams TTS playback — generous budgets.
+        services.AddHttpClient<IWidgetActionsApiClient, WidgetActionsApiClient>(client =>
         {
             client.BaseAddress = config.BaseUrl;
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = TimeSpan.FromMinutes(5);
         });
         // Temporary M365 test-token dialog (inactive unless the backend reports the mode).
         services.AddHttpClient<IM365TokenApiClient, M365TokenApiClient>(client =>
@@ -55,7 +53,6 @@ public static class Program
         services.AddSingleton<M365TokenEvents>();
         services.AddSingleton<IBrowserLauncher, BrowserLauncher>();
         services.AddSingleton<IClipboardService, ClipboardService>();
-        services.AddSingleton<IRegionSelector, Views.Overlays.RegionSelector>();
         services.AddSingleton<TrayController>();
         // TrayController implements IWindowActions — expose the SAME singleton under
         // both identities so WidgetViewModel and App share one window controller.

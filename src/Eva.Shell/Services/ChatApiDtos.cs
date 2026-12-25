@@ -35,9 +35,15 @@ public sealed record ChatAttachmentRequestDto(string Kind, string? Text = null, 
 /// <summary>POST /api/chat/stream — one chat turn. Without conversationId a new
 /// conversation is created; the first chat-conversation frame reports the id.
 /// (Wave 2b: the template system is retired — no templateId; the wiki-draft intent is
-/// a Blazor-composer concern for now, the widget sends plain turns.)</summary>
+/// a Blazor-composer concern for now, the widget sends plain turns.)
+/// Wave 4 (§5.2): <c>attachmentIds</c> are ids from the RAM attachment list
+/// (GET /api/attachments) — text/image ids ride the turn and are CONSUMED (dropped)
+/// once the turn is accepted (drop-on-attempt); audio ids are rejected (400) until a
+/// transcription flow exists. The widget sends ids ONLY (the attachment list is the
+/// single source — no legacy kind/text/image block from the widget).</summary>
 public sealed record ChatStreamRequestDto(
     string Text,
     string? ConversationId = null,
     IReadOnlyList<ChatAttachmentRequestDto>? Attachments = null,
-    string? Title = null);
+    string? Title = null,
+    IReadOnlyList<string>? AttachmentIds = null);

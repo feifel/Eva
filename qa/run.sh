@@ -64,7 +64,7 @@ rm -f "$REPORT" "$CHECKS"
 # C1: stale screenshots from a previous run must not be listed by a re-run whose
 # widget check failed this time — delete them up front, together with the report.
 rm -f "$OUT_DIR/screenshot.png" "$WIDGET_SHOT" "$OUT_DIR/chat-screenshot.png" "$OUT_DIR/flyout-screenshot.png"
-rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-transcribed-screenshot.png"
+rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-record-stop-screenshot.png"
 rm -f "$OUT_DIR/worklog-screenshot.png" "$OUT_DIR/widget-rec-screenshot.png"
 rm -f "$OUT_DIR/todo-screenshot.png" "$OUT_DIR/todo-band-screenshot.png" "$OUT_DIR/todo-german-screenshot.png"
 rm -f "$OUT_DIR/region-overlay-screenshot.png" "$OUT_DIR/widget-partial-attached-screenshot.png" "$OUT_DIR/widget-screen-attached-screenshot.png" "$OUT_DIR/widget-audio-screenshot.png" "$OUT_DIR/wiki-screenshot.png" "$OUT_DIR/wiki-german-screenshot.png"
@@ -198,7 +198,7 @@ except FileNotFoundError:
 # List every screenshot artifact actually produced (Blazor + widget + flyout).
 shots = []
 for name in ("screenshot.png", "chat-screenshot.png", "widget-screenshot.png", "flyout-screenshot.png",
-             "widget-recording-screenshot.png", "widget-transcribed-screenshot.png",
+             "widget-recording-screenshot.png", "widget-record-stop-screenshot.png",
              "worklog-screenshot.png", "widget-rec-screenshot.png",
              "todo-screenshot.png", "todo-band-screenshot.png", "todo-german-screenshot.png",
              "widget-audio-screenshot.png", "widget-screen-attached-screenshot.png", "region-overlay-screenshot.png", "widget-partial-attached-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png",
@@ -1964,8 +1964,8 @@ fi
 # The response flyout is a SECOND top-level window of the shell process (380x280,
 # topmost, beside the widget). XTEST fake input clicks the one-line prompt, types a
 # probe and clicks Send; the flyout must appear and be capturable like the widget.
-# Coordinates are DIP==physical on this box (scale 1, widget 380x260 — the row-3
-# prompt/Send band sits at y≈170; see qa/out/*/widget-screenshot.png).
+# Coordinates are DIP==physical on this box (scale 1, widget 430x310 — Wave 4 §5.1
+# layout: prompt centre ≈ 215,150, ▷ quick-chat ≈ 401,62; see qa/out/*/widget-screenshot.png).
 FLYOUT_SHOT="$OUT_DIR/flyout-screenshot.png"
 rm -f "$FLYOUT_SHOT"
 echo "== widget flyout: XTEST probe into the widget prompt"
@@ -2062,8 +2062,9 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-click(wx + 100, wy + 162)            # one-line prompt TextBox (row 2, col 0 — Wave 2b
-                                     # reflow: the template row is gone, star rows grew)
+click(wx + 215, wy + 150)            # multi-line prompt text area (§5.1 — Wave 4
+                                     # reflow: the capture column moved left, the prompt
+                                     # now fills the middle; measured centre on 430×310)
 time.sleep(0.4)                      # let focus settle before the first key
 for ch in "flyout probe":
     # fake_input's detail is a KEYCODE, not a keysym — ord() only lands by
@@ -2077,7 +2078,8 @@ for ch in "flyout probe":
     time.sleep(0.05)
 d.sync()
 time.sleep(0.3)
-click(wx + 337, wy + 162)            # Send button (row 2, col 1 — measured center y≈162)
+click(wx + 401, wy + 62)             # ▷ quick-chat button (right column, top —
+                                     # measured centre on 430×310; the purple round)
 PY
 
         # The flyout must show up as another viewable window of the shell pid
@@ -2160,27 +2162,30 @@ PY
     fi
 fi
 
-# -- 8c. Widget Talk recording state (§5.2) — XTEST click on the 🎤 chip ----------------
-# The chip's recording UI is driven by the WIDGET's own click (the state poller only
-# mirrors elapsed/stop while the local chip is live), so the harness must XTEST-click
-# the chip itself. Coordinates come from the default 380×260 layout (chip row 1, the
-# 4th chip — see qa/out/*/widget-screenshot.png; the flyout probe's (337,170) Send
-# click and this row-1 mapping share the same window-relative frame).
-TALK_SHOT="$OUT_DIR/widget-recording-screenshot.png"
-TRANSCRIPT_SHOT="$OUT_DIR/widget-transcribed-screenshot.png"
-rm -f "$TALK_SHOT" "$TRANSCRIPT_SHOT"
-echo "== widget Talk: XTEST click on the 🎤 chip"
+# -- 8c. Widget ● record state (§5.4) — XTEST click on the ● button ---------------------------
+# Wave 4 REPURPOSED this check: the Talk chip is GONE from the §5.1 layout — voice input
+# now flows record → attachment → actions. The check clicks the ● capture-column button:
+# start → the backend recording flag flips (red ● + elapsed in the widget, tray dot);
+# stop → the clip lands in the attachment list (GET /api/attachments: kind=audio,
+# source=record). The check NAMES stay (widget-talk-recording / widget-talk-transcript)
+# so the harness accounting stays stable. Coordinates are the measured Wave-4 default
+# 430×310 layout (● centre ≈ 27,62 — see qa/out/*/widget-screenshot.png; the flyout
+# probe shares the same window-relative frame).
+REC_STATE_SHOT="$OUT_DIR/widget-recording-screenshot.png"
+STOP_SHOT="$OUT_DIR/widget-record-stop-screenshot.png"
+rm -f "$REC_STATE_SHOT" "$STOP_SHOT"
+echo "== widget ● record: XTEST click on the ● button"
 if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
-    add_check "widget-talk-recording" "false" "widget not viewable or no DISPLAY — Talk state check skipped"
-    add_check "widget-talk-transcript" "false" "widget not viewable — transcript check skipped"
+    add_check "widget-talk-recording" "false" "widget not viewable or no DISPLAY — record state check skipped"
+    add_check "widget-talk-transcript" "false" "widget not viewable — record stop check skipped"
 elif [[ "$lock_active" == "true" ]]; then
     add_check "widget-talk-recording" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
-    add_check "widget-talk-transcript" "false" "session locked — transcript check skipped"
+    add_check "widget-talk-transcript" "false" "session locked — record stop check skipped"
 else
     # find-widget.py picks the LARGEST viewable shell window — once the flyout
-    # (380×280, opened by 8b) exists that is the FLYOUT, not the widget (380×260).
+    # (380×280, opened by 8b) exists that is the FLYOUT, not the widget (430×310).
     # 8b re-queried the widget BEFORE the flyout existed, so reuse its WID/WX/WY;
-    # fall back to a geometry-exact query (default 380×260) when nothing is known.
+    # fall back to a geometry-exact query (default 430×310) when nothing is known.
     if [[ -z "$WID" ]]; then
         WIDGET_INFO=$("$VENV_PY" - "$SHELL_PID" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
 import sys
@@ -2232,19 +2237,19 @@ for w in walk(root):
         a = w.get_attributes()
     except Exception:
         continue
-    if a.map_state != X.IsViewable or g.width != 380 or g.height != 260:
+    if a.map_state != X.IsViewable or g.width != 430 or g.height != 310:
         continue
     if prop_int(w, wm_pid) != pid:
         continue
     x, y = abspos(w)
-    print(f"0x{w.id:08x} {x} {y} 380 260 IsViewable")
+    print(f"0x{w.id:08x} {x} {y} 430 310 IsViewable")
     break
 PY
         )
         read -r WID WX WY WW HH MAPSTATE <<< "$WIDGET_INFO"
     fi
 
-    talk_click() {
+    rec_click() {
         "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
 from Xlib import display, X
@@ -2276,34 +2281,34 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-# 🎤 Talk chip — 4th chip of row 1 (idle label "Talk"); centre of the chip (Wave 2b
-# reflow: the star rows grew — measured centre ≈ 287, 108 on a 380×260 widget).
-click(wx + 287, wy + 108)
+# ● record button — capture column, 1st button (Wave 4 layout; measured centre
+# ≈ 27, 62 on a 430×310 widget — see qa/out/*/widget-screenshot.png).
+click(wx + 27, wy + 62)
 PY
     }
 
-    talk_state() {  # prints the backend's recording flag ("True"/"False"/"")
+    rec_state_flag() {  # prints the backend's recording flag ("True"/"False"/"")
         python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("recording"))' \
             "$1" 2>/dev/null || echo ""
     }
 
-    talk_armed="false"
+    rec_armed="false"
     for attempt in 1 2 3; do
-        talk_click
+        rec_click
         for _ in $(seq 1 8); do   # up to ~4 s for the click to arm the backend
             sleep 0.5
-            curl -sf "$BASE_URL/api/voice/state" -o "$RUNTIME_DIR/talk-state.json" 2>/dev/null || true
-            [[ "$(talk_state "$RUNTIME_DIR/talk-state.json")" == "True" ]] && { talk_armed="true"; break; }
+            curl -sf "$BASE_URL/api/recordings/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
+            [[ "$(rec_state_flag "$RUNTIME_DIR/rec-state.json")" == "True" ]] && { rec_armed="true"; break; }
         done
-        [[ "$talk_armed" == "true" ]] && break
-        echo "talk probe attempt $attempt: chip did not arm recording — retrying" >> "$RUNTIME_DIR/shell.log"
+        [[ "$rec_armed" == "true" ]] && break
+        echo "record probe attempt $attempt: ● click did not arm backend recording — retrying" >> "$RUNTIME_DIR/shell.log"
     done
 
-    if [[ "$talk_armed" != "true" ]]; then
-        add_check "widget-talk-recording" "false" "🎤 chip click did not arm backend recording after 3 XTEST attempts (see runtime/shell.log)"
+    if [[ "$rec_armed" != "true" ]]; then
+        add_check "widget-talk-recording" "false" "● button click did not arm backend recording after 3 XTEST attempts (see runtime/shell.log)"
         add_check "widget-talk-transcript" "false" "skipped — recording never armed"
     else
-        sleep 1.6   # let the 1.5 s state poller tick (backend elapsed) + the chip render
+        sleep 1.6   # let the 1.5 s state poller tick (backend elapsed) + the red ● render
         "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
 from Xlib import display, X
@@ -2322,31 +2327,36 @@ w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
 time.sleep(1.2)
 PY
-        if spectacle -b -n -a -e -o "$TALK_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$TALK_SHOT" ]]; then
-            dims=$(python3 -c "from PIL import Image;im=Image.open('$TALK_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
-            add_check "widget-talk-recording" "true" "recording state captured (chip ● + elapsed, red footer hint) ($dims) → qa/out/$LABEL/widget-recording-screenshot.png"
+        if spectacle -b -n -a -e -o "$REC_STATE_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$REC_STATE_SHOT" ]]; then
+            dims=$(python3 -c "from PIL import Image;im=Image.open('$REC_STATE_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+            add_check "widget-talk-recording" "true" "recording state captured (red ● + elapsed, tray dot) ($dims) → qa/out/$LABEL/widget-recording-screenshot.png"
         else
             add_check "widget-talk-recording" "false" "spectacle capture of the recording state failed (see runtime/shell.log)"
         fi
 
-        # second click stops → transcript lands EDITABLE in the prompt (§5.2).
-        # Retry up to 3 times (same pattern as the arm probe): a single XTEST click
-        # can be swallowed while the WM settles (see the rec-disarm note below).
-        talk_stopped="false"
-        for talk_attempt in 1 2 3; do
-            talk_click
-            for _ in $(seq 1 20); do   # up to ~10 s — STT through the (fake) sidecar
+        # second ● click stops → the clip lands in the attachment list (§5.2/§5.4):
+        # GET /api/attachments must show kind=audio, source=record. Retry up to 3
+        # times (same pattern as the arm probe): a single XTEST click can be
+        # swallowed while the WM settles.
+        rec_stopped="false"
+        for rec_attempt in 1 2 3; do
+            rec_click
+            for _ in $(seq 1 20); do   # up to ~10 s for the stop to settle
                 sleep 0.5
-                curl -sf "$BASE_URL/api/voice/state" -o "$RUNTIME_DIR/talk-state.json" 2>/dev/null || true
-                [[ "$(talk_state "$RUNTIME_DIR/talk-state.json")" == "False" ]] && { talk_stopped="true"; break; }
+                curl -sf "$BASE_URL/api/recordings/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
+                [[ "$(rec_state_flag "$RUNTIME_DIR/rec-state.json")" == "False" ]] && { rec_stopped="true"; break; }
             done
-            [[ "$talk_stopped" == "true" ]] && break
-            echo "talk stop attempt $talk_attempt: chip click did not stop recording — retrying" >> "$RUNTIME_DIR/shell.log"
+            [[ "$rec_stopped" == "true" ]] && break
+            echo "record stop attempt $rec_attempt: ● click did not stop recording — retrying" >> "$RUNTIME_DIR/shell.log"
         done
-        if [[ "$talk_stopped" != "true" ]]; then
+        if [[ "$rec_stopped" != "true" ]]; then
             # safety net: never leave a recording running into the shutdown
-            curl -s -o /dev/null -X POST "$BASE_URL/api/voice/record/stop" 2>/dev/null || true
-            add_check "widget-talk-transcript" "false" "second chip click did not stop the recording (force-stopped via API)"
+            curl -s -o /dev/null -X POST "$BASE_URL/api/recordings/stop" 2>/dev/null || true
+            add_check "widget-talk-transcript" "false" "second ● click did not stop the recording (force-stopped via API)"
+        elif ! curl -sf "$BASE_URL/api/attachments" -o "$RUNTIME_DIR/attachments.json" 2>/dev/null; then
+            add_check "widget-talk-transcript" "false" "GET /api/attachments failed after the stop (see runtime/shell.log)"
+        elif [[ "$(python3 -c 'import json,sys;a=json.load(open(sys.argv[1],encoding="utf-8"));print(any(x.get("kind")=="audio" and x.get("source")=="record" for x in a))' "$RUNTIME_DIR/attachments.json" 2>/dev/null)" != "True" ]]; then
+            add_check "widget-talk-transcript" "false" "recording stopped but no audio/record attachment landed in the list (see runtime/attachments.json)"
         else
             "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
@@ -2366,9 +2376,9 @@ w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
 time.sleep(1.2)
 PY
-            if spectacle -b -n -a -e -o "$TRANSCRIPT_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$TRANSCRIPT_SHOT" ]]; then
-                dims=$(python3 -c "from PIL import Image;im=Image.open('$TRANSCRIPT_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
-                add_check "widget-talk-transcript" "true" "post-stop state captured (transcript in the one-line prompt, editable) ($dims) → qa/out/$LABEL/widget-transcribed-screenshot.png"
+            if spectacle -b -n -a -e -o "$STOP_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$STOP_SHOT" ]]; then
+                dims=$(python3 -c "from PIL import Image;im=Image.open('$STOP_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+                add_check "widget-talk-transcript" "true" "post-stop state captured — audio/record attachment in the list (GET /api/attachments proof) ($dims) → qa/out/$LABEL/widget-record-stop-screenshot.png"
             else
                 add_check "widget-talk-transcript" "false" "spectacle capture of the post-stop state failed (see runtime/shell.log)"
             fi
@@ -2380,18 +2390,17 @@ add_skip "widget-partial-overlay" "the region overlay checks are Windows-only (q
 add_skip "widget-partial-attach" "the region overlay checks are Windows-only (qa/widget_windows.py)"
 add_skip "widget-screen-attach" "the Screen-chip click + self-exclusion check is Windows-only (qa/widget_windows.py)"
 
-# -- 8d. Widget ⏺ Rec chip — REMOVED (Wave 2b UI cleanup) ---------------------------------
-# The toggle route is retired AND the chip is GONE from the widget (Wave 2b removed the
-# ⏺ Rec / 🎙 Audio→TODO chips — the replacement capture controls are a Wave-4 redesign
-# concern). The old XTEST clicks on the chip coordinates would now hit the surviving
-# footer controls (the Maximized chip opens the browser), so the check no longer clicks
-# anything: it proves the chips are removed by (a) keeping the widget ALIVE and
-# viewable, (b) capturing it as screenshot evidence, and (c) confirming the backend
-# recording state stays honestly False (nothing flips what the removed chip used to).
+# -- 8d. Widget screen-recording toggle — REMOVED (Wave 4 §5.1 redesign) ------------------------
+# The old ⏺ Rec chip (POST /api/state/recording/screen) is GONE from the §5.1 layout —
+# the capture column is ● record (mic → audio attachment) / 📷 / 📎 / +. The old XTEST
+# click coordinates would now hit other controls, so the check no longer clicks anything:
+# it proves the route is retired by (a) keeping the widget ALIVE and viewable,
+# (b) capturing it as screenshot evidence, and (c) confirming the backend recording
+# state stays honestly False (nothing flips what the removed chip used to).
 # Check keys keep their names so the harness accounting stays stable.
 REC_SHOT="$OUT_DIR/widget-rec-screenshot.png"
 rm -f "$REC_SHOT"
-echo "== widget Rec chip: removed in Wave 2b — widget-alive + screenshot evidence (no click)"
+echo "== widget Rec chip: removed in Wave 4 §5.1 redesign — widget-alive + screenshot evidence (no click)"
 wl_screen_rec() {
     python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("recording",{}).get("screenRecording"))' "$1" 2>/dev/null || echo ""
 }
@@ -2430,18 +2439,18 @@ PY
         add_check "widget-rec-retired" "false" "backend recording state is $rec_after (expected honestly False — the retired toggle route stays dead, nothing flips it)"
     else
         dims=$(python3 -c "from PIL import Image;im=Image.open('$REC_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
-        add_check "widget-rec-retired" "true" "⏺ Rec chip removed (Wave 2b): widget alive + viewable, state recording.screenRecording stays honestly False (route retired), no-click screenshot evidence → $REC_SHOT ($dims)"
+        add_check "widget-rec-retired" "true" "⏺ Rec chip removed (Wave 4 §5.1 redesign): widget alive + viewable, state recording.screenRecording stays honestly False (route retired), no-click screenshot evidence → $REC_SHOT ($dims)"
     fi
 fi
 
-# -- 8e. Widget 🎙 Audio→TODO chip — REMOVED (Wave 2b UI cleanup) --------------------------
+# -- 8e. Widget 🎙 Audio→TODO chip — REMOVED (Wave 4 §5.1 redesign)          --------------------------
 # Same treatment as 8d: the chip is GONE (the old click coordinate is dead space now),
 # so no XTEST input is sent. Evidence: widget alive + viewable, screenshot, and the
 # audioTodo state unchanged across the observation window (arming was config-gated
 # E2E-seam-only anyway — the chip never flipped production state).
 AUDIO_SHOT="$OUT_DIR/widget-audio-screenshot.png"
 rm -f "$AUDIO_SHOT"
-echo "== widget Audio→TODO chip: removed in Wave 2b — widget-alive + screenshot evidence (no click)"
+echo "== widget Audio→TODO chip: removed in Wave 4 §5.1 redesign — widget-alive + screenshot evidence (no click)"
 vt_enabled() {
     python3 -c 'import json,sys;s=json.load(open(sys.argv[1],encoding="utf-8"));print((s.get("audioTodo") or s.get("AudioTodo") or {}).get("enabled"))' "$1" 2>/dev/null || echo ""
 }
@@ -2479,10 +2488,10 @@ PY
         # a config-driven transition — not a product defect. The chip-removal evidence is the
         # screenshot + the retired route, not state stability across the AutoStop boundary.
         dims=$(python3 -c "from PIL import Image;im=Image.open('$AUDIO_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
-        add_check "widget-audio-retired" "true" "🎙 Audio→TODO chip removed (Wave 2b): widget alive + viewable, audioTodo state transition ($vt_before → $vt_after) matches the E2E AutoStop boundary or is unchanged ($vt_after — route retired, chip gone), no-click screenshot evidence → $AUDIO_SHOT ($dims)"
+        add_check "widget-audio-retired" "true" "🎙 Audio→TODO chip removed (Wave 4 §5.1 redesign): widget alive + viewable, audioTodo state transition ($vt_before → $vt_after) matches the E2E AutoStop boundary or is unchanged ($vt_after — route retired, chip gone), no-click screenshot evidence → $AUDIO_SHOT ($dims)"
     else
         dims=$(python3 -c "from PIL import Image;im=Image.open('$AUDIO_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
-        add_check "widget-audio-retired" "true" "🎙 Audio→TODO chip removed (Wave 2b): widget alive + viewable, audioTodo.enabled unchanged ($vt_after — route retired, chip gone), no-click screenshot evidence → $AUDIO_SHOT ($dims)"
+        add_check "widget-audio-retired" "true" "🎙 Audio→TODO chip removed (Wave 4 §5.1 redesign): widget alive + viewable, audioTodo.enabled unchanged ($vt_after — route retired, chip gone), no-click screenshot evidence → $AUDIO_SHOT ($dims)"
     fi
 fi
 fi

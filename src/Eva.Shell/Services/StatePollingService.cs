@@ -18,15 +18,21 @@ public sealed class StatePollingService : IDisposable
     private readonly CancellationTokenSource _cts = new();
     private Task? _loop;
 
+    /// <summary>GET /api/requests/counts — the §5.6 icon-row source (Wave 4). Optional so
+    /// existing constructions keep working; the icon row simply stays empty without it.</summary>
+    private readonly IWidgetActionsApiClient? _actions;
+
     private readonly ViewModels.TokenPromptViewModel? _tokenPrompt;
     private readonly M365TokenEvents? _tokenEvents;
 
     public StatePollingService(IStateApiClient api, ViewModels.WidgetViewModel viewModel,
+        IWidgetActionsApiClient? actions = null,
         ViewModels.TokenPromptViewModel? tokenPrompt = null, M365TokenEvents? tokenEvents = null)
     {
         _tokenPrompt = tokenPrompt;
         _tokenEvents = tokenEvents;
         _api = api;
+        _actions = actions;
         _viewModel = viewModel;
     }
 
@@ -66,6 +72,25 @@ public sealed class StatePollingService : IDisposable
                 catch (Exception)
                 {
                     // UI thread already shutting down — nothing to do.
+                }
+            }
+
+            // §5.6 icon-row counts — a counts failure must never take the state poll down.
+            if (_actions is not null)
+            {
+                try
+                {
+                    var counts = await _actions.GetRequestCountsAsync(ct);
+                    ct.ThrowIfCancellationRequested();
+                    await Dispatcher.UIThread.InvokeAsync(() => _viewModel.ApplyCounts(counts));
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception)
+                {
+                    // keep the last known icon row (stale-by-omission is honest enough here)
                 }
             }
 

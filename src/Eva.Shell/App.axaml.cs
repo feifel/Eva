@@ -17,9 +17,11 @@ public partial class App : Application
 
     /// <summary>Tray icon (base variant). Loaded once at startup; the menu rides
     /// TrayIcon.Menu — the same StatusNotifierItem updates on KDE/GNOME and the native
-    /// tray on Windows. (Wave 2b: the red-dot "Audio→TODO listening" variant went with
-    /// the retired toggle; Wave 4 owns the new capture indicators.)</summary>
+    /// tray on Windows. (§5.4: while ● record or ◎ bullseye is live the tray swaps to
+    /// the red-dot variant — the OS also shows mic-in-use.)</summary>
     private WindowIcon? _trayBaseIcon;
+    private WindowIcon? _trayRecIcon;
+    private TrayIcon? _trayIcon;
 
     public App(IServiceProvider services) => _services = services;
 
@@ -40,9 +42,24 @@ public partial class App : Application
 
             // -- Tray (programmatic; see App.axaml comment for why) ----------------------
             var trayIcon = CreateTrayIcon(tray);
+            _trayIcon = trayIcon;
 
             // -- Widget -------------------------------------------------------------------
             var viewModel = _services.GetRequiredService<WidgetViewModel>();
+
+            // §5.4 recording indicator: tray swaps to the red-dot variant while ● record
+            // or ◎ bullseye is live (both come from the backend — the shell never guesses).
+            _trayRecIcon = LoadTrayIcon("Assets/eva-tray-rec.png");
+            viewModel.PropertyChanged += (_, e) =>
+            {
+                if ((e.PropertyName is nameof(WidgetViewModel.IsRecording)
+                      or nameof(WidgetViewModel.BullseyeActive)) && _trayIcon is not null)
+                {
+                    _trayIcon.Icon = viewModel.IsRecording || viewModel.BullseyeActive
+                        ? _trayRecIcon ?? _trayBaseIcon
+                        : _trayBaseIcon;
+                }
+            };
 
             var window = new WidgetView { DataContext = viewModel };
             // State classes (recording / transcribed cues) are assigned explicitly —
@@ -59,7 +76,9 @@ public partial class App : Application
             ShowTokenDialogWhenAsked(_services.GetRequiredService<TokenPromptViewModel>());
 
             // -- State polling (GET /api/state, ~5 s; offline-safe) ----------------------
-            _services.GetRequiredService<StatePollingService>().Start();
+            var statePolling = _services.GetRequiredService<StatePollingService>();
+            statePolling.Start();
+            desktop.ShutdownRequested += (_, _) => statePolling.Dispose();
         }
 
         base.OnFrameworkInitializationCompleted();

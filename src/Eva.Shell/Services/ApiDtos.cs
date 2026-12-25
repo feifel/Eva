@@ -17,4 +17,7 @@ public sealed record StateSnapshotDto(
     string Version,
     DateTimeOffset UtcNow,
     IReadOnlyList<CounterDto> Counters,
-    M365TokenDto? M365Token = null);
+    M365TokenDto? M365Token = null,
+    // Wave 4 (§5.4): the NEW ● record / ◎ bullseye indicator block — the widget mirrors
+    // it (the 5 s state poll) and polls GET /api/recordings/state faster while recording.
+    RecordingsStateDto? Recordings = null);
