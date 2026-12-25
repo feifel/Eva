@@ -41,6 +41,14 @@ public sealed class VoiceSidecarException : Exception
         StatusCode = statusCode;
     }
 
+    /// <summary>With inner exception (m2, Wave-2 review: playback-device
+    /// failures ride the same typed 503 path as sidecar failures).</summary>
+    public VoiceSidecarException(int statusCode, string message, Exception inner)
+        : base($"voice sidecar returned {(int)statusCode}: {message}", inner)
+    {
+        StatusCode = statusCode;
+    }
+
     public int StatusCode { get; }
 }
 

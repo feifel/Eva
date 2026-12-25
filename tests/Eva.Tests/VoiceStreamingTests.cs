@@ -30,6 +30,22 @@ public sealed class VoiceStreamingTests
             new VoiceSidecarClient(_ => Task.FromResult(StubVoiceSidecarHost.FixedUrl), stub),
             playback, Options(), new VoiceSttOptions(), NullLogger<VoiceService>.Instance);
 
+    /// <summary>VoiceService with an explicit pre-buffer cushion (ms) — drives the
+    /// Wave 2 continuous-stream path deterministically.</summary>
+    private static VoiceService MakeServiceWithPrebuffer(
+        FakeSidecarStub stub, IAudioPlayback playback, int prebufferMs)
+    {
+        var options = new VoiceSidecarOptions
+        {
+            PythonPath = "/usr/bin/python3",
+            AppPath = "/app.py",
+            PlaybackPrebufferMs = prebufferMs,
+        };
+        return new VoiceService(new UnusedMicrophoneCapture(), new StubVoiceSidecarHost(),
+            new VoiceSidecarClient(_ => Task.FromResult(StubVoiceSidecarHost.FixedUrl), stub),
+            playback, options, new VoiceSttOptions(), NullLogger<VoiceService>.Instance);
+    }
+
     /// <summary>A sidecar stub whose /v1/audio/speech streaming response emits
     /// <paramref name="chunkCount"/> complete WAV chunks, each released only on
     /// demand — the test controls when sentence N+1 becomes available.</summary>
@@ -296,6 +312,115 @@ public sealed class VoiceStreamingTests
         Assert.Equal(1, playback.StopAllCalls); // …and was stopped on the failure
     }
 
+    // -- Wave 2: continuous-stream (gapless) path ---------------------------------
+
+    [Fact]
+    public async Task SpeakStream_Continuous_FeedsOnePlayerInOrder_NoLegacyPlayers()
+    {
+        // cushion 0 → the player starts on the first chunk and every payload is fed
+        // into the SAME continuous player; the legacy per-sentence path stays untouched.
+        var (stub, content) = GatedStreamingStub(3);
+        var player = new RecordingStreamPlayer(24000);
+        var playback = new SpyPlayback { StreamPlayer = player };
+        var service = MakeServiceWithPrebuffer(stub, playback, prebufferMs: 0);
+
+        var call = service.SpeakStreamAsync("a. b. c.", null, null, null, play: true);
+        content.ReleaseAll();
+        var outcome = await call;
+
+        Assert.True(outcome.Spoken);
+        Assert.Equal(3, player.Writes.Count);              // one write per sentence
+        Assert.Equal(1, player.OpenCount);                 // exactly ONE player opened
+        // each write is the PCM payload (RIFF header stripped) of a FakeWav, in order
+        var expectedPcm = FakeSidecarStub.FakeWav.AsSpan(44).ToArray();
+        Assert.All(player.Writes, w => Assert.Equal(expectedPcm, w));
+        Assert.Equal(1, player.CompleteCalls);             // drained once at the end
+        Assert.Equal(1, player.DisposeCalls);
+        Assert.Empty(playback.Played);                     // legacy PlayAsync never used
+        Assert.Equal(0, playback.WaitCalls);
+    }
+
+    [Fact]
+    public async Task SpeakStream_Continuous_PrebufferHoldsPlayerUntilCushionMet()
+    {
+        // cushion 36000 B (750 ms @ 24 kHz); 3 chunks × 4800 B = 14400 B never reaches
+        // it mid-stream → the player must NOT start until the end-of-stream flush.
+        var (stub, content) = GatedStreamingStub(3);
+        var player = new RecordingStreamPlayer(24000);
+        var playback = new SpyPlayback { StreamPlayer = player };
+        var service = MakeServiceWithPrebuffer(stub, playback, prebufferMs: 750);
+
+        var call = service.SpeakStreamAsync("a. b. c.", null, null, null, play: true);
+        content.ReleaseAll();
+        var outcome = await call;
+
+        Assert.True(outcome.Spoken);
+        Assert.Single(player.Writes);                      // one flush of ALL buffered PCM
+        Assert.Equal(14400, player.Writes[0].Length);      // 3 × 4800 B, header-stripped
+        Assert.Equal(1, player.CompleteCalls);
+    }
+
+    [Fact]
+    public async Task SpeakStream_Continuous_ShortStreamStillStartsAndCompletes()
+    {
+        // A single sentence far below the cushion: still played (flushed at the end).
+        var (stub, content) = GatedStreamingStub(1);
+        var player = new RecordingStreamPlayer(24000);
+        var playback = new SpyPlayback { StreamPlayer = player };
+        var service = MakeServiceWithPrebuffer(stub, playback, prebufferMs: 750);
+
+        var call = service.SpeakStreamAsync("hi.", null, null, null, play: true);
+        content.ReleaseAll();
+        var outcome = await call;
+
+        Assert.True(outcome.Spoken);
+        Assert.Single(player.Writes);
+        Assert.Equal(FakeSidecarStub.FakeWav.Length - 44, player.Writes[0].Length);
+        Assert.Equal(1, player.CompleteCalls);
+    }
+
+    [Fact]
+    public async Task SpeakStream_Continuous_WriteFailure_StopsPlaybackAndThrows()
+    {
+        // m4 + m2 (review): a device failure mid-stream must stop playback
+        // (StopAll) AND surface as the typed 503 — endpoints map that to the
+        // §6.5 error object, never an unhandled 500.
+        var (stub, content) = GatedStreamingStub(2);
+        var player = new RecordingStreamPlayer(24000)
+        {
+            FailOnWrite = new IOException("device lost"),
+        };
+        var playback = new SpyPlayback { StreamPlayer = player };
+        var service = MakeServiceWithPrebuffer(stub, playback, prebufferMs: 0);
+
+        var call = service.SpeakStreamAsync("a. b.", null, null, null, play: true);
+        content.ReleaseAll();
+        var ex = await Assert.ThrowsAsync<VoiceSidecarException>(() => call);
+        Assert.Equal(503, ex.StatusCode);
+        Assert.Contains("device lost", ex.Message);   // inner failure stays visible
+        Assert.Equal(1, playback.StopAllCalls);
+        Assert.Equal(1, player.DisposeCalls);          // finally disposes the player
+    }
+
+    [Fact]
+    public async Task SpeakStream_Continuous_Cancellation_StopsPlayback()
+    {
+        var (stub, content) = GatedStreamingStub(2);
+        var player = new RecordingStreamPlayer(24000);
+        var playback = new SpyPlayback { StreamPlayer = player };
+        var service = MakeServiceWithPrebuffer(stub, playback, prebufferMs: 0);
+        using var cts = new CancellationTokenSource();
+
+        var call = service.SpeakStreamAsync("a. b.", null, null, null, play: true, cts.Token);
+        content.Release(0);
+        await WaitUntilAsync(() => player.Writes.Count == 1, "first chunk fed to player");
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+        Assert.Equal(1, playback.StopAllCalls);
+        Assert.Equal(1, player.DisposeCalls);
+    }
+
     [Fact]
     public void SplitCanonicalWavChunk_ParsesRateAndPcm()
     {
@@ -345,6 +470,10 @@ public sealed class VoiceStreamingTests
         public int WaitCalls { get; private set; }
         public int StopAllCalls { get; private set; }
 
+        /// <summary>When set, <see cref="OpenStream"/> returns this continuous player
+        /// (the streaming path uses it); null (default) → the legacy per-sentence path.</summary>
+        public IAudioStreamPlayer? StreamPlayer { get; set; }
+
         public Task<bool> PlayAsync(byte[] wav, CancellationToken ct = default)
         {
             Played.Add(wav);
@@ -357,9 +486,55 @@ public sealed class VoiceStreamingTests
             return Task.CompletedTask;
         }
 
+        public IAudioStreamPlayer? OpenStream(int sampleRateHz) => StreamPlayer;
+
         public ValueTask StopAllAsync()
         {
             StopAllCalls++;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>Records everything fed into a continuous stream player so the
+    /// Wave-2 gapless path can be asserted without a real audio device.</summary>
+    private sealed class RecordingStreamPlayer : IAudioStreamPlayer
+    {
+        public List<byte[]> Writes { get; } = [];
+        public int CompleteCalls { get; private set; }
+        public int CancelCalls { get; private set; }
+        public int DisposeCalls { get; private set; }
+        public int OpenCount { get; private set; }
+
+        /// <summary>Optional: throw from WriteAsync to simulate a device failure.</summary>
+        public Exception? FailOnWrite { get; set; }
+
+        public RecordingStreamPlayer(int sampleRateHz)
+        {
+            SampleRateHz = sampleRateHz;
+            OpenCount = 1;
+        }
+
+        public int SampleRateHz { get; }
+
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> pcm, CancellationToken ct = default)
+        {
+            if (FailOnWrite is not null)
+                throw FailOnWrite;
+            Writes.Add(pcm.ToArray());
+            return ValueTask.CompletedTask;
+        }
+
+        public Task CompleteAsync(CancellationToken ct = default)
+        {
+            CompleteCalls++;
+            return Task.CompletedTask;
+        }
+
+        public void Cancel() => CancelCalls++;
+
+        public ValueTask DisposeAsync()
+        {
+            DisposeCalls++;
             return ValueTask.CompletedTask;
         }
     }

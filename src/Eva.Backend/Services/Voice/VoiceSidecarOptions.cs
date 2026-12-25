@@ -33,6 +33,32 @@ public sealed record VoiceSidecarOptions
     public string? PlaybackCommand { get; init; }
 
     /// <summary>
+    /// Command for the continuous (Wave 2, §6.5 gapless Read-aloud) stream player.
+    /// <c>null</c> → auto-detect <c>pw-cat</c> (raw s16le PCM over stdin). When no
+    /// continuous player is available, streaming Read-aloud falls back to the
+    /// per-sentence <see cref="PlaybackCommand"/> path.
+    /// </summary>
+    public string? StreamPlaybackCommand { get; init; }
+
+    /// <summary>
+    /// Pre-buffer cushion (milliseconds of PCM) the streaming Read-aloud accumulates
+    /// before it starts the continuous player (Wave 2, §6.5 gaplessness). 750 ms keeps
+    /// the device fed through momentary synthesis jitter once RTF &gt; 1; the first-audio
+    /// delay it introduces is the accepted trade for gapless playback. <c>0</c> starts
+    /// the player on the first chunk (lowest latency, no cushion).
+    /// </summary>
+    public int PlaybackPrebufferMs { get; init; } = 750;
+
+    /// <summary>
+    /// CPU thread count for TTS synthesis (Wave 2, §6.5). Forwarded to the sidecar
+    /// as <c>EVA_TTS_THREADS</c> (the same config channel as <c>EVA_STT_ENGINE</c>).
+    /// Default 8: on this Ryzen 7 box 8 threads measured the most stable Libra-TTS
+    /// throughput (RTF ≈ 0.91, σ ≈ 0.003) while leaving cores free for the rest of
+    /// the system — the ORT default of 16 oversubscribes a shared desktop.
+    /// </summary>
+    public int TtsThreads { get; init; } = 8;
+
+    /// <summary>
     /// Per-request HTTP timeout. Generous on purpose: the FIRST transcription/speech
     /// call pays lazy model load (~2–6 s warm cache; much more if the weights are
     /// not cached yet — see sidecar README "Latency").
@@ -88,6 +114,17 @@ public sealed record VoiceSidecarOptions
             DefaultVoice = FirstNonEmpty(section["defaultVoice"], "nina"),
             DefaultLanguage = FirstNonEmpty(section["defaultLanguage"], "en"),
             PlaybackCommand = NullIfEmpty(section["playbackCommand"]),
+            StreamPlaybackCommand = NullIfEmpty(section["streamPlaybackCommand"]),
+            PlaybackPrebufferMs = section.GetValue<int?>("playbackPrebufferMs") is { } preMs and >= 0
+                ? Math.Min(preMs, 5_000)
+                : 750,
+            // n2 (Wave-2 review): never pin more threads than the machine has
+            // cores — a stale/large ttsThreads value must not oversubscribe a
+            // small box (the sidecar clamps again at resolution; this keeps the
+            // configured value honest where it is read).
+            TtsThreads = section.GetValue<int?>("ttsThreads") is { } threads and > 0
+                ? Math.Min(threads, Environment.ProcessorCount)
+                : Math.Min(8, Environment.ProcessorCount),
             RequestTimeout = section.GetValue<double?>("requestTimeoutSeconds") is { } secs and > 0
                 ? TimeSpan.FromSeconds(secs)
                 : TimeSpan.FromSeconds(600),

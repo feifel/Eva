@@ -85,11 +85,16 @@ public sealed class VoiceSidecarHost : IVoiceSidecarHost
             // default (cpu → int8, cuda → float16) applies deterministically.
             // Wave 1 (2026-12-25): EVA_STT_ENGINE selects the STT engine
             // (nemotron default | whisper fallback) — same env channel.
+            // Wave 2 (2026-12-25): EVA_TTS_THREADS pins TTS synthesis CPU threads
+            // (default 8 — the most stable Libra-TTS throughput on this shared box;
+            // the ORT default of 16 oversubscribes a desktop) — same env channel.
             EnvironmentVariables = new Dictionary<string, string?>
             {
                 ["EVA_STT_DEVICE"] = sttOptions.Device,
                 ["EVA_STT_COMPUTE_TYPE"] = sttOptions.ComputeType,
                 ["EVA_STT_ENGINE"] = sttOptions.Engine,
+                ["EVA_TTS_THREADS"] = options.TtsThreads.ToString(
+                    System.Globalization.CultureInfo.InvariantCulture),
             },
             HealthPath = "/health",
             UseApiKey = false, // loopback + dynamic port is the §6.5 baseline (see class docs)

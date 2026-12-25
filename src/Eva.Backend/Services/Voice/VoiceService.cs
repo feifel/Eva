@@ -301,13 +301,19 @@ public sealed class VoiceService
     }
 
     /// <summary>
-    /// Streaming Read-aloud (§6.5 CR 2026-12-25): the sidecar splits the input
-    /// into sentences and streams ONE COMPLETE WAV chunk per sentence
-    /// (chunked transfer-encoding). Playback of chunk N starts as soon as it
-    /// arrives while the sidecar is still synthesizing N+1 — players are
-    /// sequenced through <see cref="IAudioPlayback.WaitUntilIdleAsync"/> (no
-    /// overlap); synthesis runs ahead over HTTP. Libra-TTS is single-instance,
-    /// so there is never parallel synthesis.
+    /// Streaming Read-aloud (§6.5 CR 2026-12-25, Wave 2 rework): the sidecar splits
+    /// the input into sentences and streams ONE COMPLETE WAV chunk per sentence
+    /// (chunked transfer-encoding) while it is still synthesizing the next.
+    ///
+    /// Wave 2 (gapless): when a continuous stream player is available
+    /// (<see cref="IAudioPlayback.OpenStream"/>, e.g. <c>pw-cat</c> on Linux), the
+    /// per-sentence PCM is fed into ONE long-lived player — pre-buffered by
+    /// <see cref="VoiceSidecarOptions.PlaybackPrebufferMs"/> so the device never
+    /// starves — removing the per-sentence spawn/teardown boundary pause of the old
+    /// <see cref="IAudioPlayback.PlayAsync"/> + WaitUntilIdle sequence. When no
+    /// continuous player exists it falls back to the legacy per-sentence path
+    /// (sequenced, no overlap). Libra-TTS is single-instance, so synthesis is
+    /// strictly sequential either way.
     ///
     /// With <paramref name="play"/> false the per-sentence PCM payloads are
     /// concatenated into ONE WAV — the existing passthrough contract shape
@@ -333,6 +339,35 @@ public sealed class VoiceService
         // play=false: collect the sentence PCM payloads (canonical header stripped)
         // and rebuild ONE WAV at the end.
         var pcm = play ? null : new MemoryStream();
+
+        // Wave 2 (gapless): one continuous stream player, opened lazily on the first
+        // chunk. `useLegacy` (OpenStream returned null) keeps the old per-sentence
+        // PlayAsync + WaitUntilIdle sequence; otherwise PCM is pre-buffered and fed
+        // into the single long-lived player (no per-sentence process boundary).
+        IAudioStreamPlayer? stream = null;
+        var streamTried = false;
+        var useLegacy = false;
+        var streamStarted = false;
+        var preBuffer = new MemoryStream();
+
+        // m2 (Wave-2 review): a mid-stream device failure (broken pipe, player
+        // killed externally) must surface as the typed §6.5 503 error object —
+        // endpoints map that to their standard error shape, never an unhandled
+        // 500. Cancellation (OperationCanceledException) is NOT wrapped: it
+        // keeps its existing stop-and-rethrow semantics.
+        async Task WriteContinuousAsync(ReadOnlyMemory<byte> data)
+        {
+            try
+            {
+                await stream!.WriteAsync(data, ct).ConfigureAwait(false);
+            }
+            catch (IOException ex)
+            {
+                throw new VoiceSidecarException(503,
+                    $"continuous playback device failed: {ex.Message}", ex);
+            }
+        }
+
         try
         {
             await _client.SpeakStreamAsync(input, resolvedVoice, resolvedLanguage, speed ?? 1.0,
@@ -352,14 +387,68 @@ public sealed class VoiceService
                         return;
                     }
 
-                    // Play N while synthesizing N+1: wait for the previous
-                    // player to finish, then start this sentence — no overlap.
-                    await _playback.WaitUntilIdleAsync(ct).ConfigureAwait(false);
-                    var played = await _playback.PlayAsync(chunk, chunkCt).ConfigureAwait(false);
-                    if (!played)
-                        throw new VoiceSidecarException(503,
-                            "no audio output available (player or output device) — cannot play the spoken text");
+                    if (!streamTried)
+                    {
+                        streamTried = true;
+                        stream = _playback.OpenStream(rate);
+                        useLegacy = stream is null;
+                    }
+
+                    if (useLegacy)
+                    {
+                        // Legacy per-sentence path: play N while synthesizing N+1 —
+                        // wait for the previous player to finish, then start this one.
+                        await _playback.WaitUntilIdleAsync(ct).ConfigureAwait(false);
+                        var played = await _playback.PlayAsync(chunk, chunkCt).ConfigureAwait(false);
+                        if (!played)
+                            throw new VoiceSidecarException(503,
+                                "no audio output available (player or output device) — cannot play the spoken text");
+                        return;
+                    }
+
+                    // Continuous path: buffer until the pre-buffer cushion is full,
+                    // then start the single player and feed it every payload in order.
+                    preBuffer.Write(payload, 0, payload.Length);
+                    var cushion = (long)rate * WavWriter.BytesPerSample * _options.PlaybackPrebufferMs / 1000;
+                    if (!streamStarted)
+                    {
+                        if (preBuffer.Length >= cushion)
+                        {
+                            await WriteContinuousAsync(
+                                preBuffer.GetBuffer().AsMemory(0, (int)preBuffer.Length));
+                            streamStarted = true;
+                            preBuffer.SetLength(0);
+                        }
+                        // else: keep buffering (also covers a stream shorter than the cushion)
+                    }
+                    else
+                    {
+                        await WriteContinuousAsync(payload);
+                    }
                 }, ct).ConfigureAwait(false);
+
+            if (play && stream is not null)
+            {
+                // Flush anything still buffered (stream shorter than the cushion),
+                // then let the player drain and exit.
+                if (!streamStarted && preBuffer.Length > 0)
+                {
+                    await WriteContinuousAsync(
+                        preBuffer.GetBuffer().AsMemory(0, (int)preBuffer.Length));
+                    streamStarted = true;
+                }
+                try
+                {
+                    await stream.CompleteAsync(ct).ConfigureAwait(false);
+                }
+                catch (IOException ex)
+                {
+                    // m2: a device that dies mid-drain is the same failure class
+                    // as a mid-stream write failure — typed 503, never a raw 500.
+                    throw new VoiceSidecarException(503,
+                        $"continuous playback device failed while draining: {ex.Message}", ex);
+                }
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -373,6 +462,14 @@ public sealed class VoiceService
             // playing — same documented global-stop semantics as the cancel path.
             await _playback.StopAllAsync().ConfigureAwait(false);
             throw;
+        }
+        finally
+        {
+            // Release the continuous player (its process handle on Linux). CompleteAsync
+            // already stopped it on success; StopAllAsync cancelled it on failure. This
+            // only disposes the object — idempotent, never throws.
+            if (stream is not null)
+                await stream.DisposeAsync().ConfigureAwait(false);
         }
 
         if (sampleRateHz == 0)

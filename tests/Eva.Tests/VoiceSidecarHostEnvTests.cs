@@ -56,4 +56,82 @@ public sealed class VoiceSidecarHostEnvTests
         Assert.NotNull(options.EnvironmentVariables);
         Assert.Equal("nemotron", options.EnvironmentVariables!["EVA_STT_ENGINE"]);
     }
+
+    [Fact]
+    public void BuildManagedOptions_ForwardsTtsThreadPin()
+    {
+        // Wave 2: voice:sidecar:ttsThreads is forwarded as EVA_TTS_THREADS
+        // (the sidecar pins TTS synthesis threads — default 8, the ORT
+        // default of 16 would oversubscribe the shared dev box).
+        var options = VoiceSidecarHost.BuildManagedOptions(
+            new VoiceSidecarOptions
+            {
+                PythonPath = "/usr/bin/python3",
+                AppPath = "/repo/sidecar/voice/app.py",
+                TtsThreads = 6,
+            },
+            BindStt());
+
+        Assert.NotNull(options.EnvironmentVariables);
+        Assert.Equal("6", options.EnvironmentVariables!["EVA_TTS_THREADS"]);
+    }
+
+    [Fact]
+    public void RecordDefaults_MatchAppsettingsJson()
+    {
+        // appsettings.json pins ttsThreads 8 + playbackPrebufferMs 750 — the
+        // record defaults must match so code and JSON never drift apart.
+        var options = new VoiceSidecarOptions
+        {
+            PythonPath = "/usr/bin/python3",
+            AppPath = "/repo/sidecar/voice/app.py",
+        };
+
+        Assert.Equal(8, options.TtsThreads);
+        Assert.Equal(750, options.PlaybackPrebufferMs);
+    }
+
+    [Fact]
+    public void Bind_ParsesTtsThreadsAndPrebuffer()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new[]
+        {
+            new KeyValuePair<string, string?>("voice:sidecar:ttsThreads", "5"),
+            new KeyValuePair<string, string?>("voice:sidecar:playbackPrebufferMs", "250"),
+        }).Build();
+
+        var options = VoiceSidecarOptions.Bind(config, AppContext.BaseDirectory);
+
+        Assert.Equal(5, options.TtsThreads);
+        Assert.Equal(250, options.PlaybackPrebufferMs);
+    }
+
+    [Fact]
+    public void Bind_ClampsThreadPinToProcessorCount()
+    {
+        // n2 (Wave-2 review): a stale/huge pin must never exceed the machine's
+        // core count (the sidecar clamps too — defense in depth).
+        var builder = new ConfigurationBuilder().AddInMemoryCollection(new[]
+        {
+            new KeyValuePair<string, string?>("voice:sidecar:ttsThreads", "100000"),
+        });
+        var options = VoiceSidecarOptions.Bind(builder.Build(), AppContext.BaseDirectory);
+
+        Assert.Equal(Environment.ProcessorCount, options.TtsThreads);
+    }
+
+    [Fact]
+    public void Bind_InvalidTtsValues_FallBackToDefaults()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new[]
+        {
+            new KeyValuePair<string, string?>("voice:sidecar:ttsThreads", "0"),
+            new KeyValuePair<string, string?>("voice:sidecar:playbackPrebufferMs", "-1"),
+        }).Build();
+
+        var options = VoiceSidecarOptions.Bind(config, AppContext.BaseDirectory);
+
+        Assert.Equal(8, options.TtsThreads);        // non-positive → default
+        Assert.Equal(750, options.PlaybackPrebufferMs); // negative → default
+    }
 }

@@ -25,6 +25,17 @@ public interface IAudioPlayback
     /// </summary>
     Task WaitUntilIdleAsync(CancellationToken ct = default);
 
+    /// <summary>
+    /// Wave 2 (§6.5 Read-aloud gaplessness): opens ONE continuous raw-PCM stream
+    /// player for the streaming read-aloud — sentence payloads are fed
+    /// back-to-back into a single player so there is no per-sentence spawn/drain
+    /// boundary pause. Returns <c>null</c> when no continuous player is available
+    /// (the caller then falls back to per-chunk <see cref="PlayAsync"/>). Active
+    /// streams must be killed by <see cref="StopAllAsync"/> (kill-by-PID, §9).
+    /// </summary>
+    /// <param name="sampleRateHz">Format sample rate (s16le mono).</param>
+    IAudioStreamPlayer? OpenStream(int sampleRateHz);
+
     /// <summary>Kills every tracked player (app shutdown).</summary>
     ValueTask StopAllAsync();
 }
@@ -47,6 +58,10 @@ public sealed class AudioPlaybackService : IAudioPlayback, IAsyncDisposable
     private readonly VoiceSidecarOptions _options;
     private readonly ILogger<AudioPlaybackService> _log;
     private readonly ConcurrentDictionary<int, TrackedPlayer> _tracked = new();
+
+    /// <summary>Wave 2: continuous stream players (OpenStream) that are still
+    /// running — StopAllAsync cancels every one of them by PID on shutdown (§9).</summary>
+    private readonly ConcurrentDictionary<IAudioStreamPlayer, byte> _activeStreams = new();
 
     /// <summary>One tracked player: the process + the transient WAV it is reading +
     /// a completion signal for <see cref="WaitUntilIdleAsync"/> (streaming TTS).</summary>
@@ -169,8 +184,104 @@ public sealed class AudioPlaybackService : IAudioPlayback, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Wave 2 (§6.5 Read-aloud gaplessness): opens ONE continuous stream player
+    /// (<c>pw-cat -p -</c>, raw s16le mono over stdin) that the streaming
+    /// read-aloud feeds sentence payloads back-to-back — no per-sentence
+    /// spawn/drain cycle, hence no boundary pause. Returns <c>null</c> when no
+    /// stream player can be started (no <c>pw-cat</c>, spawn failure) — the
+    /// caller then falls back to the per-chunk <see cref="PlayAsync"/> path.
+    /// Active streams are tracked so <see cref="StopAllAsync"/> kills them by
+    /// PID on shutdown (§9 — never a pattern-based kill).
+    /// </summary>
+    public IAudioStreamPlayer? OpenStream(int sampleRateHz)
+    {
+        if (sampleRateHz <= 0)
+            return null;
+        var command = _options.StreamPlaybackCommand ?? ProcessPathResolver.Find("pw-cat");
+        if (command is null)
+        {
+            _log.LogDebug("no continuous stream player available (pw-cat) — per-chunk playback fallback");
+            return null;
+        }
+
+        Process process;
+        try
+        {
+            process = new Process { StartInfo = BuildStreamCommand(command, sampleRateHz), EnableRaisingEvents = true };
+            process.Start();
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "failed to start stream player '{Command}'", command);
+            return null;
+        }
+
+        // n1 (Wave-2 review): the redirected stdout/stderr are ALSO drained —
+        // a chatty player would otherwise block once the ~64 KB pipe buffer
+        // fills (same discipline as ManagedProcessHost's output drain).
+        // Debug-level diagnostics only: never persisted (§6.1).
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data is not null)
+                _log.LogDebug("stream player stdout: {Line}", e.Data);
+        };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data is not null)
+                _log.LogDebug("stream player stderr: {Line}", e.Data);
+        };
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        var player = new PipeAudioStreamPlayer(process, sampleRateHz, _log,
+            onFinished: finished => _activeStreams.TryRemove(finished, out _));
+        _activeStreams[player] = 0;
+        _log.LogDebug("continuous stream player started (pid {Pid}, {Rate} Hz)", process.Id, sampleRateHz);
+        return player;
+    }
+
+    /// <summary>
+    /// Builds the <c>pw-cat</c> command line for a continuous raw-PCM stream.
+    /// <c>--format s16</c> is pw-cat 1.0's spelling of little-endian 16-bit PCM
+    /// (the <c>s16le</c> alias is rejected by that build — platform spike
+    /// 2026-12-25); stdout/stderr are redirected here and DRAINED in
+    /// <see cref="OpenStream"/> (n1) so a chatty player can never block on
+    /// the pipe.
+    /// </summary>
+    internal static ProcessStartInfo BuildStreamCommand(string command, int sampleRateHz)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = command,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        psi.ArgumentList.Add("-p"); // playback mode
+        psi.ArgumentList.Add("-");  // read the PCM payload from stdin
+        psi.ArgumentList.Add("--rate");
+        psi.ArgumentList.Add(sampleRateHz.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        psi.ArgumentList.Add("--channels");
+        psi.ArgumentList.Add("1");
+        psi.ArgumentList.Add("--format");
+        psi.ArgumentList.Add("s16");
+        return psi;
+    }
+
     public ValueTask StopAllAsync()
     {
+        // Wave 2: cancel continuous stream players first (kill-by-PID + close
+        // the feed); the finish callback unregisters them, but we also remove
+        // here so a second StopAll is a no-op.
+        foreach (var stream in _activeStreams.Keys.ToArray())
+        {
+            try { stream.Cancel(); }
+            catch (Exception ex) { _log.LogWarning(ex, "failed to cancel stream player"); }
+            _activeStreams.TryRemove(stream, out _);
+        }
         foreach (var tracked in _tracked.Values.ToArray())
         {
             KillProcess(tracked.Process);
@@ -182,6 +293,9 @@ public sealed class AudioPlaybackService : IAudioPlayback, IAsyncDisposable
 
     /// <summary>Number of currently tracked players (tests/diagnostics).</summary>
     public int TrackedCount => _tracked.Count;
+
+    /// <summary>Number of currently active continuous stream players (tests/diagnostics).</summary>
+    public int ActiveStreamCount => _activeStreams.Count;
 
     /// <summary>App shutdown: kill every tracked player by PID (never pattern-based, §9).</summary>
     public ValueTask DisposeAsync() => StopAllAsync();

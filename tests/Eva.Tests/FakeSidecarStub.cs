@@ -170,6 +170,10 @@ public sealed class NoAudioPlayback : IAudioPlayback
 
     public Task WaitUntilIdleAsync(CancellationToken ct = default) => Task.CompletedTask;
 
+    /// <summary>No continuous player either → the streaming path falls back to the
+    /// per-sentence <see cref="PlayAsync"/>, which reports "no player" (503).</summary>
+    public IAudioStreamPlayer? OpenStream(int sampleRateHz) => null;
+
     public ValueTask StopAllAsync() => ValueTask.CompletedTask;
 }
 

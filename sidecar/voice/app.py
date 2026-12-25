@@ -51,6 +51,7 @@ from stt import FakeSttEngine, NemotronSttEngine, SttEngine, WhisperSttEngine
 from tts import FakeTtsEngine, LibraTtsEngine, TtsEngine, split_sentences
 from versions import (
     ENV_STT_ENGINE,
+    ENV_TTS_THREADS,
     LIBRA_TTS_SAMPLE_RATE,
     SIDECAR_VERSION,
     STT_DEFAULT_ENGINE,
@@ -58,6 +59,7 @@ from versions import (
     SUPPORTED_STT_LANGUAGES,
     SUPPORTED_TTS_LANGUAGES,
     TTS_DEFAULT_LANGUAGE,
+    TTS_DEFAULT_THREADS,
     TTS_VOICES,
     WHISPER_MODEL_SIZE,
 )
@@ -106,6 +108,60 @@ def _default_stt_engine() -> SttEngine:
     return NemotronSttEngine()
 
 
+def _clamp_tts_threads(threads: int) -> int:
+    """n2 (Wave-2 review): never hand ONNX Runtime more threads than the
+    machine has cores — a stale/large pin must not oversubscribe a small box.
+    Clamping is logged (diagnostic, rare in practice)."""
+    cpus = os.cpu_count()
+    if cpus is None or threads <= cpus:
+        return threads
+    logger.warning("clamping TTS threads %d -> %d (os.cpu_count)", threads, cpus)
+    return cpus
+
+
+def resolve_tts_threads(cli_threads: Optional[int] = None) -> int:
+    """TTS synthesis thread pinning (Wave 2, §6.5).
+
+    Precedence: ``--threads`` CLI flag > ``EVA_TTS_THREADS`` env (forwarded by
+    the .NET backend from ``voice:sidecar:ttsThreads`` — the same config
+    channel as EVA_STT_DEVICE/ENGINE) > default 8. Junk, non-numeric or
+    non-positive values fall back to the default WITH a warning — a bad config
+    value must never crash the sidecar (the backend pins 8, so this is a
+    hand-run/legacy-config safety net). Valid values are additionally clamped
+    to ``os.cpu_count()`` (n2).
+    """
+    if cli_threads is not None:
+        if cli_threads > 0:
+            return _clamp_tts_threads(cli_threads)
+        logger.warning("invalid --threads %r (must be > 0); ignoring the flag",
+                       cli_threads)
+    raw = os.environ.get(ENV_TTS_THREADS)
+    if raw is None or not raw.strip():
+        return TTS_DEFAULT_THREADS
+    try:
+        threads = int(raw.strip())
+    except ValueError:
+        logger.warning("invalid %s %r (not an integer); using default %d",
+                       ENV_TTS_THREADS, raw, TTS_DEFAULT_THREADS)
+        return TTS_DEFAULT_THREADS
+    if threads <= 0:
+        logger.warning("invalid %s %r (must be > 0); using default %d",
+                       ENV_TTS_THREADS, raw, TTS_DEFAULT_THREADS)
+        return TTS_DEFAULT_THREADS
+    return _clamp_tts_threads(threads)
+
+
+def _default_tts_engine() -> LibraTtsEngine:
+    """Build the production TTS engine with the resolved thread pin (Wave 2).
+    Logs the resolved value at startup so an operator can confirm the pin."""
+    threads = resolve_tts_threads()
+    logger.info("TTS engine: libra-tts, synthesis threads=%d (source: %s)",
+                threads,
+                "default" if os.environ.get(ENV_TTS_THREADS) is None
+                else ENV_TTS_THREADS)
+    return LibraTtsEngine(threads=threads)
+
+
 class SpeechRequest(BaseModel):
     """POST /v1/audio/speech body (§6.5)."""
 
@@ -124,7 +180,11 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
         # Wave 1: default engine = Nemotron ASR (EVA_STT_ENGINE / --stt-engine
         # select; faster-whisper is the fallback). Tests inject fakes.
         "stt": stt if stt is not None else _default_stt_engine(),
-        "tts": tts if tts is not None else LibraTtsEngine(),
+        # Wave 2: TTS threads pinned via EVA_TTS_THREADS (default 8 — Wave 1/2
+        # measured RTF ≈ 0.91 stable on the shared dev box; the ORT default of
+        # 16 oversubscribes a desktop). The engine stays lazy: no model load
+        # here, just the recorded pin.
+        "tts": tts if tts is not None else _default_tts_engine(),
     }
 
     @asynccontextmanager
@@ -203,7 +263,14 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                     "device": getattr(stt, "active_device", None),
                     "compute_type": getattr(stt, "active_compute_type", None),
                 },
-                "tts": {"name": engines["tts"].name, "loaded": engines["tts"].loaded},
+                # Wave 2: the configured synthesis thread pin (EVA_TTS_THREADS,
+                # default 8) — lets an operator confirm the backend's pin took
+                # effect. Engines without the attribute (fakes) report null.
+                "tts": {
+                    "name": engines["tts"].name,
+                    "loaded": engines["tts"].loaded,
+                    "threads": getattr(engines["tts"], "threads", None),
+                },
             },
         }
 
@@ -383,7 +450,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--port", type=int, default=5095,
                         help="loopback port to bind (the .NET host passes a dynamic one)")
     parser.add_argument("--threads", type=int, default=None,
-                        help="CPU threads for inference (default: library default)")
+                        help="CPU threads for inference (STT + TTS). TTS: "
+                             "overrides the EVA_TTS_THREADS pin (default 8)")
     parser.add_argument("--engines", choices=("real", "fake"), default="real",
                         help="'fake' runs the HTTP contract with stub engines (smoke)")
     parser.add_argument("--stt-engine", choices=STT_ENGINES, default=None,
@@ -403,7 +471,10 @@ def main(argv: Optional[list[str]] = None) -> None:
         else:
             stt_engine = NemotronSttEngine(cpu_threads=args.threads,
                                            download_root=args.download_root)
-        app = create_app(stt=stt_engine, tts=LibraTtsEngine(threads=args.threads))
+        # Wave 2: TTS threads = --threads flag > EVA_TTS_THREADS (backend pin,
+        # default 8) — the previous None meant the ORT default of 16.
+        app = create_app(stt=stt_engine,
+                         tts=LibraTtsEngine(threads=resolve_tts_threads(args.threads)))
 
     import uvicorn
 

@@ -122,4 +122,16 @@ TTS_VOICES = {
 TTS_DEFAULT_LANGUAGE = "en"
 SUPPORTED_TTS_LANGUAGES = ("en", "de")  # contract subset; Libra supports 16
 
+# --- TTS thread pinning (Wave 2, 2026-12-25) -----------------------------------
+#
+# The backend forwards `voice:sidecar:ttsThreads` (VoiceSidecarOptions.
+# TtsThreads) as EVA_TTS_THREADS (child-process environment — the same config
+# channel as EVA_STT_DEVICE/ENGINE). Default 8: on the shared Ryzen dev box
+# this measured the most stable Libra-TTS throughput (RTF ≈ 0.91, σ ≈ 0.003)
+# while leaving cores free for the rest of the system; the ORT default of 16
+# oversubscribes a desktop. Junk/non-positive values fall back to the default
+# with a warning — the sidecar never crashes on a bad config value.
+ENV_TTS_THREADS = "EVA_TTS_THREADS"
+TTS_DEFAULT_THREADS = 8
+
 SIDECAR_VERSION = "0.1.0"

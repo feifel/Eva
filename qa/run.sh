@@ -553,7 +553,7 @@ else
     scan_procs() { pgrep -f "$1" 2>/dev/null || true; }
     SIDE_PAT='sidecar/voice/[a]pp\.py'
 fi
-PLAYER_PAT='[p]w-play|[p]aplay'
+PLAYER_PAT='[p]w-play|[p]aplay|[p]w-cat'
 
 # voice-health — state endpoint reachable; zero sidecars before first use
 curl -sf "$BASE_URL/api/voice/state" -o "$RUNTIME_DIR/voice-state-boot.json" 2>/dev/null || true
@@ -708,6 +708,79 @@ case "$sp2_res" in
         ;;
     *)
         add_check "voice-speak" "false" "${sp2_res#fail:}"
+        ;;
+esac
+
+# voice-speak-stream — Wave-2 continuous streaming path (stream:true): ONE
+# pw-cat process feeds the whole read (no per-sentence spawn cycle), and NO
+# player process may remain afterwards (§6.5/§9). A background sampler records
+# the pw-cat pids seen DURING the post (informational proof that the continuous
+# path was taken, not a silent legacy fallback); the gate is the orphan scan.
+ss_sampler=""
+if [[ "$IS_WINDOWS" != "true" ]]; then
+    (
+        while :; do
+            for p in $(pgrep -x pw-cat 2>/dev/null); do echo "$p"; done
+            sleep 0.1
+        done
+    ) > "$RUNTIME_DIR/voice-speak-stream-pwcats.txt" 2>/dev/null &
+    ss_sampler=$!
+fi
+ss_code=$(curl -s -o "$RUNTIME_DIR/voice-speak-stream.json" -w "%{http_code}" \
+    -X POST -H 'Content-Type: application/json' \
+    -d '{"input":"qa speak probe stream","play":true,"stream":true}' "$BASE_URL/api/voice/speak")
+if [[ -n "$ss_sampler" ]]; then
+    kill $ss_sampler 2>/dev/null
+    wait $ss_sampler 2>/dev/null
+    ss_pids=$(sort -u "$RUNTIME_DIR/voice-speak-stream-pwcats.txt" 2>/dev/null | tr '\n' ' ')
+    [[ -n "$ss_pids" ]] || ss_pids="(none sampled — clip shorter than the first sample)"
+else
+    ss_pids="n/a (Windows: WASAPI, in-process)"
+fi
+ss_res=$(python3 - "$ss_code" "$RUNTIME_DIR/voice-speak-stream.json" <<'PY'
+import json, sys
+code = sys.argv[1]
+try:
+    body = json.load(open(sys.argv[2], encoding="utf-8"))
+except Exception:
+    body = {}
+if code == "503":
+    # No playback tool on this box — the contract's designed answer (§6.5).
+    print("ok:503-no-player — nothing to orphan"); raise SystemExit
+if code != "200" or body.get("spoken") is not True:
+    print(f"fail:stream=true speak → HTTP {code} {str(body)[:120]}"); raise SystemExit
+d = body.get("durationSeconds")
+print(f"ok:spoken duration={d}s" if isinstance(d, (int, float)) and d > 0
+      else f"ok:spoken (duration={d})")
+PY
+)
+case "$ss_res" in
+    ok:503*)
+        if [[ "$IS_WINDOWS" == "true" ]]; then
+            add_check "voice-speak-stream" "false" "stream speak answered 503 although audio:playback=silent"
+        else
+            add_check "voice-speak-stream" "true" "$ss_res; no orphan player after streaming playback"
+        fi
+        ;;
+    ok*)
+        sleep 3   # give a wrongly-orphaned continuous player time to show up
+        orphans=$(scan_procs "$PLAYER_PAT")
+        if [[ -n "$orphans" ]]; then
+            # One re-scan before failing: a process caught MID-EXIT (cmdline
+            # still briefly readable right after CompleteAsync's wait) must not
+            # be reported as an orphan. A REAL orphan (unreaped player of a
+            # failed stream) never disappears — it is still here after 2 s.
+            sleep 2
+            orphans=$(scan_procs "$PLAYER_PAT")
+        fi
+        if [[ -n "$orphans" ]]; then
+            add_check "voice-speak-stream" "false" "stream speak orphaned player process(es): $orphans"
+        else
+            add_check "voice-speak-stream" "true" "$ss_res; pw-cat pids seen during playback: $ss_pids; no orphan pw-cat/pw-play/paplay afterwards"
+        fi
+        ;;
+    *)
+        add_check "voice-speak-stream" "false" "${ss_res#fail:}"
         ;;
 esac
 

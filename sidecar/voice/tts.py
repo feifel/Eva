@@ -97,6 +97,13 @@ class LibraTtsEngine:
     def loaded(self) -> bool:
         return self._tts is not None
 
+    @property
+    def threads(self) -> int | None:
+        """Configured CPU thread count for synthesis (Wave 2, §6.5). ``None``
+        means the ONNX Runtime library default applies. Reported by /health so
+        operators can confirm the backend's EVA_TTS_THREADS pin took effect."""
+        return self._threads
+
     def load(self) -> None:
         if self.loaded:
             return
@@ -105,7 +112,9 @@ class LibraTtsEngine:
                 return
             from libra_tts import LibraTTS  # lazy: keeps import cheap
 
-            logger.info("loading Libra-TTS (%s backend) …", LIBRA_TTS_BACKEND)
+            logger.info("loading Libra-TTS (%s backend, threads=%s) …",
+                        LIBRA_TTS_BACKEND,
+                        self._threads if self._threads else "lib-default")
             kwargs: dict = {"backend": LIBRA_TTS_BACKEND}
             if self._threads:
                 kwargs["threads"] = self._threads
