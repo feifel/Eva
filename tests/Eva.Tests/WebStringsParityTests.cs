@@ -57,6 +57,8 @@ public sealed class WebStringsParityTests
             "todo.actionTextCopy", "todo.actionScheduleReminder", "todo.actionTodoCreate",
             "todo.actionWikiCreateEntry", "todo.actionUrlOpen", "todo.actionMailDraft",
             "todo.actionTeamsDraft",
+            // m1 (Wave-5b fix round): the approved-but-unbooked cue in the band/strip.
+            "todo.actionApprovedWaiting",
             "todo.audioOn", "todo.audioTooltip", "notification.reminder",
         })
         {
@@ -137,37 +139,70 @@ public sealed class WebStringsParityTests
     [Fact]
     public void Strings_RequestsTabKeys_ExistInBothLanguages()
     {
-        // The Phase 10D-2b Requests-tab contract (§5.5 tab 5 / §6.10 ReviewApp):
-        // RequestsPanel + the TODO pipeline band render these keys directly, so a
-        // missing key would surface as the raw key string in the UI (§10). The three
-        // placeholder-style keys carry {0}/{1} and are checked by the parity test.
+        // The Wave-5b Requests-tab contract (§5.5 Tab 1 — one subtab per task type,
+        // per-file detail tabs): RequestsPanel + the ToDo band render these keys
+        // directly, so a missing key would surface as the raw key string in the UI
+        // (§10). The placeholder-style keys carry {0}/{1} and are checked by the
+        // parity test.
         var en = EmbeddedSet("en");
         var de = EmbeddedSet("de");
 
         foreach (var key in new[]
         {
             "tab.requests",
-            "request.stage", "request.stageAll", "request.stageQueue", "request.stageReview",
+            "request.stageAll", "request.stageQueue", "request.stageReview",
             "request.stageExecuting", "request.stageTerminal",
-            "request.taskType", "request.taskTypeAny", "request.status", "request.statusAll",
+            "request.status",
             "request.statusRequested", "request.statusProposed", "request.statusApproved",
             "request.statusCompleted", "request.statusFailed", "request.statusRejected",
             "request.actionExecuted", "request.count", "request.empty", "request.emptyFiltered",
             "request.retry", "request.loading", "request.notFound", "request.detailHint",
-            "request.detail", "request.created", "request.updated", "request.priority",
-            "request.source", "request.participants", "request.body", "request.actions",
-            "request.actionsHint", "request.actionsEmpty", "request.log", "request.logEmpty",
-            "request.logActions", "request.approveAll", "request.approveSelected",
+            "request.detail", "request.created", "request.priority",
+            "request.source", "request.participants",
+            "request.actionsOne", "request.actionsMany",
+            "request.logEmpty", "request.logActions", "request.approveAll", "request.approveSelected",
             "request.reject", "request.rejectConfirm", "request.retryAction", "request.payload",
             "request.refine", "request.fieldSummary", "request.fieldPayload", "request.save",
             "request.cancel", "request.approvedAt", "request.executedAt", "request.opFailed",
-            "request.skillNoAction", "request.suggestions",
+            "request.skillNoAction", "request.approveSubsetHint", "request.approveAction",
+            // Wave-5b fix round: two-step per-action approve confirm (M1), the NN
+            // backlog-count tooltip (B10) and the request.md empty body (n5).
+            "request.approveActionConfirmNone",
+            "request.approveActionConfirmOne", "request.approveActionConfirmMany",
+            "request.subtabCountHint", "request.bodyEmpty",
+            "request.suggestions",
             "request.suggestionsPendingOne", "request.suggestionsPendingMany",
             "request.suggestionsToggle",
+            // Wave 5b (§5.5 CR 2026-12-25): subtab bar + honest not-configured states.
+            "request.subtabs",
+            "request.subtabTodo", "request.subtabMails", "request.subtabTeams",
+            "request.subtabJira", "request.subtabGitlab", "request.subtabToBeDocumented",
+            "request.subtabWorklogSubmissions", "request.subtabWikiDraft",
+            "request.notConfigured", "request.viewHint", "request.stateFilter",
+            "request.jiraViewOpenVeracode", "request.jiraViewUnassignedMp",
+            "request.jiraViewSprintWithoutEpic", "request.jiraViewUnresolvedBlocker",
+            "request.gitlabViewOldMrs", "request.gitlabViewOldBranches",
+            "request.metadataEmpty", "request.proposalEmpty",
         })
         {
             Assert.True(en.ContainsKey(key), $"Strings-en.json is missing '{key}'");
             Assert.True(de.ContainsKey(key), $"Strings-de.json is missing '{key}'");
+        }
+
+        // Wave 5b (CR 2026-12-25): the app title, the dedicated TODO tab and the old
+        // stage/type/status filter controls are GONE — their keys must not linger.
+        // n2 (Wave-5b fix round): request.updated was never rendered (the request
+        // detail shows only `request.created`) — dead key, removed.
+        foreach (var key in new[]
+        {
+            "app.subtitle", "tab.todo",
+            "request.stage", "request.taskType", "request.taskTypeAny", "request.statusAll",
+            "request.body", "request.actions", "request.actionsHint", "request.actionsEmpty",
+            "request.log", "request.updated",
+        })
+        {
+            Assert.False(en.ContainsKey(key), $"Strings-en.json still carries dead key '{key}'");
+            Assert.False(de.ContainsKey(key), $"Strings-de.json still carries dead key '{key}'");
         }
     }
 

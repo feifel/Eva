@@ -107,6 +107,19 @@ public sealed class RequestsWebContractTests
             Assert.False(string.IsNullOrWhiteSpace(action.Skill));
             Assert.Equal("proposed", action.Status);
         }
+
+        // m2 (Wave-5b code review): pin the per-file detail payload — the
+        // metadata.json tab renders the RAW vault file (must parse as JSON and
+        // carry the request's `status`), and proposal.md exists once proposed
+        // (the proposal.md tab renders it; a null here would surface the empty
+        // state on a request that HAS a proposal).
+        Assert.NotNull(detail.MetadataJson);
+        using (var metadata = JsonDocument.Parse(detail.MetadataJson!))
+        {
+            Assert.Equal(RequestVocabulary.ToWire(RequestStatus.Proposed),
+                metadata.RootElement.GetProperty("status").GetString());
+        }
+        Assert.False(string.IsNullOrWhiteSpace(detail.ProposalMarkdown));
     }
 
     // -- D1: the band/row "Do it" approves the WHOLE request -------------------------------------

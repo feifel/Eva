@@ -4,12 +4,14 @@
 @using System.Globalization
 @inject NavigationManager NavigationManager
 
-@* §5.5 maximized view — five tabs (TODO / Work Log / Chat / Wiki / Requests). The last
-   tab is remembered in localStorage; ?chat=<conversationId> deep-links straight into the
-   Chat tab (widget flyout "Open in maximized view") and ?taskType=<Type> into the
-   Requests tab (§5.6: a counter tile lands on the Requests tab filtered to its task
-   type). All panels stay mounted (inactive ones hidden) so an in-flight chat stream and
-   the SSE event loop survive tab switches. *@
+@* §5.5 maximized view (CR 2026-12-25) — FOUR tabs in this order: Requests · Chats ·
+   Wiki · WorkLog. There is NO dedicated Todo tab (todos live in the Requests tab as
+   task type `ToDo`) and NO app title in the header. The last tab is remembered in
+   localStorage; ?chat=<conversationId> deep-links straight into the Chats tab (widget
+   flyout "Open in maximized view"), ?taskType=<Type> selects the Requests subtab of
+   that type (§5.6 counter-tile click) and ?project=<category> opens the ToDo subtab
+   filtered to that project. All panels stay mounted (inactive ones hidden) so an
+   in-flight chat stream and the SSE event loops survive tab switches. *@
 
 <PageTitle>Eva</PageTitle>
 
@@ -27,12 +29,12 @@
 </nav>
 
 <div class="eva-page">
-    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "todo"))">
-        <TodoPanel InitialProject="@ProjectFilter" />
-    </div>
-
-    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "worklog"))">
-        <WorklogPanel />
+    @* §5.5 Tab 1 — Requests (ReviewApp): one subtab per task type (ToDo · E-Mails ·
+       Teams · Jira · GitLab · ToBeDocumented · WorkLogSubmissions + WikiDraft).
+       Mounted always, like the other panels. *@
+    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "requests"))">
+        <RequestsPanel InitialTaskType="@TaskTypeFilter"
+                       InitialTodoProject="@ProjectFilter" />
     </div>
 
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "chat"))">
@@ -43,10 +45,8 @@
         <WikiPanel />
     </div>
 
-    @* §5.5 tab 5 / §6.10 ReviewApp — the request pipeline's review surface (all task
-       types). Mounted always, like the other panels. *@
-    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "requests"))">
-        <RequestsPanel InitialTaskType="@TaskTypeFilter" />
+    <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "worklog"))">
+        <WorklogPanel />
     </div>
 </div>
 
@@ -72,20 +72,22 @@
 @code
 {
     private const string LastTabKey = "eva.lastTab";
-    private const string DefaultTab = "chat";
+    private const string DefaultTab = "requests";
 
     /// <summary>Reminder toasts auto-dismiss after this long (a dismiss click ends them
     /// earlier). v1 toast infra: a bounded list, no framework.</summary>
     private const int ToastLifetimeMs = 15_000;
     private const int MaxToasts = 3;
 
+    /// <summary>§5.5 (CR 2026-12-25): the four tabs in this order — Requests · Chats ·
+    /// Wiki · WorkLog. No TODO tab (it dissolved into the Requests tab's ToDo subtab)
+    /// and no header title.</summary>
     private static readonly (string Id, string Glyph, string LabelKey)[] _tabDefs =
     [
-        ("todo", "✅", "tab.todo"),
-        ("worklog", "📝", "tab.worklog"),
+        ("requests", "🗂", "tab.requests"),
         ("chat", "💬", "tab.chat"),
         ("wiki", "📚", "tab.wiki"),
-        ("requests", "🗂", "tab.requests"),
+        ("worklog", "📝", "tab.worklog"),
     ];
 
     private record Tab(string Id, string Glyph, string Label);
@@ -110,7 +112,8 @@
         set => _pendingChatId = value;
     }
 
-    /// <summary>Deep link from a widget counter: /?project=mail opens the filtered TODO tab.</summary>
+    /// <summary>Deep link from a widget counter: /?project=mail opens the Requests tab,
+    /// ToDo subtab, filtered to that project (§5.5 — the todo surface lives there now).</summary>
     [SupplyParameterFromQuery(Name = "project")]
     public string? ProjectFilter { get; set; }
 
@@ -132,11 +135,12 @@
         _tabs = _tabDefs.Select(t => new Tab(t.Id, t.Glyph, Strings.Get(t.LabelKey))).ToArray();
 
         // §5.5: remember the last tab (localStorage); a ?chat= deep link wins, then
-        // ?taskType= (Requests tab) and ?project= (TODO tab).
+        // ?taskType= (Requests tab, that subtab) and ?project= (Requests tab, ToDo
+        // subtab filtered to the project).
         _activeTab = !string.IsNullOrEmpty(_pendingChatId)
             ? "chat"
             : !string.IsNullOrEmpty(TaskTypeFilter) ? "requests"
-            : !string.IsNullOrEmpty(ProjectFilter) ? "todo"
+            : !string.IsNullOrEmpty(ProjectFilter) ? "requests"
             : await LoadLastTabAsync();
 
         if (!_tabs.Any(t => t.Id == _activeTab))

@@ -131,6 +131,31 @@ public sealed class TodoApiTests : IDisposable
         Assert.True(Directory.Exists(Vault.Resolve(row!.Path)));
     }
 
+    [Fact]
+    public async Task TodoAction_ApprovedInPipeline_WireStatusApproved_NotPending()
+    {
+        // m1 (Wave-5b code review): an action approved in the pipeline (stage 03,
+        // executor has not booked the outcome yet) must ride as "approved" on the
+        // /api/todos wire — NOT as executable "pending". The ToDo band renders it
+        // without the "Do it" button (the direct-execute seam 409s on approved
+        // actions — RequestActionExecutionService executes Proposed only).
+        var todo = await CreateViaApiAsync(new { title = "Approved wire check", due = "2027-06-01" });
+
+        // The quick-add guarantee attached the reminder proposal (pending).
+        var proposal = Assert.Single(todo.Actions);
+        Assert.Equal("pending", proposal.Status);
+
+        var requests = _factory.Services.GetRequiredService<RequestPipelineService>();
+        var approved = await requests.ApproveAsync(TodoRequestFacade.TaskType, todo.Id, null);
+        Assert.Equal(RequestStatus.Approved, approved.Status);
+
+        // GET /api/todos/{id} — the wire status is "approved".
+        var dto = await _client.GetFromJsonAsync<TodoDto>($"/api/todos/{todo.Id}");
+        Assert.NotNull(dto);
+        var action = Assert.Single(dto!.Actions);
+        Assert.Equal("approved", action.Status);
+    }
+
     [Theory]
     [InlineData("""{"body":"no title here"}""")]
     [InlineData("""{"title":"   "}""")]

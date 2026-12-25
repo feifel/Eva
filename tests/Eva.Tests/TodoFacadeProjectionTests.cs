@@ -133,6 +133,40 @@ public sealed class TodoFacadeProjectionTests : IDisposable
         Assert.Equal(created.Id, bound!.RequestId);
     }
 
+    // -- m1 (Wave-5b code review): the approved-action wire mapping ------------------------------
+
+    [Fact]
+    public async Task ApprovedAction_ProjectsAsApproved_NotPending()
+    {
+        // m1: an action the pipeline approved (stage 03, executor has not booked the
+        // outcome yet) must project as Approved — NOT as Pending. The ToDo band's
+        // "Do it" 409s on approved actions (RequestActionExecutionService executes
+        // Proposed only), so a wire reading approved as pending offered a button that
+        // could never succeed.
+        var created = await _rig.Service.CreateAsync(new TodoCreateInput("Approval check"));
+        var proposed = await _rig.Requests.ProposeAsync(
+            TodoRequestFacade.TaskType, created.Id,
+            [new ProposeActionInput("text.copy", "copy the thing")]);
+        Assert.Equal(RequestStatus.Proposed, proposed.Status);
+
+        var approved = await _rig.Requests.ApproveAsync(
+            TodoRequestFacade.TaskType, created.Id, null);
+        Assert.Equal(RequestStatus.Approved, approved.Status);
+
+        // The DETAIL projection (vault-first, FromActionRecord) …
+        var detail = await _rig.Service.GetAsync(created.Id);
+        Assert.NotNull(detail);
+        var detailAction = Assert.Single(detail!.Actions);
+        Assert.Equal(TodoActionStatus.Approved, detailAction.Status);
+        Assert.Equal("approved", TodoVocabulary.ToWire(detailAction.Status));
+
+        // … and the LIST projection (bulk mirror, FromActionRow) agree.
+        var listRow = (await _rig.Service.ListAsync(null, null, null, null, default))
+            .Single(t => t.Id == created.Id);
+        var listAction = Assert.Single(listRow.Actions);
+        Assert.Equal(TodoActionStatus.Approved, listAction.Status);
+    }
+
     // -- body round-trip through the durable file (review MAJOR-3) ---------------------------------
 
     [Fact]

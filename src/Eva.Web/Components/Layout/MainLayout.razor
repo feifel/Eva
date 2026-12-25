@@ -1,13 +1,8 @@
 @inherits LayoutComponentBase
 
-<div class="eva-shell">
-    <header class="eva-header">
-        <span class="eva-logo">Eva</span>
-        <span class="eva-subtitle">— Maximized View</span>
-        <span class="eva-spacer"></span>
-    </header>
+@* §5.5 (CR 2026-12-25): NO app title in the header — the maximized view is just the
+   tab bar + the active panel. The header element is gone entirely. *@
 
-    <main class="eva-main">
-        @Body
-    </main>
-</div>
+<main class="eva-main">
+    @Body
+</main>

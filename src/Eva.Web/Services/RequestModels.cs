@@ -37,6 +37,9 @@ public sealed record RequestActionSummaryDto(
 /// <summary>
 /// GET /api/requests/{taskType}/{id} detail — state + actions + the durable
 /// <c>log.jsonl</c> trail. <see cref="Body"/> is the <c>request.md</c> content.
+/// Wave 5b (§5.5 per-file detail tabs): <see cref="MetadataJson"/> and
+/// <see cref="ProposalMarkdown"/> carry the RAW vault files (null when the file
+/// does not exist yet — a requested-only request has no proposal.md).
 /// </summary>
 public sealed record RequestDetailDto(
     string Id,
@@ -53,7 +56,9 @@ public sealed record RequestDetailDto(
     string? UpdatedAt,
     string? Body,
     IReadOnlyList<RequestActionDto> Actions,
-    IReadOnlyList<RequestLogEventDto> Log);
+    IReadOnlyList<RequestLogEventDto> Log,
+    string? MetadataJson = null,
+    string? ProposalMarkdown = null);
 
 /// <summary>One action of the detail view. <see cref="Status"/>: proposed | approved |
 /// executed | failed | rejected. <see cref="Payload"/> is the skill's YAML payload

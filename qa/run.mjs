@@ -17,9 +17,10 @@
 //      failed requests and HTTP >=400 responses are captured into e2e.json
 //      `browserErrors` (folded into report.json by qa/run.sh), and the `blazor-
 //      interactive` check proves the Blazor circuit really starts: blazor.web.js
-//      must execute (window.Blazor) and a real click on the TODO tab must move the
+//      must execute (window.Blazor) and a real click on a tab must move the
 //      .active/aria-selected state and the panel visibility — SSR alone no longer
-//      passes.
+//      passes. Wave 5b: the tab bar is Requests · Chats · Wiki · WorkLog (no
+//      dedicated TODO tab — todos live in the Requests tab's ToDo subtab).
 //
 // Requires: playwright (repo node_modules) with a chromium browser installed.
 import { chromium } from 'playwright';
@@ -915,10 +916,39 @@ try {
         page.on('response', (res) => { if (res.status() >= 400) noteBrowserError(`http-${res.status()}`, res.url()); });
 
         await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
-        await page.waitForSelector('text=Eva — Maximized View', { timeout: 10000 });
-        // Sanity: the four tab placeholders must be present.
-        for (const tab of ['TODO', 'Work Log', 'Chat', 'Wiki']) {
-            await page.waitForSelector(`text=${tab}`, { timeout: 5000 });
+        await page.waitForSelector('.eva-tab-btn', { timeout: 10000 });
+
+        // Wave 5b: the last tab is remembered in localStorage — checks that need a
+        // specific tab CLICK it (bounded retry; a dead circuit fails here) instead of
+        // relying on the default.
+        const clickTab = async (targetPage, name) => {
+            const btn = targetPage.locator('.eva-tab-btn', { hasText: name });
+            await btn.click();
+            let active = false;
+            for (let attempt = 0; attempt < 10 && !active; attempt++) {
+                if (attempt > 0) await btn.click({ trial: false }).catch(() => {});
+                active = await targetPage.evaluate((n) => {
+                    const b = [...document.querySelectorAll('.eva-tab-btn')].find((x) => x.textContent.includes(n));
+                    return !!b && b.classList.contains('active');
+                }, name);
+                if (!active) await sleep(300);
+            }
+            return active;
+        };
+        // Wave 5b (CR 2026-12-25): NO app title in the header — the maximized view is
+        // the tab bar + the active panel, nothing else.
+        const headerCount = await page.locator('.eva-header, .eva-logo, .eva-subtitle').count();
+        if (headerCount > 0) throw new Error(`header title elements still render (${headerCount}) — CR requires no app title`);
+        // §5.5: FOUR tabs in this order — Requests · Chats · Wiki · WorkLog. There is
+        // NO dedicated Todo tab (todos live in the Requests tab as task type ToDo).
+        const tabTexts = (await page.locator('.eva-tab-btn').allTextContents()).map((t) => t.trim());
+        if (tabTexts.length !== 4) throw new Error(`expected 4 tab buttons, got ${tabTexts.length}: ${JSON.stringify(tabTexts)}`);
+        if (!tabTexts[0].includes('Requests') || !tabTexts[1].includes('Chat')
+            || !tabTexts[2].includes('Wiki') || !tabTexts[3].includes('Work Log')) {
+            throw new Error(`tab order wrong (expected Requests · Chat · Wiki · WorkLog): ${JSON.stringify(tabTexts)}`);
+        }
+        if (tabTexts.some((t) => /\bTODO\b/.test(t))) {
+            throw new Error(`dedicated TODO tab still renders (Wave 5b dissolved it): ${JSON.stringify(tabTexts)}`);
         }
 
         // C1 regression guard: blazor.web.js must execute AND a click must switch tabs.
@@ -928,31 +958,34 @@ try {
             await page.waitForFunction(() => !!window.Blazor, undefined, { timeout: 15000 });
             const before = await page.evaluate(() =>
                 [...document.querySelectorAll('.eva-tab-btn')].map((b) => ({ text: b.textContent.trim(), active: b.classList.contains('active') })));
-            const todoBtn = page.locator('.eva-tab-btn', { hasText: 'TODO' });
-            await todoBtn.click();
+            const chatBtn = page.locator('.eva-tab-btn', { hasText: 'Chat' });
+            await chatBtn.click();
             // The circuit may still be attaching handlers; retry the click until the
             // active state actually moves (bounded — a dead circuit fails here).
             let moved = false;
             for (let attempt = 0; attempt < 10 && !moved; attempt++) {
-                if (attempt > 0) await todoBtn.click({ trial: false }).catch(() => {});
+                if (attempt > 0) await chatBtn.click({ trial: false }).catch(() => {});
                 moved = await page.evaluate(() => {
-                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('TODO'));
+                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Chat'));
                     return !!btn && btn.classList.contains('active') && btn.getAttribute('aria-selected') === 'true';
                 });
                 if (!moved) await sleep(300);
             }
-            if (!moved) throw new Error('TODO tab did not become active after 10 clicks — circuit is inert');
+            if (!moved) throw new Error('Chat tab did not become active after 10 clicks — circuit is inert');
             const panels = await page.evaluate(() =>
                 [...document.querySelectorAll('.eva-tabpage')].map((p) => p.style.display));
             const visible = panels.filter((d) => d === 'flex');
             if (visible.length !== 1) throw new Error(`expected exactly one visible panel after tab switch, got ${visible.length} (${panels.join(',')})`);
             const activeBtn = before.find((b) => b.active);
             record('blazor-interactive', true,
-                `window.Blazor up; TODO click moved .active/aria-selected (was '${activeBtn?.text ?? '?'}'); one panel visible (${panels.join(',')})`);
+                `window.Blazor up; Chat click moved .active/aria-selected (was '${activeBtn?.text ?? '?'}'); one panel visible (${panels.join(',')})`);
         } catch (err) {
             record('blazor-interactive', false, err.message);
         }
 
+        // Main shot: the new default view — Requests tab with its ToDo subtab (§5.5).
+        await clickTab(page, 'Requests').catch(() => {});
+        await page.waitForSelector('.request-panel', { timeout: 15000 }).catch(() => {});
         await page.screenshot({ path: path.join(outDirArg, 'screenshot.png'), fullPage: true });
         shots.main = true;
         console.log('screenshot.png captured');
@@ -1003,7 +1036,10 @@ try {
             }
             if (!active) throw new Error('Work Log tab did not become active — circuit is inert');
             await page.waitForSelector('.worklog-panel', { timeout: 15000 });
-            await page.waitForSelector('.worklog-toolbar', { timeout: 15000 });
+            // scoped: .worklog-toolbar is a SHARED class (WorkLog + Wiki + Requests
+            // filter bars) and the Requests panel now sits first in the DOM — an
+            // unscoped wait would grab the hidden Requests toolbar instead.
+            await page.waitForSelector('.worklog-panel .worklog-toolbar', { timeout: 15000 });
             const degradedVisible = await page.isVisible('.worklog-degraded');
             const entryCount = await page.locator('.worklog-entry').count();
             const bandCount = await page.locator('.worklog-band').count();
@@ -1041,55 +1077,78 @@ try {
             record('worklog-ui', false, err.message);
         }
 
-        // -- Phase-5: TODO tab (§5.5 tab 1) — Wave 5a (§16): the todo IS a ToDo
-        // request; the legacy TodoFollowUp suggestion band is RETIRED for new items
-        // (the band + per-row Do-it strip rebuild on this shape in Wave 5b). The
-        // browser proves the tab circuit + quick-add; the proposal/execute proof runs
-        // at the API level against the todo's OWN request.
+        // -- Wave 5b (§5.5 Requests tab → ToDo subtab): the todo surface lives in the
+        // Requests tab now (no dedicated TODO tab). Quick-add through the UI, the
+        // suggestion band + per-row "Do it" strip render from the todo's OWN request's
+        // action list (§16 Wave 5a), and the API level proves the DIRECT execution
+        // seam: POST /api/actions/{actionId}/execute?todoId= flips the action to
+        // executed WITHOUT moving the request's stage (no pointer to 03).
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
-            const todoTabBtn = page.locator('.eva-tab-btn', { hasText: 'TODO' });
-            await todoTabBtn.click();
-            let todoActive = false;
-            for (let attempt = 0; attempt < 10 && !todoActive; attempt++) {
-                if (attempt > 0) await todoTabBtn.click({ trial: false }).catch(() => {});
-                todoActive = await page.evaluate(() => {
-                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('TODO'));
-                    return !!btn && btn.classList.contains('active');
-                });
-                if (!todoActive) await sleep(300);
-            }
-            if (!todoActive) throw new Error('TODO tab did not become active — circuit is inert');
-            await page.waitForSelector('.todo-panel', { timeout: 15000 });
-            await page.waitForSelector('.todo-toolbar', { timeout: 15000 });
+            // §5.5: a previous check may have left another tab in localStorage —
+            // click into Requests explicitly, then prove the ToDo subtab is the
+            // default subtab of that tab.
+            if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');
+            await page.waitForSelector('.request-panel .request-subtabs', { timeout: 15000 });
+            await page.waitForSelector('.request-panel .todo-panel', { timeout: 15000 });
+            await page.waitForSelector('.request-panel .todo-toolbar', { timeout: 15000 });
+            const subtabActive = await page.evaluate(() => {
+                const btn = [...document.querySelectorAll('.request-subtab')].find((b) => b.classList.contains('active'));
+                return btn?.textContent ?? '';
+            });
+            if (!/ToDo/.test(subtabActive)) throw new Error(`ToDo subtab not active by default (got '${subtabActive}')`);
 
             // quick-add through the UI
             await page.fill('.todo-quickadd', `${unique}-ui`);
-            await page.click('.todo-actions .worklog-btn.primary');
-            await page.waitForSelector(`.todo-row:has-text("${unique}-ui")`, { timeout: 15000 });
+            await page.click('.request-panel .todo-actions .worklog-btn.primary');
+            await page.waitForSelector(`.todo-panel .todo-row:has-text("${unique}-ui")`, { timeout: 15000 });
+
+            // the band + the row strip render from the todo's OWN actions (§16 Wave 5a);
+            // the row's "Do it" rides the row's RIGHT EDGE (D15 — a scannable column,
+            // before the chevron), not inside the strip.
+            await page.waitForSelector(`.request-suggestions .request-suggestion:has-text("${unique}-ui")`, { timeout: 15000 });
+            const stripDoit = await page.locator(`.todo-panel .todo-row:has-text("${unique}-ui") .todo-doit`).count();
+            if (stripDoit < 1) throw new Error('quick-added todo row shows no "Do it" button (the todo carries no own-request action?)');
             await page.screenshot({ path: path.join(outDirArg, 'todo-screenshot.png'), fullPage: true });
             shots.todo = true;
+            await page.screenshot({ path: path.join(outDirArg, 'todo-band-screenshot.png'), fullPage: true });
+            shots.todoBand = true;
 
-            // API-level proof of the §5.5 guarantee + execution on the todo's OWN
-            // ToDo request (the shape the 5b band/Do-it strip will consume).
+            // API-level proof of the DIRECT execution seam (§16 Wave 5a): a due todo
+            // gets the reminder proposal (headless-safe); execute it directly — the
+            // action flips to executed, the outcome books onto action-NN.md + log.jsonl,
+            // and the request's stage does NOT move (still proposed, no 03 pointer).
             const doit = await postJson('/api/todos', { title: `${unique}-uideit`, due: '2027-06-01' });
             if (doit.code !== 201) throw new Error(`doit todo create → HTTP ${doit.code}`);
             const doitId = doit.body.id;
             const doitReq = await getJson(`/api/requests/ToDo/${doitId}`);
             const act = (doitReq?.actions || []).find((a) => a.skill === 'todo.schedule_reminder');
             if (!act) throw new Error(`no reminder action on the todo request (actions=${JSON.stringify(doitReq?.actions?.map((a) => a.skill))})`);
-            const doitApprove = await sendJson('POST', `/api/requests/ToDo/${doitId}/approve`, {});
-            if (doitApprove.code !== 200) throw new Error(`approve → HTTP ${doitApprove.code}`);
-            const doitDone = await pollRequestStatus('ToDo', doitId, ['completed', 'failed'], 60);
+
+            const exec = await sendJson('POST', `/api/actions/${encodeURIComponent(act.id)}/execute?todoId=${encodeURIComponent(doitId)}`, {});
+            if (exec.code !== 200) throw new Error(`direct execute → HTTP ${exec.code} ${JSON.stringify(exec.json)?.slice(0, 120)}`);
+
+            // the action reaches 'executed' on the request (stage stays proposed)
+            let executedAction = null;
+            for (let i = 0; i < 60 && !executedAction; i++) {
+                const d = await getJson(`/api/requests/ToDo/${doitId}`);
+                executedAction = (d?.actions || []).find((a) => a.id === act.id && a.status === 'executed');
+                if (!executedAction) await sleep(500);
+            }
             const uiProblems = [];
-            if (!doitDone || doitDone.status !== 'completed') {
-                uiProblems.push(`approve → request status '${doitDone?.status}' (expected completed)`);
+            if (!executedAction) {
+                uiProblems.push('direct-executed action never reached status=executed');
             } else {
-                const ran = (doitDone.actions || []).find((a) => a.skill === 'todo.schedule_reminder');
-                if (ran?.status !== 'executed') uiProblems.push(`Do it action status '${ran?.status}' (expected executed)`);
+                const after = await getJson(`/api/requests/ToDo/${doitId}`);
+                if (after?.status !== 'proposed') {
+                    uiProblems.push(`request stage moved to '${after?.status}' (expected 'proposed' — direct booking never moves the pointer, §16 Wave 5a)`);
+                }
+                if (!/reminder/i.test(executedAction.result ?? '')) {
+                    uiProblems.push(`executed action result '${(executedAction.result ?? '').slice(0, 80)}' lacks the reminder outcome`);
+                }
             }
             record('todo-ui', uiProblems.length === 0, uiProblems.length === 0
-                ? `TODO tab active, quick-add row rendered → todo-screenshot.png; API-level: todo's OWN ToDo request proposed with reminder action → approve → executor ran it → completed (Wave 5b: band + per-row Do-it strip rebuild on this shape)`
+                ? `Requests tab → ToDo subtab (default): quick-add row + band card + row "Do it" (right-edge column, D15) rendered → todo-screenshot.png/todo-band-screenshot.png; API: direct execute flipped the reminder action to executed, outcome booked, request stage stayed proposed (§16 Wave 5a)`
                 : uiProblems.join('; '));
             // cleanup (the voice todo stays — DoD evidence; the vault dir is run-isolated)
             await deleteJson(`/api/todos/${doitId}`);
@@ -1146,44 +1205,84 @@ try {
             record('todo-voice-accept', false, err.message);
         }
 
-        // -- requests-ui: Tab 5 (§5.5 Tab 5 / §6.10 ReviewApp) — stage views, list rows
-        // with status chips, the detail column with action cards + the durable log
-        // trail, and SSE-driven live refresh (an API-created request surfaces WITHOUT
-        // a reload).
+        // -- Wave 5b requests-ui (§5.5 Tab 1 ReviewApp): the subtab bar with NN
+        // backlog counts, the honest "not configured" states (Jira/GitLab), the
+        // per-file detail tabs of the completed lifecycle request (taskType General —
+        // a DYNAMIC subtab) and the SSE-driven live refresh.
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
-            const reqTabBtn2 = page.locator('.eva-tab-btn', { hasText: 'Requests' });
-            await reqTabBtn2.click();
-            let reqTab2Active = false;
-            for (let attempt = 0; attempt < 10 && !reqTab2Active; attempt++) {
-                if (attempt > 0) await reqTabBtn2.click({ trial: false }).catch(() => {});
-                reqTab2Active = await page.evaluate(() => {
-                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Requests'));
-                    return !!btn && btn.classList.contains('active');
-                });
-                if (!reqTab2Active) await sleep(300);
-            }
-            if (!reqTab2Active) throw new Error('Requests tab did not become active — circuit is inert');
+            // §5.5: a previous check may have left another tab in localStorage —
+            // click into Requests explicitly (the circuit proof).
+            if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');
             await page.waitForSelector('.request-panel', { timeout: 15000 });
-            await page.waitForSelector('.request-panel .request-row', { timeout: 15000 });
+            await page.waitForSelector('.request-panel .request-subtabs', { timeout: 15000 });
             const problems = [];
-            const count = ((await page.textContent('.request-panel .request-count')) ?? '').trim();
-            if (!count) problems.push('request count missing');
 
-            // the completed lifecycle request shows the rich detail: executed action +
-            // ok result + the durable log.jsonl trail. EXACT title match: the handler
-            // created a real todo, whose TodoFollowUp request subject CONTAINS the
-            // lifecycle subject — a hasText substring would click that (proposed) row.
+            // the fixed subtab set (§5.5): ToDo · E-Mails · Teams · Jira · GitLab ·
+            // ToBeDocumented · WorkLogSubmissions · WikiDraft — each "Name NN".
+            // C13 (ui-review): the EN labels are FRIENDLY renderings of the task-type
+            // identifiers ("To Be Documented", "Work Log Submissions") — presentation
+            // wins over the raw §5.5 identifiers; the harness follows the labels.
+            const subtabs = await page.locator('.request-panel .request-subtab').allTextContents();
+            for (const expected of ['ToDo', 'E-Mails', 'Teams', 'Jira', 'GitLab', 'To Be Documented', 'Work Log Submissions', 'WikiDraft']) {
+                if (!subtabs.some((t) => t.includes(expected))) problems.push(`subtab '${expected}' missing (bar: ${JSON.stringify(subtabs)})`);
+            }
+            // every subtab carries a numeric NN count
+            const counts = await page.locator('.request-panel .request-subtab-count').allTextContents();
+            if (counts.some((c) => !/^\d+$/.test(c.trim()))) problems.push(`non-numeric subtab counts: ${JSON.stringify(counts)}`);
+
+            // honest "not configured" states — Jira (4 saved JQL views) + GitLab (2).
+            // waitForFunction, NOT a fixed read: the notconfigured pane is already
+            // on screen from the PREVIOUS subtab, so the DOM only changes once the
+            // Blazor re-render lands (a bare count() raced the old state).
+            await page.locator('.request-panel .request-subtab', { hasText: 'Jira' }).first().click();
+            await page.waitForFunction(() => document.querySelectorAll('.request-panel .request-view-chip').length === 4,
+                undefined, { timeout: 10000 });
+            const jiraChips = await page.locator('.request-panel .request-view-chip').count();
+            if (jiraChips !== 4) problems.push(`Jira not-configured state shows ${jiraChips} saved-view chips (expected 4)`);
+            await page.locator('.request-panel .request-subtab', { hasText: 'GitLab' }).first().click();
+            await page.waitForFunction(() => document.querySelectorAll('.request-panel .request-view-chip').length === 2,
+                undefined, { timeout: 10000 });
+            const gitlabChips = await page.locator('.request-panel .request-view-chip').count();
+            if (gitlabChips !== 2) problems.push(`GitLab not-configured state shows ${gitlabChips} saved-view chips (expected 2)`);
+
+            // the completed lifecycle request lives in the DYNAMIC "General" subtab —
+            // per-file detail tabs + the durable log trail + the executed action.
+            // EXACT title match: the handler created a real todo, whose request subject
+            // CONTAINS the lifecycle subject — a hasText substring would click that row.
             if (!lifecycleReqId) throw new Error('no lifecycle request id from the API check');
+            await page.locator('.request-panel .request-subtab', { hasText: 'General' }).first().click();
             await page.locator('.request-panel .request-row')
                 .filter({ has: page.locator(`.request-row-title:text-is("${lifecycleSubject}")`) })
                 .first().click();
-            await page.waitForSelector('.request-panel .worklog-detail', { timeout: 10000 });
+            await page.waitForSelector('.request-panel .request-detail-pane', { timeout: 10000 });
+            // wait for the DETAIL to actually load — the pane container exists from the
+            // split layout, but the file tabs only render once the fetch lands (a bare
+            // allTextContents() read raced the loading state and saw []).
+            await page.waitForSelector('.request-panel .request-filetab', { timeout: 10000 });
+
+            // per-file tab bar: metadata.json / request.md / proposal.md / action-01 / log.jsonl
+            const fileTabs = await page.locator('.request-panel .request-filetab').allTextContents();
+            for (const expected of ['metadata.json', 'request.md', 'proposal.md', 'action-01', 'log.jsonl']) {
+                if (!fileTabs.some((t) => t.includes(expected))) problems.push(`detail file tab '${expected}' missing (tabs: ${JSON.stringify(fileTabs)})`);
+            }
+            // request.md is the default file tab — the body renders
+            await page.waitForSelector('.request-panel pre.request-body', { timeout: 10000 });
+            // the action tab shows the executed action + its booked ok result
+            await page.locator('.request-panel .request-filetab', { hasText: 'action-01' }).first().click();
             await page.waitForSelector('.request-panel .request-action.executed', { timeout: 10000 });
             const okResults = await page.locator('.request-panel .request-action-result.ok').count();
             if (okResults < 1) problems.push('executed action shows no ok result');
+            // the log.jsonl tab shows the durable trail
+            await page.locator('.request-panel .request-filetab', { hasText: 'log.jsonl' }).first().click();
+            await page.waitForSelector('.request-panel .request-log-event', { timeout: 10000 });
             const logEvents = await page.locator('.request-panel .request-log-event').count();
             if (logEvents < 3) problems.push(`log trail shows ${logEvents} event(s) (expected ≥3)`);
+            // metadata.json tab renders the raw vault file
+            await page.locator('.request-panel .request-filetab', { hasText: 'metadata.json' }).first().click();
+            await page.waitForSelector('.request-panel pre.request-body', { timeout: 10000 });
+            const metaText = (await page.textContent('.request-panel pre.request-body')) ?? '';
+            if (!/"status"\s*:/.test(metaText)) problems.push(`metadata.json tab shows no status field (got '${metaText.slice(0, 60)}')`);
 
             // SSE live refresh: an API-created request surfaces without a reload
             const liveSubject = `${unique}-live`;
@@ -1193,7 +1292,7 @@ try {
             await page.screenshot({ path: path.join(outDirArg, 'requests-screenshot.png'), fullPage: true });
             shots.requests = true;
             record('requests-ui', problems.length === 0, problems.length === 0
-                ? `Tab 5: "${count}" listed, lifecycle detail (executed action + ok result + ${logEvents} log events), live row via SSE → requests-screenshot.png`
+                ? `Requests tab: 8 fixed subtabs with NN counts, Jira/GitLab honest not-configured states (4+2 view chips), General subtab → lifecycle detail with per-file tabs (metadata.json/request.md/action-01/log.jsonl), executed action + ok result + ${logEvents} log events, live row via SSE → requests-screenshot.png`
                 : problems.join('; '));
         } catch (err) {
             record('requests-ui', false, err.message);
@@ -1294,7 +1393,9 @@ try {
             record('wiki-ui', false, err.message);
         }
 
-        // -- Phase-5: German TODO-tab render spot-check (§10) — second backend (EVA_LANGUAGE=de)
+        // -- Wave 5b: German Requests-tab/ToDo-subtab render spot-check (§10) —
+        // second backend (EVA_LANGUAGE=de). The todo surface lives in the Requests
+        // tab now; the ToDo subtab is the default.
         if (deBase) {
             try {
                 const pageDe = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -1302,30 +1403,27 @@ try {
                 pageDe.on('pageerror', (err) => noteBrowserError('pageerror(de)', err.message));
                 await pageDe.goto(`${deBase}/`, { waitUntil: 'load', timeout: 20000 });
                 await pageDe.waitForSelector('.eva-tab-btn', { timeout: 10000 });
-                const todoBtnDe = pageDe.locator('.eva-tab-btn', { hasText: 'TODO' });
-                await todoBtnDe.click();
-                let activeDe = false;
-                for (let attempt = 0; attempt < 10 && !activeDe; attempt++) {
-                    if (attempt > 0) await todoBtnDe.click({ trial: false }).catch(() => {});
-                    activeDe = await pageDe.evaluate(() => {
-                        const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('TODO'));
-                        return !!btn && btn.classList.contains('active');
-                    });
-                    if (!activeDe) await sleep(300);
-                }
-                if (!activeDe) throw new Error('TODO tab did not become active on the German backend');
-                await pageDe.waitForSelector('.todo-panel', { timeout: 15000 });
-                const placeholder = await pageDe.getAttribute('.todo-quickadd', 'placeholder');
-                const addLabel = (await pageDe.textContent('.todo-actions .worklog-btn.primary'))?.trim() || '';
-                const seeded = await pageDe.locator('.todo-row', { hasText: 'QA Deutsch Todo' }).count();
+                // the German tab bar localizes the four tabs (Requests → "Anfragen")
+                // and the dedicated TODO tab is GONE (Wave 5b dissolution).
+                const tabTextsDe = (await pageDe.locator('.eva-tab-btn').allTextContents()).map((t) => t.trim());
                 const problems = [];
+                if (!tabTextsDe.some((t) => t.includes('Anfragen'))) problems.push(`German tab bar misses "Anfragen" (tabs: ${JSON.stringify(tabTextsDe)})`);
+                if (tabTextsDe.some((t) => /\bTODO\b/.test(t))) problems.push(`dedicated TODO tab still renders on the German backend: ${JSON.stringify(tabTextsDe)}`);
+                // Requests is the default tab; the ToDo subtab renders with German chrome
+                await pageDe.waitForSelector('.request-panel .request-subtabs', { timeout: 15000 });
+                await pageDe.waitForSelector('.request-panel .todo-panel', { timeout: 15000 });
+                const subtabTextsDe = await pageDe.locator('.request-panel .request-subtab').allTextContents();
+                if (!subtabTextsDe.some((t) => t.includes('Zu dokumentieren'))) problems.push(`German subtab labels missing (bar: ${JSON.stringify(subtabTextsDe)})`);
+                const placeholder = await pageDe.getAttribute('.todo-quickadd', 'placeholder');
+                const addLabel = (await pageDe.textContent('.request-panel .todo-actions .worklog-btn.primary'))?.trim() || '';
+                const seeded = await pageDe.locator('.todo-panel .todo-row', { hasText: 'QA Deutsch Todo' }).count();
                 if (placeholder !== 'Neuer Todo-Titel…') problems.push(`quick-add placeholder '${placeholder}' (expected 'Neuer Todo-Titel…')`);
                 if (!addLabel.includes('Hinzufügen')) problems.push(`add button '${addLabel}' (expected to contain 'Hinzufügen')`);
                 if (seeded === 0) problems.push('seeded todo row missing');
                 await pageDe.screenshot({ path: path.join(outDirArg, 'todo-german-screenshot.png'), fullPage: true });
                 shots.todoGerman = true;
                 record('todo-german', problems.length === 0, problems.length === 0
-                    ? `German TODO tab: localized placeholder + add label, seeded row rendered → todo-german-screenshot.png`
+                    ? `German Requests tab → ToDo subtab: localized subtab labels + quick-add placeholder + add label, seeded row rendered → todo-german-screenshot.png`
                     : problems.join('; '));
                 await pageDe.close();
             } catch (err) {

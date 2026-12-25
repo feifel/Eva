@@ -10,7 +10,7 @@
 # the Audio→TODO E2E roundtrip (transcript → ToDo request source=voice → approve →
 # completed), the Phase-10
 # request-pipeline contract: manual intake → proposer loop → approve → executor loop →
-# completed (requests-lifecycle), the TODO tab
+# completed (requests-lifecycle), the Requests tab → ToDo subtab
 # (Playwright, incl. the German render spot-check) and the widget 🎙 Audio chip (XTEST),
 # screenshots the Blazor maximized view + Chat tab (Playwright), the native widget,
 # its response flyout and the Talk recording state (X11/spectacle + XTEST), and
@@ -67,7 +67,7 @@ rm -f "$REPORT" "$CHECKS"
 rm -f "$OUT_DIR/screenshot.png" "$WIDGET_SHOT" "$OUT_DIR/chat-screenshot.png" "$OUT_DIR/flyout-screenshot.png"
 rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-record-stop-screenshot.png"
 rm -f "$OUT_DIR/worklog-screenshot.png" "$OUT_DIR/widget-rec-screenshot.png"
-rm -f "$OUT_DIR/todo-screenshot.png" "$OUT_DIR/todo-band-screenshot.png" "$OUT_DIR/todo-german-screenshot.png"
+rm -f "$OUT_DIR/todo-screenshot.png" "$OUT_DIR/todo-band-screenshot.png" "$OUT_DIR/todo-german-screenshot.png" "$OUT_DIR/requests-screenshot.png"
 rm -f "$OUT_DIR/region-overlay-screenshot.png" "$OUT_DIR/widget-partial-attached-screenshot.png" "$OUT_DIR/widget-screen-attached-screenshot.png" "$OUT_DIR/widget-audio-screenshot.png" "$OUT_DIR/wiki-screenshot.png" "$OUT_DIR/wiki-german-screenshot.png"
 
 BACKEND_PID=""
@@ -202,7 +202,7 @@ for name in ("screenshot.png", "chat-screenshot.png", "widget-screenshot.png", "
              "widget-recording-screenshot.png", "widget-record-stop-screenshot.png",
              "worklog-screenshot.png", "widget-rec-screenshot.png",
              "todo-screenshot.png", "todo-band-screenshot.png", "todo-german-screenshot.png",
-             "widget-audio-screenshot.png", "widget-screen-attached-screenshot.png", "region-overlay-screenshot.png", "widget-partial-attached-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png",
+             "widget-audio-screenshot.png", "widget-screen-attached-screenshot.png", "region-overlay-screenshot.png", "widget-partial-attached-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png", "requests-screenshot.png",
              "tray-menu-screenshot.png"):
     p = os.path.join(out_dir, name)
     if os.path.exists(p):
@@ -1483,7 +1483,7 @@ esac
 
 # -- 5g. Phase-5 German spot-check backend (§10): a SECOND backend on another port with
 # EVA_LANGUAGE=de and NO E2E env — the true production-shape default-off assertion plus
-# the German TODO-tab render check run.mjs screenshots.
+# the German Requests-tab/ToDo-subtab render check run.mjs screenshots.
 DE_PORT="${EVA_QA_DE_PORT:-5081}"
 DE_RUNTIME="$RUNTIME_DIR/de"
 DE_URL="http://127.0.0.1:$DE_PORT"
@@ -1575,7 +1575,7 @@ PY
             -H 'Content-Type: application/json' -d '{"title":"QA Deutsch Todo","body":"German render probe"}')
         de_id=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' < "$DE_RUNTIME/todo.json" 2>/dev/null || echo "")
         if [[ "$de_code" == "201" && -n "$de_id" ]]; then
-            add_check "german-backend" "true" "German backend healthy (port $DE_PORT), seeded todo ${de_id:0:8}… for the TODO-tab render check"
+            add_check "german-backend" "true" "German backend healthy (port $DE_PORT), seeded todo ${de_id:0:8}… for the Requests-tab/ToDo-subtab render check"
         else
             add_check "german-backend" "false" "seed POST → HTTP $de_code"
         fi

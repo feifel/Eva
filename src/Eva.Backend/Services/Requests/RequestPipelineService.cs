@@ -41,12 +41,16 @@ public sealed record CreateRequestInput(
 public sealed record ProposeActionInput(string Skill, string? Summary, string? Payload = null);
 
 /// <summary>Full request view (GET /api/requests/{id}): state + actions + the durable
-/// event trail + the human-readable description.</summary>
+/// event trail + the human-readable description. Wave 5b (§5.5 per-file detail tabs):
+/// the RAW <c>metadata.json</c> and <c>proposal.md</c> contents ride along (null when
+/// the file does not exist yet — a requested-only request has no proposal.md).</summary>
 public sealed record RequestDetailView(
     RequestRecord Request,
     IReadOnlyList<RequestActionRecord> Actions,
     IReadOnlyList<RequestLogEvent> Log,
-    string? RequestMarkdown);
+    string? RequestMarkdown,
+    string? MetadataJson = null,
+    string? ProposalMarkdown = null);
 
 /// <summary>
 /// Request pipeline state machine (§6.10/SPECS2 §4) — the in-process heart of the
@@ -423,8 +427,16 @@ public sealed class RequestPipelineService
         var log = await _store.ReadLogAsync(row.Path, ct);
         var markdown = await _store.ReadDataFileAsync(row.Path, "request.md", ct);
 
+        // Wave 5b (§5.5): the raw metadata.json + proposal.md for the per-file detail
+        // tabs — read-only projections of the existing data folder (null when the file
+        // does not exist: a requested-only request has no proposal.md yet).
+        var metadataJson = await _store.ReadDataFileAsync(row.Path, "metadata.json", ct);
+        var proposalMarkdown = await _store.ReadDataFileAsync(row.Path, "proposal.md", ct);
+
         var record = await LoadRecordAsync(row, ct);
-        return record is null ? null : new RequestDetailView(record, actions, log, markdown);
+        return record is null
+            ? null
+            : new RequestDetailView(record, actions, log, markdown, metadataJson, proposalMarkdown);
     }
 
     // -- transitions: requested → proposed -------------------------------------------------------------

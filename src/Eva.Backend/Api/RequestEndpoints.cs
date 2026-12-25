@@ -423,6 +423,8 @@ public static class RequestEndpoints
                 FormatTimestamp(a.ExecutedAt), a.Result)).ToList(),
             detail.Log.Select(l => new RequestLogEventDto(
                 l.At.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
-                l.Actor, l.Event, l.Actions, l.Action, l.Result, l.Detail)).ToList());
+                l.Actor, l.Event, l.Actions, l.Action, l.Result, l.Detail)).ToList(),
+            detail.MetadataJson,
+            detail.ProposalMarkdown);
     }
 }

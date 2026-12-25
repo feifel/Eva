@@ -26,6 +26,12 @@ public enum TodoSource
 public enum TodoActionStatus
 {
     Pending,
+    /// <summary>Wave 5b fix (m1): the todo's OWN request action was approved (stage 03)
+    /// but the executor has not booked the outcome yet — it must NOT read as
+    /// <see cref="Pending"/> (the ToDo band's "Do it" 409s on approved actions). A
+    /// projection-only state: the facade maps it from the pipeline, the legacy stores
+    /// never carry it (their parsers stay as they were).</summary>
+    Approved,
     Executed,
     Failed,
     Rejected,
@@ -78,6 +84,7 @@ public static class TodoVocabulary
 
     public static string ToWire(TodoActionStatus status) => status switch
     {
+        TodoActionStatus.Approved => "approved",
         TodoActionStatus.Executed => "executed",
         TodoActionStatus.Failed => "failed",
         TodoActionStatus.Rejected => "rejected",

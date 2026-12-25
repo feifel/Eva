@@ -179,8 +179,10 @@ public sealed class EvaApiClient : IDisposable
         return result ?? [];
     }
 
-    /// <summary>POST /api/todos — quick-add. The 201 body already carries ≥1 AI-proposed
-    /// action (§5.5); returns the backend's error text on 400/409.</summary>
+    /// <summary>POST /api/todos — quick-add. The 201 body carries ≥1 AI-proposed
+    /// action whenever the endpoint's best-effort proposal leg succeeded (§5.5);
+    /// otherwise it carries none and the SSE echo reconciles — never treat the body
+    /// as a guarantee. Returns the backend's error text on 400/409.</summary>
     public async Task<(TodoDto? Todo, string? Error)> CreateTodoAsync(
         TodoCreateDto dto,
         CancellationToken ct = default)
@@ -227,11 +229,47 @@ public sealed class EvaApiClient : IDisposable
         return (true, null);
     }
 
+    /// <summary>POST /api/actions/{actionId}/execute?todoId=… — the Wave 5a §16
+    /// DIRECT execution seam behind the ToDo surface's "Do it": the action flips
+    /// proposed → executed/failed through the gated booking (outcome on
+    /// action-NN.md + log.jsonl, ONE commit); the request's stage does NOT move —
+    /// sibling proposals stay proposed. <paramref name="todoId"/> is the todo's
+    /// REQUEST id (todo id = request id); the response carries the outcome text
+    /// (or the error on 400/404/409).</summary>
+    public async Task<(ActionExecutionResultDto? Result, string? Error)> ExecuteTodoActionAsync(
+        string actionId,
+        string todoId,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/actions/{Uri.EscapeDataString(actionId)}/execute?todoId={Uri.EscapeDataString(todoId)}",
+            content: null, ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var result = await response.Content.ReadFromJsonAsync<ActionExecutionResultDto>(Json, ct);
+        return (result, null);
+    }
+
     // -- Request pipeline (§6.10 / SPECS2, Phase 10) ----------------------------------------
-    //    The ReviewApp surface (Tab 5) and the TODO pipeline band consume these. The
-    //    legacy proposal stores (todo `actions:`, `voice/proposals.json`, `wiki/inbox/`)
-    //    are retired by the 10D-2a migration — every AI-proposed action is a pipeline
-    //    action now (single contract, §3).
+    //    The Requests tab (§5.5 Tab 1) consumes these. Every AI-proposed action is a
+    //    pipeline action now (single contract, §3) — the legacy proposal stores are
+    //    retired by the 10D-2a migration.
+
+    /// <summary>GET /api/requests/counts — per-task-type BACKLOG counts (§5.6):
+    /// { "&lt;TaskType&gt;": &lt;01-Requests pointer count&gt; }. The Requests tab's
+    /// subtab labels render these NN numbers; event-driven refresh (request-updated
+    /// SSE) + the initial load — no polling storm (§8).</summary>
+    public async Task<IReadOnlyDictionary<string, int>> GetRequestCountsAsync(
+        CancellationToken ct = default)
+    {
+        var result = await _rest.GetFromJsonAsync<Dictionary<string, int>>(
+            "/api/requests/counts", Json, ct);
+        return result is null
+            ? new Dictionary<string, int>(StringComparer.Ordinal)
+            : new Dictionary<string, int>(result, StringComparer.Ordinal);
+    }
 
     /// <summary>GET /api/requests — list across task types (empty filters omitted;
     /// <see cref="BuildQuery"/> drops them, the backend treats them as absent too).

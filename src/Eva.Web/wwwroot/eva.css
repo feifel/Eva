@@ -17,35 +17,11 @@ body {
     background: var(--eva-bg);
     color: var(--eva-text);
     font-family: "Segoe UI", "Inter", system-ui, sans-serif;
-}
-
-.eva-shell {
+    /* §5.5 (CR 2026-12-25): the header element is GONE — body is the flex root
+       (the old .eva-shell wrapper carried this role). */
     min-height: 100vh;
     display: flex;
     flex-direction: column;
-}
-
-.eva-header {
-    display: flex;
-    align-items: baseline;
-    gap: 0.5rem;
-    padding: 0.9rem 1.4rem;
-    background: var(--eva-panel);
-    border-bottom: 1px solid var(--eva-border);
-}
-
-.eva-logo {
-    font-weight: 700;
-    font-size: 1.2rem;
-    color: var(--eva-accent);
-}
-
-.eva-subtitle {
-    color: var(--eva-muted);
-}
-
-.eva-spacer {
-    flex: 1;
 }
 
 .eva-main {
@@ -57,18 +33,6 @@ body {
     box-sizing: border-box;
     display: flex;
     flex-direction: column;
-}
-
-.eva-intro {
-    color: var(--eva-muted);
-    max-width: 60ch;
-}
-
-.eva-tabs {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 1rem;
-    margin-top: 1.5rem;
 }
 
 .eva-tab {
@@ -147,7 +111,7 @@ body {
     display: flex;
     flex: 1;
     min-width: 0;
-    height: calc(100vh - 96px);
+    height: calc(100vh - 44px);
     min-height: 420px;
 }
 
@@ -517,7 +481,7 @@ body {
     flex-direction: column;
     flex: 1;
     min-width: 0;
-    height: calc(100vh - 96px);
+    height: calc(100vh - 44px);
     min-height: 420px;
 }
 
@@ -650,21 +614,9 @@ body {
     white-space: nowrap;
 }
 
-.worklog-rec-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #8a8fa3;
-}
-
 .worklog-rec.on {
     border-color: #5c3038;
     color: #f0b8be;
-}
-
-.worklog-rec.on .worklog-rec-dot {
-    background: #ff7a7d;
-    animation: eva-pulse 1.2s ease-in-out infinite;
 }
 
 /* -- degraded-state banner (§6.2: record degraded state visibly) ------------- */
@@ -1282,8 +1234,17 @@ body {
     flex-direction: column;
     flex: 1;
     min-width: 0;
-    height: calc(100vh - 96px);
+    height: calc(100vh - 44px);
     min-height: 420px;
+}
+
+/* Wave 5b: the TodoPanel is NESTED inside .request-panel (the ToDo subtab) — the
+   parent already provides the viewport height, so the child must not re-apply it
+   (a doubled calc would push the list into an inner scrollbar). */
+.request-panel .todo-panel {
+    height: auto;
+    min-height: 0;
+    flex: 1;
 }
 
 /* -- toolbar -------------------------------------------------------------- */
@@ -1342,13 +1303,18 @@ body {
 
 /* Density cap (ui-review 10D-2b round 2): the band never eats the whole viewport —
    past ~40vh the cards scroll INSIDE, the todo list below stays reachable (the
-   collapse toggle remains the manual escape hatch). */
+   collapse toggle remains the manual escape hatch).
+   Wave-5b ui-review (C12): the cap cut the last card mid-card with no affordance —
+   a bottom fade mask + whole-card snapping make the scroll boundary readable. */
 .request-suggestions-body {
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
     max-height: 40vh;
     overflow-y: auto;
+    scroll-snap-type: y proximity;
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 26px), transparent);
 }
 
 .request-suggestions-head {
@@ -1396,6 +1362,7 @@ body {
     border: 1px solid #4a4128;
     border-radius: 10px;
     padding: 0.5rem 0.7rem;
+    scroll-snap-align: start; /* C12: whole cards snap to the top of the band viewport */
 }
 
 .request-suggestion-main {
@@ -1422,15 +1389,6 @@ body {
 
 .request-suggestion-time {
     font-variant-numeric: tabular-nums;
-}
-
-.request-suggestion-actions {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 0.3rem;
-    align-self: center;
 }
 
 .request-suggestion-action-list {
@@ -1554,8 +1512,9 @@ body {
     text-decoration: line-through;
 }
 
-/* The AI-proposed action strip under the title (§5.5: every todo shows ≥1 proposal
-   with its "Do it" button; §6.8 outcomes render back onto the todo). */
+/* The AI-proposed action strip under the title (§5.5: every todo shows ≥1 proposal;
+   §6.8 outcomes render back onto the todo). D15 (ui-review Wave-5b): the row's "Do it"
+   is a RIGHT-EDGE column child of .todo-row — the strip carries the label only. */
 
 .todo-action-strip {
     display: flex;
@@ -1572,24 +1531,10 @@ body {
     text-overflow: ellipsis;
 }
 
-.todo-action-strip.outcome {
-    color: var(--eva-muted);
-    font-size: 0.74rem;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.todo-action-strip.outcome.ok {
-    color: #8fbf9a;
-}
-
-.todo-action-strip.outcome.bad {
-    color: #f0b8be;
-}
-
 .todo-doit {
     flex: none;
+    margin-left: auto; /* re-review NIT: keeps the button pinned to the row's right
+                         edge when the badge cluster wraps to a second line */
     background: var(--eva-accent);
     border: none;
     border-radius: 6px;
@@ -1649,75 +1594,28 @@ body {
     text-overflow: ellipsis;
 }
 
-/* -- detail-panel action list (§6.8) ---------------------------------------- */
-
-.todo-detail-actions-head {
-    margin-top: 0.2rem;
-}
-
-.todo-action {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-    background: var(--eva-bg);
-    border: 1px solid var(--eva-border);
-    border-radius: 8px;
-    padding: 0.45rem 0.55rem;
-}
-
-.todo-action-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.4rem;
-}
-
-.todo-action-status {
+/* m1 (Wave-5b): an APPROVED-but-unbooked action renders in the row strip with
+   this cue and NO "Do it" button (the direct-execution seam 409s on approved
+   actions — the executor books them from 03). */
+.todo-action-waiting {
     flex: none;
-    border: 1px solid var(--eva-border);
-    border-radius: 999px;
-    color: var(--eva-muted);
-    font-size: 0.68rem;
-    font-weight: 700;
-    padding: 0.05rem 0.5rem;
+    color: #b8a06a;
+    font-size: 0.7rem;
     white-space: nowrap;
 }
 
-.todo-action-status.executed {
-    border-color: #3e5c46;
-    color: #8fbf9a;
-}
-
-.todo-action-status.failed {
-    border-color: #5c3038;
-    color: #f0b8be;
-}
-
-.todo-action-status.rejected {
-    opacity: 0.6;
-}
-
-.todo-action-title {
-    font-size: 0.8rem;
-    overflow-wrap: anywhere;
-}
-
-.todo-action .todo-doit {
-    align-self: flex-start;
-}
-
-.todo-action-outcome {
-    font-size: 0.76rem;
-    line-height: 1.4;
-    overflow-wrap: anywhere;
-}
-
-.todo-action-outcome.ok {
-    color: #8fbf9a;
-}
-
-.todo-action-outcome.bad {
-    color: #f0b8be;
+/* C14 (ui-review): designed empty state for the ToDo LIST column — centered
+   glyph + hint (the ✅/📚 empty-state family), not a bare muted line. */
+.todo-list-empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6rem;
+    text-align: center;
+    padding: 2rem 1rem;
+    min-height: 220px;
 }
 
 /* delete rides the shared detail-actions row, pushed to the right edge */
@@ -2055,7 +1953,67 @@ body {
     gap: 0.4rem;
 }
 
-.todo-system-audio { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; opacity: .85; white-space: nowrap; }
+/* D16 (ui-review): the raw native checkbox read as an unstyled form control —
+   the label is now a pill in the Audio→TODO chip family with a small toggle
+   knob inside (the native input stays the accessible control). */
+.todo-system-audio {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--eva-border);
+    border-radius: 999px;
+    color: var(--eva-muted);
+    font-size: 0.76rem;
+    padding: 0.25rem 0.65rem;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.todo-system-audio:has(input:checked) {
+    border-color: #453f68;
+    background: #2a2745;
+    color: var(--eva-accent-soft);
+}
+
+.todo-system-audio input {
+    appearance: none;
+    -webkit-appearance: none;
+    margin: 0;
+    width: 22px;
+    height: 12px;
+    border-radius: 999px;
+    background: #262b35;
+    border: 1px solid var(--eva-border);
+    position: relative;
+    cursor: pointer;
+    flex: none;
+}
+
+.todo-system-audio input::after {
+    content: "";
+    position: absolute;
+    top: 1px;
+    left: 1px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--eva-muted);
+}
+
+.todo-system-audio input:checked {
+    background: var(--eva-accent);
+    border-color: var(--eva-accent);
+}
+
+.todo-system-audio input:checked::after {
+    transform: translateX(10px);
+    background: #ffffff;
+}
+
+.todo-system-audio input:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
 
 /* §6.3 GitHub Copilot sign-in strip — lives inside the tab bar so panel heights are unchanged. */
 .eva-llm-strip { display: flex; gap: 0.6rem; align-items: center; margin-left: auto; min-width: 0; flex: 1; flex-wrap: wrap; justify-content: flex-end; row-gap: 0; font-size: 0.75rem; line-height: 1.3; overflow-wrap: anywhere; color: var(--eva-muted); }
@@ -2263,19 +2221,6 @@ pre.request-body {
     white-space: nowrap;
 }
 
-.request-actions-head {
-    display: flex;
-    align-items: baseline;
-    gap: 0.5rem;
-    flex-wrap: wrap;
-    margin-top: 0.4rem;
-}
-
-.request-actions-hint {
-    color: var(--eva-muted);
-    font-size: 0.7rem;
-}
-
 /* Action cards ---------------------------------------------------------------- */
 
 .request-action {
@@ -2413,10 +2358,6 @@ pre.request-body {
 
 /* Log trail (log.jsonl) --------------------------------------------------------- */
 
-.request-log-head {
-    margin-top: 0.5rem;
-}
-
 .request-log-event {
     border-bottom: 1px solid #21242c;
     color: var(--eva-muted);
@@ -2452,4 +2393,272 @@ pre.request-body {
 
 .request-log-result {
     color: #8fbf9a;
+}
+
+/* ==========================================================================
+   Wave 5b (§5.5 CR 2026-12-25) — Requests-tab subtabs, honest not-configured
+   states, the list/detail split and the per-file detail tabs.
+   ========================================================================== */
+
+/* -- subtab bar: one button per task type, labelled "Name NN" (§5.5/§5.6) ---- */
+
+.request-subtabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.45rem 1rem;
+    background: var(--eva-panel);
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.request-subtab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    color: var(--eva-muted);
+    font: inherit;
+    font-size: 0.82rem;
+    padding: 0.28rem 0.8rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.request-subtab:hover {
+    color: var(--eva-text);
+    /* D18 (ui-review): one-step contrast bump — the old #262b35 hover was nearly
+       invisible against the panel background. */
+    background: #2c3240;
+}
+
+.request-subtab.active {
+    color: var(--eva-text);
+    background: var(--eva-bg);
+    border-color: var(--eva-border);
+    box-shadow: inset 0 -2px 0 0 var(--eva-accent);
+}
+
+.request-subtab-count {
+    font-size: 0.7rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--eva-muted);
+    background: #21242c;
+    border: 1px solid var(--eva-border);
+    border-radius: 999px;
+    padding: 0 0.45rem;
+    line-height: 1.35;
+}
+
+.request-subtab.active .request-subtab-count {
+    color: var(--eva-accent-soft);
+    border-color: #453f68;
+    background: #2a2745;
+}
+
+/* n4 (ui-review): the ToDo subtab's page wrapper — the panel stays MOUNTED and
+   toggles display (the EvaShell top-tab pattern), so filters/collapse state
+   survive a subtab switch and its SSE loop never reconnects per visit. */
+.request-subtab-page {
+    flex: 1;
+    min-height: 0;
+    flex-direction: column;
+}
+
+/* -- honest "not configured" state (adapter lands with a later wave) ---------- */
+
+.request-notconfigured {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    padding: 2rem 1.5rem;
+    text-align: center;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.request-notconfigured-icon {
+    font-size: 1.8rem;
+    opacity: 0.75;
+}
+
+.request-notconfigured-text {
+    color: var(--eva-text);
+    font-size: 0.9rem;
+    max-width: 56ch;
+    margin: 0;
+}
+
+.request-notconfigured-hint {
+    color: var(--eva-muted);
+    font-size: 0.76rem;
+    max-width: 56ch;
+    margin: 0;
+}
+
+/* D17 (ui-review): the chip FLOW is left-aligned — a 3+1 wrap with centered
+   justification left the orphan chip floating in the middle of the second row.
+   (The container itself stays centered inside the not-configured column.) */
+.request-view-chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 0.35rem;
+    max-width: 60ch;
+}
+
+/* Disabled saved-view placeholders — they activate with the adapter. */
+.request-view-chip {
+    color: var(--eva-muted);
+    background: #21242c;
+    border: 1px dashed var(--eva-border);
+    border-radius: 999px;
+    font-size: 0.74rem;
+    padding: 0.2rem 0.7rem;
+    opacity: 0.75;
+}
+
+/* -- §5.5 horizontal split: top = filterable list, bottom = per-file detail --- */
+
+.request-split {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+/* C11 (ui-review): the list pane SHRINK-WRAPS on sparse data — a fixed 55% slice
+   left a featureless void and pushed the detail's Approve/Reject controls below
+   the fold at 1280×800 with 1-2 rows. Content-sized (capped at half the split,
+   then it scrolls internally), the freed space goes to the detail pane. The
+   spec-literal list-top / detail-bottom stack stays (§5.5). */
+.request-list-pane {
+    flex: 0 1 auto;
+    max-height: 50%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.request-list-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0.5rem 0.75rem;
+}
+
+.request-detail-pane {
+    flex: 1 1 auto; /* C11: absorbs the list pane's shrink-wrap slack */
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    min-height: 0;
+    overflow-y: auto;
+    background: var(--eva-panel);
+    padding: 0.7rem 0.9rem;
+}
+
+/* Natural stacking (the 10D-2b MUST-FIX class of bug): children keep their CONTENT
+   height and the pane scrolls — the default flex-shrink would squash the tall
+   per-file panes instead. */
+.request-detail-pane > * {
+    flex-shrink: 0;
+}
+
+/* -- per-file detail tabs (metadata.json / request.md / proposal.md /
+   action-NN.md / log.jsonl) --------------------------------------------------- */
+
+.request-filetabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.request-filetab {
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 7px 7px 0 0;
+    color: var(--eva-muted);
+    font: inherit;
+    font-size: 0.76rem;
+    font-family: ui-monospace, "Cascadia Mono", "JetBrains Mono", monospace;
+    padding: 0.3rem 0.7rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.request-filetab:hover {
+    color: var(--eva-text);
+    background: #2c3240; /* D18 bump — #262b35 was the "nearly invisible" tint */
+}
+
+.request-filetab.active {
+    color: var(--eva-text);
+    background: var(--eva-bg);
+    border-color: var(--eva-border);
+    box-shadow: inset 0 -2px 0 0 var(--eva-accent);
+}
+
+.request-filepane {
+    min-height: 0;
+}
+
+/* Per-action approve inside the action-NN.md tab head. */
+.request-action-approve {
+    margin-left: auto;
+    font-size: 0.76rem;
+    padding: 0.22rem 0.65rem;
+}
+
+/* -- suggestion band: per-action "Do it" + booked outcomes (§16 Wave 5a) ------ */
+
+.request-suggestion-doit {
+    margin-left: auto;
+    font-size: 0.74rem;
+    padding: 0.18rem 0.6rem;
+}
+
+.request-suggestion-action-done {
+    align-items: center;
+}
+
+.request-suggestion-action-result {
+    overflow-wrap: anywhere;
+    font-size: 0.74rem;
+}
+
+.request-suggestion-action-result.ok {
+    color: #8fbf9a;
+}
+
+.request-suggestion-action-result.bad {
+    color: #d8a0a6;
+}
+
+/* m1: the band card's approved-but-unbooked cue (no "Do it" — the executor books
+   the action from 03). */
+.request-suggestion-action-waiting {
+    flex: none;
+    margin-left: auto;
+    color: #b8a06a;
+    font-size: 0.7rem;
+    white-space: nowrap;
+}
+
+/* M1: the armed per-action approve — destructive tint (the second click rejects
+   the other proposed actions in the same transition). */
+.request-action-approve.confirm {
+    background: #3a2226;
+    border-color: #8a3e44;
+    color: #f0b8be;
 }

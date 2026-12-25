@@ -24,8 +24,9 @@ namespace Eva.Backend.Services.Todos;
 ///     are excluded from the todo list — the data folder stays as the audit record.</item>
 ///   <item><b>Actions:</b> proposals attach as pipeline actions (payload = flat YAML);
 ///     the wire <c>TodoActionDto</c> maps them back (Skill→HandlerId, Summary→Title,
-///     payload body→Body, payload→Context JSON; proposed/approved→pending, executed→
-///     executed, failed→failed, rejected→rejected). The LIST view carries the bulk
+///     payload body→Body, payload→Context JSON; proposed→pending, approved→approved
+///     (the executor has not booked the outcome yet — m1), executed→executed,
+///     failed→failed, rejected→rejected). The LIST view carries the bulk
 ///     action rows (no payload column in the mirror) — the DETAIL view is vault-first
 ///     and carries the full payload.</item>
 ///   <item><b>q-search:</b> LIKE over subject+body (requests have no FTS — §16
@@ -554,10 +555,11 @@ public sealed class TodoRequestFacade : ITodoService
 
     private static TodoActionStatus MapActionStatus(string wire) => wire switch
     {
+        "approved" => TodoActionStatus.Approved,
         "executed" => TodoActionStatus.Executed,
         "failed" => TodoActionStatus.Failed,
         "rejected" => TodoActionStatus.Rejected,
-        _ => TodoActionStatus.Pending, // proposed + approved — both read as "pending" on the wire
+        _ => TodoActionStatus.Pending, // proposed — the only directly executable state (m1)
     };
 
     private static TodoSource ParseSource(string? kind)
