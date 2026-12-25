@@ -1,3 +1,4 @@
+using Avalonia;
 using CommunityToolkit.Mvvm.ComponentModel;
 
 namespace Eva.Shell.ViewModels;
@@ -15,6 +16,16 @@ public sealed partial class RequestIconViewModel : ObservableObject
 
     /// <summary>Display glyph mapped from the task type (presentation only).</summary>
     public required string Glyph { get; init; }
+
+    /// <summary>
+    /// Optical vertical nudge for the glyph (Wave-9 ui-review SHOULD-1): the
+    /// ink-heavy glyphs (▦ 🎫 🗺 — emoji/symbol-font metrics) sit ~2…2.5 px low in
+    /// the 24 px cell; a negative top margin on the centered TextBlock lifts it
+    /// (a -4 px top margin shifts a vertically centered element up 2 px).
+    /// Default (0) = no nudge — the remaining glyphs are inside the accepted
+    /// emoji floor (ui-review zoom-crop verdict 2026-12-25).
+    /// </summary>
+    public Thickness GlyphNudgeMargin { get; init; }
 
     /// <summary>Green dot while the 01-Requests backlog is ≥ 1 (§5.6 — the dot IS the signal).</summary>
     [ObservableProperty]

@@ -29,12 +29,15 @@ public sealed class LegacyProposalMigrationTests
     [Fact]
     public void TaskTypeRegistry_TheProducers_AreKnown_AndItIsNotAGate()
     {
-        // The code-registered producer types (§6.10): Voice (audio→TODO), WikiDraft
+        // The code-registered types (§6.10): Voice (audio→TODO), WikiDraft
         // (chat draft intent — Wave 2b: the former template-3 producer), TodoFollowUp
         // (retired producer — pending records complete via the old path), ToDo
-        // (Wave 5a: todos ARE requests — §16) and WorkLogSubmission (Wave 6: the
-        // built-in daily collector — §6.10/§16 row 1092).
-        Assert.Equal(["Voice", "WikiDraft", "TodoFollowUp", "ToDo", "WorkLogSubmission"],
+        // (Wave 5a: todos ARE requests — §16), WorkLogSubmission (Wave 6: the
+        // built-in daily collector — §6.10/§16 row 1092) and ToBeDocumented (Wave 6:
+        // the manual-intake documentation contract — skill-scoped; Wave 9: the
+        // §5.1 icon-set anchor, §16).
+        Assert.Equal(
+            ["Voice", "WikiDraft", "TodoFollowUp", "ToDo", "WorkLogSubmission", "ToBeDocumented"],
             TaskTypeNames.Known);
         foreach (var known in TaskTypeNames.Known)
             Assert.True(TaskTypeNames.IsKnown(known), $"{known} must be known");

@@ -79,8 +79,9 @@ public static class Program
                 // force CPU software rendering. On this NVIDIA/KWin dev-box the GLX
                 // backend initialises but then segfaults inside libSkiaSharp when it
                 // actually draws (the default [Glx, Software] fallback never kicks in
-                // because Glx "succeeds" at init). Software rendering is plenty for a
-                // 380×260 widget and is the stable path. Revisit with Glx-first + a
+                // because Glx "succeeds" at init). Software rendering is plenty for the
+                // compact §5.1 widget (400×280 default, 380×240 min) and is the stable
+                // path. Revisit with Glx-first + a
                 // GlxRendererBlacklist entry once the GPU renderer string is known.
                 RenderingMode = new[] { X11RenderingMode.Software },
             })

@@ -2015,8 +2015,9 @@ fi
 # The response flyout is a SECOND top-level window of the shell process (380x280,
 # topmost, beside the widget). XTEST fake input clicks the one-line prompt, types a
 # probe and clicks Send; the flyout must appear and be capturable like the widget.
-# Coordinates are DIP==physical on this box (scale 1, widget 430x310 — Wave 4 §5.1
-# layout: prompt centre ≈ 215,150, ▷ quick-chat ≈ 401,62; see qa/out/*/widget-screenshot.png).
+# Coordinates are DIP==physical on this box (scale 1, widget 400x280 — Wave 9 §5.1
+# layout: prompt centre ≈ 200,141, ▷ quick-chat ≈ 345,51 (right 2×2 grid, top row);
+# see qa/out/*/widget-screenshot.png).
 FLYOUT_SHOT="$OUT_DIR/flyout-screenshot.png"
 rm -f "$FLYOUT_SHOT"
 echo "== widget flyout: XTEST probe into the widget prompt"
@@ -2113,9 +2114,9 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-click(wx + 215, wy + 150)            # multi-line prompt text area (§5.1 — Wave 4
-                                     # reflow: the capture column moved left, the prompt
-                                     # now fills the middle; measured centre on 430×310)
+click(wx + 200, wy + 141)           # multi-line prompt text area (§5.1 — Wave 9
+                                     # 400×280 layout: 2×2 capture column left, prompt
+                                     # fills the middle; measured centre)
 time.sleep(0.4)                      # let focus settle before the first key
 for ch in "flyout probe":
     # fake_input's detail is a KEYCODE, not a keysym — ord() only lands by
@@ -2129,8 +2130,8 @@ for ch in "flyout probe":
     time.sleep(0.05)
 d.sync()
 time.sleep(0.3)
-click(wx + 401, wy + 62)             # ▷ quick-chat button (right column, top —
-                                     # measured centre on 430×310; the purple round)
+click(wx + 345, wy + 51)            # ▷ quick-chat button (right 2×2 grid, top-left
+                                     # cell — Wave 9 400×280; the purple round)
 PY
 
         # The flyout must show up as another viewable window of the shell pid
@@ -2219,9 +2220,9 @@ fi
 # start → the backend recording flag flips (red ● + elapsed in the widget, tray dot);
 # stop → the clip lands in the attachment list (GET /api/attachments: kind=audio,
 # source=record). The check NAMES stay (widget-talk-recording / widget-talk-transcript)
-# so the harness accounting stays stable. Coordinates are the measured Wave-4 default
-# 430×310 layout (● centre ≈ 27,62 — see qa/out/*/widget-screenshot.png; the flyout
-# probe shares the same window-relative frame).
+# so the harness accounting stays stable. Coordinates are the Wave-9 default
+# 400×280 layout (● centre ≈ 23,51 — capture column 2×2, top-left cell; see
+# qa/out/*/widget-screenshot.png; the flyout probe shares the same frame).
 REC_STATE_SHOT="$OUT_DIR/widget-recording-screenshot.png"
 STOP_SHOT="$OUT_DIR/widget-record-stop-screenshot.png"
 rm -f "$REC_STATE_SHOT" "$STOP_SHOT"
@@ -2234,9 +2235,9 @@ elif [[ "$lock_active" == "true" ]]; then
     add_check "widget-talk-transcript" "false" "session locked — record stop check skipped"
 else
     # find-widget.py picks the LARGEST viewable shell window — once the flyout
-    # (380×280, opened by 8b) exists that is the FLYOUT, not the widget (430×310).
+    # (380×280, opened by 8b) exists that could compete with the widget (400×280);
     # 8b re-queried the widget BEFORE the flyout existed, so reuse its WID/WX/WY;
-    # fall back to a geometry-exact query (default 430×310) when nothing is known.
+    # fall back to a geometry-exact query (default 400×280) when nothing is known.
     if [[ -z "$WID" ]]; then
         WIDGET_INFO=$("$VENV_PY" - "$SHELL_PID" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
 import sys
@@ -2288,12 +2289,12 @@ for w in walk(root):
         a = w.get_attributes()
     except Exception:
         continue
-    if a.map_state != X.IsViewable or g.width != 430 or g.height != 310:
+    if a.map_state != X.IsViewable or g.width != 400 or g.height != 280:
         continue
     if prop_int(w, wm_pid) != pid:
         continue
     x, y = abspos(w)
-    print(f"0x{w.id:08x} {x} {y} 430 310 IsViewable")
+    print(f"0x{w.id:08x} {x} {y} 400 280 IsViewable")
     break
 PY
         )
@@ -2332,9 +2333,9 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-# ● record button — capture column, 1st button (Wave 4 layout; measured centre
-# ≈ 27, 62 on a 430×310 widget — see qa/out/*/widget-screenshot.png).
-click(wx + 27, wy + 62)
+# ● record button — capture column 2×2, top-left cell (Wave 9 layout; measured
+# centre ≈ 23, 51 on a 400×280 widget — see qa/out/*/widget-screenshot.png).
+click(wx + 23, wy + 51)
 PY
     }
 

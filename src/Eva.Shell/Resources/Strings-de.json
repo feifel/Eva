@@ -6,7 +6,7 @@
   "tray.quit": "Beenden",
   "prompt.placeholder": "Frag etwas…",
   "status.offline": "offline — letzter bekannter Stand",
-  "hint.idle": "● Aufnehmen · Bildschirmfoto · ▾ Aktionen",
+  "hint.idle": "Bereit — ● Aufnehmen · Bildschirmfoto · ▾ Aktionen",
   "tooltip.maximize": "Maximierte Ansicht",
   "tooltip.hide": "In Tray ausblenden",
   "tooltip.send": "Prompt senden",

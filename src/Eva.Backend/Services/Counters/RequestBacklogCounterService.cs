@@ -180,16 +180,20 @@ public sealed class RequestBacklogCounterService : BackgroundService
     /// the widget icon row (Wave 4-prep, CR 2026-12-25).
     ///
     /// Type set = the valid task-type directories that EXIST in the vault UNION the
-    /// collector-config seed defaults (Mails/Teams) — the widget gets stable keys on a
-    /// fresh vault too, and any externally registered type (Phase 11 JIRA adapters)
-    /// appears as soon as its folder does. Pure read, never throws for a missing
-    /// folder; an enumeration surprise degrades that type to 0 with a warning (the
-    /// endpoint shape stays stable for the icon row).
+    /// collector-config seed defaults (Mails/Teams/…) UNION the code-registered
+    /// types (<see cref="TaskTypeNames.Known"/>) — Wave 9 (§5.1/§16): the widget icon
+    /// row renders EVERY known type ALWAYS on a fresh vault (a missing folder is a 0
+    /// backlog, never a missing icon), and any externally registered type (Phase 11
+    /// JIRA adapters) appears as soon as its folder does. Pure read, never throws for
+    /// a missing folder; an enumeration surprise degrades that type to 0 with a warning
+    /// (the endpoint shape stays stable for the icon row).
     /// </summary>
     public IReadOnlyDictionary<string, int> CountAllBacklog()
     {
         var types = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var taskType in RequestCollectorConfigSeeder.SeededTaskTypes)
+            types.Add(taskType);
+        foreach (var taskType in TaskTypeNames.Known)
             types.Add(taskType);
 
         var root = Path.Combine(_store.RootPath, RequestVaultStore.RootDirectory);

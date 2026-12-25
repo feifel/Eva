@@ -792,6 +792,26 @@ try {
     record('counter-backlog', false, err.message);
 }
 
+// -- requests-counts-full-set (Wave 9, §5.1/§16): GET /api/requests/counts returns
+//    the FULL type union (code-registered TaskTypeNames.Known ∪ collector-seeder
+//    defaults ∪ present folders) — every known type renders ONE widget icon even on
+//    a fresh vault (missing folder = backlog 0, never a missing icon). ----------------
+try {
+    const counts = await getJson('/api/requests/counts');
+    const known = ['Voice', 'WikiDraft', 'TodoFollowUp', 'ToDo', 'WorkLogSubmission', 'ToBeDocumented'];
+    const seeded = ['Mails', 'Teams', 'JiraTickets', 'RoadmapReady', 'GitLab'];
+    const problems = [];
+    for (const t of [...known, ...seeded]) {
+        if (typeof counts?.[t] !== 'number' || counts[t] < 0)
+            problems.push(`${t}=${JSON.stringify(counts?.[t])} (expected non-negative int)`);
+    }
+    record('requests-counts-full-set', problems.length === 0, problems.length === 0
+        ? `GET /api/requests/counts → all ${known.length + seeded.length} known + seeded types present with non-negative backlog (widget icon row always complete, §5.1 Wave 9)`
+        : problems.join('; '));
+} catch (err) {
+    record('requests-counts-full-set', false, err.message);
+}
+
 // -- worklog-submission-e2e (Wave 6, §6.10/§16 row 1092; Wave 7a flip): the
 //    built-in daily collector — seeded manual worklog entry (+ Jira ticket) → the
 //    e2e-gated collect seam (force bypasses the hour gate, time-of-day independent)

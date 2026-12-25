@@ -9,6 +9,17 @@ Usage: widget_windows.py <shell-windows-pid> <out-dir> <base-url> <checks.ndjson
 
 EVA_QA_OPEN_BROWSER=1 also clicks "Maximized", which opens a tab in the default
 browser — opt-in because the harness cannot close that tab again.
+
+STALE-STATE NOTE (Wave 9, 2026-12-25): the chip-coordinate sections below (Talk,
+Screen/Partial attach, Rec/Audio toggles) target UI that Wave 4 REMOVED from the
+widget (§5.4: no Talk/Rec/Audio chips; §5.1 Wave 9: 2×2 grids, 400×280 default,
+min 380×240) — they have been stale since Wave 4 and need a full rewrite against
+the binding §5.1 sketch on the Windows work machine (unverifiable on the Linux
+dev box). New DIP geometry for that rewrite (§5.1 Wave 9, default 400×280):
+  ● (23,51) · 📷 (55,51) · 📎 (23,83) · + (55,83)   [capture 2×2]
+  ▷ (345,51) · ▾ (377,51) · ⚙ (377,83)             [right controls 2×2]
+  prompt centre (200,141) · window buttons row 0: ◎ (327,19) ✕ (353,19) □ (379,19)
+  (no minimize button — ✕ hides to tray; tray Quit is the only shutdown)
 """
 import ctypes
 import json
@@ -186,19 +197,20 @@ frameless = user32.GetWindowLongW(hwnd, -16) & WS_CAPTION != WS_CAPTION
 topmost = bool(user32.GetWindowLongW(hwnd, -20) & WS_EX_TOPMOST)
 record("widget-frameless-topmost", frameless and topmost, f"frameless={frameless} always-on-top={topmost}")
 awareness = user32.GetAwarenessFromDpiAwarenessContext(user32.GetWindowDpiAwarenessContext(hwnd))
-sized = abs(w - 380 * s) <= 2 and abs(h - 260 * s) <= 2
+# §5.1 Wave 9: default window 400×280 (min 380×240).
+sized = abs(w - 400 * s) <= 2 and abs(h - 280 * s) <= 2
 record("widget-dpi", awareness == 2 and sized,
-       f"DPI awareness={awareness} (2=per-monitor), scale={s:.2f}, size {w}x{h} vs expected {380 * s:.0f}x{260 * s:.0f}")
+       f"DPI awareness={awareness} (2=per-monitor), scale={s:.2f}, size {w}x{h} vs expected {400 * s:.0f}x{280 * s:.0f}")
 time.sleep(1.5)
 shot_check("widget-screenshot", hwnd, "widget-screenshot.png", "widget captured")
 
-# -- flyout (§5.1) ------------------------------------------------------------------
-click(hwnd, 100, 170)
+# -- flyout (§5.1) — Wave-9 geometry (STALE for the rest of this file, see header) ----
+click(hwnd, 200, 141)  # prompt text area centre (400×280 layout)
 for ch in "flyout probe":
     user32.PostMessageW(hwnd, WM_CHAR, ord(ch), 1)
     time.sleep(0.03)
 time.sleep(0.4)
-click(hwnd, 337, 170)
+click(hwnd, 345, 51)  # ▷ quick-chat (right 2×2 grid, top-left cell)
 
 
 def flyout_window():
@@ -387,7 +399,9 @@ def tray_icon():
     return None
 
 
-click(hwnd, 315, 32)  # ─
+click(hwnd, 315, 32)  # ─  (STALE: no minimize button since Wave 4 §5.1 — ✕ hides to
+                      #     tray; see the header note. Kept so the check still runs
+                      #     and fails loudly until the Windows rewrite.)
 minimized = wait(lambda: user32.IsIconic(W.HWND(hwnd)), 4)
 user32.ShowWindow(W.HWND(hwnd), 9)  # SW_RESTORE
 record("widget-minimize", minimized, f"minimize button → minimized={bool(minimized)}")
@@ -397,7 +411,7 @@ icon = tray_icon()
 record("tray-icon-registered", icon, "notification-area icon registered by the shell" if icon
        else "Shell_NotifyIconGetRect found no icon owned by the shell")
 
-click(hwnd, 346, 32)  # ✕
+click(hwnd, 353, 19)  # ✕ (Wave-9 geometry: row 0, right of ◎)
 hidden = wait(lambda: not user32.IsWindowVisible(W.HWND(hwnd)), 4)
 record("widget-close-to-tray", hidden, f"close button → window hidden={bool(hidden)}, process alive={bool(windows(False))}")
 

@@ -81,7 +81,13 @@
                 </span>
             }
 
-            @* §5.4 opt-in, default off; other participants' consent may be required. *@
+            @* §5.4 opt-in, default off; other participants' consent may be required.
+               Wave-9 QA verdict — NOT stale (kept deliberately): the setting rides the
+               SystemAudioOptIn consent file, which the LIVE Wave-4 capture services
+               consume — RecordingService (● record → audio attachment) and
+               BullseyeService (◎ ambient ring) both pass IncludeSystemAudio to the
+               capture seam. Only the old AudioTodoService (Audio→TODO) is dormant;
+               the setting itself is live (§16 Wave 9 note). *@
             <label class="todo-system-audio"
                    title="@Strings.Get(_systemAudioAvailable ? "todo.systemAudioHint" : "todo.systemAudioUnavailable")">
                 <input type="checkbox" id="include-system-audio" disabled="@(!_systemAudioAvailable)"

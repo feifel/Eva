@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using Avalonia;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -23,6 +24,16 @@ public partial class WidgetViewModel : ObservableObject
     /// <summary>
     /// Task type → glyph (presentation mapping; the icon set itself comes from
     /// GET /api/requests/counts — unknown keys render with the generic glyph).
+    /// Wave 9 (§5.1/§16): the map covers EVERY known type — the backend unions
+    /// <c>TaskTypeNames.Known</c> + the seeder defaults + the present folders, and the
+    /// widget renders one icon per returned key ALWAYS (green dot = backlog). Glyph
+    /// choices: §5.1's fixed set (✉ Mails, 💬 Teams, ◆ ToDo, ⎇ GitLab, 📕
+    /// WorkLogSubmission, ▦ ToBeDocumented) plus 🎫 JiraTickets / 🗺 RoadmapReady
+    /// (Wave 7a) / 🎙 Voice / 📝 WikiDraft / ◆ TodoFollowUp. The PRODUCER types
+    /// (Voice, WikiDraft, TodoFollowUp) render as icons too — §5.1 says "one icon per
+    /// request task type" and they DO surface in the Requests tab (fixed or dynamic
+    /// subtab), so a hidden icon would strand their deep links. TodoFollowUp shares
+    /// the ◆ todo-family glyph with ToDo deliberately (same domain, distinct backlog).
     /// </summary>
     private static readonly IReadOnlyDictionary<string, string> TaskTypeGlyphs = new Dictionary<string, string>
     {
@@ -46,6 +57,15 @@ public partial class WidgetViewModel : ObservableObject
         "Mails", "Teams", "ToDo", "TodoFollowUp", "Voice", "GitLab", "WorkLogSubmission",
         "ToBeDocumented", "RoadmapReady", "JiraTickets", "WikiDraft",
     ];
+
+    /// <summary>
+    /// Ink-heavy glyphs that sit ~2…2.5 px low in the 24 px icon cell (emoji/symbol
+    /// font metrics — measured, Wave-9 ui-review SHOULD-1): they get a 2 px optical
+    /// lift (negative top margin on the centered glyph). Everything else stays at
+    /// the accepted emoji floor (ui-review zoom-crop verdict 2026-12-25).
+    /// </summary>
+    private static readonly IReadOnlySet<string> InkHeavyGlyphs =
+        new HashSet<string> { "▦", "\U0001F3AB", "\U0001F5FA" }; // ToBeDocumented, JiraTickets, RoadmapReady
 
     /// <summary>The six fixed §5.3 prompts (key suffix — i18n per language).</summary>
     private static readonly IReadOnlyList<string> PromptKeys =
@@ -377,6 +397,10 @@ public partial class WidgetViewModel : ObservableObject
                 {
                     TaskType = taskType,
                     Glyph = TaskTypeGlyphs.GetValueOrDefault(taskType, "?"),
+                    GlyphNudgeMargin = InkHeavyGlyphs.Contains(
+                        TaskTypeGlyphs.GetValueOrDefault(taskType, "?"))
+                        ? new Thickness(0, -4, 0, 0) // 2 px optical lift (SHOULD-1)
+                        : default,
                     OpenCommand = new RelayCommand(() => _browser.Open(
                         _config.MaximizedViewUrl + "?taskType=" + Uri.EscapeDataString(taskType))),
                 };

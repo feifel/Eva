@@ -607,18 +607,23 @@ public static class RequestVocabulary
 public static class TaskTypeNames
 {
     /// <summary>
-    /// The CODE-REGISTERED task types Eva itself produces (Phase 10D-2a producers +
+    /// The CODE-REGISTERED task types Eva itself knows (Phase 10D-2a producers +
     /// Wave 6): <c>Voice</c> (audio→TODO extraction, §5.4), <c>WikiDraft</c> (the
     /// template-3 wiki draft flow, §5.5), <c>TodoFollowUp</c> (the ≥1-proposal-per-todo
-    /// guarantee, §5.5) and <c>WorkLogSubmission</c> (the built-in daily worklog
-    /// collector, §6.10/§16). The registry is the canonical name list for these internal
-    /// producers — it is NOT an allow-list gate: <see cref="EnsureValid"/> stays
+    /// guarantee, §5.5), <c>WorkLogSubmission</c> (the built-in daily worklog
+    /// collector, §6.10/§16) and <c>ToBeDocumented</c> (the manual-intake documentation
+    /// contract, §16 Wave 6 — skill-scoped, no collector). The registry is the canonical
+    /// name list for these internal types AND the §5.1 icon-set anchor: the backlog
+    /// counter (<see cref="Counters.RequestBacklogCounterService"/>'s CountAllBacklog)
+    /// unions it with the collector-seeder defaults and the physically present folders
+    /// so the widget renders EVERY known type as an icon on a fresh vault (Wave 9,
+    /// §5.1/§16). It is NOT an allow-list gate: <see cref="EnsureValid"/> stays
     /// format-only because external/config-driven adapters (Phase 10E/11 — JIRA etc.)
     /// and manual intake register their own PascalCase types at runtime ("no-code"
     /// criterion per §6.10 applies to the config adapters, not to these).
     /// </summary>
     public static readonly IReadOnlyList<string> Known =
-        ["Voice", "WikiDraft", "TodoFollowUp", "ToDo", "WorkLogSubmission"];
+        ["Voice", "WikiDraft", "TodoFollowUp", "ToDo", "WorkLogSubmission", "ToBeDocumented"];
 
     /// <summary>True when <paramref name="taskType"/> is one of the registered
     /// producer types (exact, case-sensitive match).</summary>

@@ -86,6 +86,53 @@ public sealed class RequestBacklogCounterTests : IDisposable
         Assert.False(cached["mail"].Stale);
     }
 
+    // -- Wave 9 (§5.1/§16): CountAllBacklog is the FULL type union -------------------------------------
+
+    [Fact]
+    public void CountAllBacklog_FreshVault_ReturnsTheFullTypeUnion()
+    {
+        var service = Build();
+
+        var counts = service.CountAllBacklog();
+
+        // The code-registered types are ALWAYS reported — a missing folder is a 0
+        // backlog, never a missing icon (the §5.1 icon row renders every known type
+        // on a fresh vault; an empty icon row is a bug, §16 Wave 9).
+        foreach (var taskType in TaskTypeNames.Known)
+            Assert.Contains(taskType, counts.Keys);
+
+        // …and so are the collector-seeder defaults (graph + Wave 7a jira/gitlab).
+        foreach (var taskType in RequestCollectorConfigSeeder.SeededTaskTypes)
+            Assert.Contains(taskType, counts.Keys);
+
+        // Nothing else sneaks in on a fresh vault: registry ∪ seeder, exactly.
+        var expected = TaskTypeNames.Known
+            .Concat(RequestCollectorConfigSeeder.SeededTaskTypes)
+            .ToHashSet(StringComparer.Ordinal);
+        Assert.Equal(expected, counts.Keys.ToHashSet(StringComparer.Ordinal));
+
+        // Every count is an honest 0 (no folders exist yet).
+        Assert.All(counts.Values, v => Assert.Equal(0, v));
+    }
+
+    [Fact]
+    public void CountAllBacklog_PresentFolder_JoinsTheUnion()
+    {
+        var service = Build();
+        WritePointer("CustomType", RequestVaultStore.RequestedFolder,
+            "2026-12-24-00001" + RequestVaultStore.PointerExtension);
+
+        var counts = service.CountAllBacklog();
+
+        // An externally registered type appears with its real backlog…
+        Assert.Equal(1, counts["CustomType"]);
+        // …while the union stays complete (present folders ADD, never replace).
+        foreach (var taskType in TaskTypeNames.Known)
+            Assert.Contains(taskType, counts.Keys);
+        foreach (var taskType in RequestCollectorConfigSeeder.SeededTaskTypes)
+            Assert.Contains(taskType, counts.Keys);
+    }
+
     [Fact]
     public async Task Backlog_ExcludesFailedQuarantineAndForeignFiles()
     {

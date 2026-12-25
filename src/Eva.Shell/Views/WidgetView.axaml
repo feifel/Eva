@@ -4,7 +4,7 @@
         x:Class="Eva.Shell.Views.WidgetView"
         x:DataType="vm:WidgetViewModel"
         Title="{Binding AppTitle}"
-        Width="430" Height="310"
+        Width="400" Height="280"
         MinWidth="380" MinHeight="240"
         Topmost="True"
         CanResize="True"
@@ -15,45 +15,57 @@
         FontFamily="Inter"
         FontSize="12">
 
-  <!-- §5.1 Wave-4 layout (the ASCII sketch is binding):
-       Row 0 — request-type icons (green dot = §5.6 backlog) · ◎ bullseye · ✕ hide-to-tray · □ maximized
-       Row 1 — capture column (● record / 📷 screenshot / 📎 attachments / + add)
-               + multi-line prompt (grows with the window) + ▷ quick chat · ▾ actions · ⚙ settings
+  <!-- §5.1 Wave-9 layout (the ASCII sketch is binding; Wave 9 restores its 2×2 grids
+       and compacts the metrics):
+       Row 0 — request-type icons (ALWAYS the full set, §5.1/§16 Wave 9; green dot =
+               §5.6 backlog) · ◎ bullseye · ✕ hide-to-tray · □ maximized
+       Row 1 — capture column 2×2 (● 📷 / 📎 +) + multi-line prompt (grows with the
+               window) + right controls 2×2 (▷ ▾ / ⚙ — ⚙ on the second row)
        Row 2 — reserved hint strip + resize grip (§5.1: resizable — the prompt grows).
        Frameless, always-on-top, dark; drag anywhere that is not an interactive control;
        the bottom-right grip resizes. The Talk button is GONE (§5.4: voice input flows
        record → attachment → actions). Popups are in-widget overlay cards (deterministic
-       on this WM stack — no overlay-layer/placement quirks; click the dim layer to close). -->
+       on this WM stack — no overlay-layer/placement quirks; click the dim layer to
+       close); the ▾ actions dropdown shows ALL actions without a scrollbar at the
+       default AND minimum window size (§5.1 Wave 9) — scroll fallback only for the
+       unbounded lists (📎 attachments, cache picker). -->
   <Border Classes="widget-root" CornerRadius="10"
           ToolTip.Tip="{Binding VersionText}"
           Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
     <Grid>
 
       <!-- ============ main content ============ -->
-      <Grid RowDefinitions="Auto,*,Auto" Margin="12,10,12,8">
+      <Grid RowDefinitions="Auto,*,Auto" Margin="8,6,8,6">
 
-        <!-- Row 0 — request-type icon row (§5.1/§5.6) + window controls.
-             Icons are DATA-DRIVEN from GET /api/requests/counts; the green dot is the
-             backlog signal (no count number is rendered — §5.6). Click → the maximized
-             Requests tab filtered to that type. -->
+        <!-- Row 0 — request-type icon row (§5.1/§5.6). Icons are DATA-DRIVEN from
+             GET /api/requests/counts — the backend unions the code-registered types
+             (TaskTypeNames.Known), the seeder defaults and the present folders, so
+             EVERY known type renders ALWAYS (Wave 9 §16: an empty icon row on a fresh
+             vault is a bug); the green dot is the only backlog signal (no count
+             number — §5.6). Click → the maximized Requests tab filtered to that type.
+             24×24 (not 28): the full 11-icon set + window controls must fit one row
+             at the 380 minimum width (11×24 + 10×1 spacing = 274 ≤ 280 available). -->
         <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="6"
               VerticalAlignment="Center">
           <ItemsControl ItemsSource="{Binding RequestIcons}" VerticalAlignment="Center">
             <ItemsControl.ItemsPanel>
               <ItemsPanelTemplate>
-                <StackPanel Orientation="Horizontal" Spacing="4"/>
+                <StackPanel Orientation="Horizontal" Spacing="1"/>
               </ItemsPanelTemplate>
             </ItemsControl.ItemsPanel>
             <ItemsControl.ItemTemplate>
               <DataTemplate DataType="vm:RequestIconViewModel">
                 <Button Classes="type-icon" Command="{Binding OpenCommand}"
-                        ToolTip.Tip="{Binding TaskType}" Width="30" Height="28">
+                        ToolTip.Tip="{Binding TaskType}" Width="24" Height="24">
                   <Grid>
-                    <TextBlock Text="{Binding Glyph}" FontSize="14"
+                    <!-- GlyphNudgeMargin: the optical lift for the ink-heavy glyphs
+                         (Wave-9 ui-review SHOULD-1); default 0 = no nudge. -->
+                    <TextBlock Text="{Binding Glyph}" FontSize="13" LineHeight="15"
+                               Margin="{Binding GlyphNudgeMargin}"
                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    <Ellipse Width="7" Height="7" Fill="#5BD47A"
+                    <Ellipse Width="6" Height="6" Fill="#5BD47A"
                              HorizontalAlignment="Right" VerticalAlignment="Top"
-                             Margin="0,2,3,0" IsVisible="{Binding HasBacklog}"/>
+                             Margin="0,1,1,0" IsVisible="{Binding HasBacklog}"/>
                   </Grid>
                 </Button>
               </DataTemplate>
@@ -78,39 +90,52 @@
           </StackPanel>
         </Grid>
 
-        <!-- Row 1 — capture column + multi-line prompt + ▷ ▾ ⚙. -->
-        <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8"
-              Margin="0,8,0,0" VerticalAlignment="Stretch">
+        <!-- Row 1 — capture column (2×2) + multi-line prompt + right controls (2×2).
+             Both grids follow the binding §5.1 sketch (Wave 9: the Wave-4 1×4/1×3
+             vertical stacks were a deviation from it). -->
+        <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6"
+              Margin="0,6,0,0" VerticalAlignment="Stretch">
 
-          <!-- Capture column (§5.1/§5.2). ● record flips to the red live state with the
-               backend-reported elapsed; 📎 carries the count overlay; + opens the add menu. -->
-          <StackPanel Grid.Column="0" Spacing="6" VerticalAlignment="Top">
-            <Button x:Name="RecordButton" Classes="capture-btn"
+          <!-- Capture column (§5.1/§5.2) — 2×2: ● 📷 / 📎 +. ● record flips to the
+               red live state with the backend-reported elapsed; 📎 carries the count
+               overlay; + opens the add menu. -->
+          <Grid Grid.Column="0" ColumnDefinitions="Auto,Auto" RowDefinitions="Auto,Auto"
+                ColumnSpacing="4" RowSpacing="4" VerticalAlignment="Top">
+            <Button x:Name="RecordButton" Grid.Row="0" Grid.Column="0"
+                    Classes="capture-btn"
                     Command="{Binding ToggleRecordCommand}"
-                    ToolTip.Tip="{Binding TooltipRecord}" Width="30" Height="30">
+                    ToolTip.Tip="{Binding TooltipRecord}" Width="28" Height="28">
               <TextBlock Text="{Binding RecordLabel}" FontSize="12" FontWeight="SemiBold"
                          HorizontalAlignment="Center" VerticalAlignment="Center"
                          TextAlignment="Center"/>
             </Button>
-            <Button Classes="capture-btn" Command="{Binding TakeScreenshotCommand}"
-                    ToolTip.Tip="{Binding TooltipScreenshot}" Width="30" Height="30"
-                    Content="📷" FontSize="13"/>
-            <Button Classes="capture-btn" Command="{Binding ToggleAttachmentsCommand}"
-                    ToolTip.Tip="{Binding TooltipAttachments}" Width="30" Height="30">
+            <Button Grid.Row="0" Grid.Column="1"
+                    Classes="capture-btn" Command="{Binding TakeScreenshotCommand}"
+                    ToolTip.Tip="{Binding TooltipScreenshot}" Width="28" Height="28">
+              <TextBlock Text="📷" FontSize="13" LineHeight="15"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Button>
+            <Button Grid.Row="1" Grid.Column="0"
+                    Classes="capture-btn" Command="{Binding ToggleAttachmentsCommand}"
+                    ToolTip.Tip="{Binding TooltipAttachments}" Width="28" Height="28">
               <Grid>
-                <TextBlock Text="📎" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <TextBlock Text="📎" FontSize="13" LineHeight="15"
+                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 <Border Classes="count-badge" IsVisible="{Binding HasAttachments}"
                         HorizontalAlignment="Right" VerticalAlignment="Top"
-                        Margin="0,1,1,0" Width="13" Height="13" CornerRadius="7">
+                        Margin="0,1,1,0" Width="12" Height="12" CornerRadius="6">
                   <TextBlock Text="{Binding AttachmentCountLabel}" FontSize="8" Foreground="#FFFFFF"
                              HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
               </Grid>
             </Button>
-            <Button Classes="capture-btn" Command="{Binding ToggleAddMenuCommand}"
-                    ToolTip.Tip="{Binding TooltipAdd}" Width="30" Height="30"
-                    Content="+" FontSize="15" FontWeight="SemiBold"/>
-          </StackPanel>
+            <Button Grid.Row="1" Grid.Column="1"
+                    Classes="capture-btn" Command="{Binding ToggleAddMenuCommand}"
+                    ToolTip.Tip="{Binding TooltipAdd}" Width="28" Height="28">
+              <TextBlock Text="+" FontSize="15" FontWeight="SemiBold" LineHeight="15"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Button>
+          </Grid>
 
           <!-- Prompt text area (§5.1): multi-line, GROWS with the window; attachments ride
                along as RAM ids (§5.2). -->
@@ -121,25 +146,38 @@
                    TextWrapping="Wrap"
                    HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
 
-          <!-- Right controls: ▷ quick chat (flyout response) · ▾ actions (§5.2) · ⚙ settings. -->
-          <StackPanel Grid.Column="2" Spacing="6" VerticalAlignment="Top">
-            <Button Classes="send-round" Command="{Binding QuickSendCommand}"
+          <!-- Right controls (§5.1 sketch) — 2×2: ▷ ▾ / ⚙ (⚙ on the second row, right
+               column). ▷ quick chat (flyout response) · ▾ actions (§5.2) · ⚙ settings. -->
+          <Grid Grid.Column="2" ColumnDefinitions="Auto,Auto" RowDefinitions="Auto,Auto"
+                ColumnSpacing="4" RowSpacing="4" VerticalAlignment="Top">
+            <Button Grid.Row="0" Grid.Column="0"
+                    Classes="send-round" Command="{Binding QuickSendCommand}"
                     IsEnabled="{Binding !IsBusy}" ToolTip.Tip="{Binding TooltipSend}"
-                    Width="30" Height="30" Content="▷" FontSize="13"/>
-            <Button Classes="capture-btn" Command="{Binding ToggleActionsCommand}"
-                    ToolTip.Tip="{Binding ActionsTitle}" Width="30" Height="30"
-                    Content="▾" FontSize="13"/>
-            <Button Classes="capture-btn" Command="{Binding ToggleSettingsCommand}"
-                    ToolTip.Tip="{Binding SettingsTitle}" Width="30" Height="30"
-                    Content="⚙" FontSize="13"/>
-          </StackPanel>
+                    Width="28" Height="28">
+              <TextBlock Text="▷" FontSize="12" LineHeight="14"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Button>
+            <Button Grid.Row="0" Grid.Column="1"
+                    Classes="capture-btn" Command="{Binding ToggleActionsCommand}"
+                    ToolTip.Tip="{Binding ActionsTitle}" Width="28" Height="28">
+              <TextBlock Text="▾" FontSize="13" LineHeight="15"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Button>
+            <Button Grid.Row="1" Grid.Column="1"
+                    Classes="capture-btn" Command="{Binding ToggleSettingsCommand}"
+                    ToolTip.Tip="{Binding SettingsTitle}" Width="28" Height="28">
+              <TextBlock Text="⚙" FontSize="13" LineHeight="15"
+                         HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Button>
+          </Grid>
         </Grid>
 
         <!-- Row 2 — reserved hint strip (fixed height = no-jump property, carried over
-             from the Phase-3 polish) + resize grip (§5.1 resizable). -->
-        <StackPanel Grid.Row="2" Spacing="2">
+             from the Phase-3 polish; Wave 9 compact: 14 px) + resize grip (§5.1
+             resizable). -->
+        <StackPanel Grid.Row="2" Spacing="1">
           <Separator Classes="hsep"/>
-          <Grid Height="15">
+          <Grid Height="14">
             <TextBlock x:Name="HintBlock" Text="{Binding HintText}"
                        Classes="status-voice"
                        HorizontalAlignment="Left" VerticalAlignment="Center"
@@ -155,10 +193,14 @@
                        TextTrimming="CharacterEllipsis"
                        IsVisible="{Binding ShowIdleHint}"/>
           </Grid>
-          <Grid Height="10">
+          <Grid Height="8">
             <Border x:Name="ResizeGrip" Classes="resize-grip"
-                    HorizontalAlignment="Right" Width="14" Height="10">
-              <Path Data="M13,2 L3,12 M13,7 L8,12" Stroke="#7A7E8C" StrokeThickness="1.4"/>
+                    HorizontalAlignment="Right" Width="14" Height="8">
+              <!-- 3-dot corner cluster (§5.1: the ONLY resize affordance on a
+                   frameless window — Wave-9 ui-review SHOULD-2: 1.4 px #7A7E8C
+                   was near-invisible; 2 px #9AA0B4 dots, same compact strip). -->
+              <Path Data="M12,6 L12.1,6.1 M8,4 L8.1,4.1 M4,2 L4.1,2.1"
+                    Stroke="#9AA0B4" StrokeThickness="2" StrokeLineCap="Round"/>
             </Border>
           </Grid>
         </StackPanel>
@@ -172,11 +214,13 @@
         <Button Classes="popup-dim" Command="{Binding ClosePopupsCommand}"/>
 
         <!-- 📎 attachments popup: metadata-only rows (kind/source/age/size + remove).
-             No inline previews — metadata chips keep the §6.1 privacy discipline airtight. -->
+             No inline previews — metadata chips keep the §6.1 privacy discipline airtight.
+             UNBOUNDED list → the scroll fallback is allowed here (§5.1 Wave 9: natural
+             height only for the bounded ▾ actions dropdown). -->
         <Border Classes="popup-card" IsVisible="{Binding IsAttachmentsOpen}"
                 HorizontalAlignment="Left" VerticalAlignment="Center"
                 Margin="50,0,0,0" MaxWidth="300">
-          <StackPanel Spacing="6" MinWidth="230">
+          <StackPanel Spacing="4" MinWidth="230">
             <Grid>
               <TextBlock Text="{Binding AttachmentsTitle}" Classes="popup-title"/>
               <Button Classes="popup-close" Command="{Binding CloseAttachmentsCommand}" Content="✕"
@@ -184,48 +228,54 @@
             </Grid>
             <TextBlock Text="{Binding AttachmentsEmptyLabel}" Classes="popup-empty"
                        IsVisible="{Binding HasNoAttachments}"/>
-            <ItemsControl ItemsSource="{Binding Attachments}" MaxHeight="190">
-              <ItemsControl.ItemTemplate>
-                <DataTemplate DataType="vm:AttachmentItemViewModel">
-                  <Grid ColumnDefinitions="*,Auto" Margin="0,2" ColumnSpacing="6">
-                    <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
-                               TextTrimming="CharacterEllipsis"/>
-                    <Button Grid.Column="1" Classes="popup-remove"
-                            Command="{Binding RemoveCommand}"
-                            ToolTip.Tip="{Binding RemoveTooltip}" Content="✕"/>
-                  </Grid>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
+            <ScrollViewer MaxHeight="168" HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+              <ItemsControl ItemsSource="{Binding Attachments}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate DataType="vm:AttachmentItemViewModel">
+                    <Grid ColumnDefinitions="*,Auto" Height="22" ColumnSpacing="6">
+                      <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis"/>
+                      <Button Grid.Column="1" Classes="popup-remove"
+                              Command="{Binding RemoveCommand}"
+                              ToolTip.Tip="{Binding RemoveTooltip}" Content="✕"/>
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
           </StackPanel>
         </Border>
 
         <!-- + add menu (§5.2): clipboard text · cache screenshots · cache audio · prompts. -->
         <Border Classes="popup-card" IsVisible="{Binding IsAddMenuOpen}"
                 HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="50,0,0,46">
-          <StackPanel Spacing="2" MinWidth="190">
-            <Button Classes="menu-item" Command="{Binding AddClipboardTextCommand}"
+          <StackPanel Spacing="1" MinWidth="190">
+            <Button Classes="menu-item menu-compact" Command="{Binding AddClipboardTextCommand}"
                     Content="{Binding AddClipboardLabel}"/>
-            <Button Classes="menu-item" Command="{Binding OpenCacheCommand}" CommandParameter="image"
+            <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="image"
                     Content="{Binding AddScreenshotsLabel}"/>
-            <Button Classes="menu-item" Command="{Binding OpenCacheCommand}" CommandParameter="audio"
+            <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="audio"
                     Content="{Binding AddAudioLabel}"/>
-            <Button Classes="menu-item" Command="{Binding OpenPromptsCommand}"
+            <Button Classes="menu-item menu-compact" Command="{Binding OpenPromptsCommand}"
                     Content="{Binding AddPromptsLabel}"/>
           </StackPanel>
         </Border>
 
-        <!-- §5.3 fixed prompt list — inserted into the prompt area; user edits before send. -->
+        <!-- §5.3 fixed prompt list — inserted into the prompt area; user edits before
+             send. BOUNDED (six fixed items) → no scroll fallback (§5.1 Wave 9); the
+             rows wrap when a long DE prompt needs it, MaxHeight is a pathological-
+             locale safety valve only (EN+DE fit the 240 minimum). -->
         <Border Classes="popup-card" IsVisible="{Binding IsPromptsOpen}"
                 HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="50,0,0,46"
                 MaxWidth="280">
-          <StackPanel Spacing="2" MinWidth="230">
+          <StackPanel Spacing="1" MinWidth="230">
             <Grid>
               <TextBlock Text="{Binding AddPromptsLabel}" Classes="popup-title"/>
               <Button Classes="popup-close" Command="{Binding ClosePromptsCommand}" Content="✕"
                       HorizontalAlignment="Right"/>
             </Grid>
-            <ItemsControl ItemsSource="{Binding Prompts}" MaxHeight="200">
+            <ItemsControl ItemsSource="{Binding Prompts}" MaxHeight="226">
               <ItemsControl.ItemTemplate>
                 <DataTemplate DataType="vm:PromptItemViewModel">
                   <Button Classes="menu-item"
@@ -239,38 +289,36 @@
           </StackPanel>
         </Border>
 
-        <!-- ▾ actions dropdown (§5.2). The item list scrolls inside a bounded height so
-             no action becomes unreachable at the minimum window size (ui-review
-             MUST-FIX: the top-anchored card clipped "Pick from cache" at 380×240). -->
+        <!-- ▾ actions dropdown (§5.2) — ALL 8 actions at NATURAL card height, NO
+             scrollbar at the default AND minimum window size (§5.1 Wave 9; the Wave-4
+             MaxHeight=165 + ScrollViewer was the deviation). Compact 23 px rows
+             (menu-compact) + tightened card padding: 8×23 + 7×1 spacing + title +
+             padding ≈ 224 px ≤ 240 minimum height. The scroll fallback stays ONLY for
+             the unbounded lists (📎 attachments, cache picker). -->
         <Border Classes="popup-card" IsVisible="{Binding IsActionsOpen}"
                 HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0">
-          <StackPanel Spacing="2" MinWidth="200">
+          <StackPanel Spacing="1" MinWidth="200">
             <Grid>
               <TextBlock Text="{Binding ActionsTitle}" Classes="popup-title"/>
               <Button Classes="popup-close" Command="{Binding CloseActionsCommand}" Content="✕"
                       HorizontalAlignment="Right"/>
             </Grid>
-            <ScrollViewer MaxHeight="165" HorizontalScrollBarVisibility="Disabled"
-                          VerticalScrollBarVisibility="Auto">
-              <StackPanel Spacing="2">
-                <Button Classes="menu-item" Command="{Binding SendToNewChatCommand}"
-                        Content="{Binding ActionNewChatLabel}"/>
-                <Button Classes="menu-item" Command="{Binding QuickSendCommand}"
-                        Content="{Binding ActionQuickChatLabel}"/>
-                <Button Classes="menu-item" Command="{Binding AddToTodoCommand}"
-                        Content="{Binding ActionTodoLabel}"/>
-                <Button Classes="menu-item" Command="{Binding OpenWorklogConfirmCommand}"
-                        Content="{Binding ActionWorklogLabel}"/>
-                <Button Classes="menu-item" Command="{Binding RefineCommand}"
-                        Content="{Binding ActionRefineLabel}"/>
-                <Button Classes="menu-item" Command="{Binding SpeakCommand}" CommandParameter="de"
-                        Content="{Binding ActionSpeakDeLabel}"/>
-                <Button Classes="menu-item" Command="{Binding SpeakCommand}" CommandParameter="en"
-                        Content="{Binding ActionSpeakEnLabel}"/>
-                <Button Classes="menu-item" Command="{Binding OpenCacheCommand}" CommandParameter="{x:Null}"
-                        Content="{Binding ActionPickCacheLabel}"/>
-              </StackPanel>
-            </ScrollViewer>
+            <Button Classes="menu-item menu-compact" Command="{Binding SendToNewChatCommand}"
+                    Content="{Binding ActionNewChatLabel}"/>
+            <Button Classes="menu-item menu-compact" Command="{Binding QuickSendCommand}"
+                    Content="{Binding ActionQuickChatLabel}"/>
+            <Button Classes="menu-item menu-compact" Command="{Binding AddToTodoCommand}"
+                    Content="{Binding ActionTodoLabel}"/>
+            <Button Classes="menu-item menu-compact" Command="{Binding OpenWorklogConfirmCommand}"
+                    Content="{Binding ActionWorklogLabel}"/>
+            <Button Classes="menu-item menu-compact" Command="{Binding RefineCommand}"
+                    Content="{Binding ActionRefineLabel}"/>
+            <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="de"
+                    Content="{Binding ActionSpeakDeLabel}"/>
+            <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="en"
+                    Content="{Binding ActionSpeakEnLabel}"/>
+            <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="{x:Null}"
+                    Content="{Binding ActionPickCacheLabel}"/>
           </StackPanel>
         </Border>
 
@@ -288,10 +336,11 @@
           </StackPanel>
         </Border>
 
-        <!-- ◎ cache picker ("Pick from cache" / + menu cache entries). -->
+        <!-- ◎ cache picker ("Pick from cache" / + menu cache entries). UNBOUNDED list
+             (ring buffers) → the scroll fallback is allowed here (§5.1 Wave 9). -->
         <Border Classes="popup-card" IsVisible="{Binding IsCacheOpen}"
                 HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
-          <StackPanel Spacing="6" MinWidth="270">
+          <StackPanel Spacing="4" MinWidth="270">
             <Grid>
               <TextBlock Text="{Binding CacheTitle}" Classes="popup-title"/>
               <Button Classes="popup-close" Command="{Binding CloseCacheCommand}" Content="✕"
@@ -299,18 +348,21 @@
             </Grid>
             <TextBlock Text="{Binding CacheEmptyLabel}" Classes="popup-empty"
                        IsVisible="{Binding HasNoCacheRows}"/>
-            <ItemsControl ItemsSource="{Binding BullseyeCacheRows}" MaxHeight="190">
-              <ItemsControl.ItemTemplate>
-                <DataTemplate DataType="vm:BullseyeCacheRowViewModel">
-                  <Grid ColumnDefinitions="*,Auto" Margin="0,2" ColumnSpacing="6">
-                    <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
-                               TextTrimming="CharacterEllipsis"/>
-                    <Button Grid.Column="1" Classes="popup-pick" Command="{Binding PickCommand}"
-                            ToolTip.Tip="{Binding PickTooltip}" Content="＋"/>
-                  </Grid>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
+            <ScrollViewer MaxHeight="168" HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+              <ItemsControl ItemsSource="{Binding BullseyeCacheRows}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate DataType="vm:BullseyeCacheRowViewModel">
+                    <Grid ColumnDefinitions="*,Auto" Height="22" ColumnSpacing="6">
+                      <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis"/>
+                      <Button Grid.Column="1" Classes="popup-pick" Command="{Binding PickCommand}"
+                              ToolTip.Tip="{Binding PickTooltip}" Content="＋"/>
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
           </StackPanel>
         </Border>
 
@@ -362,11 +414,11 @@
       <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#9AA0B4"/>
-      <Setter Property="Width" Value="26"/>
-      <Setter Property="Height" Value="22"/>
+      <Setter Property="Width" Value="24"/>
+      <Setter Property="Height" Value="20"/>
       <Setter Property="CornerRadius" Value="4"/>
       <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontSize" Value="10"/>
       <Setter Property="Cursor" Value="Hand"/>
     </Style>
     <Style Selector="Button.window-btn:pointerover /template/ ContentPresenter">
@@ -377,7 +429,8 @@
       <Setter Property="Background" Value="#B3454E"/>
     </Style>
 
-    <!-- Capture column + right controls: square 30 px icon buttons. -->
+    <!-- Capture column + right controls: square 28 px icon buttons (§5.1 Wave 9
+         compactness metric). -->
     <Style Selector="Button.capture-btn">
       <Setter Property="Background" Value="#262A3A"/>
       <Setter Property="BorderBrush" Value="Transparent"/>
@@ -416,7 +469,7 @@
       <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="CornerRadius" Value="15"/>
+      <Setter Property="CornerRadius" Value="14"/>
       <Setter Property="Padding" Value="0"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Cursor" Value="Hand"/>
@@ -508,7 +561,7 @@
       <Setter Property="BorderBrush" Value="#3D4258"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="CornerRadius" Value="8"/>
-      <Setter Property="Padding" Value="10,8"/>
+      <Setter Property="Padding" Value="8,6"/>
       <Setter Property="BoxShadow" Value="0 4 14 0 #66000000"/>
     </Style>
 
@@ -547,10 +600,10 @@
       <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#9AA0B4"/>
-      <Setter Property="Width" Value="18"/>
-      <Setter Property="Height" Value="18"/>
+      <Setter Property="Width" Value="16"/>
+      <Setter Property="Height" Value="16"/>
       <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="FontSize" Value="9"/>
       <Setter Property="CornerRadius" Value="4"/>
       <Setter Property="Cursor" Value="Hand"/>
     </Style>
@@ -564,10 +617,10 @@
       <Setter Property="BorderBrush" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="Width" Value="20"/>
-      <Setter Property="Height" Value="18"/>
+      <Setter Property="Width" Value="18"/>
+      <Setter Property="Height" Value="16"/>
       <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="FontSize" Value="9"/>
       <Setter Property="CornerRadius" Value="4"/>
       <Setter Property="Cursor" Value="Hand"/>
     </Style>
@@ -582,7 +635,7 @@
       <Setter Property="Foreground" Value="#D6D9E4"/>
       <Setter Property="HorizontalAlignment" Value="Stretch"/>
       <Setter Property="HorizontalContentAlignment" Value="Left"/>
-      <Setter Property="Padding" Value="8,5"/>
+      <Setter Property="Padding" Value="8,3"/>
       <Setter Property="FontSize" Value="11"/>
       <Setter Property="CornerRadius" Value="5"/>
       <Setter Property="Cursor" Value="Hand"/>
@@ -590,6 +643,14 @@
     <Style Selector="Button.menu-item:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#303549"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <!-- Compact fixed-height menu rows (~24 px per §5.1 Wave 9) for the BOUNDED
+         dropdowns (▾ actions, + add menu) — the ▾ actions card fits ALL 8 actions
+         without a scrollbar at the 380×240 minimum. Wrapping lists (the §5.3 prompt
+         rows) keep the natural-height menu-item. -->
+    <Style Selector="Button.menu-compact">
+      <Setter Property="Height" Value="23"/>
     </Style>
 
     <!-- Worklog-confirm popup buttons (chip / send carry the established looks). -->

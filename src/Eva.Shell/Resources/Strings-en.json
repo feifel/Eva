@@ -6,7 +6,7 @@
   "tray.quit": "Quit",
   "prompt.placeholder": "Ask anything…",
   "status.offline": "offline — last known state",
-  "hint.idle": "● Record · Screenshot · ▾ Actions",
+  "hint.idle": "Idle — ● Record · Screenshot · ▾ Actions",
   "tooltip.maximize": "Maximized view",
   "tooltip.hide": "Hide to tray",
   "tooltip.send": "Send prompt",
