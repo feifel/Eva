@@ -26,7 +26,17 @@ internal sealed class TodoTestRig : IDisposable
     public TodoRepository Repository { get; }
     public EvaEventHub Hub { get; } = new();
     public TodoVaultService VaultService { get; }
-    public TodoService Service { get; }
+
+    /// <summary>The LEGACY todo service — kept for the classes that still consume it
+    /// (TodoMigrationService's read path, the legacy-class unit tests) and as the
+    /// interim action-store for the migration tests. Production never uses it: the
+    /// todo surface IS <see cref="Service"/> (the Wave 5a facade, §16).</summary>
+    public TodoService LegacyService { get; }
+
+    /// <summary>Wave 5a (§16): the production todo surface — the wire-stable
+    /// <see cref="TodoRequestFacade"/> over the request pipeline (todos ARE ToDo
+    /// requests). The rig mirrors production DI here.</summary>
+    public TodoRequestFacade Service { get; private set; } = null!;
 
     // -- wiki domain (the wiki.create_entry handler writes accepted entries, decision
     // 10D-2a-1) — minimal wiring: real vault service + repository + the rig's hub, no
@@ -58,6 +68,11 @@ internal sealed class TodoTestRig : IDisposable
     public SkillVaultSeeder Seeder { get; private set; } = null!;
     public RequestExecutorService RequestExecutor { get; private set; } = null!;
 
+    /// <summary>Wave 5a (§16): the direct single-action execution seam (chat
+    /// confirmation + reminder sweep) — executes ONE proposed action of a ToDo
+    /// request WITHOUT moving the request's stage.</summary>
+    public RequestActionExecutionService RequestExecution { get; private set; } = null!;
+
     /// <summary>Controlled clock — the rig's "now" (defaults to real UTC now).</summary>
     public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
 
@@ -80,7 +95,7 @@ internal sealed class TodoTestRig : IDisposable
 
         VaultService = new TodoVaultService(Vault, Repository,
             beforeDurableWrite: (path, ct) => BeforeDurableWrite?.Invoke(path, ct) ?? Task.CompletedTask);
-        Service = new TodoService(VaultService, Repository, Hub, clock: () => Now);
+        LegacyService = new TodoService(VaultService, Repository, Hub, clock: () => Now);
 
         // Wiki domain — the wiki.create_entry handler writes accepted entries through
         // this service (decision 10D-2a-1); real vault service + repository + rig hub,
@@ -97,6 +112,18 @@ internal sealed class TodoTestRig : IDisposable
             new RequestOptions(), clock: () => Now);
         Discovery = new SkillDiscoveryService(Vault);
         Seeder = new SkillVaultSeeder(Vault);
+        // Wave 5a: production seeds the default skill contracts at startup — the rig
+        // mirrors that here so the handler-resolution path (discovery → implementedBy)
+        // works for every execution leg without per-test seeding.
+        Seeder.SeedDefaultsAsync().GetAwaiter().GetResult();
+
+        // Wave 5a (§16): the production todo surface — built AFTER the request pipeline
+        // (it IS a facade over it). Every producer/handler/test below wires the FACADE.
+        // The legacy vault + hub ride along (production DI parity, review MAJOR-1):
+        // the facade's legacy action-outcome writes route to this vault's durable RMW
+        // (migration-failed/skipped todos keep their todos/ file + cache rows).
+        Service = new TodoRequestFacade(Requests, RequestRepository,
+            todoVault: VaultService, events: Hub);
 
         // Action pipeline — same wiring as production DI, but every platform seam is a
         // fake and the LLM is the configurable stub (proposal tests swap ResponseText).
@@ -115,9 +142,17 @@ internal sealed class TodoTestRig : IDisposable
         RequestExecutor = new RequestExecutorService(RequestStore, Requests, Discovery, Registry,
             clock: () => Now, delay: (_, _) => Task.CompletedTask);
 
+        // Wave 5a: the DIRECT execution seam (chat confirmation + reminder sweep run
+        // through it for ToDo request actions) + the LEGACY executor as the interim for
+        // pending legacy records (its outcome writes land on the LEGACY vault through
+        // the facade — review MAJOR-1; they are no longer dropped).
+        RequestExecution = new RequestActionExecutionService(
+            RequestStore, RequestRepository, Requests, RequestExecutor);
         Execution = new ActionExecutionService(Repository, Service, Registry);
         Reminders = new ReminderSchedulerService(
-            Repository, Service, Hub, tickSeconds: TodosOptions.DefaultReminderTickSeconds, clock: () => Now);
+            Repository, Service, Hub, tickSeconds: TodosOptions.DefaultReminderTickSeconds,
+            clock: () => Now,
+            requestRepository: RequestRepository, requestActions: RequestExecution);
     }
 
     /// <summary>Tears the rig down: cache DB (GC-retry, WAL-aware), temp vault, hub.

@@ -2,7 +2,7 @@
 description: Platform engineer. Implements OS-level plumbing — screen/audio capture (WGC, NAudio/WASAPI), Avalonia shell (tray, frameless always-on-top window, region overlay), llama-server lifecycle, ModelManager, sidecar process management. Respects the cross-platform interface seams.
 mode: subagent
 color: "#2FB380"
-steps: 60
+steps: 120
 ---
 
 You are the platform engineer on the Eva team. You own the OS-facing layer of

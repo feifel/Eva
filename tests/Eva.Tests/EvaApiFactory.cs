@@ -66,6 +66,12 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         // seedable and unfrozen. The migration is covered at the service level
         // (LegacyProposalMigrationTests), so the API host skips it.
         Environment.SetEnvironmentVariable("REQUESTS__LEGACYMIGRATION__ENABLED", "false");
+        // Wave 5a (§16): the one-time todos/ → ToDo-request migration runs at startup in
+        // production and CONSUMES todos/ — but these API tests seed todos through the
+        // /api/todos facade (which writes ToDo requests directly; no legacy todos/
+        // files are ever produced). The migration itself is covered at the service
+        // level (TodoMigrationTests), so the API host skips it.
+        Environment.SetEnvironmentVariable("REQUESTS__TODOMIGRATION__ENABLED", "false");
         // Same reasoning for the collector scan loop (10E-a, live by default): a
         // background collection pass must never race request-state assertions.
         Environment.SetEnvironmentVariable("REQUESTS__COLLECTORS__ENABLED", "false");
@@ -112,6 +118,7 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
                                      "REQUESTS__PROPOSELOOP__ENABLED",
                                      "REQUESTS__EXECUTELOOP__ENABLED",
                                      "REQUESTS__LEGACYMIGRATION__ENABLED",
+                                     "REQUESTS__TODOMIGRATION__ENABLED",
                                      "REQUESTS__COLLECTORS__ENABLED",
                                      "WORKLOG__IDLECAPTURE__ENABLED" })
             Environment.SetEnvironmentVariable(key, null);

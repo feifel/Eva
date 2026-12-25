@@ -1,3 +1,5 @@
+using System.Globalization;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Actions;
@@ -26,6 +28,10 @@ namespace Eva.Backend.Services.Todos;
 /// </summary>
 public sealed class ReminderSchedulerService : BackgroundService
 {
+    /// <summary>Upper bound of the request-action reminder scan per sweep (Wave 5a —
+    /// a pathological backlog must never make a sweep unbounded; the rest waits).</summary>
+    public const int MaxRequestReminderScan = 100;
+
     private readonly TodoRepository _repository;
     private readonly ITodoService _todos;
     private readonly EvaEventHub _events;
@@ -33,13 +39,22 @@ public sealed class ReminderSchedulerService : BackgroundService
     private readonly TimeSpan _tick;
     private readonly ILogger<ReminderSchedulerService> _logger;
 
+    // -- Wave 5a (§16): the request-pipeline leg — optional test seams; production DI
+    //    always supplies both. Reminders attached to a ToDo request live as proposed
+    //    request actions (dueAt in the flat-YAML payload); the legacy todo_actions
+    //    sweep above stays as the interim for pending legacy records.
+    private readonly RequestRepository? _requestRepository;
+    private readonly RequestActionExecutionService? _requestActions;
+
     public ReminderSchedulerService(
         TodoRepository repository,
         ITodoService todos,
         EvaEventHub events,
         int tickSeconds = TodosOptions.DefaultReminderTickSeconds,
         Func<DateTimeOffset>? clock = null,
-        ILogger<ReminderSchedulerService>? logger = null)
+        ILogger<ReminderSchedulerService>? logger = null,
+        RequestRepository? requestRepository = null,
+        RequestActionExecutionService? requestActions = null)
     {
         _repository = repository;
         _todos = todos;
@@ -47,6 +62,8 @@ public sealed class ReminderSchedulerService : BackgroundService
         _tick = TimeSpan.FromSeconds(Math.Clamp(tickSeconds, 1, 3600));
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _logger = logger ?? NullLogger<ReminderSchedulerService>.Instance;
+        _requestRepository = requestRepository;
+        _requestActions = requestActions;
     }
 
     /// <summary>The sweep interval (diagnostics/tests).</summary>
@@ -70,9 +87,6 @@ public sealed class ReminderSchedulerService : BackgroundService
             if (TodoActionContext.TryGetDueAt(row.Context, out var dueAt) && dueAt <= now)
                 due.Add((row, dueAt));
         }
-
-        if (due.Count == 0)
-            return 0;
 
         var fired = 0;
         foreach (var group in due.GroupBy(d => d.Row.TodoId, StringComparer.Ordinal))
@@ -137,6 +151,99 @@ public sealed class ReminderSchedulerService : BackgroundService
             _logger.LogInformation(
                 "reminder(s) fired for todo {TodoId}: {Titles}",
                 group.Key, string.Join("; ", group.Select(d => d.Row.Title ?? d.Row.Id)));
+        }
+
+        // Wave 5a (§16): the request-pipeline leg — reminders attached to a ToDo
+        // request are proposed request actions with dueAt in their flat-YAML payload.
+        fired += await SweepRequestRemindersAsync(now, ct);
+
+        return fired;
+    }
+
+    /// <summary>
+    /// Wave 5a (§16): sweep the ToDo REQUEST reminder actions. Due ones execute
+    /// through <see cref="RequestActionExecutionService"/> (handler leg + one-commit
+    /// outcome booking + <c>request-updated</c> SSE) and fire the <c>notification</c>
+    /// event (same shape the legacy path emits — todoId = the request id, which IS
+    /// the todo id in the facade world). m3 rule: done todos (<c>todo.done</c>) are
+    /// skipped. Per-action failures are logged and retried next tick (the executed
+    /// status makes a double fire impossible).
+    /// </summary>
+    private async Task<int> SweepRequestRemindersAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        if (_requestRepository is null || _requestActions is null)
+            return 0;
+
+        IReadOnlyList<RequestActionRow> candidates;
+        try
+        {
+            candidates = await _requestRepository.QueryProposedActionsBySkillAsync(
+                TodoRequestFacade.TaskType, ActionHandlerIds.TodoScheduleReminder,
+                MaxRequestReminderScan, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "reminder sweep: request-action query failed — retrying next tick");
+            return 0;
+        }
+
+        var fired = 0;
+        foreach (var row in candidates)
+        {
+            try
+            {
+                // dueAt lives in the PAYLOAD (the mirror carries no payload column) —
+                // vault-first read; unreadable → skip (the next tick retries).
+                var action = await _requestActions.ReadActionRecordAsync(
+                    row.TaskType, row.RequestId, row.Id, ct);
+                if (action is null ||
+                    !RequestActionPayload.TryGetContextValue(action.Payload, "dueAt", out var dueRaw) ||
+                    !DateTimeOffset.TryParse(dueRaw, CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind, out var dueAt) ||
+                    dueAt > now)
+                    continue;
+
+                // m3: a done todo (user-verified) is finished business.
+                var request = await _requestRepository.GetAsync(row.TaskType, row.RequestId, ct);
+                if (request is null || request.TodoDone == true)
+                    continue;
+
+                var result = await _requestActions.ExecuteAsync(
+                    row.TaskType, row.RequestId, row.Id, ct);
+                if (result.Status != ActionExecutionStatus.Completed)
+                {
+                    // NotFound: consumed externally (discarded/approved-and-gone) —
+                    // drop silently. Conflict: in flight or not proposed — retry.
+                    continue;
+                }
+
+                fired++;
+                var title = request.Subject ?? row.RequestId;
+                _events.Publish(new ServerEvent(
+                    "notification",
+                    new
+                    {
+                        todoId = row.RequestId,
+                        todoTitle = title,
+                        actionId = row.Id,
+                        text = $"Reminder due: {title}",
+                        dueAt,
+                    },
+                    DateTimeOffset.UtcNow));
+
+                _logger.LogInformation(
+                    "reminder {ActionId} fired for ToDo request {RequestId}", row.Id, row.RequestId);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "reminder sweep failed for {RequestId}/{ActionId} — retrying next tick",
+                    row.RequestId, row.Id);
+            }
         }
 
         return fired;

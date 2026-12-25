@@ -559,9 +559,15 @@ public sealed class VaultCacheBuilder
                         cmd.Transaction = tx;
                         cmd.CommandText = """
                             INSERT OR REPLACE INTO requests(id, task_type, path, external_id, status,
-                                priority, subject, created_at, updated_at, source_ref)
+                                priority, subject, created_at, updated_at, source_ref,
+                                body, source_kind,
+                                todo_due, todo_done, todo_project,
+                                todo_att_kind, todo_att_mime, todo_att_size, todo_att_name)
                             VALUES ($id, $taskType, $path, $externalId, $status,
-                                    $priority, $subject, $created, $updated, $sourceRef);
+                                    $priority, $subject, $created, $updated, $sourceRef,
+                                    $body, $sourceKind,
+                                    $todoDue, $todoDone, $todoProject,
+                                    $todoAttKind, $todoAttMime, $todoAttSize, $todoAttName);
                             """;
                         cmd.Parameters.AddWithValue("$id", record.Id);
                         cmd.Parameters.AddWithValue("$taskType", taskType);
@@ -575,6 +581,31 @@ public sealed class VaultCacheBuilder
                         cmd.Parameters.AddWithValue("$updated",
                             File.GetLastWriteTimeUtc(metadataPath).ToString("O", System.Globalization.CultureInfo.InvariantCulture));
                         AddParam(cmd, "$sourceRef", record.Source.Reference);
+                        // Wave 5a: the body rides request.md (the "## Body" section — the
+                        // /api/todos list + LIKE q-search read it from the mirror); a
+                        // missing/unreadable request.md degrades to NULL (never sinks the row).
+                        string? requestBody = null;
+                        try
+                        {
+                            var requestMdPath = Path.Combine(dataFolder, "request.md");
+                            if (File.Exists(requestMdPath))
+                                requestBody = Eva.Backend.Services.Requests.RequestDescriptionFile
+                                    .TryParseBody(await File.ReadAllTextAsync(requestMdPath, ct));
+                        }
+                        catch (IOException) { /* degrade to NULL — the vault stays authoritative */ }
+                        AddParam(cmd, "$body", requestBody);
+                        AddParam(cmd, "$sourceKind", record.Source.Kind);
+                        AddParam(cmd, "$todoDue", record.TodoDue);
+                        cmd.Parameters.AddWithValue("$todoDone",
+                            record.TodoDone.HasValue ? (record.TodoDone.Value ? 1L : 0L) : (object)DBNull.Value);
+                        AddParam(cmd, "$todoProject", record.TodoProject);
+                        AddParam(cmd, "$todoAttKind", record.TodoAttachmentKind);
+                        AddParam(cmd, "$todoAttMime", record.TodoAttachmentMimeType);
+                        cmd.Parameters.AddWithValue("$todoAttSize",
+                            record.TodoAttachmentSizeBytes.HasValue
+                                ? record.TodoAttachmentSizeBytes.Value
+                                : (object)DBNull.Value);
+                        AddParam(cmd, "$todoAttName", record.TodoAttachmentName);
                         await cmd.ExecuteNonQueryAsync(ct);
                         requests++;
 
@@ -607,9 +638,9 @@ public sealed class VaultCacheBuilder
                             actionCmd.Transaction = tx;
                             actionCmd.CommandText = """
                                 INSERT OR REPLACE INTO request_actions(id, task_type, request_id, skill, status,
-                                    summary, approved_at, executed_at, outcome)
+                                    summary, approved_at, executed_at, outcome, conversation_id)
                                 VALUES ($id, $taskType, $requestId, $skill, $status,
-                                        $summary, $approvedAt, $executedAt, $outcome);
+                                        $summary, $approvedAt, $executedAt, $outcome, $conversationId);
                                 """;
                             actionCmd.Parameters.AddWithValue("$id", action.Id);
                             actionCmd.Parameters.AddWithValue("$taskType", taskType);
@@ -623,6 +654,12 @@ public sealed class VaultCacheBuilder
                             AddParam(actionCmd, "$executedAt",
                                 action.ExecutedAt?.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
                             AddParam(actionCmd, "$outcome", action.Result);
+                            // Wave 5a: the chat-confirm binding rides the action payload.
+                            AddParam(actionCmd, "$conversationId",
+                                Eva.Backend.Services.Requests.RequestActionPayload
+                                    .TryGetContextValue(action.Payload, "conversationId", out var convId)
+                                    ? convId
+                                    : null);
                             await actionCmd.ExecuteNonQueryAsync(ct);
                             requestActions++;
 

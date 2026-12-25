@@ -3,6 +3,7 @@ using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
+using Eva.Backend.Services.Todos;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -24,11 +25,11 @@ namespace Eva.Backend.Services.Voice;
 ///     voice-source todos AND existing Voice REQUEST subjects — a re-spoken
 ///     "remind me about X" never duplicates (Phase 10D-2a: the proposals live in the
 ///     request pipeline now, so the request subjects are part of the dedupe window);</item>
-///   <item>persists the survivors as BORN-PROPOSED <c>Voice</c> requests
-///     (Phase 10D-2a re-point: <c>02-AiActionProposals</c>, action <c>todo.create</c>,
-///     source.reference = the first transcript id, model provenance = the provider) —
-///     the pipeline emits <c>request-updated</c> (proposed); the legacy
-///     <c>voice/proposals.json</c> store is frozen;</item>
+///   <item>persists the survivors DIRECTLY as <c>ToDo</c> requests with
+///     <c>source=voice</c> (Wave 5a re-point, §16: the todo IS the request — the
+///     ≥1-proposal guarantee rides <see cref="TodoProposalService.EnsureProposalsAsync"/>,
+///     best effort; source.reference = the first transcript id), then marks the batch
+///     extracted; the legacy <c>voice/proposals.json</c> store stays frozen;</item>
 ///   <item>marks the batch extracted.</item>
 /// </list>
 ///
@@ -45,6 +46,7 @@ public sealed class VoiceTodoExtractionService : BackgroundService
     private readonly VoiceTodoOptions _options;
     private readonly RequestPipelineService _requests;
     private readonly RequestRepository _requestRepository;
+    private readonly TodoProposalService? _todoProposals;
     private readonly ILogger<VoiceTodoExtractionService> _logger;
 
     public VoiceTodoExtractionService(
@@ -53,6 +55,7 @@ public sealed class VoiceTodoExtractionService : BackgroundService
         VoiceTodoOptions options,
         RequestPipelineService requests,
         RequestRepository requestRepository,
+        TodoProposalService? todoProposals = null,
         ILogger<VoiceTodoExtractionService>? logger = null)
     {
         _repository = repository;
@@ -60,6 +63,7 @@ public sealed class VoiceTodoExtractionService : BackgroundService
         _options = options;
         _requests = requests;
         _requestRepository = requestRepository;
+        _todoProposals = todoProposals;
         _logger = logger ?? NullLogger<VoiceTodoExtractionService>.Instance;
     }
 
@@ -163,9 +167,9 @@ public sealed class VoiceTodoExtractionService : BackgroundService
         }
 
         // -- dedupe: normalized titles vs recent proposals + voice todos + existing Voice
-        //    request subjects + within batch (Phase 10D-2a: the proposals live in the
-        //    request pipeline now — the request subjects ARE the live proposal window;
-        //    they also make a migration re-run duplicate-free) ---------------------------
+        //    request subjects (old path, in flight) + LIVE voice-originated ToDo requests
+        //    (Wave 5a: extraction files ToDo requests directly, so the live dedupe
+        //    window IS the ToDo request set) + within batch ---------------------------
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var title in await _repository.GetRecentProposalTitlesAsync(
                      VoiceTodoProposalService.DedupeProposalLimit, ct))
@@ -174,7 +178,11 @@ public sealed class VoiceTodoExtractionService : BackgroundService
                      VoiceTodoProposalService.DedupeTodoLimit, ct))
             seen.Add(VoiceTodoProposalService.NormalizeTitle(title));
         foreach (var subject in await _requestRepository.QueryRecentSubjectsAsync(
-                     "Voice", VoiceTodoProposalService.DedupeProposalLimit, ct))
+                     "Voice", VoiceTodoProposalService.DedupeProposalLimit, ct: ct))
+            seen.Add(VoiceTodoProposalService.NormalizeTitle(subject));
+        foreach (var subject in await _requestRepository.QueryRecentSubjectsAsync(
+                     TodoRequestFacade.TaskType, VoiceTodoProposalService.DedupeProposalLimit,
+                     sourceKind: "voice", ct: ct))
             seen.Add(VoiceTodoProposalService.NormalizeTitle(subject));
 
         // QA minor (phase 5): the human-readable excerpt drops the raw transcript ids
@@ -209,7 +217,6 @@ public sealed class VoiceTodoExtractionService : BackgroundService
                     draft.Title);
                 continue;
             }
-
             // request.md = notes + transcript context (the same composition the legacy
             // accept path built for the todo body — BuildTodoBody precedent).
             var body = Truncate(BuildVoiceBody(draft.Notes, excerptForProposal), RequestLimits.MaxBodyLength);
@@ -222,34 +229,58 @@ public sealed class VoiceTodoExtractionService : BackgroundService
                 // an over-cap title must still fit ValidateCreateInput, same defect class
                 // as the collector capping fix).
                 : string.Concat(subjectLine.AsSpan(0, RequestLimits.MaxSubjectLength - 1), "…");
-            var payload = RequestActionPayload.Build(
-            [
-                new KeyValuePair<string, string?>("title", subject),
-                new KeyValuePair<string, string?>("body", body),
-                new KeyValuePair<string, string?>("due", draft.Due),
-                // Provenance (§6.7): the todo this action creates is a VOICE todo.
-                // The executor bridge is deliberately thin (no synthesis), so the
-                // PRODUCER carries the source hint in the payload and the
-                // todo.create handler maps it onto TodoSource.Voice — the voice
-                // todo keeps its origin exactly like the legacy accept path did.
-                new KeyValuePair<string, string?>("source", "voice"),
-            ]);
+
+            // due: the extraction model's string must stay valid todo vocabulary —
+            // garbage degrades to "no due" (logged) instead of poisoning the todo's
+            // due field (the legacy path validated via todo.create's NormalizeDue).
+            string? due = null;
+            if (!string.IsNullOrWhiteSpace(draft.Due))
+            {
+                try { due = TodoVocabulary.NormalizeDue(draft.Due); }
+                catch (ArgumentException)
+                {
+                    _logger.LogDebug("extraction proposal '{Title}' carried an invalid due '{Due}' — dropped",
+                        draft.Title, draft.Due);
+                }
+            }
 
             try
             {
-                await _requests.CreateWithProposalAsync(
+                // Wave 5a (§16): extraction files the ToDo request DIRECTLY — the todo
+                // IS the request now (source=voice, due carried on the todo extension);
+                // the ≥1-proposal guarantee rides TodoProposalService (best effort —
+                // a proposal failure never loses the todo, it stays requested/proposed
+                // for the proposer loop or Tab 5 to pick up).
+                var record = await _requests.CreateAsync(
                     new CreateRequestInput(
-                        TaskType: "Voice",
+                        TaskType: TodoRequestFacade.TaskType,
                         Subject: subject,
                         Body: body,
                         Priority: null,
                         ExternalId: "voice:" + reference,
                         Participants: null,
-                        Source: new RequestSource("voice", reference, null)),
-                    [new ProposeActionInput(
-                        Services.Actions.ActionHandlerIds.TodoCreate, subject, payload)],
-                    model: _llm.Info.Id,
-                    ct: ct);
+                        Source: new RequestSource("voice", reference, null),
+                        TodoDue: due),
+                    ct,
+                    RequestLogEvent.ActorCollector);
+
+                if (_todoProposals is not null)
+                {
+                    try
+                    {
+                        await _todoProposals.EnsureProposalsAsync(record.Id, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex,
+                            "proposal attachment failed for voice todo {Id} — the todo itself is durable", record.Id);
+                    }
+                }
+
                 created++;
             }
             catch (OperationCanceledException)
@@ -275,7 +306,7 @@ public sealed class VoiceTodoExtractionService : BackgroundService
 
         if (created > 0)
             _logger.LogInformation(
-                "voice extraction: {Requests} Voice request(s) from {Transcripts} transcript(s)",
+                "voice extraction: {Requests} ToDo request(s) from {Transcripts} transcript(s)",
                 created, transcriptIds.Count);
         return created;
     }

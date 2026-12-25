@@ -26,7 +26,15 @@ public sealed record CreateRequestInput(
     string? ExternalId,
     IReadOnlyList<string>? Participants,
     RequestSource? Source = null,
-    DateTimeOffset? CreatedAt = null);
+    DateTimeOffset? CreatedAt = null,
+    // -- Wave 5a: the `todo` metadata extension (taskType "ToDo" producers only) --------
+    string? TodoDue = null,
+    bool? TodoDone = null,
+    string? TodoProject = null,
+    string? TodoAttachmentKind = null,
+    string? TodoAttachmentMimeType = null,
+    long? TodoAttachmentSizeBytes = null,
+    string? TodoAttachmentName = null);
 
 /// <summary>One proposed action (the deterministic proposal core — the LLM proposer of
 /// Phase 10C fills this from the model; 10B ships the transition itself).</summary>
@@ -133,6 +141,11 @@ public sealed class RequestPipelineService
         (RequestStatus.Requested, RequestStatus.Proposed) => true,
         (RequestStatus.Proposed, RequestStatus.Approved) => true,
         (RequestStatus.Proposed, RequestStatus.Rejected) => true,
+        // Wave 5a (todo discard, §16): a ToDo request in the REQUESTED state can be
+        // rejected directly — the todo facade's DELETE maps onto it (a born-requested
+        // todo the user discards never earned a proposal; rejecting the 01 pointer is
+        // the discard, the data folder stays as the audit record).
+        (RequestStatus.Requested, RequestStatus.Rejected) => true,
         (RequestStatus.Approved, RequestStatus.Completed) => true,
         (RequestStatus.Approved, RequestStatus.Failed) => true,
         (RequestStatus.Failed, RequestStatus.Approved) => true, // manual retry (§6.10)
@@ -178,13 +191,20 @@ public sealed class RequestPipelineService
                 // line in request.md and the proposal prompt — newlines would inject lines.
                 Subject: RequestText.OneLine(input.Subject),
                 Participants: participants,
-                DataPath: string.Empty);
+                DataPath: string.Empty,
+                TodoDue: input.TodoDue,
+                TodoDone: input.TodoDone,
+                TodoProject: input.TodoProject,
+                TodoAttachmentKind: input.TodoAttachmentKind,
+                TodoAttachmentMimeType: input.TodoAttachmentMimeType,
+                TodoAttachmentSizeBytes: input.TodoAttachmentSizeBytes,
+                TodoAttachmentName: input.TodoAttachmentName);
 
             var (created, dataPath, _) = await _store.CreateRequestAsync(record, input.Body, ct, actor);
             _logger.LogInformation(
                 "request {Id} created ({TaskType}, priority {Priority})", created.Id, taskType, priority);
 
-            await MirrorRequestAsync(created, ct);
+            await MirrorRequestAsync(created, input.Body, ct);
             Publish("created", created);
             return created;
         }
@@ -247,7 +267,14 @@ public sealed class RequestPipelineService
                 Priority: priority,
                 Subject: RequestText.OneLine(input.Subject),
                 Participants: participants,
-                DataPath: string.Empty);
+                DataPath: string.Empty,
+                TodoDue: input.TodoDue,
+                TodoDone: input.TodoDone,
+                TodoProject: input.TodoProject,
+                TodoAttachmentKind: input.TodoAttachmentKind,
+                TodoAttachmentMimeType: input.TodoAttachmentMimeType,
+                TodoAttachmentSizeBytes: input.TodoAttachmentSizeBytes,
+                TodoAttachmentName: input.TodoAttachmentName);
 
             var (created, _, written) = await _store.CreateProposedRequestAsync(
                 record, input.Body, actions, model, ct);
@@ -255,7 +282,7 @@ public sealed class RequestPipelineService
                 "request {Id} created+proposed ({TaskType}, {Actions} actions, model {Model})",
                 created.Id, taskType, written.Count, model ?? "(default)");
 
-            await MirrorRequestAsync(created, ct);
+            await MirrorRequestAsync(created, input.Body, ct);
             await MirrorActionsAsync(created, written, ct);
             Publish("proposed", created);
             return created;
@@ -367,13 +394,29 @@ public sealed class RequestPipelineService
             var found = await FindInVaultAsync(taskType, id, ct);
             if (found is null)
                 return null;
-            await MirrorRequestAsync(found, ct);
+
+            // Wave 5a: the self-heal carries the body too (the /api/todos list reads it
+            // from the mirror) — a missing/unreadable request.md degrades to NULL.
+            string? foundBody = null;
+            try
+            {
+                var mdPath = Path.Combine(_store.RootPath, found.DataPath, "request.md");
+                if (File.Exists(mdPath))
+                    foundBody = RequestDescriptionFile.TryParseBody(await File.ReadAllTextAsync(mdPath, ct));
+            }
+            catch (IOException) { /* degrade to NULL — the vault stays authoritative */ }
+            await MirrorRequestAsync(found, foundBody, ct);
             row = new RequestRow(
                 found.Id, found.TaskType, found.DataPath, found.ExternalId,
                 RequestVocabulary.ToWire(found.Status), found.Priority, found.Subject,
                 found.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
                 found.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
-                found.Source.Reference);
+                found.Source.Reference,
+                foundBody,
+                found.Source.Kind,
+                found.TodoDue, found.TodoDone, found.TodoProject,
+                found.TodoAttachmentKind, found.TodoAttachmentMimeType,
+                found.TodoAttachmentSizeBytes, found.TodoAttachmentName);
         }
 
         var actions = await LoadActionsAsync(row.Path, ct);
@@ -453,7 +496,7 @@ public sealed class RequestPipelineService
             var updated = record with { Status = RequestStatus.Proposed };
             _logger.LogInformation("request {Id} proposed ({Actions} actions)",
                 record.Id, written.Count);
-            await MirrorRequestAsync(updated, ct);
+            await MirrorRequestAsync(updated, null, ct);
             await MirrorActionsAsync(updated, written, ct);
             Publish("proposed", updated);
             return updated;
@@ -580,7 +623,7 @@ public sealed class RequestPipelineService
             var updated = record with { Status = RequestStatus.Approved };
             _logger.LogInformation("request {Id} approved ({Actions} actions)",
                 record.Id, approved.Count);
-            await MirrorRequestAsync(updated, ct);
+            await MirrorRequestAsync(updated, null, ct);
             // Re-read AFTER the flips — the pre-transition list carries stale statuses.
             await MirrorActionsAsync(updated, await LoadActionsAsync(dataPath, ct), ct);
             Publish("approved", updated);
@@ -610,7 +653,12 @@ public sealed class RequestPipelineService
         try
         {
             var (record, dataPath) = await LoadTransitionContextAsync(taskType, requestId, ct);
-            EnsureStatus(record, RequestStatus.Proposed, "reject");
+            // Wave 5a: Requested is rejectable too (the todo-discard path — a todo that
+            // never earned a proposal can still be deleted by the user).
+            if (record.Status != RequestStatus.Proposed && record.Status != RequestStatus.Requested)
+                throw new RequestConflictException(
+                    $"request '{requestId}' is {RequestVocabulary.ToWire(record.Status)} — only proposed/requested requests can be rejected");
+            var wasRequested = record.Status == RequestStatus.Requested;
 
             var existing = await LoadActionsAsync(dataPath, ct);
             var now = _clock();
@@ -631,14 +679,17 @@ public sealed class RequestPipelineService
             await UpdateStatusAsync(record, dataPath, RequestStatus.Rejected,
                 commit: false, ct: ct);
 
-            // Pointer deletion (data kept) is the transition boundary.
-            await _store.DeletePointerAsync(record.TaskType, RequestStage.Proposed,
+            // Pointer deletion (data kept) is the transition boundary — the pointer's
+            // CURRENT stage decides which folder it lives in (01 for requested, 02 for
+            // proposed; Wave 5a todo-discard path).
+            await _store.DeletePointerAsync(record.TaskType,
+                wasRequested ? RequestStage.Requested : RequestStage.Proposed,
                 record.Id + RequestVaultStore.PointerExtension,
                 $"requests: reject {record.Id}", ct: ct);
 
             var updated = record with { Status = RequestStatus.Rejected };
             _logger.LogInformation("request {Id} rejected", record.Id);
-            await MirrorRequestAsync(updated, ct);
+            await MirrorRequestAsync(updated, null, ct);
             // Re-read AFTER the flips — the pre-transition list carries stale statuses.
             await MirrorActionsAsync(updated, await LoadActionsAsync(dataPath, ct), ct);
             Publish("rejected", updated);
@@ -647,6 +698,333 @@ public sealed class RequestPipelineService
         catch
         {
             await AbortTransitionAsync("reject", requestId);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    // -- Wave 5a: the todo-facade seams (SPECS.md §16 — todos ARE ToDo requests) ----------
+
+    /// <summary>
+    /// The todo EDIT path (PATCH /api/todos + the todo.create extend): metadata RMW
+    /// (subject + the <c>todo</c> extension) and the <c>request.md</c> body rewrite in
+    /// ONE commit. The body rewrite PRESERVES a trailing <c>## Attachments</c> section
+    /// (AppendReferencesAsync owns it). Null arguments leave the field unchanged;
+    /// <paramref name="mutateTodo"/> rewrites the <c>todo</c> extension (due/done/
+    /// project — the user-verification flag lives HERE, orthogonal to the lifecycle).
+    /// Emits <c>request-updated</c> kind <c>updated</c>.
+    /// </summary>
+    public async Task<RequestRecord> PatchRequestAsync(
+        string taskType,
+        string requestId,
+        string? subject,
+        string? body,
+        Func<RequestRecord, RequestRecord>? mutateTodo,
+        CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var (record, dataPath) = await LoadTransitionContextAsync(taskType, requestId, ct);
+
+            // 1. metadata.json — subject + todo extension (UNCOMMITTED: the commit
+            //    boundary is step 3, ONE commit per edit).
+            var updated = record;
+            if (subject is not null || mutateTodo is not null)
+            {
+                updated = await _store.UpdateMetadataAsync(
+                    dataPath,
+                    r =>
+                    {
+                        var m = mutateTodo?.Invoke(r) ?? r;
+                        return subject is null ? m : m with { Subject = subject };
+                    },
+                    commitMessage: string.Empty,
+                    commit: false,
+                    ct: ct);
+            }
+
+            // 2. request.md body — regenerate the description, re-attaching the
+            //    attachments section verbatim (the folder stays self-contained).
+            if (body is not null)
+            {
+                var existing = await _store.ReadDataFileAsync(dataPath, "request.md", ct);
+                var attachments = ExtractAttachmentsSection(existing);
+                var content = RequestDescriptionFile.Serialize(updated, body);
+                if (attachments is not null)
+                    content += "\n" + attachments;
+                await _store.WriteDataFileAsync(dataPath, "request.md", content, ct);
+            }
+
+            // 3. The commit boundary carries every uncommitted write above.
+            await _store.CommitAsync($"requests: patch {requestId}", ct);
+
+            await MirrorRequestAsync(updated, body, ct);
+            Publish("updated", updated);
+            _logger.LogInformation("request {Id} patched", requestId);
+            return updated;
+        }
+        catch
+        {
+            await AbortTransitionAsync("patch", requestId);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>The <c>## Attachments</c> section of a request.md (null when absent) —
+    /// the body rewrite re-appends it verbatim after the regenerated body.</summary>
+    private static string? ExtractAttachmentsSection(string? requestMd)
+    {
+        if (string.IsNullOrEmpty(requestMd))
+            return null;
+        var marker = "\n## Attachments";
+        var index = requestMd.IndexOf(marker, StringComparison.Ordinal);
+        return index < 0 ? null : requestMd[index..].TrimStart('\n');
+    }
+
+    /// <summary>
+    /// Attaches ONE proposed action to a <c>ToDo</c> request WITHOUT a stage transition
+    /// (Wave 5a — the manual action API + the migration's carry-over): valid while the
+    /// request is <c>requested</c> or <c>proposed</c>; the action file lands in the next
+    /// free <c>action-NN</c> slot, <c>proposal.created</c> is logged, ONE commit,
+    /// <c>request-updated</c> kind <c>updated</c>. (The proposal GUARANTEE of a fresh
+    /// todo rides the born-proposed/propose paths — this seam adds to an existing one.)
+    /// </summary>
+    public async Task<RequestActionRecord> AttachActionAsync(
+        string taskType,
+        string requestId,
+        ProposeActionInput action,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(action.Skill))
+            throw new ArgumentException("an action needs a skill");
+        if (action.Summary is { Length: > RequestLimits.MaxSummaryLength })
+            throw new ArgumentException($"action summary exceeds {RequestLimits.MaxSummaryLength} characters");
+        if (action.Payload is { Length: > RequestLimits.MaxPayloadLength })
+            throw new ArgumentException($"action payload exceeds {RequestLimits.MaxPayloadLength} characters");
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var (record, dataPath) = await LoadTransitionContextAsync(taskType, requestId, ct);
+            if (record.Status != RequestStatus.Requested && record.Status != RequestStatus.Proposed)
+                throw new RequestConflictException(
+                    $"request '{requestId}' is {RequestVocabulary.ToWire(record.Status)} — " +
+                    "actions can only be attached to requested/proposed requests");
+
+            var existing = await LoadActionsAsync(dataPath, ct);
+            if (existing.Count >= RequestLimits.MaxActions)
+                throw new RequestConflictException(
+                    $"request '{requestId}' already carries the maximum of {RequestLimits.MaxActions} actions");
+
+            // Next free slot — action ids are filename-pinned (10C review).
+            var next = 1;
+            foreach (var existingAction in existing)
+            {
+                if (RequestActionFile.IsCanonicalActionId(existingAction.Id) &&
+                    int.TryParse(existingAction.Id[7..], out var slot) && slot >= next)
+                    next = slot + 1;
+            }
+
+            var now = _clock();
+            var written = new RequestActionRecord(
+                RequestActionFile.BuildId(next), action.Skill.Trim(), RequestActionStatus.Proposed,
+                action.Summary?.Trim(), action.Payload, null, null, null);
+            await _store.WriteActionAsync(dataPath, written,
+                commitMessage: string.Empty, commit: false, ct: ct);
+            await _store.AppendLogEventAsync(dataPath,
+                RequestLogEvent.Proposed(now, [written.Id]),
+                commitMessage: string.Empty, commit: false, ct: ct);
+            await _store.CommitAsync($"requests: attach action to {requestId}", ct);
+
+            await MirrorActionsAsync(record, [written], ct);
+            Publish("updated", record);
+            _logger.LogInformation("action {Action} attached to request {Id}", written.Id, requestId);
+            return written;
+        }
+        catch
+        {
+            await AbortTransitionAsync("attach-action", requestId);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Discards a request from EVERY view without a legal transition chain (Wave 5a
+    /// todo DELETE): flips the status to <c>rejected</c> from ANY state (terminal
+    /// requests included — the state machine has no edge for them, but a discarded
+    /// todo must vanish from the todo list), rejects still-proposed actions, deletes
+    /// any remaining pointer and logs <c>request.rejected</c> (actor user). Idempotent
+    /// when already rejected. The data folder stays as the permanent audit record.
+    /// </summary>
+    public async Task<RequestRecord> DiscardAsync(
+        string taskType, string requestId, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var (record, dataPath) = await LoadTransitionContextAsync(taskType, requestId, ct);
+            if (record.Status == RequestStatus.Rejected)
+                return record; // idempotent — already discarded
+
+            var now = _clock();
+            var existing = await LoadActionsAsync(dataPath, ct);
+            var rejectedIds = new List<string>();
+            foreach (var action in existing)
+            {
+                if (action.Status != RequestActionStatus.Proposed)
+                    continue;
+                await _store.WriteActionAsync(dataPath,
+                    action with { Status = RequestActionStatus.Rejected },
+                    commitMessage: string.Empty, commit: false, ct: ct);
+                rejectedIds.Add(action.Id);
+            }
+
+            await _store.AppendLogEventAsync(dataPath,
+                new RequestLogEvent(now, RequestLogEvent.ActorUser, "request.rejected",
+                    Actions: rejectedIds, Detail: "discarded by the user"),
+                commitMessage: string.Empty, commit: false, ct: ct);
+            await UpdateStatusAsync(record, dataPath, RequestStatus.Rejected,
+                commit: false, ct: ct);
+
+            // EVERY pointer of the request goes (an approved request carries one per
+            // approved action — a stale 03 pointer would let the executor run actions
+            // of a discarded request). The pointer deletion is the commit boundary;
+            // when none existed (terminal), DeleteAllPointersAsync flushes anyway.
+            await _store.DeleteAllPointersAsync(taskType, requestId,
+                $"requests: discard {requestId}", ct);
+
+            var updated = record with { Status = RequestStatus.Rejected };
+            _logger.LogInformation("request {Id} discarded (todo delete)", requestId);
+            await MirrorRequestAsync(updated, null, ct);
+            await MirrorActionsAsync(updated, await LoadActionsAsync(dataPath, ct), ct);
+            Publish("rejected", updated);
+            return updated;
+        }
+        catch
+        {
+            await AbortTransitionAsync("discard", requestId);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Wave 5a (review MAJOR-2): the GATED booking seam for DIRECT action execution —
+    /// <see cref="RequestActionExecutionService"/> runs the handler leg OUTSIDE the
+    /// transition gate (bounded backoff sleeps must not serialize user transitions)
+    /// and books the outcome through here (chat confirmation + the reminder sweep).
+    /// Under the gate the record + action are reloaded FRESH and re-validated: the
+    /// action is still <c>proposed</c> AND the request was not discarded
+    /// (<c>rejected</c>) in between — the same re-validate discipline as
+    /// <see cref="ApplyExecutionAsync"/>. Then the action file + the audit trail are
+    /// written and committed as ONE transition, mirrored and published.
+    /// SUPERSEDED — the action already left <c>proposed</c> (the 03-scanner executor
+    /// loop consumed it, a discard rejected it, a parallel pass booked it) or the
+    /// request vanished → <c>false</c> WITHOUT booking: the side effect already
+    /// happened, the caller must warn honestly and the vault state wins (never
+    /// clobber — the same honesty as the legacy ActionExecutionService's lost-log
+    /// path). Direct single-flight is PER SERVICE and does NOT share with the
+    /// executor's scan gate, so this re-validation is what makes a late booker
+    /// harmless.
+    /// </summary>
+    public async Task<bool> BookActionOutcomeAsync(
+        string taskType,
+        string requestId,
+        string actionId,
+        RequestActionStatus status,
+        string resultText,
+        CancellationToken ct = default)
+    {
+        if (status is not (RequestActionStatus.Executed or RequestActionStatus.Failed))
+            throw new ArgumentException("only terminal outcomes (executed/failed) can be booked");
+        taskType = TaskTypeNames.EnsureValid(taskType);
+        if (!RequestIds.IsValid(requestId))
+            throw new RequestConflictException($"'{requestId}' is not a valid request id");
+        if (!TryActionNumber(actionId, out _))
+            throw new RequestConflictException($"'{actionId}' is not a valid action id");
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            (RequestRecord Record, string DataPath) loaded;
+            try
+            {
+                loaded = await LoadTransitionContextAsync(taskType, requestId, ct);
+            }
+            catch (RequestConflictException ex)
+            {
+                // The request vanished between the leg and the booking — nothing to
+                // book against. The side effect already happened: warn honestly.
+                _logger.LogWarning(ex,
+                    "booking superseded — request {TaskType}/{RequestId} not found (gone mid-execution)",
+                    taskType, requestId);
+                return false;
+            }
+
+            var (record, dataPath) = loaded;
+            if (record.Status == RequestStatus.Rejected)
+            {
+                _logger.LogWarning(
+                    "booking skipped — request {TaskType}/{RequestId} was discarded while the " +
+                    "direct execution was in flight (the side effect already happened)",
+                    taskType, requestId);
+                return false;
+            }
+
+            var action = await _store.ReadActionAsync(dataPath, actionId, ct);
+            if (action is null || action.Status != RequestActionStatus.Proposed)
+            {
+                _logger.LogWarning(
+                    "booking skipped — action {TaskType}/{RequestId}/{ActionId} is '{State}' " +
+                    "(not proposed — superseded; the side effect already happened)",
+                    taskType, requestId, actionId,
+                    action is null ? "missing" : RequestVocabulary.ToWire(action.Status));
+                return false;
+            }
+
+            var now = _clock();
+            var booked = action with
+            {
+                Status = status,
+                ExecutedAt = now,
+                Result = resultText,
+            };
+            await _store.WriteActionAsync(dataPath, booked,
+                commitMessage: string.Empty, commit: false, ct: ct);
+            await _store.AppendLogEventAsync(dataPath,
+                status == RequestActionStatus.Executed
+                    ? RequestLogEvent.ActionExecuted(now, actionId, resultText, "attempts=1")
+                    : RequestLogEvent.ActionFailed(now, actionId, resultText, attempts: 1),
+                commitMessage: string.Empty, commit: false, ct: ct);
+            // The commit carries action write + audit trail (ONE transition).
+            await _store.CommitAsync(
+                $"requests: {RequestVocabulary.ToWire(status)} {actionId} of {requestId}", ct);
+
+            await MirrorActionsAsync(record, [booked], ct);
+            Publish(status == RequestActionStatus.Executed ? "action_executed" : "action_failed", record);
+            _logger.LogInformation(
+                "direct execution outcome booked: {TaskType}/{RequestId}/{ActionId} → {Status}",
+                taskType, requestId, actionId, RequestVocabulary.ToWire(status));
+            return true;
+        }
+        catch
+        {
+            await AbortTransitionAsync("book-outcome", $"{requestId}/{actionId}");
             throw;
         }
         finally
@@ -851,7 +1229,7 @@ public sealed class RequestPipelineService
                 updated = record; // pending actions remain — their pointers stay in 03
             }
 
-            await MirrorRequestAsync(updated, ct);
+            await MirrorRequestAsync(updated, null, ct);
             // Re-read AFTER the flips — the pre-transition list carries stale statuses.
             await MirrorActionsAsync(updated, afterActions, ct);
             Publish(leg.Status == RequestActionStatus.Executed ? "action_executed" : "action_failed", updated);
@@ -1014,7 +1392,7 @@ public sealed class RequestPipelineService
             _logger.LogInformation(
                 "request {Id} retried ({Actions} failed actions re-queued for execution)",
                 record.Id, failed.Count);
-            await MirrorRequestAsync(updated, ct);
+            await MirrorRequestAsync(updated, null, ct);
             // Re-read AFTER the flips — the pre-transition list carries stale statuses.
             await MirrorActionsAsync(updated, await LoadActionsAsync(dataPath, ct), ct);
             Publish("retried", updated);
@@ -1083,7 +1461,7 @@ public sealed class RequestPipelineService
             var found = await FindInVaultAsync(taskType, requestId, ct);
             if (found is null)
                 throw new RequestConflictException($"request '{requestId}' not found");
-            row = ToRow(found);
+            row = ToRow(found, null); // transitions never re-mirror the body (COALESCE keeps it)
         }
 
         // The pointer location is authoritative (§6.10): a stale cache row must never
@@ -1210,12 +1588,21 @@ public sealed class RequestPipelineService
         _ => RequestStatus.Requested,
     };
 
-    private static RequestRow ToRow(RequestRecord record) => new(
+    private static RequestRow ToRow(RequestRecord record, string? body) => new(
         record.Id, record.TaskType, record.DataPath, record.ExternalId,
         RequestVocabulary.ToWire(record.Status), record.Priority, record.Subject,
         record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
         record.CreatedAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
-        record.Source.Reference);
+        record.Source.Reference,
+        body,
+        record.Source.Kind,
+        record.TodoDue,
+        record.TodoDone,
+        record.TodoProject,
+        record.TodoAttachmentKind,
+        record.TodoAttachmentMimeType,
+        record.TodoAttachmentSizeBytes,
+        record.TodoAttachmentName);
 
     /// <summary>
     /// Bounded vault fallback for a cache miss: scans <c>requests/*/Data/*/*/*/</c> for a
@@ -1280,11 +1667,11 @@ public sealed class RequestPipelineService
     // -- cache mirror + SSE --------------------------------------------------------------------------------------
 
     /// <summary>Cache mirror AFTER the durable write — failure never invalidates the vault (§6.7).</summary>
-    private async Task MirrorRequestAsync(RequestRecord record, CancellationToken ct)
+    private async Task MirrorRequestAsync(RequestRecord record, string? body, CancellationToken ct)
     {
         try
         {
-            await _repository.UpsertAsync(ToRow(record), ct);
+            await _repository.UpsertAsync(ToRow(record, body), ct);
         }
         catch (Exception ex)
         {
@@ -1307,7 +1694,11 @@ public sealed class RequestPipelineService
                     action.Summary,
                     action.ApprovedAt?.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
                     action.ExecutedAt?.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
-                    action.Result), ct);
+                    action.Result,
+                    // Wave 5a: the chat-confirm binding (payload conversationId key).
+                    RequestActionPayload.TryGetContextValue(action.Payload, "conversationId", out var convId)
+                        ? convId
+                        : null), ct);
             }
         }
         catch (Exception ex)

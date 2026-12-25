@@ -31,8 +31,9 @@ public sealed class LegacyProposalMigrationTests
     {
         // The code-registered producer types (§6.10): Voice (audio→TODO), WikiDraft
         // (chat draft intent — Wave 2b: the former template-3 producer), TodoFollowUp
-        // (≥1-proposal-per-todo).
-        Assert.Equal(["Voice", "WikiDraft", "TodoFollowUp"], TaskTypeNames.Known);
+        // (retired producer — pending records complete via the old path) and ToDo
+        // (Wave 5a: todos ARE requests — §16).
+        Assert.Equal(["Voice", "WikiDraft", "TodoFollowUp", "ToDo"], TaskTypeNames.Known);
         foreach (var known in TaskTypeNames.Known)
             Assert.True(TaskTypeNames.IsKnown(known), $"{known} must be known");
 
@@ -408,8 +409,10 @@ public sealed class LegacyProposalMigrationTests
         Assert.NotNull(executedAction);
         Assert.Contains("Todo created", executedAction!.Result ?? string.Empty, StringComparison.Ordinal);
 
-        // 5. The todo is REAL and VISIBLE — and earns its own ≥1-proposal guarantee.
-        var todos = await rig.Todos.ListAsync(null, null, null, null, default);
+        // 5. The todo is REAL and VISIBLE — Wave 5a (§16): the todo IS a ToDo
+        // request, so it surfaces through the wire-stable facade (the /api/todos
+        // shape) instead of the legacy todo store.
+        var todos = await rig.Facade.ListAsync(null, null, null, null, default);
         var todo = Assert.Single(todos, t => t.Title == "Review the quarterly report");
         Assert.NotNull(todo);
         // Body = the legacy BuildTodoBody composition: notes + transcript excerpt.
@@ -418,9 +421,13 @@ public sealed class LegacyProposalMigrationTests
             "review the quarterly report please", todo.Body ?? string.Empty,
             StringComparison.OrdinalIgnoreCase);
 
-        // §5.5: the new todo carries its own born-proposed follow-up request.
-        var followUps = await rig.Service.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
-        Assert.Single(followUps);
+        // §5.5: the new todo carries its own ≥1 proposal — as the ToDo request's OWN
+        // proposed action (Wave 5a: the TodoFollowUp follow-up request is retired).
+        // The stub answers "{}" → parser rejects → deterministic fallback (no due
+        // date → text.copy).
+        var proposalAction = Assert.Single(todo.Actions);
+        Assert.Equal(TodoActionStatus.Pending, proposalAction.Status);
+        Assert.Equal(ActionHandlerIds.TextCopy, proposalAction.HandlerId);
     }
 
     // -- 8. DoD: Wiki body round-trip — \n\n survives Quote → bridge → Unquote ------------------------------

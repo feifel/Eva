@@ -335,18 +335,10 @@ const startEventSse = () => {
     return { frames, stop: () => ac.abort() };
 };
 
-// -- request-pipeline helpers (Phase 10D-2b): the ≥1-proposal guarantee and the wiki
-//    draft flow live in the request pipeline now — these poll /api/requests with
-//    generous budgets so a slow disk (or the accelerated harness scan loops) can
-//    never flake a check. -------------------------------------------------------------------
-const pollRequestBySourceRef = async (taskType, sourceRef, tries = 24) => {
-    for (let i = 0; i < tries; i++) {
-        const list = await getJson(`/api/requests?taskType=${taskType}&sourceRef=${encodeURIComponent(sourceRef)}`);
-        if (Array.isArray(list) && list.length) return list[0];
-        await sleep(250);
-    }
-    return null;
-};
+// -- request-pipeline helpers (Phase 10D-2b): the wiki draft flow lives in the request
+//    pipeline — these poll /api/requests with generous budgets so a slow disk (or the
+//    accelerated harness scan loops) can never flake a check. Wave 5a: the todo band's
+//    sourceRef helper is gone — a todo IS a ToDo request, addressed by its own id. ---
 const pollWikiDraftByToken = async (token, tries = 24) => {
     for (let i = 0; i < tries; i++) {
         const list = await getJson('/api/requests?taskType=WikiDraft&limit=50');
@@ -368,25 +360,22 @@ const pollRequestStatus = async (taskType, id, statuses, tries = 80) => {
     return null;
 };
 
-// -- todo-crud: quick-add earns a TodoFollowUp request (≥1 proposed action); CRUD -------
+// -- todo-crud: quick-add makes the todo a ToDo request (§16, Wave 5a) — the ≥1
+//    proposal is its OWN proposed action; CRUD + delete=discard (404 after) --------
 try {
     const problems = [];
     const created = await postJson('/api/todos', { title: `${unique}-crud`, body: 'qa crud body' });
     if (created.code !== 201 || !created.body?.id) throw new Error(`POST /api/todos → HTTP ${created.code}`);
     const todoId = created.body.id;
-    // §5.5 proposal guarantee (Phase 10D-2a): the proposals live in the request
-    // pipeline — a TodoFollowUp request born-proposed with sourceRef = the todo id.
-    const req = await pollRequestBySourceRef('TodoFollowUp', todoId);
-    let reqActionCount = 0;
-    if (!req) {
-        problems.push('no TodoFollowUp request for the new todo (sourceRef lookup)');
-    } else {
-        if (req.status !== 'proposed') problems.push(`request status=${req.status} (expected proposed)`);
-        reqActionCount = req.actions?.length ?? 0;
-        if (reqActionCount < 1) problems.push('request carries no proposed action (§5.5)');
-        const detail = await getJson(`/api/requests/TodoFollowUp/${req.id}`);
-        if (detail?.sourceReference !== todoId) problems.push(`detail sourceReference=${JSON.stringify(detail?.sourceReference)} (expected the todo id)`);
-    }
+    // §5.5 proposal guarantee (Wave 5a): the todo IS the ToDo request — the endpoint
+    // awaits the guarantee, so its OWN request is proposed and carries ≥1 action
+    // (the legacy TodoFollowUp follow-up request is retired).
+    const req = await getJson(`/api/requests/ToDo/${todoId}`);
+    if (req?.status !== 'proposed') problems.push(`todo request status=${req?.status} (expected proposed)`);
+    const reqActionCount = req?.actions?.length ?? 0;
+    if (reqActionCount < 1) problems.push('todo request carries no proposed action (§5.5)');
+    const wireActions = created.body?.actions?.length ?? 0;
+    if (wireActions < 1) problems.push(`todo DTO carries no pending action (wire shape, got ${wireActions})`);
     const got = await getJson(`/api/todos/${todoId}`);
     if (got.id !== todoId) problems.push('GET one mismatch');
     const patched = await patchJson(`/api/todos/${todoId}`, { title: `${unique}-crud-edited` });
@@ -403,28 +392,28 @@ try {
     const afterDel = await fetch(`${base}/api/todos/${todoId}`);
     if (afterDel.status !== 404) problems.push(`GET after delete → HTTP ${afterDel.status}`);
     record('todo-crud', problems.length === 0, problems.length === 0
-        ? `quick-add 201 → TodoFollowUp request proposed (sourceRef=todo id, ${reqActionCount} action(s)); read/PATCH(title)/PATCH(done) 200, invalid status 400, unknown 404, DELETE 204, GET-after-delete 404`
+        ? `quick-add 201 → todo IS a ToDo request (proposed, ${reqActionCount} own action(s), wire ${wireActions} pending); read/PATCH(title)/PATCH(done) 200, invalid status 400, unknown 404, DELETE 204 → discard (GET-after-delete 404)`
         : problems.join('; '));
 } catch (err) {
     record('todo-crud', false, err.message);
 }
 
-// -- todo-doit: the TodoFollowUp request's reminder proposal → approve → the executor
-//    scan loop runs it (SPECS2 §7) → executed action + request completed + SSE frames ----
+// -- todo-doit: the todo's OWN reminder proposal → approve the ToDo request → the
+//    executor scan loop runs it (SPECS2 §7) → executed action + request completed + SSE frames ----
 try {
     const created = await postJson('/api/todos', { title: `${unique}-doit`, due: '2027-06-01' });
     if (created.code !== 201) throw new Error(`POST /api/todos → HTTP ${created.code}`);
     const todoId = created.body.id;
-    const req = await pollRequestBySourceRef('TodoFollowUp', todoId);
-    if (!req) throw new Error('no TodoFollowUp request for the due-dated todo');
-    const action = (req.actions || []).find((a) => a.skill === 'todo.schedule_reminder' && a.status === 'proposed');
-    if (!action) throw new Error(`no proposed schedule_reminder action on a due-dated todo (actions=${JSON.stringify(req.actions?.map((a) => a.skill))})`);
+    // Wave 5a: the proposal is the todo's OWN request action (no follow-up request).
+    const req = await getJson(`/api/requests/ToDo/${todoId}`);
+    const action = (req?.actions || []).find((a) => a.skill === 'todo.schedule_reminder' && a.status === 'proposed');
+    if (!action) throw new Error(`no proposed schedule_reminder action on the todo request (actions=${JSON.stringify(req?.actions?.map((a) => a.skill))})`);
 
     const sse = startEventSse();
     await sleep(600);
-    const approve = await sendJson('POST', `/api/requests/TodoFollowUp/${req.id}/approve`, {});
+    const approve = await sendJson('POST', `/api/requests/ToDo/${todoId}/approve`, {});
     if (approve.code !== 200) throw new Error(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
-    const done = await pollRequestStatus('TodoFollowUp', req.id, ['completed', 'failed']);
+    const done = await pollRequestStatus('ToDo', todoId, ['completed', 'failed']);
     await sleep(800);
     sse.stop();
     const problems = [];
@@ -435,7 +424,7 @@ try {
         if (act?.status !== 'executed') problems.push(`action status '${act?.status}' after execution`);
         if (!/Reminder set/.test(act?.result ?? '')) problems.push(`action result '${(act?.result ?? '').slice(0, 80)}' lacks the reminder outcome`);
     }
-    const sseHit = sse.frames.find((f) => f.type === 'request-updated' && f.payload?.id === req.id);
+    const sseHit = sse.frames.find((f) => f.type === 'request-updated' && f.payload?.id === todoId);
     if (!sseHit) problems.push('no request-updated SSE frame for the approved request');
     record('todo-doit', problems.length === 0, problems.length === 0
         ? `approve → executor ran todo.schedule_reminder ("${(done.actions?.find((a) => a.id === action.id)?.result ?? '').slice(0, 60)}"), action executed + request completed, request-updated SSE observed`
@@ -1052,11 +1041,11 @@ try {
             record('worklog-ui', false, err.message);
         }
 
-        // -- Phase-5: TODO tab (§5.5 tab 1) — quick-add, the TodoFollowUp suggestion
-        // band (Phase 10D-2a), per-row "Do it" = whole-request approve (lead decision
-        // D1). The VOICE request (left PROPOSED by the bash roundtrip in qa/run.sh
-        // §5f) is reviewed in Tab 5 now (the legacy TODO-tab voice band is gone), so
-        // todo-voice-accept below approves it through Tab 5.
+        // -- Phase-5: TODO tab (§5.5 tab 1) — Wave 5a (§16): the todo IS a ToDo
+        // request; the legacy TodoFollowUp suggestion band is RETIRED for new items
+        // (the band + per-row Do-it strip rebuild on this shape in Wave 5b). The
+        // browser proves the tab circuit + quick-add; the proposal/execute proof runs
+        // at the API level against the todo's OWN request.
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
             const todoTabBtn = page.locator('.eva-tab-btn', { hasText: 'TODO' });
@@ -1078,40 +1067,29 @@ try {
             await page.fill('.todo-quickadd', `${unique}-ui`);
             await page.click('.todo-actions .worklog-btn.primary');
             await page.waitForSelector(`.todo-row:has-text("${unique}-ui")`, { timeout: 15000 });
-
-            // §5.5 suggestion band — proposed TodoFollowUp requests (Phase 10D-2a)
-            await page.waitForSelector('.request-suggestions', { timeout: 15000 });
-            const bandTitle = (await page.textContent('.request-suggestions-title'))?.trim() || '';
-            const bandCards = await page.locator('.request-suggestion').count();
-            if (bandCards < 1) throw new Error('suggestion band rendered with zero cards');
-            await page.screenshot({ path: path.join(outDirArg, 'todo-band-screenshot.png'), fullPage: true });
-            shots.todoBand = true;
-
-            // per-row "Do it" on a due-dated todo (schedule_reminder — headless-safe)
-            // → whole-request approve (D1) → the executor scan loop runs it. No inline
-            // outcome chip anymore (10D-2b): the outcome is visible in Tab 5, so the
-            // check polls the request through the API instead.
-            const doit = await postJson('/api/todos', { title: `${unique}-uideit`, due: '2027-06-01' });
-            if (doit.code !== 201) throw new Error(`doit todo create → HTTP ${doit.code}`);
-            const doitId = doit.body.id;
-            await page.waitForSelector(`.todo-row:has-text("${unique}-uideit")`, { timeout: 15000 });
-            const doitRow = page.locator('.todo-row', { hasText: `${unique}-uideit` });
-            await doitRow.locator('.todo-doit').first().click();
-            const doitReq = await pollRequestBySourceRef('TodoFollowUp', doitId);
-            if (!doitReq) throw new Error('no TodoFollowUp request for the Do it todo');
-            const doitDone = await pollRequestStatus('TodoFollowUp', doitReq.id, ['completed', 'failed'], 60);
-            const uiProblems = [];
-            if (!doitDone || doitDone.status !== 'completed') {
-                uiProblems.push(`Do it → request status '${doitDone?.status}' (expected completed)`);
-            } else {
-                const act = (doitDone.actions || []).find((a) => a.skill === 'todo.schedule_reminder');
-                if (act?.status !== 'executed') uiProblems.push(`Do it action status '${act?.status}' (expected executed)`);
-            }
             await page.screenshot({ path: path.join(outDirArg, 'todo-screenshot.png'), fullPage: true });
             shots.todo = true;
 
+            // API-level proof of the §5.5 guarantee + execution on the todo's OWN
+            // ToDo request (the shape the 5b band/Do-it strip will consume).
+            const doit = await postJson('/api/todos', { title: `${unique}-uideit`, due: '2027-06-01' });
+            if (doit.code !== 201) throw new Error(`doit todo create → HTTP ${doit.code}`);
+            const doitId = doit.body.id;
+            const doitReq = await getJson(`/api/requests/ToDo/${doitId}`);
+            const act = (doitReq?.actions || []).find((a) => a.skill === 'todo.schedule_reminder');
+            if (!act) throw new Error(`no reminder action on the todo request (actions=${JSON.stringify(doitReq?.actions?.map((a) => a.skill))})`);
+            const doitApprove = await sendJson('POST', `/api/requests/ToDo/${doitId}/approve`, {});
+            if (doitApprove.code !== 200) throw new Error(`approve → HTTP ${doitApprove.code}`);
+            const doitDone = await pollRequestStatus('ToDo', doitId, ['completed', 'failed'], 60);
+            const uiProblems = [];
+            if (!doitDone || doitDone.status !== 'completed') {
+                uiProblems.push(`approve → request status '${doitDone?.status}' (expected completed)`);
+            } else {
+                const ran = (doitDone.actions || []).find((a) => a.skill === 'todo.schedule_reminder');
+                if (ran?.status !== 'executed') uiProblems.push(`Do it action status '${ran?.status}' (expected executed)`);
+            }
             record('todo-ui', uiProblems.length === 0, uiProblems.length === 0
-                ? `quick-add row rendered, band "${bandTitle}" with ${bandCards} card(s), per-row "Do it" → whole-request approve → executor ran the reminder → completed → todo-screenshot.png + todo-band-screenshot.png`
+                ? `TODO tab active, quick-add row rendered → todo-screenshot.png; API-level: todo's OWN ToDo request proposed with reminder action → approve → executor ran it → completed (Wave 5b: band + per-row Do-it strip rebuild on this shape)`
                 : uiProblems.join('; '));
             // cleanup (the voice todo stays — DoD evidence; the vault dir is run-isolated)
             await deleteJson(`/api/todos/${doitId}`);
@@ -1119,51 +1097,50 @@ try {
             record('todo-ui', false, err.message);
         }
 
-        // -- todo-voice-accept: the VOICE request (left PROPOSED by the bash roundtrip)
-        // is reviewed in Tab 5 now (Phase 10D-2a switch-over) — approve it through the
-        // UI → the executor runs todo.create → a source=voice todo appears (§5.4 DoD).
+        // -- todo-voice-accept: Wave 5a (§16) — the voice extraction pass files a ToDo
+        // request DIRECTLY (source=voice; the legacy Voice-request hop is gone). The
+        // §5.4 DoD: the voice todo appears with its ≥1 proposal, and approving the
+        // todo's own request runs the suggestion through the executor (SPECS2 §7).
+        // The deterministic fallback for a due-less voice todo is text.copy — which
+        // needs wl-copy/xclip (absent in a headless harness): the check asserts the
+        // FULL pipeline (approve → executor → outcome booked → terminal) and accepts
+        // the honest outcome either way — completed where a clipboard tool exists,
+        // failed with the "no clipboard tool" outcome on headless (same seam, same
+        // proof of the approve→execute→book path; the reminder execution leg is
+        // proven headless-safe by todo-doit / chat-confirm-bound).
         try {
-            let voiceReq = null;
-            for (let i = 0; i < 16 && !voiceReq; i++) {
-                const list = await getJson('/api/requests?taskType=Voice&limit=50');
-                voiceReq = (Array.isArray(list) ? list : []).find((r) => (r.subject ?? '').includes('quarterly'));
-                if (!voiceReq) await sleep(500);
-            }
-            if (!voiceReq) throw new Error('no Voice request with the override subject');
-
-            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
-            const reqTabBtn = page.locator('.eva-tab-btn', { hasText: 'Requests' });
-            await reqTabBtn.click();
-            let reqTabActive = false;
-            for (let attempt = 0; attempt < 10 && !reqTabActive; attempt++) {
-                if (attempt > 0) await reqTabBtn.click({ trial: false }).catch(() => {});
-                reqTabActive = await page.evaluate(() => {
-                    const btn = [...document.querySelectorAll('.eva-tab-btn')].find((b) => b.textContent.includes('Requests'));
-                    return !!btn && btn.classList.contains('active');
-                });
-                if (!reqTabActive) await sleep(300);
-            }
-            if (!reqTabActive) throw new Error('Requests tab did not become active — circuit is inert');
-            await page.waitForSelector('.request-panel', { timeout: 15000 });
-            await page.waitForSelector(`.request-panel .request-row:has-text("quarterly")`, { timeout: 15000 });
-
-            // open the detail + "✓ Approve all" (no checkbox subset selected)
-            await page.locator('.request-panel .request-row', { hasText: 'quarterly' }).first().click();
-            await page.waitForSelector('.request-panel .request-approve', { timeout: 10000 });
-            await page.click('.request-panel .request-approve');
-
-            const vtProblems = [];
-            const done = await pollRequestStatus('Voice', voiceReq.id, ['completed', 'failed'], 60);
-            if (!done || done.status !== 'completed') vtProblems.push(`Tab-5 approve → request status '${done?.status}' (expected completed)`);
             let vt = null;
             for (let i = 0; i < 40 && !vt; i++) {
                 const vtList = await getJson('/api/todos?q=quarterly');
                 vt = (Array.isArray(vtList) ? vtList : []).find((t) => t.source === 'voice');
                 if (!vt) await sleep(500);
             }
-            if (!vt) vtProblems.push('no source=voice todo after the Tab-5 approve (§6.7 provenance)');
+            if (!vt) throw new Error('no source=voice todo after the voice E2E seam (§5.4)');
+
+            const vtProblems = [];
+            const vtReq = await getJson(`/api/requests/ToDo/${vt.id}`);
+            const vtActions = vtReq?.actions?.length ?? 0;
+            if (vtActions < 1) vtProblems.push('voice todo carries no proposal on its request (§5.5)');
+            if (vtReq?.sourceKind !== 'voice') vtProblems.push(`sourceKind=${vtReq?.sourceKind} (expected voice)`);
+
+            const vtApprove = await sendJson('POST', `/api/requests/ToDo/${vt.id}/approve`, {});
+            if (vtApprove.code !== 200) vtProblems.push(`approve → HTTP ${vtApprove.code}`);
+            const vtDone = await pollRequestStatus('ToDo', vt.id, ['completed', 'failed'], 60);
+            if (!vtDone) vtProblems.push('request never reached a terminal state (executor loop)');
+            else if (vtDone.status === 'failed') {
+                // Headless-honest failure is ONLY acceptable with the clipboard outcome.
+                const vtAct = (vtDone.actions || [])[0];
+                if (!/no clipboard tool/i.test(vtAct?.result ?? '')) {
+                    vtProblems.push(`failed with unexpected outcome '${(vtAct?.result ?? '').slice(0, 80)}'`);
+                }
+            }
+            const vtOutcome = vtDone?.status === 'completed'
+                ? 'completed (clipboard tool present)'
+                : vtDone?.status === 'failed'
+                    ? 'failed — "no clipboard tool" (headless-honest; completed on a desktop)'
+                    : 'no terminal state';
             record('todo-voice-accept', vtProblems.length === 0, vtProblems.length === 0
-                ? `Tab 5 approve of the Voice request → executor ran todo.create → source=voice todo "${(vt?.title ?? '').slice(0, 60)}" (§5.4 DoD)`
+                ? `voice E2E → ToDo request source=voice "${(vt?.title ?? '').slice(0, 60)}" with ${vtActions} proposal(s) → approve → executor ran ${(vtDone?.actions?.[0]?.skill ?? '?')} → ${vtOutcome} (§5.4 DoD)`
                 : vtProblems.join('; '));
         } catch (err) {
             record('todo-voice-accept', false, err.message);

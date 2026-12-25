@@ -53,7 +53,14 @@ public sealed class EvaCache : IDisposable
     ///     FTS5 cannot ALTER a virtual table, so the migration drops the old triggers
     ///     + table and recreates them from the shared constants, then one 'rebuild'.
     /// </summary>
-    public const int SchemaVersion = 10;
+    /// 11 = Wave 5a (CR 2026-12-25): todos ARE <c>ToDo</c> requests (§16) — the
+    ///     <c>requests</c> mirror gains the todo projection (<c>body</c> for the
+    ///     wire-stable <c>/api/todos</c> list, <c>source_kind</c>, <c>todo_due</c>,
+    ///     <c>todo_done</c>, <c>todo_project</c> + attachment metadata columns) and
+    ///     <c>request_actions</c> gains <c>conversation_id</c> (the chat-confirm
+    ///     binding lookup). All ADDITIVE columns — a pre-existing database keeps its
+    ///     rows (NULL todo fields read as "not done, no due/project").
+    public const int SchemaVersion = 11;
 
     public string ConnectionString { get; }
 
@@ -189,6 +196,43 @@ public sealed class EvaCache : IDisposable
                     cmd.CommandText = statement;
                     await cmd.ExecuteNonQueryAsync(ct);
                 }
+            }
+
+            // v11 (Wave 5a): todos ARE ToDo requests (§16) — additive projection
+            // columns on requests + the chat-confirm binding column on request_actions.
+            // Table/column names are hardcoded constants (never user input). Fresh
+            // databases already carry the columns from SchemaStatements — the ALTERs
+            // skip via the ColumnExists guard; the lookup index is created here for
+            // BOTH paths (a fresh v11 database also runs this block: current < 11).
+            if (current < 11)
+            {
+                var additiveColumns = new (string Table, string Column, string Type)[]
+                {
+                    ("requests", "body", "TEXT"),
+                    ("requests", "source_kind", "TEXT"),
+                    ("requests", "todo_due", "TEXT"),
+                    ("requests", "todo_done", "INTEGER"),
+                    ("requests", "todo_project", "TEXT"),
+                    ("requests", "todo_att_kind", "TEXT"),
+                    ("requests", "todo_att_mime", "TEXT"),
+                    ("requests", "todo_att_size", "INTEGER"),
+                    ("requests", "todo_att_name", "TEXT"),
+                    ("request_actions", "conversation_id", "TEXT"),
+                };
+                foreach (var (table, column, type) in additiveColumns)
+                {
+                    if (await ColumnExistsAsync(conn, table, column, ct))
+                        continue;
+                    await using var add = conn.CreateCommand();
+                    add.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {type};";
+                    await add.ExecuteNonQueryAsync(ct);
+                }
+
+                await using var addConvIndex = conn.CreateCommand();
+                addConvIndex.CommandText =
+                    "CREATE INDEX IF NOT EXISTS idx_request_actions_conversation " +
+                    "ON request_actions(task_type, conversation_id);";
+                await addConvIndex.ExecuteNonQueryAsync(ct);
             }
 
             await using var set = conn.CreateCommand();
@@ -627,6 +671,9 @@ public sealed class EvaCache : IDisposable
           external_id TEXT, status TEXT NOT NULL,
           priority TEXT, subject TEXT, created_at TEXT, updated_at TEXT,
           source_ref TEXT,
+          body TEXT, source_kind TEXT,
+          todo_due TEXT, todo_done INTEGER, todo_project TEXT,
+          todo_att_kind TEXT, todo_att_mime TEXT, todo_att_size INTEGER, todo_att_name TEXT,
           PRIMARY KEY (task_type, id)
         );
         """;
@@ -652,6 +699,7 @@ public sealed class EvaCache : IDisposable
           id TEXT NOT NULL, task_type TEXT NOT NULL, request_id TEXT NOT NULL,
           skill TEXT NOT NULL, status TEXT NOT NULL,
           summary TEXT, approved_at TEXT, executed_at TEXT, outcome TEXT,
+          conversation_id TEXT,
           PRIMARY KEY (task_type, request_id, id),
           FOREIGN KEY (task_type, request_id) REFERENCES requests(task_type, id)
         );

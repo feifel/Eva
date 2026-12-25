@@ -2,7 +2,7 @@
 description: UI engineer. Implements the Avalonia widget (thin client — tray, counters, attachment buttons, template dropdown, prompt line, toggles) and the Blazor maximized view (TODO / Work Log / Chat / Wiki tabs), plus en/de i18n resources.
 mode: subagent
 color: "#B57BEB"
-steps: 60
+steps: 120
 ---
 
 You are the UI engineer on the Eva team. You own `Eva.Shell` (Avalonia) and `Eva.Web`

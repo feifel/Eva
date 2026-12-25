@@ -19,12 +19,13 @@ namespace Eva.Tests;
 
 /// <summary>
 /// Phase 10D-2b UI-contract tests: the exact query shapes + response records the
-/// TODO pipeline band and the Requests tab (Tab 5) consume, deserialized from the
-/// live API into <c>Eva.Web.Services</c> records. The proposed <c>TodoFollowUp</c>
-/// state is seeded through the REAL producer (POST /api/todos → the endpoint's
-/// EnsureProposalsAsync leg), never hand-written. Collection "eva-api" — every
-/// assertion is id-scoped; the propose/execute loops + legacy migration are off
-/// in <see cref="EvaApiFactory"/>, so transitions ride the DI-resolved service.
+/// Requests tab (Tab 5) consumes, deserialized from the live API into
+/// <c>Eva.Web.Services</c> records. Wave 5a (§16): the todo band's follow-up
+/// requests are retired — a todo IS a <c>ToDo</c> request, seeded through the REAL
+/// producer (POST /api/todos → the endpoint's EnsureProposalsAsync leg → the todo's
+/// OWN request is proposed and carries its action). Collection "eva-api" — every
+/// assertion is id-scoped; the propose/execute loops + migrations are off in
+/// <see cref="EvaApiFactory"/>, so transitions ride the DI-resolved service.
 /// </summary>
 [Collection("eva-api")]
 public sealed class RequestsWebContractTests
@@ -47,9 +48,9 @@ public sealed class RequestsWebContractTests
         Requests.ProposeAsync(taskType, requestId,
             actions.Length > 0 ? actions : [new ProposeActionInput("NoAction", "seed")]);
 
-    /// <summary>Creates a real todo through the API — the endpoint awaits the
-    /// ≥1-proposal guarantee, so its TodoFollowUp request is born-proposed and
-    /// carries source.reference = todo id (the band's join key).</summary>
+    /// <summary>Creates a real todo through the API — Wave 5a (§16): the todo IS a
+    /// ToDo request; the endpoint awaits the ≥1-proposal guarantee, so the todo's
+    /// OWN request is proposed and carries the proposal action.</summary>
     private async Task<string> SeedTodoAsync(string title)
     {
         var response = await _client.PostAsJsonAsync("/api/todos", new { title });
@@ -58,9 +59,9 @@ public sealed class RequestsWebContractTests
         return doc.RootElement.GetProperty("id").GetString()!;
     }
 
-    private async Task<List<WebRequestDto>> BandQueryAsync(string? sourceRef)
+    private async Task<List<WebRequestDto>> BandQueryAsync(string taskType, string? sourceRef = null)
     {
-        var url = "/api/requests?taskType=TodoFollowUp&status=proposed&limit=200" +
+        var url = "/api/requests?taskType=" + taskType + "&status=proposed&limit=200" +
                   (sourceRef is null ? "" : "&sourceRef=" + Uri.EscapeDataString(sourceRef));
         var list = await _client.GetFromJsonAsync<List<WebRequestDto>>(url);
         Assert.NotNull(list);
@@ -70,21 +71,21 @@ public sealed class RequestsWebContractTests
     // -- the band's query shape + record mirror ------------------------------------------------
 
     [Fact]
-    public async Task BandQuery_ProposedTodoFollowUp_DeserializesIntoWebRecords()
+    public async Task BandQuery_ProposedToDoRequest_DeserializesIntoWebRecords()
     {
         var todoId = await SeedTodoAsync("band contract check");
 
-        // The EXACT query the TODO band issues (taskType + status + limit; the panel
-        // then joins by SourceRef client-side) — every identity field the band/row
-        // renders must arrive populated, and the JSON must deserialize into the Web
-        // mirror. Since the Phase 10D-2b list fix, each row ALSO carries its action
-        // summaries (the band's action preview + the per-row strip consume them).
-        var band = await BandQueryAsync(null);
-        var request = band.FirstOrDefault(r => r.SourceRef == todoId);
+        // Wave 5a (§16): the todo IS the proposed ToDo request — the same list-query
+        // shape the Tab 5 rows consume (taskType + status + limit), now on taskType=
+        // ToDo. Every identity field the rows render must arrive populated, and the
+        // JSON must deserialize into the Web mirror. Each row ALSO carries its
+        // action summaries (the Phase 10D-2b list fix).
+        var band = await BandQueryAsync("ToDo");
+        var request = band.FirstOrDefault(r => r.Id == todoId);
         Assert.NotNull(request);
-        Assert.Equal("TodoFollowUp", request!.TaskType);
+        Assert.Equal("ToDo", request!.TaskType);
         Assert.Equal("proposed", request.Status);
-        Assert.Equal("band contract check", request.Subject); // subject = todo title at proposal time
+        Assert.Equal("band contract check", request.Subject); // subject = todo title
         Assert.False(string.IsNullOrWhiteSpace(request.CreatedAt));
         Assert.NotEmpty(request.Actions); // the LIST row carries the action summaries
         foreach (var action in request.Actions)
@@ -94,15 +95,8 @@ public sealed class RequestsWebContractTests
             Assert.Equal("proposed", action.Status);
         }
 
-        // The per-todo sourceRef lookup (the row strip's join, API-side).
-        var mine = await BandQueryAsync(todoId);
-        var hit = Assert.Single(mine);
-        Assert.Equal(request.Id, hit.Id);
-        Assert.Equal(todoId, hit.SourceRef);
-
-        // The DETAIL mirror carries the action rows (the band card's action list and
-        // Tab 5's action cards consume these shapes): ≥1 proposed action with the
-        // fields the UI renders.
+        // The DETAIL mirror carries the action rows (Tab 5's action cards consume
+        // these shapes): ≥1 proposed action with the fields the UI renders.
         var detail = await _client.GetFromJsonAsync<WebRequestDetailDto>(
             $"/api/requests/{request.TaskType}/{request.Id}");
         Assert.NotNull(detail);
@@ -121,18 +115,20 @@ public sealed class RequestsWebContractTests
     public async Task ApproveWholeRequest_WebApproveDtoNull_200_RequestLeavesTheBand()
     {
         var todoId = await SeedTodoAsync("do it contract check");
-        var band = await BandQueryAsync(todoId);
-        var request = Assert.Single(band);
+        var band = await BandQueryAsync("ToDo");
+        var request = band.FirstOrDefault(r => r.Id == todoId);
+        Assert.NotNull(request);
 
         // D1 semantics: {actions: null} = every proposed action — the Web client's
-        // whole-request approve body must round-trip through the real endpoint.
+        // whole-request approve body must round-trip through the real endpoint
+        // (Wave 5a: the todo's OWN request, taskType=ToDo).
         var response = await _client.PostAsJsonAsync(
             $"/api/requests/{request.TaskType}/{request.Id}/approve",
             new WebRequestApproveDto(null));
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
-        // The request leaves stage 02 → the band query no longer returns it.
-        var after = await BandQueryAsync(todoId);
+        // The request leaves stage 02 → the proposed band query no longer returns it.
+        var after = await BandQueryAsync("ToDo");
         Assert.DoesNotContain(after, r => r.Id == request.Id);
 
         // The detail mirror agrees (Web record over the live JSON).

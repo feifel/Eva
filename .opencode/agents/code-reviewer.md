@@ -2,7 +2,7 @@
 description: Code quality, security, and performance reviewer for the .NET backend, Avalonia shell, Blazor UI, and Python sidecar. Finds bugs, API misuse, and spec violations; returns prioritised concrete fixes. Never edits code.
 mode: subagent
 color: "#D4A72C"
-steps: 40
+steps: 60
 permissions:
   - action: edit
     resource: "*"

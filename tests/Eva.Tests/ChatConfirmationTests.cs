@@ -57,7 +57,10 @@ public sealed class ChatConfirmationTests : IDisposable
 
     private ChatService CreateService(CountingProvider provider, TodosOptions? options = null) =>
         new(provider, _store, _rig.Hub, new MockVisionProvider(available: false),
-            options ?? new TodosOptions(), _rig.Repository, _rig.Execution);
+            options ?? new TodosOptions(), _rig.Repository, _rig.Execution,
+            // Wave 5a: the ToDo request actions are the live binding source — the
+            // chat confirmation resolves them through the direct execution seam.
+            requestActionExecution: _rig.RequestExecution);
 
     private static async Task<List<ChatStreamEvent>> CollectAsync(ChatService service, ChatTurn turn)
     {

@@ -88,9 +88,10 @@ public sealed class RequestExecutorTests : IDisposable
 
         Assert.Equal(RequestStatus.Completed, completed.Status);
 
-        // The todo is VISIBLE in the todo domain store (the execution layer — the
-        // legacy proposal stores stay untouched, 10D-2).
-        var todos = await _rig.Todos.ListAsync(null, null, null, null);
+        // The todo is VISIBLE through the production todo surface (Wave 5a: the todo
+        // IS a ToDo request — the facade reads it back; the legacy proposal stores
+        // stay untouched).
+        var todos = await _rig.Facade.ListAsync(null, null, null, null, default);
         var todo = Assert.Single(todos);
         Assert.Equal("Ship the report", todo.Title);
         Assert.Equal("Eva", todo.Project);
@@ -134,7 +135,7 @@ public sealed class RequestExecutorTests : IDisposable
         Assert.Equal(ExecuteOutcomeStatus.Skipped, outcome.Status);
         Assert.Contains("orphan", outcome.Detail, StringComparison.OrdinalIgnoreCase);
         Assert.False(File.Exists(orphan)); // the leftover is cleaned up
-        var todos = await _rig.Todos.ListAsync(null, null, null, null);
+        var todos = await _rig.Facade.ListAsync(null, null, null, null, default);
         Assert.Single(todos); // ran exactly once
     }
 

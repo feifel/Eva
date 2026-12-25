@@ -290,11 +290,22 @@ try
         sp.GetRequiredService<VaultStore>(),
         sp.GetRequiredService<TodoRepository>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoVaultService>()));
-    builder.Services.AddSingleton<ITodoService>(sp => new TodoService(
+    // Wave 5a (§16): todos ARE ToDo REQUESTS — the wire-stable /api/todos contract is
+    // served by a FACADE over the request pipeline (durable form: ToDo request data
+    // folders; todo-owned fields ride the optional `todo` metadata extension). The
+    // legacy TodoService/TodoVaultService pair stays registered for the ONE-SHOT
+    // TodoMigrationService (consumes todos/ at startup) — new writes never touch it.
+    // The facade ALSO gets the legacy vault + hub (review MAJOR-1): the migration is
+    // kill-switchable/per-todo-isolated, so failed/skipped todos keep their todos/
+    // files + cache rows, and the legacy consumers (ActionExecutionService, the
+    // reminder sweep) inject the facade — its legacy outcome writes route to the
+    // legacy store's durable RMW instead of dropping the outcome on the floor.
+    builder.Services.AddSingleton<ITodoService>(sp => new TodoRequestFacade(
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<RequestRepository>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoRequestFacade>(),
         sp.GetRequiredService<TodoVaultService>(),
-        sp.GetRequiredService<TodoRepository>(),
-        sp.GetRequiredService<EvaEventHub>(),
-        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoService>()));
+        sp.GetRequiredService<EvaEventHub>()));
 
     // -- Todo actions, proposals, reminders (§5.5 tab 1, Phase 5 Unit 1b) -------------------
     //    Action-handler registry (the five platform-independent v1 handlers, §6.8) + the
@@ -312,17 +323,17 @@ try
     builder.Services.AddSingleton<TodoProposalService>(sp => new TodoProposalService(
         sp.GetRequiredService<ILlmProvider>(),
         sp.GetRequiredService<ITodoService>(),
-        // Phase 10D-2a: the ≥1-proposal guarantee now targets the REQUEST PIPELINE —
-        // a TodoFollowUp request born-proposed in 02-AiActionProposals (source.reference
-        // = the todo id). The legacy todo_actions frontmatter store is no longer written
-        // by this producer (the shared AddActionAsync seam stays alive for the manual
+        // Wave 5a (§16): the ≥1-proposal guarantee targets the todo's OWN ToDo request
+        // (requested → proposed via ProposeAsync, or AttachActionAsync when already
+        // proposed). The legacy todo_actions frontmatter store is no longer written by
+        // this producer (the shared AddActionAsync seam stays alive for the manual
         // action API + handlers — deliberately not frozen).
         sp.GetRequiredService<RequestPipelineService>(),
         sp.GetRequiredService<RequestRepository>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoProposalService>(),
         sp.GetRequiredService<M365Options>(),
         // Wave 4-prep (§5.2 "Add to Todo list"): image attachments persist into the
-        // TodoFollowUp request's data folder via the outbound writer seam.
+        // ToDo request's data folder via the outbound writer seam.
         sp.GetRequiredService<VaultStore>()));
 
     builder.Services.AddSingleton<IActionHandler>(sp => new TodoCreateActionHandler(
@@ -354,13 +365,28 @@ try
         sp.GetRequiredService<ActionHandlerRegistry>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<ActionExecutionService>()));
 
+    // Wave 5a (§16): DIRECT execution of ONE proposed action of a ToDo request — the
+    // chat confirmation ("ok, please do this" runs ONLY the conversation-bound action)
+    // and the reminder sweep run through here. Single-flight per action; the request's
+    // stage does NOT move (siblings stay proposed for Tab 5 review). The LEGACY
+    // ActionExecutionService above stays as the interim for pending legacy records.
+    builder.Services.AddSingleton(sp => new RequestActionExecutionService(
+        sp.GetRequiredService<RequestVaultStore>(),
+        sp.GetRequiredService<RequestRepository>(),
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<RequestExecutorService>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestActionExecutionService>()));
+
     // Reminder sweep (§6.8 scheduler): BackgroundService + PeriodicTimer, host-kill-safe.
+    // Wave 5a: DUAL SOURCE — legacy todo_actions (interim) + ToDo request actions.
     builder.Services.AddHostedService(sp => new ReminderSchedulerService(
         sp.GetRequiredService<TodoRepository>(),
         sp.GetRequiredService<ITodoService>(),
         sp.GetRequiredService<EvaEventHub>(),
         sp.GetRequiredService<TodosOptions>().ReminderTickSeconds,
-        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<ReminderSchedulerService>()));
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<ReminderSchedulerService>(),
+        requestRepository: sp.GetRequiredService<RequestRepository>(),
+        requestActions: sp.GetRequiredService<RequestActionExecutionService>()));
 
     // -- Wiki domain core (§5.5 tab 4, Phase 6 Unit 1) ------------------------------------------
     //    Durable vault-first persistence (accepted entries: Markdown + YAML frontmatter
@@ -560,6 +586,25 @@ try
     builder.Services.AddSingleton<ILegacyProposalFreeze>(
         sp => sp.GetRequiredService<LegacyProposalMigrationService>());
 
+    // -- Wave 5a todo migration (§16) ------------------------------------------------------
+    //    One-time, idempotent migration of the durable todos/ store into ToDo REQUESTS
+    //    with CONSUMPTION semantics (every todo leaves todos/ for good — the marker
+    //    requests.todoMigration.v1 is set LAST). Runs at startup AFTER the legacy
+    //    proposal migration (which strips pending todo `actions:` into TodoFollowUp
+    //    requests first; the todo migration then consumes the whole record) and
+    //    BEFORE StartupRebuildSignal completes. Kill-switch
+    //    (requests:todoMigration:enabled, default true): the API test factory disables
+    //    it so the API surface stays seedable while the migration itself is covered at
+    //    the service level (TodoMigrationTests).
+    builder.Services.AddSingleton(sp => new TodoMigrationService(
+        sp.GetRequiredService<SettingsRepository>(),
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<TodoVaultService>(),
+        sp.GetRequiredService<TodoRepository>(),
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<RequestRepository>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoMigrationService>()));
+
     // -- Wiki embeddings (§6.7 contract, Phase 6 Unit 2) -------------------------------------------
     //    DEFAULT OFF — matches the vision:enabled=false precedent (§13: the app runs
     //    without models; the production default is decided in Phase 7). Disabled →
@@ -747,11 +792,13 @@ try
         sp.GetRequiredService<VoiceTodoRepository>(),
         sp.GetRequiredService<ILlmProvider>(),
         sp.GetRequiredService<VoiceTodoOptions>(),
-        // Phase 10D-2a: extraction now persists BORN-PROPOSED Voice requests directly
-        // (CreateWithProposalAsync → 02-AiActionProposals); the legacy voice/proposals.json
-        // store is frozen (consumed once by LegacyProposalMigrationService).
+        // Wave 5a (§16): extraction files ToDo requests DIRECTLY (source=voice);
+        // the ≥1-proposal guarantee rides TodoProposalService (best effort); the
+        // legacy voice/proposals.json store stays frozen (consumed once by
+        // LegacyProposalMigrationService).
         sp.GetRequiredService<RequestPipelineService>(),
         sp.GetRequiredService<RequestRepository>(),
+        sp.GetRequiredService<TodoProposalService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoExtractionService>()));
 
     // Counters are refreshed by the scheduler (§5.6); /api/state only reads the cache.
@@ -913,6 +960,33 @@ try
                 {
                     Log.Warning(ex,
                         "Legacy proposal migration failed — legacy stores stay unfrozen, will retry on the next startup");
+                }
+            }
+
+            // Wave 5a (§16): one-time migration of the durable todos/ store into ToDo
+            // REQUESTS (consumption semantics — todos/ dissolves for good). AFTER the
+            // legacy-proposal migration (pending todo actions moved to TodoFollowUp
+            // requests first), BEFORE the signal completes. NON-FATAL: a failure
+            // leaves todos/ in place and the next startup retries (consumption makes
+            // every step re-runnable). Kill-switch: requests:todoMigration:enabled.
+            if (app.Services.GetRequiredService<RequestOptions>().TodoMigrationEnabled)
+            {
+                try
+                {
+                    var todoMigration = app.Services.GetRequiredService<TodoMigrationService>();
+                    var (migrated, allSucceeded) = await todoMigration.MigrateAsync();
+                    if (allSucceeded && migrated > 0)
+                        Log.Information(
+                            "Todo migration: {Migrated} todo(s) dissolved into ToDo requests — todos/ consumed",
+                            migrated);
+                    else if (!allSucceeded)
+                        Log.Warning(
+                            "Todo migration INCOMPLETE — marker NOT set, the next startup retries");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex,
+                        "Todo migration failed — todos/ stays in place, will retry on the next startup");
                 }
             }
         }

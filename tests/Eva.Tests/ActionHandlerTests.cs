@@ -112,19 +112,20 @@ public sealed class ActionHandlerTests : IDisposable
         Assert.Equal("Write the report", created.Title);
         Assert.Equal("Q1 numbers", created.Body);
 
-        // §5.5: every todo shows ≥1 proposed next action — the create handler's
-        // best-effort proposal pass now attaches a born-proposed TodoFollowUp
-        // REQUEST (Phase 10D-2a; the legacy todo_actions entry is gone). The stub
-        // LLM answers "{}" → parser rejects → deterministic fallback (no due date →
-        // text.copy).
-        Assert.Empty(created.Actions);
-        var followUps = await _rig.Requests.ListAsync("TodoFollowUp", "proposed", created.Id, 0, 50);
-        var followUp = Assert.Single(followUps);
-        var detail = await _rig.Requests.GetAsync("TodoFollowUp", followUp.Id);
+        // §5.5: every todo shows ≥1 proposed next action — Wave 5a: the create
+        // handler's best-effort proposal pass attaches the action to the todo's OWN
+        // ToDo request (requested → proposed). The stub LLM answers "{}" → parser
+        // rejects → deterministic fallback (no due date → text.copy).
+        var detail = await _rig.Requests.GetAsync(TodoRequestFacade.TaskType, created.Id);
         Assert.NotNull(detail);
-        var action = Assert.Single(detail!.Actions);
+        Assert.Equal(RequestStatus.Proposed, detail!.Request.Status);
+        var action = Assert.Single(detail.Actions);
         Assert.Equal(RequestActionStatus.Proposed, action.Status);
         Assert.Equal(ActionHandlerIds.TextCopy, action.Skill);
+
+        // The wire surface reads the proposal back as a pending action.
+        var wireAction = Assert.Single(created.Actions);
+        Assert.Equal(TodoActionStatus.Pending, wireAction.Status);
     }
 
     [Fact]

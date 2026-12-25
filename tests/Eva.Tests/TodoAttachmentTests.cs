@@ -4,8 +4,8 @@ namespace Eva.Tests;
 
 /// <summary>
 /// Unit tests for the Wave 4-prep image-attachment persistence (service level,
-/// <see cref="TodoTestRig"/> — no HTTP, no models): the images land in the
-/// TodoFollowUp request's data folder, the folder stays self-contained and the
+/// <see cref="TodoTestRig"/> — no HTTP, no models): the images land in the todo's OWN
+/// ToDo request data folder (Wave 5a, §16), the folder stays self-contained and the
 /// <c>todo.create</c> action carries the reference. The mock proposal never offers
 /// <c>todo.create</c>, so the payload path uses the configurable stub (§13).
 /// </summary>
@@ -38,7 +38,7 @@ public sealed class TodoAttachmentTests : IDisposable
         Assert.Equal(1, count);
 
         // The image landed in the request's data folder (sanitized name, real bytes)…
-        var dataRoot = Path.Combine(_rig.Root, "requests", "TodoFollowUp", "Data");
+        var dataRoot = Path.Combine(_rig.Root, "requests", "ToDo", "Data");
         var pngPath = Directory.EnumerateFiles(
             dataRoot, "screenshot.png", SearchOption.AllDirectories).SingleOrDefault();
         Assert.NotNull(pngPath);

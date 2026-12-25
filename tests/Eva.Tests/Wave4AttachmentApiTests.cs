@@ -322,17 +322,12 @@ public sealed class Wave4AttachmentApiTests
         Assert.Equal("image", dto.Attachment!.Kind);
         Assert.Equal("image/png", dto.Attachment.MimeType);
 
-        // …the BYTES persist with the TodoFollowUp request's data folder (§6.10) —
-        // the explicit user-attached exception to §6.1's RAM-only rule.
-        var requests = await _client.GetFromJsonAsync<List<RequestDto>>(
-            $"/api/requests?taskType=TodoFollowUp&sourceRef={dto.Id}");
-        Assert.NotNull(requests);
-        var request = Assert.Single(requests!);
-        Assert.Equal("proposed", request.Status);
-
+        // …the BYTES persist with the todo's OWN ToDo request data folder (Wave 5a,
+        // §16/§6.10) — the explicit user-attached exception to §6.1's RAM-only rule.
+        // The todo IS the request: the wire id IS the request id.
         var dataRoot = Path.Combine(
             _factory.Services.GetRequiredService<RequestVaultStore>().RootPath,
-            "requests", "TodoFollowUp", "Data");
+            "requests", "ToDo", "Data");
         var png = Directory.EnumerateFiles(dataRoot, "screenshot.png", SearchOption.AllDirectories).SingleOrDefault();
         Assert.NotNull(png);
 

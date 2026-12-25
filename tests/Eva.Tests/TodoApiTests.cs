@@ -35,12 +35,15 @@ public sealed class TodoApiTests : IDisposable
     private TodoRepository Repository => _factory.Services.GetRequiredService<TodoRepository>();
     private VaultStore Vault => _factory.Services.GetRequiredService<VaultStore>();
 
-    /// <summary>Reads SSE frames until a <c>todo-updated</c> frame for <paramref name="id"/>
-    /// carrying <paramref name="expectedAction"/> arrives (bounded) — other event types and
-    /// other actions on the same todo (e.g. the quick-add proposal attachment) may
-    /// legitimately share the stream and are skipped.</summary>
+    /// <summary>Reads SSE frames until a <c>request-updated</c> frame for
+    /// <paramref name="id"/> carrying <paramref name="expectedKind"/> arrives
+    /// (bounded). Wave 5a (§16): the todo surface publishes through the request
+    /// pipeline, so the event is <c>request-updated</c> with the pipeline's kind
+    /// (created/updated/rejected) — the legacy <c>todo-updated</c> action names are
+    /// gone. Other kinds on the same todo (e.g. the quick-add proposal attachment's
+    /// <c>proposed</c>) may legitimately share the stream and are skipped.</summary>
     private static async Task<JsonElement> WaitForTodoEventAsync(
-        System.Threading.Channels.Channel<string> channel, string id, string expectedAction, TimeSpan timeout)
+        System.Threading.Channels.Channel<string> channel, string id, string expectedKind, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline)
@@ -48,15 +51,15 @@ public sealed class TodoApiTests : IDisposable
             while (channel.Reader.TryRead(out var frame))
             {
                 using var doc = JsonDocument.Parse(frame);
-                if (doc.RootElement.GetProperty("type").GetString() == "todo-updated" &&
+                if (doc.RootElement.GetProperty("type").GetString() == "request-updated" &&
                     doc.RootElement.GetProperty("payload").GetProperty("id").GetString() == id &&
-                    doc.RootElement.GetProperty("payload").GetProperty("action").GetString() == expectedAction)
+                    doc.RootElement.GetProperty("payload").GetProperty("kind").GetString() == expectedKind)
                     return doc.RootElement.Clone();
             }
             await Task.Delay(25);
         }
         throw new TimeoutException(
-            $"no '{expectedAction}' todo-updated frame for '{id}' within {timeout.TotalSeconds:0.#} s");
+            $"no '{expectedKind}' request-updated frame for '{id}' within {timeout.TotalSeconds:0.#} s");
     }
 
     private async Task<TodoDto> CreateViaApiAsync(object payload)
@@ -95,32 +98,37 @@ public sealed class TodoApiTests : IDisposable
         Assert.Equal("Eva", dto.Project);
         Assert.Equal(due, dto.Due);
 
-        // §5.5: "every todo shows at least one AI-proposed next action" — the proposal
-        // hook fires on quick-add and the MockProvider answers with a valid
-        // deterministic proposal (§13, no models). Phase 10D-2a: the proposal now
-        // lands as a born-proposed TodoFollowUp REQUEST (sourceRef = the todo id) —
-        // the legacy todo_actions entry is gone. The todo carries a due date, so the
-        // mock proposes the reminder (09:00 UTC on the due date).
-        Assert.Empty(dto.Actions);
-        var requests = _factory.Services.GetRequiredService<RequestPipelineService>();
-        var followUps = await requests.ListAsync("TodoFollowUp", "proposed", dto.Id, 0, 50);
-        var followUp = Assert.Single(followUps);
-        var detail = await requests.GetAsync("TodoFollowUp", followUp.Id);
-        Assert.NotNull(detail);
-        var action = Assert.Single(detail!.Actions);
-        Assert.Equal("todo.schedule_reminder", action.Skill);
-        Assert.StartsWith("Mock:", action.Summary, StringComparison.Ordinal);
-        Assert.Equal(RequestActionStatus.Proposed, action.Status);
-        Assert.Contains("dueAt", action.Payload ?? string.Empty, StringComparison.Ordinal);
-        Assert.Contains(due + "T09:00:00", action.Payload ?? string.Empty, StringComparison.Ordinal);
+        // §5.5: "every todo shows at least one AI-proposed next action" — Wave 5a:
+        // the proposal is the todo's OWN ToDo request action (no TodoFollowUp anymore).
+        // The todo carries a due date, so the mock proposes the reminder (09:00 UTC on
+        // the due date).
+        var proposal = Assert.Single(dto.Actions);
+        Assert.Equal("todo.schedule_reminder", proposal.HandlerId);
+        Assert.StartsWith("Mock:", proposal.Title, StringComparison.Ordinal);
+        Assert.Equal("pending", proposal.Status);
+        Assert.Contains("dueAt", proposal.Context ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains(due + "T09:00:00", proposal.Context ?? string.Empty, StringComparison.Ordinal);
 
-        // Durable: one commit per todo mutation (§6.7 "Todos/Wiki: on save") …
-        // …plus one for the born-proposed request (request.md + action-01.md, ONE commit).
+        // Durable: one commit for the ToDo request creation + one for the
+        // requested → proposed transition (action file + pointer move, ONE commit).
         Assert.Equal(baseline + 2, await Vault.Git.CommitCountAsync());
-        // …and the cache mirror agrees.
-        var row = await Repository.GetAsync(dto.Id);
+
+        // The todo IS the request — the cache mirror is the requests table and the
+        // durable form is the request data folder.
+        var requests = _factory.Services.GetRequiredService<RequestPipelineService>();
+        var detail = await requests.GetAsync(TodoRequestFacade.TaskType, dto.Id);
+        Assert.NotNull(detail);
+        Assert.Equal(RequestStatus.Proposed, detail!.Request.Status);
+        var detailAction = Assert.Single(detail.Actions);
+        Assert.Equal("todo.schedule_reminder", detailAction.Skill);
+        Assert.Equal(RequestActionStatus.Proposed, detailAction.Status);
+        Assert.Contains("dueAt", detailAction.Payload ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains(due + "T09:00:00", detailAction.Payload ?? string.Empty, StringComparison.Ordinal);
+
+        var row = await _factory.Services.GetRequiredService<RequestRepository>()
+            .GetAsync(TodoRequestFacade.TaskType, dto.Id);
         Assert.NotNull(row);
-        Assert.StartsWith("todos/", row!.VaultPath, StringComparison.Ordinal);
+        Assert.True(Directory.Exists(Vault.Resolve(row!.Path)));
     }
 
     [Theory]
@@ -309,16 +317,26 @@ public sealed class TodoApiTests : IDisposable
     public async Task DeleteTodo_RemovesEverywhere_Then404()
     {
         var created = await CreateViaApiAsync(new { title = "api-delete-me" });
-        var row = await Repository.GetAsync(created.Id);
+
+        // Wave 5a (§16): the todo IS a ToDo request — the durable form is the request
+        // data folder; the cache row lives in the requests mirror.
+        var requestRepository = _factory.Services.GetRequiredService<RequestRepository>();
+        var row = await requestRepository.GetAsync(TodoRequestFacade.TaskType, created.Id);
         Assert.NotNull(row);
-        var filePath = Vault.Resolve(row!.VaultPath!);
-        Assert.True(File.Exists(filePath));
+        var dataPath = Vault.Resolve(row!.Path);
+        Assert.True(Directory.Exists(dataPath));
 
         var response = await _client.DeleteAsync($"/api/todos/{created.Id}");
         Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
 
-        Assert.False(File.Exists(filePath));                       // vault
-        Assert.Null(await Repository.GetAsync(created.Id));        // cache
+        // DISCARD semantics (§16): the data folder STAYS as the audit record, every
+        // pointer is gone, the request is rejected — and the todo surface reports 404.
+        Assert.True(Directory.Exists(dataPath));
+        var store = _factory.Services.GetRequiredService<RequestVaultStore>();
+        Assert.Null(await store.FindPointerAsync(
+            TodoRequestFacade.TaskType, created.Id, CancellationToken.None));
+        var after = await requestRepository.GetAsync(TodoRequestFacade.TaskType, created.Id);
+        Assert.Equal("rejected", after!.Status);
         var gone = await _client.GetAsync($"/api/todos/{created.Id}");
         Assert.Equal(HttpStatusCode.NotFound, gone.StatusCode);    // API
     }
@@ -334,15 +352,15 @@ public sealed class TodoApiTests : IDisposable
         {
             var created = await CreateViaApiAsync(new { title = "api-sse-event" });
             var createdEvent = await WaitForTodoEventAsync(channel, created.Id, "created", TimeSpan.FromSeconds(5));
-            Assert.Equal("created", createdEvent.GetProperty("payload").GetProperty("action").GetString());
+            Assert.Equal("created", createdEvent.GetProperty("payload").GetProperty("kind").GetString());
 
             await _client.PatchAsJsonAsync($"/api/todos/{created.Id}", new { status = "done" });
-            var completedEvent = await WaitForTodoEventAsync(channel, created.Id, "completed", TimeSpan.FromSeconds(5));
-            Assert.Equal("completed", completedEvent.GetProperty("payload").GetProperty("action").GetString());
+            var completedEvent = await WaitForTodoEventAsync(channel, created.Id, "updated", TimeSpan.FromSeconds(5));
+            Assert.Equal("updated", completedEvent.GetProperty("payload").GetProperty("kind").GetString());
 
             await _client.DeleteAsync($"/api/todos/{created.Id}");
-            var deletedEvent = await WaitForTodoEventAsync(channel, created.Id, "deleted", TimeSpan.FromSeconds(5));
-            Assert.Equal("deleted", deletedEvent.GetProperty("payload").GetProperty("action").GetString());
+            var deletedEvent = await WaitForTodoEventAsync(channel, created.Id, "rejected", TimeSpan.FromSeconds(5));
+            Assert.Equal("rejected", deletedEvent.GetProperty("payload").GetProperty("kind").GetString());
         }
         finally
         {

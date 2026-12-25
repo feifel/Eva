@@ -19,7 +19,17 @@ public sealed record RequestRow(
     string? Subject,
     string? CreatedAt,
     string? UpdatedAt,
-    string? SourceRef = null);
+    string? SourceRef = null,
+    // -- Wave 5a v11: the todo projection (only populated for taskType "ToDo") ----------
+    string? Body = null,
+    string? SourceKind = null,
+    string? TodoDue = null,
+    bool? TodoDone = null,
+    string? TodoProject = null,
+    string? TodoAttKind = null,
+    string? TodoAttMime = null,
+    long? TodoAttSize = null,
+    string? TodoAttName = null);
 
 /// <summary>
 /// A cached pipeline action (<c>request_actions</c>, §6.7 schema v7) — the mirror of one
@@ -36,7 +46,9 @@ public sealed record RequestActionRow(
     string? Summary,
     string? ApprovedAt,
     string? ExecutedAt,
-    string? Outcome);
+    string? Outcome,
+    // -- Wave 5a v11: chat-confirm binding (payload conversationId key, §5.5) -----------
+    string? ConversationId = null);
 
 /// <summary>A cached vault skill contract (<c>skills</c>, §6.7 schema v7 — mirror of
 /// <c>skills/&lt;Name&gt;/Skill.md</c> frontmatter).</summary>
@@ -56,7 +68,9 @@ public sealed record SkillRow(
 public sealed class RequestRepository : CacheRepositoryBase
 {
     private const string RequestSelectColumns = """
-        SELECT id, task_type, path, external_id, status, priority, subject, created_at, updated_at, source_ref
+        SELECT id, task_type, path, external_id, status, priority, subject, created_at, updated_at, source_ref,
+               body, source_kind, todo_due, todo_done, todo_project,
+               todo_att_kind, todo_att_mime, todo_att_size, todo_att_name
         FROM requests
         """;
 
@@ -128,16 +142,27 @@ public sealed class RequestRepository : CacheRepositoryBase
     /// utterances must not duplicate an existing Voice request).
     /// </summary>
     public async Task<IReadOnlyList<string>> QueryRecentSubjectsAsync(
-        string taskType, int limit, CancellationToken ct = default)
+        string taskType, int limit, string? sourceKind = null, CancellationToken ct = default)
     {
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT subject FROM requests
-            WHERE task_type = $taskType AND subject IS NOT NULL
-            ORDER BY created_at DESC, id DESC LIMIT $limit;
-            """;
+        // Wave 5a: optional source filter — the voice extraction dedupe window wants
+        // ONLY the voice-originated ToDo requests (manual todos must not suppress a
+        // re-spoken title).
+        cmd.CommandText = sourceKind is null
+            ? """
+              SELECT subject FROM requests
+              WHERE task_type = $taskType AND subject IS NOT NULL
+              ORDER BY created_at DESC, id DESC LIMIT $limit;
+              """
+            : """
+              SELECT subject FROM requests
+              WHERE task_type = $taskType AND subject IS NOT NULL AND source_kind = $sourceKind
+              ORDER BY created_at DESC, id DESC LIMIT $limit;
+              """;
         cmd.Parameters.AddWithValue("$taskType", taskType);
+        if (sourceKind is not null)
+            cmd.Parameters.AddWithValue("$sourceKind", sourceKind);
         cmd.Parameters.AddWithValue("$limit", limit);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var subjects = new List<string>();
@@ -170,17 +195,29 @@ public sealed class RequestRepository : CacheRepositoryBase
     {
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
+        // body uses COALESCE(excluded.body, body): transition mirrors pass a NULL body
+        // (the record carries no body) and must not clobber the mirrored text.
         cmd.CommandText = """
             INSERT INTO requests(id, task_type, path, external_id, status, priority, subject,
-                created_at, updated_at, source_ref)
+                created_at, updated_at, source_ref, body, source_kind,
+                todo_due, todo_done, todo_project,
+                todo_att_kind, todo_att_mime, todo_att_size, todo_att_name)
             VALUES ($id, $taskType, $path, $externalId, $status, $priority, $subject,
-                    $created, $updated, $sourceRef)
+                    $created, $updated, $sourceRef, $body, $sourceKind,
+                    $todoDue, $todoDone, $todoProject,
+                    $todoAttKind, $todoAttMime, $todoAttSize, $todoAttName)
             ON CONFLICT(task_type, id) DO UPDATE SET
               path = excluded.path,
               external_id = excluded.external_id, status = excluded.status,
               priority = excluded.priority, subject = excluded.subject,
               created_at = excluded.created_at, updated_at = excluded.updated_at,
-              source_ref = excluded.source_ref;
+              source_ref = excluded.source_ref,
+              body = COALESCE(excluded.body, body),
+              source_kind = COALESCE(excluded.source_kind, source_kind),
+              todo_due = excluded.todo_due, todo_done = excluded.todo_done,
+              todo_project = excluded.todo_project,
+              todo_att_kind = excluded.todo_att_kind, todo_att_mime = excluded.todo_att_mime,
+              todo_att_size = excluded.todo_att_size, todo_att_name = excluded.todo_att_name;
             """;
         cmd.Parameters.AddWithValue("$id", row.Id);
         cmd.Parameters.AddWithValue("$taskType", row.TaskType);
@@ -192,7 +229,66 @@ public sealed class RequestRepository : CacheRepositoryBase
         AddParam(cmd, "$created", row.CreatedAt);
         AddParam(cmd, "$updated", row.UpdatedAt);
         AddParam(cmd, "$sourceRef", row.SourceRef);
+        AddParam(cmd, "$body", row.Body);
+        AddParam(cmd, "$sourceKind", row.SourceKind);
+        AddParam(cmd, "$todoDue", row.TodoDue);
+        AddParam(cmd, "$todoDone", row.TodoDone);
+        AddParam(cmd, "$todoProject", row.TodoProject);
+        AddParam(cmd, "$todoAttKind", row.TodoAttKind);
+        AddParam(cmd, "$todoAttMime", row.TodoAttMime);
+        AddParam(cmd, "$todoAttSize", row.TodoAttSize);
+        AddParam(cmd, "$todoAttName", row.TodoAttName);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <summary>
+    /// The wire-stable <c>/api/todos</c> list query (Wave 5a): <c>ToDo</c> requests,
+    /// REJECTED excluded (a rejected todo is discarded — the data folder stays as the
+    /// audit record, Tab 5 terminal still shows it). Filters: <paramref name="done"/>
+    /// (todo_done), <paramref name="source"/> (source_kind), <paramref name="project"/>
+    /// (todo_project), <paramref name="q"/> — a LIKE search over subject+body (requests
+    /// have no FTS; the caller sanitizes/escapes — §16 documented deviation).
+    /// </summary>
+    public async Task<IReadOnlyList<RequestRow>> QueryTodosAsync(
+        bool? done, string? source, string? project, string? q,
+        int offset, int limit, CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        var sql = new System.Text.StringBuilder(RequestSelectColumns +
+            " WHERE task_type = 'ToDo' AND status != 'rejected'");
+        if (done.HasValue)
+        {
+            sql.Append(done.Value ? " AND todo_done = 1" : " AND (todo_done = 0 OR todo_done IS NULL)");
+        }
+        if (source is not null)
+        {
+            sql.Append(" AND source_kind = $source");
+            cmd.Parameters.AddWithValue("$source", source);
+        }
+        if (project is not null)
+        {
+            sql.Append(" AND todo_project = $project");
+            cmd.Parameters.AddWithValue("$project", project);
+        }
+        if (!string.IsNullOrWhiteSpace(q))
+        {
+            // LIKE with an explicit ESCAPE — the caller already sanitized the query
+            // (SanitizeFtsQuery-ish tokenization); here we escape the LIKE metacharacters.
+            var escaped = q.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_").Replace("[", @"\[");
+            sql.Append(" AND (subject LIKE $q ESCAPE '\\' OR body LIKE $q ESCAPE '\\')");
+            cmd.Parameters.AddWithValue("$q", "%" + escaped + "%");
+        }
+        sql.Append(" ORDER BY created_at DESC, id DESC LIMIT $limit OFFSET $offset;");
+        cmd.Parameters.AddWithValue("$limit", limit);
+        cmd.Parameters.AddWithValue("$offset", offset);
+
+        cmd.CommandText = sql.ToString();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var rows = new List<RequestRow>();
+        while (await reader.ReadAsync(ct))
+            rows.Add(ReadRequest(reader));
+        return rows;
     }
 
     // No DeleteAsync here (review 10B-MINOR-7): request rows are never deleted — the
@@ -209,7 +305,8 @@ public sealed class RequestRepository : CacheRepositoryBase
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome
+            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
+                   conversation_id
             FROM request_actions WHERE task_type = $taskType AND request_id = $requestId
             ORDER BY id;
             """;
@@ -221,7 +318,8 @@ public sealed class RequestRepository : CacheRepositoryBase
             rows.Add(new RequestActionRow(
                 reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
                 reader.GetString(4),
-                Nullable(reader, 5), Nullable(reader, 6), Nullable(reader, 7), Nullable(reader, 8)));
+                Nullable(reader, 5), Nullable(reader, 6), Nullable(reader, 7), Nullable(reader, 8),
+                Nullable(reader, 9)));
         return rows;
     }
 
@@ -238,8 +336,8 @@ public sealed class RequestRepository : CacheRepositoryBase
 
         await using var conn = Open();
         var sql = new System.Text.StringBuilder(
-            "SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome " +
-            "FROM request_actions WHERE ");
+            "SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome, " +
+            "conversation_id FROM request_actions WHERE ");
         for (var i = 0; i < keys.Count; i++)
         {
             if (i > 0) sql.Append(" OR ");
@@ -260,7 +358,8 @@ public sealed class RequestRepository : CacheRepositoryBase
             rows.Add(new RequestActionRow(
                 reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
                 reader.GetString(4),
-                Nullable(reader, 5), Nullable(reader, 6), Nullable(reader, 7), Nullable(reader, 8)));
+                Nullable(reader, 5), Nullable(reader, 6), Nullable(reader, 7), Nullable(reader, 8),
+                Nullable(reader, 9)));
         return rows;
     }
 
@@ -270,13 +369,14 @@ public sealed class RequestRepository : CacheRepositoryBase
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO request_actions(id, task_type, request_id, skill, status, summary,
-                approved_at, executed_at, outcome)
+                approved_at, executed_at, outcome, conversation_id)
             VALUES ($id, $taskType, $requestId, $skill, $status, $summary,
-                    $approvedAt, $executedAt, $outcome)
+                    $approvedAt, $executedAt, $outcome, $conversationId)
             ON CONFLICT(task_type, request_id, id) DO UPDATE SET
               skill = excluded.skill, status = excluded.status,
               summary = excluded.summary, approved_at = excluded.approved_at,
-              executed_at = excluded.executed_at, outcome = excluded.outcome;
+              executed_at = excluded.executed_at, outcome = excluded.outcome,
+              conversation_id = excluded.conversation_id;
             """;
         cmd.Parameters.AddWithValue("$id", row.Id);
         cmd.Parameters.AddWithValue("$taskType", row.TaskType);
@@ -287,7 +387,97 @@ public sealed class RequestRepository : CacheRepositoryBase
         AddParam(cmd, "$approvedAt", row.ApprovedAt);
         AddParam(cmd, "$executedAt", row.ExecutedAt);
         AddParam(cmd, "$outcome", row.Outcome);
+        AddParam(cmd, "$conversationId", row.ConversationId);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    // -- Wave 5a: the todo facade + chat-confirm/execute lookups -------------------------------
+
+    /// <summary>
+    /// The LATEST proposed action bound to <paramref name="conversationId"/> of
+    /// <paramref name="taskType"/> (chat confirmation, §5.5 "ok, please do this").
+    /// request_actions carries no timestamp — request ids sort chronologically
+    /// (yyyy-MM-dd-#####), so newest request wins. Null when nothing is bound.
+    /// </summary>
+    public async Task<RequestActionRow?> FindActionByConversationAsync(
+        string taskType, string conversationId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(conversationId))
+            return null;
+
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
+                   conversation_id
+            FROM request_actions
+            WHERE task_type = $taskType AND conversation_id = $conversationId AND status = 'proposed'
+            ORDER BY request_id DESC LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$taskType", taskType);
+        cmd.Parameters.AddWithValue("$conversationId", conversationId);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? ReadAction(reader) : null;
+    }
+
+    /// <summary>
+    /// One action of <paramref name="taskType"/> by its (request-local) id — the
+    /// wire-stable <c>POST /api/actions/{actionId}/execute</c> resolution (action ids
+    /// are unique only WITHIN a request, so newest request first).
+    /// <paramref name="status"/> null = any status.
+    /// </summary>
+    public async Task<RequestActionRow?> FindActionByIdAsync(
+        string taskType, string actionId, string? status, CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        var sql = """
+            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
+                   conversation_id
+            FROM request_actions
+            WHERE task_type = $taskType AND id = $actionId
+            """;
+        if (status is not null)
+            sql += " AND status = $status";
+        sql += " ORDER BY request_id DESC LIMIT 1;";
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$taskType", taskType);
+        cmd.Parameters.AddWithValue("$actionId", actionId);
+        if (status is not null)
+            cmd.Parameters.AddWithValue("$status", status);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? ReadAction(reader) : null;
+    }
+
+    private static RequestActionRow ReadAction(SqliteDataReader r) => new(
+        r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
+        Nullable(r, 5), Nullable(r, 6), Nullable(r, 7), Nullable(r, 8), Nullable(r, 9));
+
+    /// <summary>
+    /// Proposed actions of <paramref name="taskType"/> carrying <paramref name="skill"/>
+    /// (mirror query — NO payload column: the reminder sweep re-reads the action FILE
+    /// vault-first to parse <c>dueAt</c>). Newest requests first, bounded.
+    /// </summary>
+    public async Task<IReadOnlyList<RequestActionRow>> QueryProposedActionsBySkillAsync(
+        string taskType, string skill, int limit, CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
+                   conversation_id
+            FROM request_actions
+            WHERE task_type = $taskType AND skill = $skill AND status = 'proposed'
+            ORDER BY request_id DESC, id DESC LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$taskType", taskType);
+        cmd.Parameters.AddWithValue("$skill", skill);
+        cmd.Parameters.AddWithValue("$limit", limit);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var rows = new List<RequestActionRow>();
+        while (await reader.ReadAsync(ct))
+            rows.Add(ReadAction(reader));
+        return rows;
     }
 
     // No DeleteActionsAsync here (review 10B-MINOR-7): action rows are never deleted —
@@ -303,12 +493,26 @@ public sealed class RequestRepository : CacheRepositoryBase
 
     // -- mapping -----------------------------------------------------------------------------------
 
-    private static RequestRow ReadRequest(SqliteDataReader r) => new(
-        r.GetString(0), r.GetString(1), r.GetString(2),
-        Nullable(r, 3), r.GetString(4), Nullable(r, 5), Nullable(r, 6),
-        Nullable(r, 7), Nullable(r, 8), Nullable(r, 9));
+    private static RequestRow ReadRequest(SqliteDataReader r)
+    {
+        // v11: the todo projection columns (10..18) — todo_done is INTEGER 0/1/NULL.
+        bool? done = r.IsDBNull(13) ? null : r.GetInt64(13) != 0;
+        return new RequestRow(
+            r.GetString(0), r.GetString(1), r.GetString(2),
+            Nullable(r, 3), r.GetString(4), Nullable(r, 5), Nullable(r, 6),
+            Nullable(r, 7), Nullable(r, 8), Nullable(r, 9),
+            Nullable(r, 10), Nullable(r, 11), Nullable(r, 12), done, Nullable(r, 14),
+            Nullable(r, 15), Nullable(r, 16),
+            r.IsDBNull(17) ? null : r.GetInt64(17), Nullable(r, 18));
+    }
 
     private static void AddParam(SqliteCommand cmd, string name, string? value) =>
+        cmd.Parameters.AddWithValue(name, (object?)value ?? DBNull.Value);
+
+    private static void AddParam(SqliteCommand cmd, string name, bool? value) =>
+        cmd.Parameters.AddWithValue(name, value.HasValue ? (value.Value ? 1L : 0L) : (object)DBNull.Value);
+
+    private static void AddParam(SqliteCommand cmd, string name, long? value) =>
         cmd.Parameters.AddWithValue(name, (object?)value ?? DBNull.Value);
 
     private static string? Nullable(SqliteDataReader r, int i) => r.IsDBNull(i) ? null : r.GetString(i);

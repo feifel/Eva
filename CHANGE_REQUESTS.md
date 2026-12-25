@@ -103,3 +103,41 @@
     - Proposal.md (readonly)
     - Action-NN.md (editable with buttons to approve)
     - log.jsonl (readonly)
+---
+
+## Wave 9 — Widget compaction & UX feedback (user feedback 2026-12-25)
+
+User inspected the Wave-4 widget (isolated run) and reported four items. **Plan only —
+implementation lands as Wave 9, after Wave 7 and BEFORE the Wave-8 final QA, so the final
+QA covers it.** SPECS.md spec pass (§5.1 metrics + §14.1 wave-9 row + §16 rows) happens at
+Wave-9 kickoff, once Wave 5a is committed (avoids mixing uncommitted edits in the tree).
+
+1. **Missing top-row icons (bug).** Root cause: `GET /api/requests/counts`
+   (`RequestBacklogCounterService.CountAllBacklog`) returns only the collector-seeder
+   defaults (Mails/Teams) + task types that physically exist as `requests/<Type>/` folders.
+   A fresh vault therefore renders a nearly empty icon row. §5.1 requires ONE icon per
+   request task type ALWAYS (green dot only when backlog > 0). Fix: union with
+   `RequestTypes.Known` (covers Mails/Teams/ToDo/Voice/WikiDraft/TodoFollowUp + Wave-6
+   types as they register); glyph map must cover every known type.
+2. **Capture-column layout deviates from the binding §5.1 sketch (bug).** §5.1's ASCII
+   sketch (binding) shows the capture column as a **2×2 grid** (● 📷 / 📎 +) and the right
+   controls as ▷ ▾ / ⚙ — the Wave-4 implementation renders 1×4 and 1×3 vertical stacks.
+   Fix: 2×2 grids both sides (also compacts: 4 rows → 2).
+3. **Compact everywhere (new requirement).** Less spacing across the widget — margins,
+   column spacing, button size, popup padding, hint strip — and a smaller default window
+   so the always-on-top widget covers less screen. Concrete metrics decided at Wave-9
+   kickoff, judged by ui-review against a "compact" quality bar.
+4. **Popup dropdowns must show ALL entries without a scrollbar (new requirement).** The
+   ▾ actions card currently caps at MaxHeight=165 + ScrollViewer (Wave-4 min-size
+   MUST-FIX). Fix: compact item rows (~24 px) + natural card height so all 8 actions fit
+   at default AND minimum window size; keep a scroll fallback ONLY for unbounded lists
+   (📎 attachments, cache picker). Verify at 380×240.
+5. **Icons not optically centered in their buttons (user feedback, cosmetic).** Button
+   padding is already 0; suspected cause: mixed font metrics — emoji glyphs (📷 📎 ✉ 💬
+   🎙, color-emoji font em-box) vs text glyphs (● ▾ ⚙ + ◆ ?) sit at slightly different
+   optical centers inside the same fixed-size button, and the green-dot overlay adds
+   top-right asymmetry on row-0 icons. Fix: normalize glyph centering (consistent
+   vertical alignment / per-glyph nudges / uniform glyph set), verified with zoomed
+   screenshots of every button at default size.
+
+Out of scope for Wave 9: Blazor (that's 5b), task-type registrations (6), adapters (7).

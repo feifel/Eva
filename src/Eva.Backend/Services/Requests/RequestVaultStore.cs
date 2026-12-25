@@ -895,6 +895,50 @@ public sealed class RequestVaultStore
     }
 
     /// <summary>
+    /// Wave 5a (todo discard): deletes EVERY pointer of a request across all three
+    /// workflow folders — an approved request carries one pointer per approved action,
+    /// and a discard must remove all of them (a stale 03 pointer would let the executor
+    /// run actions of a discarded request). Each deletion commits (git creates a commit
+    /// only when the tree changed — the first carries the pending transition writes);
+    /// when NO pointer existed the pending writes are flushed anyway, so the commit
+    /// boundary fires exactly as in <see cref="DeletePointerAsync"/>.
+    /// </summary>
+    public async Task<int> DeleteAllPointersAsync(
+        string taskType, string requestId, string commitMessage, CancellationToken ct = default)
+    {
+        var deleted = 0;
+        foreach (var stage in new[] { RequestStage.Requested, RequestStage.Proposed, RequestStage.Approved })
+        {
+            var dir = _vault.Resolve($"{RootDirectory}/{taskType}/Workflow/{FolderFor(stage)}");
+            if (!Directory.Exists(dir))
+                continue;
+
+            foreach (var file in Directory.EnumerateFiles(dir, requestId + "*").ToList())
+            {
+                var name = Path.GetFileName(file);
+                if (!name.EndsWith(PointerExtension, StringComparison.Ordinal))
+                    continue;
+                var stem = name[..^PointerExtension.Length];
+                if (stem != requestId && !stem.StartsWith(requestId + "-action-", StringComparison.Ordinal))
+                    continue;
+
+                var relative = $"{RootDirectory}/{taskType}/Workflow/{FolderFor(stage)}/{name}";
+                if (await _vault.DeleteRecordAsync(relative, commitMessage, ct))
+                    deleted++;
+            }
+        }
+
+        if (deleted == 0)
+        {
+            _logger.LogWarning(
+                "no pointer for '{RequestId}' existed — flushing the pending discard writes " +
+                "so the commit boundary still fires", requestId);
+            await _vault.CommitPendingAsync(commitMessage, ct);
+        }
+        return deleted;
+    }
+
+    /// <summary>
     /// Locates a request's pointer across all three workflow folders (the pointer's
     /// location IS the status, §6.10). Returns the stage, the vault-relative pointer
     /// path and the resolved data folder, or null when no pointer exists (terminal

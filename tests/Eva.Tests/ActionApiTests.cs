@@ -161,8 +161,11 @@ public sealed class ActionApiTests
             });
         var action = (await created.Content.ReadFromJsonAsync<TodoActionDto>())!;
 
+        // Wave 5a (§16): the action lives in the todo's OWN ToDo request — request
+        // action ids are unique only WITHIN a request, so the execute endpoint needs
+        // the ?todoId= context (without it the LEGACY todo_actions path runs).
         // First execute: the reminder handler validates + records (no platform deps).
-        var first = await _client.PostAsync($"/api/actions/{action.Id}/execute", null);
+        var first = await _client.PostAsync($"/api/actions/{action.Id}/execute?todoId={todo.Id}", null);
         Assert.Equal(HttpStatusCode.OK, first.StatusCode);
         var result = await first.Content.ReadFromJsonAsync<ActionExecutionDto>();
         Assert.NotNull(result);
@@ -171,7 +174,7 @@ public sealed class ActionApiTests
         Assert.Equal(todo.Id, result.TodoId);
 
         // Second execute: no longer pending → conflict (also blocks double-clicks).
-        var second = await _client.PostAsync($"/api/actions/{action.Id}/execute", null);
+        var second = await _client.PostAsync($"/api/actions/{action.Id}/execute?todoId={todo.Id}", null);
         Assert.Equal(HttpStatusCode.Conflict, second.StatusCode);
         var conflict = await second.Content.ReadFromJsonAsync<Dictionary<string, string>>();
         Assert.Contains("error", conflict!.Keys);
@@ -190,16 +193,21 @@ public sealed class ActionApiTests
                 new Dictionary<string, string> { ["text"] = "x" })));
         var actionId = Assert.Single(updated!.Actions).Id;
 
+        // Wave 5a (§16): the action lives in the todo's OWN ToDo request — the
+        // direct execution seam takes (taskType, requestId, actionId) and executes
+        // ONLY that action (the request's stage does not move).
         // Gate the clipboard: the FIRST execution parks inside the handler.
         rig.Clipboard.Gate = true;
-        var first = rig.Execution.ExecuteAsync(actionId);
+        var first = rig.RequestExecution.ExecuteAsync(
+            TodoRequestFacade.TaskType, todo.Id, actionId);
 
         await rig.Clipboard.TaskEntered.Task; // deterministic: the first execution is underway
 
         // A second request while the first is in flight → conflict, exactly once.
-        var second = await rig.Execution.ExecuteAsync(actionId);
+        var second = await rig.RequestExecution.ExecuteAsync(
+            TodoRequestFacade.TaskType, todo.Id, actionId);
         Assert.Equal(ActionExecutionStatus.Conflict, second.Status);
-        Assert.Contains("already being executed", second.ConflictReason, StringComparison.Ordinal);
+        Assert.Contains("being executed", second.ConflictReason, StringComparison.Ordinal);
 
         rig.Clipboard.ReleaseCopy();
         var firstResult = await first;
@@ -207,8 +215,10 @@ public sealed class ActionApiTests
         Assert.True(firstResult.Success);
         Assert.Equal(["x"], rig.Clipboard.Copied); // copied EXACTLY once
 
-        // After completion the action is executed — further executes conflict too.
-        var third = await rig.Execution.ExecuteAsync(actionId);
+        // After completion the action is executed — further executes conflict too
+        // (the request itself stays proposed; siblings would still be executable).
+        var third = await rig.RequestExecution.ExecuteAsync(
+            TodoRequestFacade.TaskType, todo.Id, actionId);
         Assert.Equal(ActionExecutionStatus.Conflict, third.Status);
     }
 

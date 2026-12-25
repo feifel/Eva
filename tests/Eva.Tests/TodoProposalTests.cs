@@ -105,22 +105,23 @@ public sealed class TodoProposalTests : IDisposable
         var attached = await _rig.Proposals.EnsureProposalsAsync(todo.Id);
         Assert.Equal(1, attached);
 
-        // A second Ensure must NOT duplicate — the existing TodoFollowUp request is
-        // found via sourceRef and left alone.
+        // A second Ensure must NOT duplicate — the todo's request already carries a
+        // pending action (the idempotence guard).
         var again = await _rig.Proposals.EnsureProposalsAsync(todo.Id);
         Assert.Equal(0, again);
 
-        // Phase 10D-2a: the proposal lives as a born-proposed TodoFollowUp REQUEST
-        // (sourceRef = the todo id), NOT as a legacy todo_actions entry.
-        var requests = await _rig.Requests.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
-        var request = Assert.Single(requests);
-        var detail = await _rig.Requests.GetAsync("TodoFollowUp", request.Id);
-        var action = Assert.Single(detail!.Actions);
+        // Wave 5a (§16): the proposal is the todo's OWN ToDo request action — the
+        // request transitioned requested → proposed (ONE commit).
+        var detail = await _rig.Requests.GetAsync(TodoRequestFacade.TaskType, todo.Id);
+        Assert.NotNull(detail);
+        Assert.Equal(RequestStatus.Proposed, detail!.Request.Status);
+        var action = Assert.Single(detail.Actions);
         Assert.Equal(RequestActionStatus.Proposed, action.Status);
 
-        // The todo itself carries no legacy pending action anymore.
+        // The wire surface reads the action back as a pending proposal.
         var updated = await _rig.Service.GetAsync(todo.Id);
-        Assert.Empty(updated!.Actions);
+        var wireAction = Assert.Single(updated!.Actions);
+        Assert.Equal(TodoActionStatus.Pending, wireAction.Status);
     }
 
     [Fact]
@@ -143,21 +144,22 @@ public sealed class TodoProposalTests : IDisposable
         var attached = await proposals.EnsureProposalsAsync(todo.Id);
         Assert.Equal(1, attached);
 
-        // Phase 10D-2a: the proposal is a born-proposed TodoFollowUp REQUEST whose action
-        // carries the Mock marker (skill text.copy) — never a legacy todo_actions entry.
-        var requests = await _rig.Requests.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
-        var request = Assert.Single(requests);
-        var detail = await _rig.Requests.GetAsync("TodoFollowUp", request.Id);
+        // Wave 5a (§16): the proposal is the todo's OWN ToDo request action carrying
+        // the Mock marker (skill text.copy) — never a legacy todo_actions entry and
+        // never a separate follow-up request.
+        var detail = await _rig.Requests.GetAsync(TodoRequestFacade.TaskType, todo.Id);
+        Assert.NotNull(detail);
         var action = Assert.Single(detail!.Actions);
         Assert.Equal(ActionHandlerIds.TextCopy, action.Skill);
         Assert.StartsWith("Mock:", action.Summary, StringComparison.Ordinal);
 
-        // The mock proposal is EXECUTABLE end-to-end: seed the skill contracts, approve
-        // the request (02→03), run the real executor → the text lands on the clipboard.
+        // The mock proposal is EXECUTABLE end-to-end: seed the skill contracts,
+        // approve the request (02→03), run the real executor → the text lands on the
+        // clipboard.
         await _rig.Seeder.SeedDefaultsAsync();
-        await _rig.Requests.ApproveAsync("TodoFollowUp", request.Id, null);
+        await _rig.Requests.ApproveAsync(TodoRequestFacade.TaskType, todo.Id, null);
         var outcome = await _rig.RequestExecutor.ExecutePointerAsync(
-            "TodoFollowUp", request.Id + "-action-01");
+            TodoRequestFacade.TaskType, todo.Id + "-action-01");
         Assert.Equal(ExecuteOutcomeStatus.Executed, outcome.Status);
         Assert.Equal(RequestStatus.Completed, outcome.Record!.Status); // last action terminal
         Assert.NotEmpty(_rig.Clipboard.Copied);
@@ -172,11 +174,9 @@ public sealed class TodoProposalTests : IDisposable
 
         await proposals.EnsureProposalsAsync(todo.Id);
 
-        // Phase 10D-2a: the reminder proposal is a request action (flat-YAML payload),
-        // not a legacy todo_actions entry.
-        var requests = await _rig.Requests.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
-        var request = Assert.Single(requests);
-        var detail = await _rig.Requests.GetAsync("TodoFollowUp", request.Id);
+        // Wave 5a (§16): the reminder proposal is the ToDo request's OWN action
+        // (flat-YAML payload), not a legacy todo_actions entry.
+        var detail = await _rig.Requests.GetAsync(TodoRequestFacade.TaskType, todo.Id);
         var action = Assert.Single(detail!.Actions);
         Assert.Equal(ActionHandlerIds.TodoScheduleReminder, action.Skill);
 

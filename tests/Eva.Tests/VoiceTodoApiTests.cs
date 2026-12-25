@@ -107,13 +107,11 @@ public sealed class VoiceTodoApiTests
         Assert.NotNull(todo);
         Assert.Equal("voice", todo!.Source);
 
-        // Phase 10D-2a: the ≥1-proposal guarantee (§5.5 via EnsureProposals) now lands
-        // as a born-proposed TodoFollowUp REQUEST (sourceRef = the todo id) — not a
-        // legacy todo_actions entry.
-        Assert.Empty(todo.Actions);
-        var requests = _factory.Services.GetRequiredService<RequestPipelineService>();
-        var followUps = await requests.ListAsync("TodoFollowUp", "proposed", todoId, 0, 50);
-        Assert.Single(followUps);
+        // Wave 5a (§16): the ≥1-proposal guarantee (§5.5 via EnsureProposals) is the
+        // ToDo request's OWN proposed action — no TodoFollowUp anymore.
+        var attachedAction = Assert.Single(todo.Actions);
+        Assert.Equal("pending", attachedAction.Status);
+        Assert.False(string.IsNullOrWhiteSpace(attachedAction.HandlerId));
 
         // Double-accept → 409 (already decided).
         var doubleAccept = await _client.PostAsync(

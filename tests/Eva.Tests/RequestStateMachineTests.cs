@@ -36,7 +36,9 @@ public sealed class RequestStateMachineTests : IDisposable
     // Everything else is illegal — the spot checks below pin the dangerous ones.
     [InlineData(RequestStatus.Requested, RequestStatus.Approved, false)]
     [InlineData(RequestStatus.Requested, RequestStatus.Completed, false)]
-    [InlineData(RequestStatus.Requested, RequestStatus.Rejected, false)]
+    // Wave 5a (§16): requested → rejected IS legal — the todo surface's DELETE runs
+    // through it (discard semantics: the data folder stays as the audit record).
+    [InlineData(RequestStatus.Requested, RequestStatus.Rejected, true)]
     [InlineData(RequestStatus.Proposed, RequestStatus.Completed, false)]
     [InlineData(RequestStatus.Approved, RequestStatus.Proposed, false)]
     [InlineData(RequestStatus.Completed, RequestStatus.Approved, false)]
@@ -66,18 +68,25 @@ public sealed class RequestStateMachineTests : IDisposable
     }
 
     [Fact]
-    public async Task Approve_AndReject_OnRequested_AreRejected()
+    public async Task Approve_OnRequested_IsRejected_Reject_IsTheLegalWave5aEdge()
     {
         var created = await Service.CreateAsync(new CreateRequestInput("Mails", "Second", null, null, null, null));
 
         await Assert.ThrowsAsync<RequestConflictException>(
             () => Service.ApproveAsync("Mails", created.Id, null));
-        await Assert.ThrowsAsync<RequestConflictException>(
-            () => Service.RejectAsync("Mails", created.Id));
 
         // The request is still in 01 — nothing moved.
         var pointer = await _rig.Store.FindPointerAsync("Mails", created.Id);
         Assert.Equal(RequestStage.Requested, pointer!.Value.Stage);
+
+        // Wave 5a (§16): requested → rejected IS legal — the todo surface's DELETE
+        // (discard semantics) runs through it: the pointer is deleted, the data
+        // folder stays as the audit record.
+        var rejected = await Service.RejectAsync("Mails", created.Id);
+        Assert.Equal(RequestStatus.Rejected, rejected.Status);
+        Assert.Null(await _rig.Store.FindPointerAsync("Mails", created.Id));
+        var metadata = await _rig.Store.ReadDataFileAsync(DataPathOf(created), "metadata.json");
+        Assert.Contains("\"status\": \"rejected\"", metadata, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -245,15 +245,18 @@ public sealed partial class M365Tests
             _requestRepository = new RequestRepository(_db.Cache);
             _requests = new RequestPipelineService(_requestStore, _requestRepository,
                 new EvaEventHub(), new RequestOptions());
+            // Wave 5a (§16): the todo surface IS the facade over the request pipeline.
+            Facade = new TodoRequestFacade(_requests, _requestRepository);
         }
 
         public TodoService Service { get; }
+        public TodoRequestFacade Facade { get; }
         public SettingsRepository Settings { get; }
         public RequestPipelineService Requests => _requests;
         public RequestRepository RequestRepository => _requestRepository;
 
         public TodoProposalService Proposals(M365Options options) =>
-            new(new MockLlmProvider(), Service, _requests, _requestRepository, m365: options);
+            new(new MockLlmProvider(), Facade, _requests, _requestRepository, m365: options);
 
         public void Dispose()
         {
@@ -267,24 +270,25 @@ public sealed partial class M365Tests
     {
         Eva.Web.Services.Strings.Load("en");
         using var todos = new Todos();
-        var creator = new CounterTodoCreator(todos.Service, todos.Proposals(On), todos.Settings);
+        var creator = new CounterTodoCreator(todos.Facade, todos.Proposals(On), todos.Settings);
 
         await creator.CreateAsync("mail", 2, 2, default);
         await creator.CreateAsync("mail", 3, 5, default);
 
-        var todo = Assert.Single(await todos.Service.ListAsync(null, null, "mail", null));
+        var todo = Assert.Single(await todos.Facade.ListAsync(null, null, "mail", null));
         Assert.Equal("5 unread e-mail(s)", todo.Title);
         Assert.Null(todo.Body);
-        // Phase 10D-2a: the counter todo's ≥1 proposal is a born-proposed TodoFollowUp
-        // request (sourceRef = the todo id) — the legacy todo_actions entry is gone.
-        Assert.Empty(todo.Actions);
-        var followUps = await todos.Requests.ListAsync("TodoFollowUp", "proposed", todo.Id, 0, 50);
-        Assert.Single(followUps);
-        Assert.Equal(todo.Id, followUps[0].SourceRef); // provenance rides the request source ref
+        // Wave 5a (§16): the counter todo's ≥1 proposal is the ToDo request's OWN
+        // proposed action — the TodoFollowUp follow-up request is retired. (The
+        // counter bridge itself is UNWIRED since Phase 10E-c; this test guards the
+        // historical class through the production todo surface.)
+        var proposalAction = Assert.Single(todo.Actions);
+        Assert.Equal(TodoActionStatus.Pending, proposalAction.Status);
+        Assert.Equal(ActionHandlerIds.TextCopy, proposalAction.HandlerId);
 
-        await todos.Service.PatchAsync(todo.Id, new TodoPatchInput(Status: TodoStatus.Done));
+        await todos.Facade.PatchAsync(todo.Id, new TodoPatchInput(Status: TodoStatus.Done));
         await creator.CreateAsync("mail", 1, 6, default);
-        Assert.Equal(2, (await todos.Service.ListAsync(null, null, "mail", null)).Count);
+        Assert.Equal(2, (await todos.Facade.ListAsync(null, null, "mail", null)).Count);
     }
 
     [Fact]

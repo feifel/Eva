@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Todos;
@@ -89,6 +90,13 @@ public sealed class ChatService
     private readonly TodoRepository? _todoRepository;
     private readonly ActionExecutionService? _actionExecution;
 
+    /// <summary>Wave 5a (§16): the request-pipeline execution seam — the bound action
+    /// of a NEW todo lives in the ToDo request's actions (chat-confirm executes ONLY
+    /// that one). Optional test seam; production DI always supplies it. The legacy
+    /// <see cref="_actionExecution"/> path stays as the interim for pending legacy
+    /// todo_actions the migration could not consume.</summary>
+    private readonly RequestActionExecutionService? _requestActionExecution;
+
     /// <summary>§6.1 Wave 3a: chat sends are user interactions — each one logs an
     /// `interaction` entry (optional test seam; production DI always supplies it).</summary>
     private readonly WorklogInteractionLogger? _interaction;
@@ -110,7 +118,8 @@ public sealed class ChatService
         ActionExecutionService? actionExecution = null,
         WikiService? wiki = null,
         WikiDraftService? wikiDraft = null,
-        WorklogInteractionLogger? interaction = null)
+        WorklogInteractionLogger? interaction = null,
+        RequestActionExecutionService? requestActionExecution = null)
     {
         _provider = provider;
         _store = store;
@@ -122,6 +131,7 @@ public sealed class ChatService
         _wiki = wiki;
         _wikiDraft = wikiDraft;
         _interaction = interaction;
+        _requestActionExecution = requestActionExecution;
     }
 
     public async IAsyncEnumerable<ChatStreamEvent> StreamTurnAsync(
@@ -156,12 +166,14 @@ public sealed class ChatService
         //     single-flight path as the API; an unbound confirmation streams a
         //     deterministic clarification and executes NOTHING. Wiki-draft and image
         //     turns keep their own explicit intents and never confirm.
-        if (_todoRepository is not null && _actionExecution is not null &&
+        if (((_todoRepository is not null && _actionExecution is not null) ||
+             _requestActionExecution is not null) &&
             IsPlainTurn(turn) &&
             ChatConfirmation.IsConfirmation(turn.Text, _todosOptions.ConfirmationPhrases))
         {
             await foreach (var evt in StreamConfirmationAsync(
-                               conversation, _todoRepository, _actionExecution, ct))
+                               conversation, _todoRepository, _actionExecution,
+                               _requestActionExecution, ct))
                 yield return evt;
             yield break;
         }
@@ -352,34 +364,82 @@ public sealed class ChatService
     /// the shared single-flight path, stream the outcome and persist it like any
     /// other turn (the assistant message commits the turn — the same vault-first,
     /// one-commit-per-completed-turn discipline as the LLM path). No LLM call, ever.
+    ///
+    /// <para><b>Wave 5a (§16) dual source:</b> the binding is resolved from the ToDo
+    /// REQUEST actions FIRST (new todos — their proposals live in the request
+    /// pipeline); the legacy <c>todo_actions</c> lookup stays as the interim for
+    /// pending legacy records the migration could not consume. Either way ONLY the
+    /// bound action executes — never a sibling, never a whole-request approve.</para>
     /// </summary>
     private async IAsyncEnumerable<ChatStreamEvent> StreamConfirmationAsync(
         ConversationRecord conversation,
-        TodoRepository todoRepository,
-        ActionExecutionService actionExecution,
+        TodoRepository? todoRepository,
+        ActionExecutionService? actionExecution,
+        RequestActionExecutionService? requestActionExecution,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        var bound = await todoRepository.FindLatestPendingActionByConversationAsync(conversation.Id, ct);
-
         string answer;
-        if (bound is null)
+        var boundRequest = requestActionExecution is not null
+            ? await requestActionExecution.FindBoundActionAsync(
+                TodoRequestFacade.TaskType, conversation.Id, ct)
+            : null;
+
+        if (boundRequest is not null)
         {
-            // Nothing is bound to this conversation — do NOT execute anything, just
-            // clarify (deterministic text, no model).
-            answer = "No pending action proposals in this conversation — add a todo (or ask me for one) " +
-                     "and I'll suggest a next action you can confirm right here.";
+            // -- NEW path: the binding lives in a ToDo request's actions ------------------
+            if (boundRequest.Row.Skill is ActionHandlerIds.MailDraft or ActionHandlerIds.TeamsDraft)
+            {
+                // Drafts need the preview and second click of the TODO tab (§6.8).
+                var to = RequestActionPayload.TryGetContextValue(
+                    boundRequest.Action?.Payload, "to", out var toValue)
+                    ? toValue
+                    : "(no recipient)";
+                var body = RequestActionPayload.TryGetContextValue(
+                    boundRequest.Action?.Payload, "body", out var bodyValue)
+                    ? bodyValue
+                    : null;
+                answer = $"I don't create drafts from chat. Nothing was done.\nTo: {to}\n" +
+                         $"Subject: {boundRequest.Row.Summary ?? boundRequest.Action?.Summary}\n" +
+                         $"{body}\n\nCheck it on the TODO tab and confirm there.";
+            }
+            else
+            {
+                var result = await requestActionExecution!.ExecuteAsync(
+                    boundRequest.Row.TaskType, boundRequest.Row.RequestId, boundRequest.Row.Id, ct);
+                answer = FormatConfirmationAnswer(result);
+            }
         }
-        else if (bound.HandlerId is ActionHandlerIds.MailDraft or ActionHandlerIds.TeamsDraft)
+        else if (todoRepository is not null && actionExecution is not null)
         {
-            // Drafts need the preview and second click of the TODO tab (§6.8).
-            answer = $"I don't create drafts from chat. Nothing was done.\nTo: " +
-                     $"{(bound.Context is { } c && TodoActionContext.Parse(c) is { } values && values.TryGetValue("to", out var to) ? to : "(no recipient)")}\n" +
-                     $"Subject: {bound.Title}\n{bound.Body}\n\nCheck it on the TODO tab and confirm there.";
+            // -- LEGACY interim: pending todo_actions the migration could not consume ----
+            var bound = await todoRepository.FindLatestPendingActionByConversationAsync(
+                conversation.Id, ct);
+
+            if (bound is null)
+            {
+                // Nothing is bound to this conversation — do NOT execute anything, just
+                // clarify (deterministic text, no model).
+                answer = "No pending action proposals in this conversation — add a todo (or ask me for one) " +
+                         "and I'll suggest a next action you can confirm right here.";
+            }
+            else if (bound.HandlerId is ActionHandlerIds.MailDraft or ActionHandlerIds.TeamsDraft)
+            {
+                // Drafts need the preview and second click of the TODO tab (§6.8).
+                answer = $"I don't create drafts from chat. Nothing was done.\nTo: " +
+                         $"{(bound.Context is { } c && TodoActionContext.Parse(c) is { } values && values.TryGetValue("to", out var to) ? to : "(no recipient)")}\n" +
+                         $"Subject: {bound.Title}\n{bound.Body}\n\nCheck it on the TODO tab and confirm there.";
+            }
+            else
+            {
+                var result = await actionExecution.ExecuteAsync(bound.Id, ct);
+                answer = FormatConfirmationAnswer(result);
+            }
         }
         else
         {
-            var result = await actionExecution.ExecuteAsync(bound.Id, ct);
-            answer = FormatConfirmationAnswer(result);
+            // No execution infrastructure wired at all (chat-only tests) — clarify.
+            answer = "No pending action proposals in this conversation — add a todo (or ask me for one) " +
+                     "and I'll suggest a next action you can confirm right here.";
         }
 
         yield return new ChatStreamEvent("token", conversation.Id, Text: answer);

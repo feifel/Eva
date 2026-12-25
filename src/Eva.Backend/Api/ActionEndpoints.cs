@@ -1,4 +1,5 @@
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.Storage.Vault;
 using Eva.Backend.Services.Todos;
 using Microsoft.AspNetCore.Mvc;
@@ -52,8 +53,11 @@ public static class ActionEndpoints
                         "todo.schedule_reminder requires context.dueAt (an ISO-8601 timestamp)" });
             }
 
-            if (await todos.GetAsync(id, ct) is null)
+            var pre = await todos.GetAsync(id, ct);
+            if (pre is null)
                 return Results.NotFound(new { error = $"todo '{id}' not found" });
+            var preActionIds = pre.Actions.Select(a => a.Id)
+                .ToHashSet(StringComparer.Ordinal);
 
             var actionId = Guid.NewGuid().ToString("N");
             TodoRecord record;
@@ -75,9 +79,15 @@ public static class ActionEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            // Wave 5a P2: the request pipeline pins action ids to their FILENAME slot
+            // (action-NN) — the pre-generated GUID cannot be honored there. Resolve the
+            // NEW action by diffing against the pre-attach snapshot; the exact GUID
+            // match stays first (legacy implementations honor the caller's id).
             // m5 (code review phase 5): never let a missing action 500 the attach —
             // the pre-generated id is authoritative, so a synthesized DTO is honest.
-            if (record.Actions.FirstOrDefault(a => a.Id == actionId) is not { } action)
+            var action = record.Actions.FirstOrDefault(a => a.Id == actionId)
+                         ?? record.Actions.FirstOrDefault(a => !preActionIds.Contains(a.Id));
+            if (action is null)
                 return Results.Created($"/api/todos/{id}/actions/{actionId}",
                     new TodoActionDto(actionId, dto.HandlerId, dto.Title, dto.Body,
                         context, TodoVocabulary.ToWire(TodoActionStatus.Pending),
@@ -86,15 +96,32 @@ public static class ActionEndpoints
         });
 
         // -- execute ("Do it" / chat confirmation share this single path) --------------------
+        // Wave 5a (§16): optional ?todoId= resolves the action WITHIN a ToDo request
+        // (request action ids are unique only per request); without it the LEGACY
+        // todo_actions path runs (interim for pending legacy records). The chat
+        // confirmation and the reminder sweep call the services directly.
         api.MapPost("/actions/{actionId}/execute", async (
             string actionId,
             ActionExecutionService execution,
+            RequestActionExecutionService requestActions,
+            [FromQuery] string? todoId,
             CancellationToken ct) =>
         {
             ActionExecutionResult result;
             try
             {
-                result = await execution.ExecuteAsync(actionId, ct);
+                if (!string.IsNullOrWhiteSpace(todoId))
+                {
+                    if (!RequestIds.IsValid(todoId))
+                        return Results.BadRequest(new { error = "todoId is not a valid request id" });
+
+                    result = await requestActions.ExecuteAsync(
+                        TodoRequestFacade.TaskType, todoId, actionId, ct);
+                }
+                else
+                {
+                    result = await execution.ExecuteAsync(actionId, ct);
+                }
             }
             catch (ArgumentException ex)
             {

@@ -65,12 +65,14 @@ public sealed class ReminderSchedulerTests : IDisposable
         var fired = await _rig.Reminders.SweepOnceAsync();
         Assert.Equal(1, fired);
 
-        // Durable outcome: executed, "Reminder due: <todo title>", timestamped.
+        // Durable outcome (Wave 5a): the DIRECT execution seam books the HANDLER's
+        // outcome onto the request action ("Reminder set for …") — the scheduler's
+        // "Reminder due: …" text rides the notification event (below).
         var todo = (await _rig.Service.ListAsync(null, null, null, null, default))
             .Single(t => t.Actions.Any(a => a.Id == actionId));
         var action = todo.Actions.Single(a => a.Id == actionId);
         Assert.Equal(TodoActionStatus.Executed, action.Status);
-        Assert.Equal($"Reminder due: {todo.Title}", action.OutcomeText);
+        Assert.Contains("Reminder set for", action.OutcomeText, StringComparison.Ordinal);
         Assert.NotNull(action.ExecutedAt);
 
         // notification SSE event carries the todo + action identity.
@@ -82,7 +84,7 @@ public sealed class ReminderSchedulerTests : IDisposable
     }
 
     [Fact]
-    public async Task Sweep_BatchesPerTodo_OneCommitForManyReminders()
+    public async Task Sweep_RequestReminders_FiresEachDueAction_WithPerActionCommits()
     {
         _rig.Now = DateTimeOffset.UtcNow;
         var dueAt = _rig.Now.AddHours(1);
@@ -104,9 +106,11 @@ public sealed class ReminderSchedulerTests : IDisposable
         _rig.Now = dueAt.AddSeconds(1);
         Assert.Equal(3, await _rig.Reminders.SweepOnceAsync());
 
-        // THREE reminders on ONE todo → exactly ONE additional durable commit
-        // (the batched outcome write), not three.
-        Assert.Equal(commitsBefore + 1, await _rig.Vault.Git.CommitCountAsync());
+        // Wave 5a deviation (documented, §16): request actions are booked PER ACTION
+        // (the direct execution seam's one-commit write-back) — three reminders cost
+        // three commits, not the legacy batch's one. A crash mid-sweep re-fires the
+        // rest on the next tick (the executed status makes a double fire impossible).
+        Assert.Equal(commitsBefore + 3, await _rig.Vault.Git.CommitCountAsync());
 
         var updated = await _rig.Service.GetAsync(todo.Id);
         Assert.All(ids, id =>
@@ -115,6 +119,26 @@ public sealed class ReminderSchedulerTests : IDisposable
             Assert.Equal(TodoActionStatus.Executed, action.Status);
         });
         Assert.Equal(3, (await DrainNotificationsAsync()).Count);
+    }
+
+    [Fact]
+    public async Task Sweep_DoneTodo_ReminderIsSkipped()
+    {
+        // m3 (phase-5 review rule, carried into the Wave 5a leg): a todo the user
+        // marked DONE (the verification flag, orthogonal to the request lifecycle)
+        // is finished business — its due reminders never fire.
+        _rig.Now = DateTimeOffset.UtcNow;
+        var dueAt = _rig.Now.AddHours(-1);
+        var todo = await _rig.Service.CreateAsync(new TodoCreateInput("Finished"));
+        await _rig.Service.AddActionAsync(todo.Id, new NewTodoAction(
+            ActionHandlerIds.TodoScheduleReminder, Title: "due",
+            Context: TodoActionContext.Serialize(
+                new Dictionary<string, string> { ["dueAt"] = dueAt.ToString("O") })), default);
+
+        await _rig.Service.PatchAsync(todo.Id, new TodoPatchInput { Status = TodoStatus.Done }, default);
+
+        Assert.Equal(0, await _rig.Reminders.SweepOnceAsync());
+        Assert.Empty(await DrainNotificationsAsync());
     }
 
     [Fact]

@@ -216,7 +216,7 @@ public sealed class LegacyProposalMigrationService : ILegacyProposalFreeze
         // partial migration must not duplicate a request).
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var subject in await _requestRepository.QueryRecentSubjectsAsync(
-                     "Voice", VoiceTodoProposalService.DedupeProposalLimit, ct))
+                     "Voice", VoiceTodoProposalService.DedupeProposalLimit, ct: ct))
             seen.Add(VoiceTodoProposalService.NormalizeTitle(subject));
 
         var migrated = new List<string>();

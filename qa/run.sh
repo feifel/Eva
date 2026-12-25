@@ -5,9 +5,10 @@
 # contract: lazy sidecar, transcribe/speak/talk, vision-disabled fallback), the
 # Phase-4 worklog contract: recording toggle → stage-0 entries → edit → export → sync,
 # the Work Log tab (Playwright) and the widget ⏺ Rec chip (XTEST), the Phase-5 todo
-# contract: CRUD + the ≥1-proposal guarantee (TodoFollowUp requests, Phase 10D-2a) +
-# "Do it" execution via the request pipeline + chat confirmation + the Audio→TODO
-# E2E roundtrip (transcript → Voice request → approve → voice todo), the Phase-10
+# contract: CRUD + the ≥1-proposal guarantee (Wave 5a: the todo IS a ToDo request —
+# its own proposed action) + execution via the request pipeline + chat confirmation +
+# the Audio→TODO E2E roundtrip (transcript → ToDo request source=voice → approve →
+# completed), the Phase-10
 # request-pipeline contract: manual intake → proposer loop → approve → executor loop →
 # completed (requests-lifecycle), the TODO tab
 # (Playwright, incl. the German render spot-check) and the widget 🎙 Audio chip (XTEST),
@@ -1320,11 +1321,11 @@ fi
 # AutoStopAfterSeconds=60) is the only arming path: it arms AFTER the boot-sensitive
 # assertions (§6.5 lazy-sidecar proof + the worklog sync's batched-commit boundary) and
 # releases the microphone again 60 s later (the widget disables the Talk chip while
-# capture runs — shared mic — and the widget checks come minutes later). The extraction
-# creates a born-proposed Voice REQUEST (Phase 10D-2a — the legacy proposal surface is
-# frozen); the request is LEFT PROPOSED on purpose: the Requests-tab/TODO-band browser
-# check (run.mjs) approves it through the UI — that approval is what turns the request
-# into the source=voice todo asserted there.
+# capture runs — shared mic — and the widget checks come minutes later). Wave 5a (§16):
+# the extraction pass files a ToDo REQUEST directly (source=voice, source.reference =
+# the first transcript id) — the todo IS the request; the legacy voice/proposals.json
+# store stays frozen. The browser round (run.mjs todo-voice-accept) proves the voice
+# todo surfaces with its ≥1 proposal and that approving the request executes it.
 echo "== phase-5 voice→todo API checks (E2E seam)"
 VT_OVERRIDE="remind me to review the quarterly report"
 
@@ -1403,60 +1404,76 @@ case "$vt_tr_res" in
     *) add_check "voicetodo-transcript" "false" "${vt_tr_res#fail:}" ;;
 esac
 
-# -- voice request: MockProvider answers the extraction prompt deterministically --------
-# Phase 10D-2a: the extraction creates a BORN-PROPOSED Voice REQUEST (the legacy
-# /api/voice/proposals surface is frozen). The request is LEFT PROPOSED on purpose:
-# the Requests-tab accept path (UI check) is what approves it into a voice todo.
+# -- voice todo: MockProvider answers the extraction prompt deterministically --------
+# Wave 5a (§16): the extraction pass files a ToDo REQUEST directly (source=voice,
+# source.reference = the transcript id — the todo IS the request; the legacy Voice
+# request hop is retired). The proposal pass attaches the deterministic fallback
+# (the stub answer carries no due date → text.copy of the title).
 vt_prop_found="false"
 for _ in $(seq 1 90); do
     sleep 0.5
-    curl -sf "$BASE_URL/api/requests?taskType=Voice" -o "$RUNTIME_DIR/vt-requests.json" 2>/dev/null || true
-    vt_prop_n=$(python3 - "$RUNTIME_DIR/vt-requests.json" "$VT_OVERRIDE" <<'PY'
+    curl -sf "$BASE_URL/api/todos?q=quarterly" -o "$RUNTIME_DIR/vt-todos.json" 2>/dev/null || true
+    vt_prop_n=$(python3 - "$RUNTIME_DIR/vt-todos.json" <<'PY'
 import json, sys
-path, override = sys.argv[1], sys.argv[2]
-# The MockProvider title truncates at the last space within 80 chars ("…review the
-# quarterly" — the final word drops), so match the stable stem, not the full
-# override text (the old check matched 'quarterly' for the same reason).
 try:
-    rows = json.load(open(path, encoding="utf-8"))
+    rows = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
     print(0); raise SystemExit
 if not isinstance(rows, list):
     print(0); raise SystemExit
-print(sum(1 for r in rows if "quarterly" in (r.get("subject") or "")))
+print(sum(1 for r in rows if r.get("source") == "voice"))
 PY
     )
-    [[ "${vt_prop_n:-0}" -ge 1 ]] && { vt_prop_found="true"; break; }
+    [[ "${vt_prop_n:-0}" -ge 1 ]] || continue
+    # The todo IS the request — but the ≥1-proposal guarantee (EnsureProposalsAsync)
+    # lands a beat AFTER the creation is visible, so retry the detail until it reads
+    # proposed (budget-bounded; a stuck 'requested' still fails at the end).
+    curl -sf "$BASE_URL/api/requests/ToDo/$(python3 -c '
+import json
+rows = json.load(open("'"$RUNTIME_DIR"'/vt-todos.json", encoding="utf-8"))
+print(next(r for r in rows if r.get("source") == "voice")["id"])
+')" -o "$RUNTIME_DIR/vt-request.json" 2>/dev/null || true
+    vt_ready=$(python3 - "$RUNTIME_DIR/vt-request.json" <<'PY' 2>/dev/null || echo no
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("no"); raise SystemExit
+print("yes" if d.get("status") == "proposed" and d.get("actions") else "no")
+PY
+    )
+    [[ "${vt_ready:-no}" == "yes" ]] && { vt_prop_found="true"; break; }
 done
-vt_prop_res=$(python3 - "$vt_prop_found" "$RUNTIME_DIR/vt-requests.json" "$VT_OVERRIDE" "$BASE_URL" <<'PY'
-import json, sys, urllib.request
-found, path, override, base = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+vt_prop_res=$(python3 - "$vt_prop_found" "$RUNTIME_DIR/vt-todos.json" "$RUNTIME_DIR/vt-request.json" <<'PY'
+import json, sys
+found, todos_path, detail_path = sys.argv[1], sys.argv[2], sys.argv[3]
 if found != "true":
     print("empty"); raise SystemExit
 try:
-    rows = json.load(open(path, encoding="utf-8"))
+    rows = json.load(open(todos_path, encoding="utf-8"))
+    detail = json.load(open(detail_path, encoding="utf-8"))
 except Exception as e:
     print(f"fail:unreadable: {e}"); raise SystemExit
-row = next(r for r in rows if "quarterly" in (r.get("subject") or ""))
-with urllib.request.urlopen(f"{base}/api/requests/Voice/{row['id']}") as resp:
-    detail = json.load(resp)
+row = next(r for r in rows if r.get("source") == "voice")
+todo_id = row["id"]
 probs = []
 if detail.get("status") != "proposed": probs.append(f"status={detail.get('status')!r}")
 if detail.get("sourceKind") != "voice": probs.append(f"sourceKind={detail.get('sourceKind')!r}")
 if not detail.get("sourceReference"): probs.append("sourceReference empty (expected the transcript id)")
 acts = detail.get("actions") or []
-if len(acts) != 1 or acts[0].get("skill") != "todo.create":
-    probs.append(f"actions={json.dumps(acts)[:120]}")
-elif acts[0].get("status") != "proposed":
-    probs.append(f"action status={acts[0].get('status')!r}")
+if len(acts) < 1:
+    probs.append("no proposed action on the todo's own request (§5.5)")
+elif any(a.get("status") != "proposed" for a in acts):
+    probs.append(f"action statuses={json.dumps([a.get('status') for a in acts])}")
 if probs:
     print("fail:" + ";".join(probs)); raise SystemExit
-print(f"ok id={row['id'][:8]}… subject='{row.get('subject')}' (left PROPOSED for the Requests-tab accept check)")
+print(f"ok todo={todo_id} '{(row.get('title') or '')[:60]}' — own request proposed, "
+      f"fallback action {acts[0].get('skill')} (left proposed for the accept check)")
 PY
 )
 case "$vt_prop_res" in
-    ok*) add_check "voicetodo-proposal" "true" "extraction pass proposed ${vt_prop_res#ok }" ;;
-    empty*) add_check "voicetodo-proposal" "false" "no Voice request with the override subject within 45 s of 1 s extraction ticks" ;;
+    ok*) add_check "voicetodo-proposal" "true" "extraction filed a ToDo request (source=voice) — ${vt_prop_res#ok }" ;;
+    empty*) add_check "voicetodo-proposal" "false" "no source=voice todo within 45 s of the extraction ticks" ;;
     *) add_check "voicetodo-proposal" "false" "${vt_prop_res#fail:}" ;;
 esac
 

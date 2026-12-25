@@ -65,7 +65,19 @@ public sealed record RequestRecord(
     string Subject,
     IReadOnlyList<string> Participants,
     string DataPath,
-    string? Hash = null);
+    string? Hash = null,
+    // -- Wave 5a: the `todo` metadata extension (SPECS.md §16) — only meaningful for
+    //    taskType "ToDo" requests (todos ARE ToDo requests). The top-level metadata
+    //    keys stay verbatim per SPECS2 §3.3; the todo-owned fields (user verification
+    //    state + scheduling) ride in an OPTIONAL `todo` object that Serialize writes
+    //    only when at least one field is set, and Parse reads tolerantly.
+    string? TodoDue = null,
+    bool? TodoDone = null,
+    string? TodoProject = null,
+    string? TodoAttachmentKind = null,
+    string? TodoAttachmentMimeType = null,
+    long? TodoAttachmentSizeBytes = null,
+    string? TodoAttachmentName = null);
 
 /// <summary>
 /// One proposed/executed action of a request (§6.10 <c>action-NN.md</c>).
@@ -461,6 +473,24 @@ public static class RequestActionPayload
             return null;
         return Build(context.Select(p => new KeyValuePair<string, string?>(p.Key, p.Value)));
     }
+
+    /// <summary>
+    /// Reads one key from a flat-YAML payload (the SAME tolerant wrap the executor
+    /// bridge uses: <c>Frontmatter.Parse("---\n" + payload + "\n---")</c>). Wave 5a:
+    /// the chat-confirm binding (<c>conversationId</c>) rides the action payload and
+    /// the cache mirror extracts it into <c>request_actions.conversation_id</c>.
+    /// </summary>
+    public static bool TryGetContextValue(string? payload, string key, out string value)
+    {
+        value = string.Empty;
+        if (string.IsNullOrWhiteSpace(payload))
+            return false;
+
+        var (fields, _) = Eva.Backend.Services.Storage.Vault.Frontmatter.Parse(
+            "---\n" + payload + "\n---");
+        return fields.TryGetValue(key, out var found) && !string.IsNullOrWhiteSpace(found) &&
+               (value = found.Trim()) is not null;
+    }
 }
 
 /// <summary>
@@ -564,7 +594,7 @@ public static class TaskTypeNames
     /// criterion per §6.10 applies to the config adapters, not to these three).
     /// </summary>
     public static readonly IReadOnlyList<string> Known =
-        ["Voice", "WikiDraft", "TodoFollowUp"];
+        ["Voice", "WikiDraft", "TodoFollowUp", "ToDo"];
 
     /// <summary>True when <paramref name="taskType"/> is one of the registered
     /// producer types (exact, case-sensitive match).</summary>
@@ -663,6 +693,26 @@ public static class RequestMetadataFile
             ["subject"] = record.Subject,
             ["participants"] = record.Participants.ToList(),
         };
+
+        // Wave 5a: the OPTIONAL `todo` extension object (taskType "ToDo" only) — written
+        // only when at least one todo field is set, so non-todo metadata stays verbatim
+        // §3.3. `done` defaults false when the object is present but the flag absent.
+        if (record.TodoDue is not null || record.TodoDone is not null ||
+            record.TodoProject is not null || record.TodoAttachmentKind is not null)
+        {
+            var todo = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["done"] = record.TodoDone ?? false,
+                ["due"] = record.TodoDue,
+                ["project"] = record.TodoProject,
+                ["attachmentKind"] = record.TodoAttachmentKind,
+                ["attachmentMimeType"] = record.TodoAttachmentMimeType,
+                ["attachmentSizeBytes"] = record.TodoAttachmentSizeBytes,
+                ["attachmentName"] = record.TodoAttachmentName,
+            };
+            document["todo"] = todo;
+        }
+
         return JsonSerializer.Serialize(document, WriteOptions) + "\n";
     }
 
@@ -738,6 +788,33 @@ public static class RequestMetadataFile
                     participants.Add(element.GetString()!);
         }
 
+        // Wave 5a: the optional `todo` extension — tolerant by contract (a missing or
+        // corrupt object yields null fields; a ToDo record with no `todo` object reads
+        // as "not done, no due" rather than failing the rebuild).
+        string? todoDue = null;
+        bool? todoDone = null;
+        string? todoProject = null;
+        string? todoAttKind = null;
+        string? todoAttMime = null;
+        long? todoAttSize = null;
+        string? todoAttName = null;
+        if (root.TryGetProperty("todo", out var todoNode) &&
+            todoNode.ValueKind == JsonValueKind.Object)
+        {
+            todoDue = TryGetString(todoNode, "due");
+            todoProject = TryGetString(todoNode, "project");
+            todoAttKind = TryGetString(todoNode, "attachmentKind");
+            todoAttMime = TryGetString(todoNode, "attachmentMimeType");
+            todoAttName = TryGetString(todoNode, "attachmentName");
+            if (todoNode.TryGetProperty("done", out var doneNode) &&
+                doneNode.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                todoDone = doneNode.GetBoolean();
+            if (todoNode.TryGetProperty("attachmentSizeBytes", out var sizeNode) &&
+                sizeNode.ValueKind == JsonValueKind.Number &&
+                sizeNode.TryGetInt64(out var size))
+                todoAttSize = size;
+        }
+
         return new RequestRecord(
             id,
             validatedTaskType,
@@ -748,7 +825,15 @@ public static class RequestMetadataFile
             priority,
             TryGetString(root, "subject") ?? string.Empty,
             participants,
-            fallbackDataPath);
+            fallbackDataPath,
+            Hash: null,
+            TodoDue: todoDue,
+            TodoDone: todoDone,
+            TodoProject: todoProject,
+            TodoAttachmentKind: todoAttKind,
+            TodoAttachmentMimeType: todoAttMime,
+            TodoAttachmentSizeBytes: todoAttSize,
+            TodoAttachmentName: todoAttName);
     }
 
     internal static string? TryGetString(JsonElement element, string property) =>
@@ -783,6 +868,56 @@ public static class RequestDescriptionFile
         sb.Append('\n').Append("## Body").Append('\n').Append('\n');
         sb.Append(string.IsNullOrWhiteSpace(body) ? "_(no description)_" : body.Trim()).Append('\n');
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Wave 5a: extracts the body section from a durable <c>request.md</c> — the text
+    /// between the <c>## Body</c> heading and the <c>## Attachments</c> section
+    /// (AppendReferencesAsync appends it; it is the ONLY heading Serialize/Append
+    /// emits below the body) or end of file. Truncation is deliberately NARROW: a
+    /// body that CONTAINS a markdown heading (a "## Notes" note, a voice excerpt)
+    /// must survive the round-trip byte-identically — <see cref="Serialize"/> writes
+    /// the body RAW, so any other <c>## </c> line inside the body is body content
+    /// (review MAJOR-3: a wider truncation lost everything after the first heading
+    /// and ExtendAsync then PATCHed the truncated body back — permanent loss).
+    /// Tolerant: missing <c>## Body</c> heading → null. The cache rebuild uses it to
+    /// mirror the body (the <c>/api/todos</c> list + LIKE q-search read it from the
+    /// mirror).
+    /// </summary>
+    public static string? TryParseBody(string markdown)
+    {
+        if (string.IsNullOrWhiteSpace(markdown))
+            return null;
+
+        var lines = markdown.Replace("\r\n", "\n").Split('\n');
+        var start = -1;
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].Trim() == "## Body")
+            {
+                start = i + 1;
+                break;
+            }
+        }
+        if (start < 0)
+            return null;
+
+        var body = new List<string>();
+        for (var i = start; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            // Line-anchored ONLY at the attachments heading (the same rule
+            // RequestAttachments.HasReferenceSection applies) — every other
+            // line is body content.
+            if (line.TrimEnd('\r') == "## Attachments")
+                break;
+            body.Add(line);
+        }
+
+        // Trim the blank line right after the heading + trailing blanks; the placeholder
+        // reads back as null (nothing was described).
+        var text = string.Join("\n", body).Trim();
+        return text.Length == 0 || text == "_(no description)_" ? null : text;
     }
 }
 
@@ -1033,6 +1168,16 @@ public sealed record RequestOptions
     public bool LegacyMigrationEnabled { get; init; } = true;
 
     /// <summary>
+    /// Kill-switch for the one-time Wave-5a todo migration + consumption
+    /// (<c>requests:todoMigration:enabled</c>, DEFAULT TRUE — production runs the
+    /// migration at startup so <c>todos/</c> dissolves into <c>ToDo</c> requests). An
+    /// explicit <c>false</c> skips it entirely — the API test factory uses it so the
+    /// legacy todo surface stays seedable while the migration itself is covered at the
+    /// service level (TodoMigrationTests).
+    /// </summary>
+    public bool TodoMigrationEnabled { get; init; } = true;
+
+    /// <summary>
     /// Collector scan-loop interval (<c>requests:collectors:scanSeconds</c>, default
     /// 60, clamped 1..3600 by the loop service) — the trigger cadence of §6.10's
     /// in-process collector (BackgroundService + PeriodicTimer). The PER-TYPE poll
@@ -1109,6 +1254,9 @@ public sealed record RequestOptions
         // (production runs it; the API test factory disables it via the env override).
         if (bool.TryParse(configuration["requests:legacyMigration:enabled"], out var migration) && !migration)
             options = options with { LegacyMigrationEnabled = false };
+
+        if (bool.TryParse(configuration["requests:todoMigration:enabled"], out var todoMigration) && !todoMigration)
+            options = options with { TodoMigrationEnabled = false };
 
         if (int.TryParse(configuration["requests:collectors:scanSeconds"], out var collectScan) &&
             collectScan is > 0 and <= 3600)

@@ -8,6 +8,17 @@
   // New sessions start with the build agent as lead orchestrator (see AGENTS.md).
   "default_agent": "build",
 
+  // Default compaction trigger (buffer 15% = fires at 85% full) but keep more
+  // recent detail beside the summary (default 15k → 24k tokens) — the team runs
+  // long, edit-heavy sessions and exact recent detail matters. Background
+  // compaction (default on) writes the summary ahead of time so runs don't pause.
+  "compaction": {
+    "auto": true,
+    "background": true,
+    "buffer": "15%",
+    "keep": { "tokens": 24000 }
+  },
+
   // The local model serves 262144 context with image input (vision). Setting
   // explicit limits prevents OpenCode from guessing smaller defaults, which
   // would cause premature compaction during long agent sessions.

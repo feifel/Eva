@@ -39,6 +39,12 @@ internal sealed class RequestTestRig : IDisposable
     // -- domain + execution (Phase 10D-1) ---------------------------------------------------------
     public TodoVaultService TodoVault { get; }
     public TodoService Todos { get; }
+
+    /// <summary>Wave 5a (§16): the production todo surface — the wire-stable facade
+    /// over the request pipeline (todos ARE ToDo requests). Handlers/producers wire
+    /// this (production DI parity); <see cref="Todos"/> stays for the legacy-store
+    /// migration tests.</summary>
+    public TodoRequestFacade Facade { get; }
     public ActionHandlerRegistry Registry { get; }
     public RequestExecutorService Executor { get; }
 
@@ -99,10 +105,16 @@ internal sealed class RequestTestRig : IDisposable
         TodoRepository = new TodoRepository(Cache);
         TodoVault = new TodoVaultService(Vault, TodoRepository);
         Todos = new TodoService(TodoVault, TodoRepository, Hub, clock: () => Now);
-        TodoProposals = new TodoProposalService(new StubLlmProvider(), Todos, Service, Repository);
+        // Wave 5a (§16): the todo surface IS the facade over the request pipeline —
+        // handlers/producers wire the facade (production DI parity). The legacy vault
+        // + hub ride along (review MAJOR-1): the facade's legacy action-outcome writes
+        // route to the legacy store's durable RMW.
+        Facade = new TodoRequestFacade(Service, Repository,
+            todoVault: TodoVault, events: Hub);
+        TodoProposals = new TodoProposalService(new StubLlmProvider(), Facade, Service, Repository);
         Registry = new ActionHandlerRegistry(
         [
-            new TodoCreateActionHandler(Todos, TodoProposals),
+            new TodoCreateActionHandler(Facade, TodoProposals),
             new TodoReminderActionHandler(),
             new WikiInboxActionHandler(Wiki),
             new TextCopyActionHandler(new FakeClipboardProvider()),
@@ -112,7 +124,7 @@ internal sealed class RequestTestRig : IDisposable
         // Voice domain (Phase 10D-2a) — the legacy voice/proposals.json store the
         // migration consumes + the freeze-gated safety-net writer.
         VoiceRepository = new VoiceTodoRepository(Cache);
-        VoiceProposals = new VoiceTodoProposalService(Vault, VoiceRepository, Todos,
+        VoiceProposals = new VoiceTodoProposalService(Vault, VoiceRepository, Facade,
             TodoProposals, Hub, freezeFactory: () => Migration);
 
         Settings = new SettingsRepository(Cache);
