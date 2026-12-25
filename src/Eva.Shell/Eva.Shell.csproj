@@ -24,6 +24,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Test seam: the Wave-10 glyph-coverage test pins the icon-row contract
+         (no bare "?" for unmapped task types) against the internal glyph map. -->
+    <InternalsVisibleTo Include="Eva.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Tray + window icon assets. -->
     <AvaloniaResource Include="Assets/**" />
     <!-- i18n string sets (§10) — en default, de optional. Dash naming keeps them as

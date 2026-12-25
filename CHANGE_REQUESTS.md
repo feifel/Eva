@@ -141,3 +141,42 @@ Wave-9 kickoff, once Wave 5a is committed (avoids mixing uncommitted edits in th
    screenshots of every button at default size.
 
 Out of scope for Wave 9: Blazor (that's 5b), task-type registrations (6), adapters (7).
+
+## Wave 10 — Post-program widget UX round 2 (user feedback 2026-12-25)
+
+User feedback after the change-request program closed (commits `26ee250`…`03cda81`).
+Six widget items; SPECS.md spec pass at kickoff (§5.1 Wave-10 bullets + sketch 🎤,
+§5.2 Speech-to-text row, §14.1 wave-10 row, §16 rows). Wave 10 executes after the
+closed program with its own review + QA gate.
+
+1. **Resize on every edge.** The frameless widget resizes only via the bottom-right
+   grip. Edges AND corners must be resize handles (~6 px hit zones inside the existing
+   margins so no control is covered); the grip stays as the visible affordance.
+2. **Default height hugs its content.** "The default height must be only the size the
+   Icons need" — clarified with the user (2026-12-25): the WINDOW's default height
+   shrinks to exactly what the laid-out content needs (icon row + capture grids +
+   prompt + hint + margins, no dead space; the Wave-9 280 px default drops to the
+   content height); the minimum height adjusts to the content minimum. Width keeps the
+   Wave-9 metrics (400 default / 380 min).
+3. **▾ action "Speech to text".** Converts the attached audio file(s) into text via
+   STT and appends the transcript to the prompt text area (editable before send).
+   RAM-only — transcription never persists the audio (§6.1; the AttachmentResolution
+   "audio is not auto-transcribed" contract keeps its on-demand path via a new
+   attachment-transcription seam). Honest hint when no audio attachment is present.
+   The dropdown now carries 9 actions and must STILL fit without a scrollbar at
+   default AND minimum window size.
+4. **🎤 mic button left of ⚙.** Records from the microphone, on stop converts via STT
+   and appends the transcript to the prompt text area (editable before send — the old
+   Talk flow as a button). Right controls become ▷ ▾ / 🎤 ⚙ (2×2). Collision-guarded
+   with the ● capture recording (shared mic — honest busy state, Phase-5 pattern).
+5. **Opens bottom-right.** When the widget opens it is placed at the bottom-right
+   corner of the primary screen's work area (small margin; every startup — no position
+   persistence, the user's literal request; recorded as a decision in §16).
+6. **Drag anywhere.** Currently dragging the widget is only possible on empty areas
+   (interactive controls are excluded from the drag handler). Pressing on ANY
+   icon/button and dragging past a small movement threshold must move the window;
+   ordinary clicks (incl. the harness's XTEST clicks) must still fire; text input
+   keeps caret/selection semantics (the prompt area is not drag-hijacked).
+
+Out of scope for Wave 10: Blazor (unchanged surfaces), backend features beyond the
+attachment-transcription seam the Speech-to-text action needs.

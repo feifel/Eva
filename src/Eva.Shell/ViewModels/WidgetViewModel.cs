@@ -9,15 +9,17 @@ using Eva.Shell.Services;
 namespace Eva.Shell.ViewModels;
 
 /// <summary>
-/// Widget view model (§5.1 Wave-4 redesign) — THIN CLIENT: every rendered value arrives
-/// via the backend REST/SSE API; no business logic lives here. The layout is the §5.1
-/// sketch: request-type icon row (green dots = §5.6 backlog), ◎ bullseye / ✕ hide-to-tray
-/// / □ maximized view, the capture column (● record → attachment, 📷 screenshot,
-/// 📎 attachment list popup, + add menu with clipboard text / cache picks / the fixed
-/// §5.3 prompt list), the multi-line prompt area, ▷ quick chat (flyout), ▾ action
-/// dropdown (§5.2) and ⚙ read-only settings. The Talk button is GONE (§5.4: voice input
-/// flows record → attachment → actions); the old counter tiles are replaced by the icon
-/// row (§5.6). All captures happen in the backend — the widget only triggers and displays.
+/// Widget view model (§5.1 Wave-4 redesign, Wave-10 mic/speech round) — THIN CLIENT: every
+/// rendered value arrives via the backend REST/SSE API; no business logic lives here. The
+/// layout is the §5.1 sketch: request-type icon row (green dots = §5.6 backlog), ◎ bullseye
+/// / ✕ hide-to-tray / □ maximized view, the capture column (● record → attachment, 📷
+/// screenshot, 📎 attachment list popup, + add menu with clipboard text / cache picks / the
+/// fixed §5.3 prompt list), the multi-line prompt area, the right controls 2×2 (▷ ▾ / 🎤 ⚙ —
+/// Wave 10 added 🎤), ▾ action dropdown (§5.2 incl. "Speech to text") and ⚙ read-only
+/// settings. 🎤 Talk (Wave 10): record → STT → the transcript is APPENDED to the prompt
+/// (editable before send); ▾ "Speech to text" transcribes the audio attachments in list
+/// order (on-demand, RAM-only §6.1). The old counter tiles are replaced by the icon row
+/// (§5.6). All captures happen in the backend — the widget only triggers and displays.
 /// </summary>
 public partial class WidgetViewModel : ObservableObject
 {
@@ -35,7 +37,7 @@ public partial class WidgetViewModel : ObservableObject
     /// subtab), so a hidden icon would strand their deep links. TodoFollowUp shares
     /// the ◆ todo-family glyph with ToDo deliberately (same domain, distinct backlog).
     /// </summary>
-    private static readonly IReadOnlyDictionary<string, string> TaskTypeGlyphs = new Dictionary<string, string>
+    internal static readonly IReadOnlyDictionary<string, string> TaskTypeGlyphs = new Dictionary<string, string>
     {
         ["Mails"] = "✉",
         ["Teams"] = "💬",
@@ -48,7 +50,24 @@ public partial class WidgetViewModel : ObservableObject
         ["WorkLogSubmission"] = "📕",
         ["ToBeDocumented"] = "▦",
         ["WikiDraft"] = "📝",
+        // Wave-10 fix round (ui-review SHOULD-3): physically-present request folders
+        // without a glyph rendered a bare "?" + backlog dot — an error state on a
+        // first-class surface. General (manual intake, §6.10) gets the index-card
+        // glyph; the Jira saved-view folders get the magnifier (saved-view/search
+        // semantics, 🎫-adjacent per the review); MyInvolveView shares the saved-view
+        // glyph the way ToDo/TodoFollowUp share ◆ (same domain, distinct view).
+        ["General"] = "🗂",
+        ["MyJiraView"] = "🔍",
+        ["MyInvolveView"] = "🔍",
     };
+
+    /// <summary>
+    /// Neutral glyph for a task-type folder the map does not cover (Wave-10 fix round,
+    /// ui-review SHOULD-3): an honest "unmapped but real" marker — the task-type label
+    /// stays in the tooltip. NEVER a bare "?" (which read as an error state on a
+    /// first-class surface). Internal so the parity/coverage tests can pin it.
+    /// </summary>
+    internal const string UnmappedTaskTypeGlyph = "◇";
 
     /// <summary>Stable display order for the known task types; unknown keys append
     /// (alphabetical) so the row never reshuffles between polls.</summary>
@@ -56,6 +75,7 @@ public partial class WidgetViewModel : ObservableObject
     [
         "Mails", "Teams", "ToDo", "TodoFollowUp", "Voice", "GitLab", "WorkLogSubmission",
         "ToBeDocumented", "RoadmapReady", "JiraTickets", "WikiDraft",
+        "General", "MyJiraView", "MyInvolveView",
     ];
 
     /// <summary>
@@ -83,13 +103,23 @@ public partial class WidgetViewModel : ObservableObject
     private readonly IChatFlyout _flyout;
     private readonly IAttachmentApiClient _attachments;
     private readonly IWidgetActionsApiClient _actions;
+    private readonly IVoiceApiClient _voice;
 
     /// <summary>Recording-state poll interval while ● record is live (elapsed comes from
     /// the backend — never a local stopwatch; thin-client discipline).</summary>
     private const double RecordingPollIntervalSeconds = 1.5;
 
+    /// <summary>🎤 Talk state-poll interval while a voice recording is live (Wave 10 —
+    /// same backend-truth rule as ● record).</summary>
+    private const double VoicePollIntervalSeconds = 1.5;
+
     private CancellationTokenSource? _recordingPollCts;
+    private CancellationTokenSource? _voicePollCts;
     private CancellationTokenSource? _sendCts;
+
+    /// <summary>Guards the shared 🎤 stop path against a double run (user click racing
+    /// the external-end recovery poll) — one transcript, never two appends.</summary>
+    private bool _voiceStopInFlight;
 
     /// <summary>Conversation continued across quick-chat sends; the Chat tab offers
     /// explicit "new conversation" (§5.5).</summary>
@@ -141,6 +171,19 @@ public partial class WidgetViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _isSpeaking;
+
+    /// <summary>🎤 Talk recording is live (Wave 10 — the button shows the red state +
+    /// the backend-reported elapsed; a second click stops + transcribes).</summary>
+    [ObservableProperty]
+    private bool _isVoiceRecording;
+
+    [ObservableProperty]
+    private double _voiceElapsedSeconds;
+
+    /// <summary>STT in flight (🎤 stop or ▾ "Speech to text") — the patient state while
+    /// the sidecar transcribes; also gates sends (IsBusy).</summary>
+    [ObservableProperty]
+    private bool _isTranscribing;
 
     /// <summary>A todo/worklog quick-add is in flight (also gates IsBusy).</summary>
     [ObservableProperty]
@@ -196,11 +239,15 @@ public partial class WidgetViewModel : ObservableObject
 
     public string AttachmentCountLabel => AttachmentCount.ToString(CultureInfo.InvariantCulture);
 
-    /// <summary>Send gate: a chat turn, capture, refine, speech or quick-add is in flight.</summary>
-    public bool IsBusy => IsSending || IsCapturing || IsRefining || IsSpeaking || IsAdding;
+    /// <summary>Send gate: a chat turn, capture, refine, speech, STT or quick-add is in flight.</summary>
+    public bool IsBusy => IsSending || IsCapturing || IsRefining || IsSpeaking || IsAdding || IsTranscribing;
 
     /// <summary>● button label: idle glyph vs backend-reported elapsed while live.</summary>
     public string RecordLabel => IsRecording ? FormatElapsed(RecordingElapsedSeconds) : "●";
+
+    /// <summary>🎤 button label (Wave 10): idle glyph vs backend-reported elapsed while
+    /// the Talk recording is live (same rule as ● record — never a local stopwatch).</summary>
+    public string MicLabel => IsVoiceRecording ? FormatElapsed(VoiceElapsedSeconds) : "🎤";
 
     public string PromptPlaceholder => Strings.Get("prompt.placeholder");
 
@@ -225,6 +272,13 @@ public partial class WidgetViewModel : ObservableObject
     public string TooltipAttachments => Strings.Get("attachments.tooltip");
 
     public string TooltipAdd => Strings.Get("add.tooltip");
+
+    /// <summary>🎤 tooltip (Wave 10): idle vs live recording.</summary>
+    public string TooltipMic => IsVoiceRecording
+        ? Strings.Get("mic.stop.tooltip")
+        : Strings.Get("mic.tooltip");
+
+    public string ActionSpeechToTextLabel => Strings.Get("action.speechToText");
 
     public string AttachmentsTitle => Strings.Get("attachments.title");
 
@@ -319,10 +373,19 @@ public partial class WidgetViewModel : ObservableObject
     partial void OnIsRefiningChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
     partial void OnIsSpeakingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
     partial void OnIsAddingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+    partial void OnIsTranscribingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
 
     partial void OnIsRecordingChanged(bool value) => OnPropertyChanged(nameof(RecordLabel));
 
     partial void OnRecordingElapsedSecondsChanged(double value) => OnPropertyChanged(nameof(RecordLabel));
+
+    partial void OnIsVoiceRecordingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(MicLabel));
+        OnPropertyChanged(nameof(TooltipMic));
+    }
+
+    partial void OnVoiceElapsedSecondsChanged(double value) => OnPropertyChanged(nameof(MicLabel));
 
     /// <summary>
     /// Marshals async pushes onto the UI thread. Production wires Avalonia's dispatcher;
@@ -340,7 +403,8 @@ public partial class WidgetViewModel : ObservableObject
         IClipboardService clipboard,
         IChatFlyout flyout,
         IAttachmentApiClient attachments,
-        IWidgetActionsApiClient actions)
+        IWidgetActionsApiClient actions,
+        IVoiceApiClient voice)
     {
         _window = window;
         _browser = browser;
@@ -351,6 +415,7 @@ public partial class WidgetViewModel : ObservableObject
         _flyout = flyout;
         _attachments = attachments;
         _actions = actions;
+        _voice = voice;
 
         _flyout.StopRequested += () => _sendCts?.Cancel();
     }
@@ -393,12 +458,12 @@ public partial class WidgetViewModel : ObservableObject
             var icon = RequestIcons.FirstOrDefault(c => c.TaskType == taskType);
             if (icon is null)
             {
+                var glyph = TaskTypeGlyphs.GetValueOrDefault(taskType, UnmappedTaskTypeGlyph);
                 icon = new RequestIconViewModel
                 {
                     TaskType = taskType,
-                    Glyph = TaskTypeGlyphs.GetValueOrDefault(taskType, "?"),
-                    GlyphNudgeMargin = InkHeavyGlyphs.Contains(
-                        TaskTypeGlyphs.GetValueOrDefault(taskType, "?"))
+                    Glyph = glyph,
+                    GlyphNudgeMargin = InkHeavyGlyphs.Contains(glyph)
                         ? new Thickness(0, -4, 0, 0) // 2 px optical lift (SHOULD-1)
                         : default,
                     OpenCommand = new RelayCommand(() => _browser.Open(
@@ -607,6 +672,198 @@ public partial class WidgetViewModel : ObservableObject
     {
         var cts = _recordingPollCts;
         _recordingPollCts = null;
+        cts?.Cancel();
+    }
+
+    // -- 🎤 Talk (§5.2 Wave 10: record → STT → transcript appended to the prompt) ----------
+
+    /// <summary>
+    /// 🎤 button (Wave 10): click → POST /api/voice/record/start → the button flips to the
+    /// red recording state (backend-reported elapsed); a second click stops and STT
+    /// transcribes, then the transcript is APPENDED to the prompt text area (editable
+    /// before send). The backend owns recording, the 120 s watchdog and STT — the widget
+    /// only triggers and displays.
+    /// </summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task ToggleMic()
+    {
+        if (IsTranscribing)
+            return;
+
+        // STOP always wins: a live Talk recording must stay stoppable at any time.
+        if (IsVoiceRecording)
+        {
+            await StopMicAsync();
+            return;
+        }
+
+        // Collision guard (§5.4, shared mic): while ● capture recording is live the
+        // provider belongs to it — the backend would answer 409 anyway; the local
+        // mirror gives the instant, localized honest-busy state (Phase-5 pattern).
+        if (IsRecording)
+        {
+            HintText = Strings.Get("mic.conflict");
+            return;
+        }
+
+        try
+        {
+            var started = await _voice.StartRecordingAsync();
+            IsVoiceRecording = true;
+            VoiceElapsedSeconds = 0;
+            HintText = string.Format(Strings.Get("mic.recording"),
+                started.MaxDurationSeconds > 0 ? started.MaxDurationSeconds : 120);
+            StartMicPolling();
+        }
+        catch (ApiException ex) when (ex.StatusCode == 409)
+        {
+            // A recording is live elsewhere (or the ● session grabbed the provider
+            // first) — surface the honest busy state, never a silent double-record.
+            HintText = Strings.Get("mic.conflict");
+        }
+        catch (Exception ex)
+        {
+            // Sidecar/process problems (503), transport errors — surface the message.
+            HintText = ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// Stops the live Talk recording and brings the transcript back into the prompt.
+    /// Shared by BOTH stop paths: the second 🎤 click and the external-end recovery in
+    /// the state poll (after the 120 s watchdog fired the backend KEEPS the buffer, so
+    /// the poll path recovers the transcript here instead of dropping up to 2 min of
+    /// audio). STT lazy-starts the sidecar (the first call can take seconds) — the
+    /// patient "Transcribing…" state keeps the UI honest while it runs.
+    /// </summary>
+    private async Task StopMicAsync()
+    {
+        if (_voiceStopInFlight)
+            return;
+        _voiceStopInFlight = true;
+
+        StopMicPolling();
+        // The backend ends capture before STT runs — the button leaves the recording
+        // state right away and shows the (patient) transcribing state instead.
+        IsVoiceRecording = false;
+        IsTranscribing = true;
+        HintText = Strings.Get("mic.transcribing");
+
+        try
+        {
+            var transcript = await _voice.StopRecordingAsync();
+            AppendTranscriptToPrompt(transcript.Text);
+        }
+        catch (ApiException ex) when (ex.StatusCode == 409)
+        {
+            // The backend already finalized the recording (e.g. stopped elsewhere) —
+            // there is nothing recoverable: tell the user plainly instead of inventing
+            // a transcript.
+            HintText = Strings.Get("mic.recordingEnded");
+        }
+        catch (Exception ex)
+        {
+            // Review MINOR-1: the stop POST failed (network down / 5xx) but the backend
+            // MAY still be recording — mirror the ● flow's StopRecordingAsync catch:
+            // restore the honest recording UI state so the user can retry the stop (the
+            // poll then self-heals via 409 → mic.recordingEnded, or the 120 s cap ends
+            // it). Without this the widget shows idle while the mic stays hot.
+            IsVoiceRecording = true;
+            StartMicPolling();
+            HintText = ex.Message;
+        }
+        finally
+        {
+            IsTranscribing = false;
+            _voiceStopInFlight = false;
+        }
+    }
+
+    /// <summary>Appends a transcript to the prompt as an editable paragraph (§5.2 —
+    /// "editable before send"; existing text survives, separated by a blank line).</summary>
+    private void AppendTranscriptToPrompt(string? text)
+    {
+        text = text?.Trim();
+        if (string.IsNullOrEmpty(text))
+        {
+            HintText = Strings.Get("mic.transcribedEmpty");
+            return;
+        }
+
+        PromptText = string.IsNullOrEmpty(PromptText)
+            ? text
+            : PromptText.TrimEnd() + "\n\n" + text;
+        HintText = Strings.Get("mic.transcribed");
+    }
+
+    /// <summary>
+    /// Mirrors GET /api/voice/state every ~1.5 s WHILE the 🎤 recording is live: elapsed
+    /// comes from the backend; when the backend ends the recording (120 s watchdog /
+    /// stopped elsewhere) the shared stop path recovers the transcript WITHOUT user
+    /// action. Public so headless tests can drive ticks deterministically.
+    /// </summary>
+    public async Task PollMicStateOnceAsync(CancellationToken ct = default)
+    {
+        VoiceStateDto state;
+        try
+        {
+            state = await _voice.GetStateAsync(ct);
+        }
+        catch (Exception)
+        {
+            return; // backend briefly unreachable — keep the last known state
+        }
+
+        UiInvoke(() =>
+        {
+            if (!IsVoiceRecording)
+                return; // superseded — the user stopped or the flow reset
+
+            VoiceElapsedSeconds = state.ElapsedSeconds;
+            if (!state.Recording)
+            {
+                // External end: recover the buffer through the shared stop path (the
+                // backend keeps it after the watchdog — §6.5).
+                _ = StopMicAsync();
+            }
+        });
+    }
+
+    private void StartMicPolling()
+    {
+        StopMicPolling();
+
+        var cts = _voicePollCts = new CancellationTokenSource();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(VoicePollIntervalSeconds));
+                while (!cts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await timer.WaitForNextTickAsync(cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    await PollMicStateOnceAsync(cts.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // shutdown — nothing to clean up
+            }
+        });
+    }
+
+    private void StopMicPolling()
+    {
+        var cts = _voicePollCts;
+        _voicePollCts = null;
         cts?.Cancel();
     }
 
@@ -1138,6 +1395,77 @@ public partial class WidgetViewModel : ObservableObject
         {
             IsRefining = false;
         }
+    }
+
+    /// <summary>
+    /// ▾ "Speech to text" (Wave 10, §5.2): transcribe the attached audio file(s) via STT
+    /// and APPEND the transcript(s) to the prompt text area (editable before send). Every
+    /// AUDIO attachment is transcribed in LIST ORDER, each one appended as a paragraph;
+    /// no audio attachment → honest hint. RAM-only — the backend's transcribe seam feeds
+    /// the store bytes to the sidecar and never persists the audio (§6.1; the
+    /// AttachmentResolution "audio is not auto-transcribed" contract keeps this as the
+    /// on-demand path).
+    /// </summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task SpeechToText()
+    {
+        // Review NIT-4: the concurrency gate comes FIRST (before popups close and the
+        // no-audio hint — same shape as AddToTodo), so a busy widget never mutates UI
+        // state it is not allowed to act on.
+        if (IsBusy) // concurrent attachment consumption / send — same gate as the other actions
+            return;
+
+        CloseAllPopups();
+
+        // Review MINOR-2: pin the CANONICAL order — collection order wobbles (the add
+        // path inserts at 0, RefreshAttachmentsAsync rebuilds oldest-first), so the
+        // transcript paragraphs are ordered by CreatedAt, the stable identity.
+        var audio = Attachments
+            .Where(a => a.Item.Kind == "audio")
+            .OrderBy(a => a.Item.CreatedAt)
+            .ToList();
+        if (audio.Count == 0)
+        {
+            HintText = Strings.Get("action.speechToText.noAudio");
+            return;
+        }
+
+        IsTranscribing = true;
+        HintText = Strings.Get("action.speechToText.working");
+
+        var paragraphs = new List<string>();
+        try
+        {
+            foreach (var attachment in audio)
+            {
+                var transcript = await _voice.TranscribeAttachmentAsync(attachment.Item.Id);
+                if (!string.IsNullOrWhiteSpace(transcript.Text))
+                    paragraphs.Add(transcript.Text.Trim());
+            }
+        }
+        catch (Exception ex)
+        {
+            // One honest state, no half-prompts: a failed leg aborts the whole batch
+            // (the user can retry — the attachments are untouched).
+            HintText = ex.Message;
+            return;
+        }
+        finally
+        {
+            IsTranscribing = false;
+        }
+
+        if (paragraphs.Count == 0)
+        {
+            HintText = Strings.Get("action.speechToText.empty");
+            return;
+        }
+
+        var joined = string.Join("\n\n", paragraphs);
+        PromptText = string.IsNullOrEmpty(PromptText)
+            ? joined
+            : PromptText.TrimEnd() + "\n\n" + joined;
+        HintText = Strings.Get("action.speechToText.done");
     }
 
     /// <summary>▾ "Read aloud DE / EN": streaming TTS of the prompt text (§6.5).</summary>

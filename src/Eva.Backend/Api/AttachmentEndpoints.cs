@@ -2,6 +2,8 @@ using System.Text;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Attachments;
 using Eva.Backend.Services.Capture;
+using Eva.Backend.Services.Processes;
+using Eva.Backend.Services.Voice;
 using Eva.Backend.Services.Worklog;
 using Microsoft.AspNetCore.Mvc;
 
@@ -13,6 +15,7 @@ namespace Eva.Backend.Api;
 ///
 ///   GET    /api/attachments            metadata list (NEVER bytes)
 ///   DELETE /api/attachments/{id}       204 / 404
+///   POST   /api/attachments/{id}/transcribe  on-demand STT of an audio attachment (Wave 10)
 ///   POST   /api/attachments/text       {text} → text attachment (cap → honest 400)
 ///   POST   /api/recordings/start       ● record (409 while another mic owner is active)
 ///   POST   /api/recordings/stop        finalize → audio attachment
@@ -200,6 +203,79 @@ public static class AttachmentEndpoints
             catch (MicOwnerConflictException ex)
             {
                 return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status409Conflict);
+            }
+        });
+
+        // -- ▾ "Speech to text" (Wave 10, §5.2) ----------------------------------------------
+        // On-demand STT of ONE audio attachment: the RAM bytes go straight to the voice
+        // sidecar and the transcript comes back — the audio is NEVER persisted (§6.1) and
+        // the attachment list is untouched. This is the on-demand path the AttachmentResolution
+        // "audio is not auto-transcribed" contract reserves; ▾ iterates the audio attachments
+        // in list order and appends each transcript as a paragraph to the prompt.
+        // Error BODIES are the attachment-family `{"error":"…"}` string shape (like the
+        // 404/400 shapes above), NOT the voice endpoints' nested `{error:{message,type}}`
+        // object — the STATUS codes follow the voice mapping: sidecar 4xx → 400,
+        // 503 → 503, else 502.
+
+        app.MapPost("/api/attachments/{id}/transcribe", async (
+            string id,
+            AttachmentStore store,
+            VoiceService voice,
+            WorklogInteractionLogger? interaction,
+            CancellationToken ct) =>
+        {
+            if (!store.TryGetMeta(id, out var item) || item is null)
+                return Results.NotFound(new { error = $"attachment '{id}' not found" });
+
+            if (item.Kind != AttachmentKind.Audio)
+                return Results.BadRequest(new { error =
+                    "this attachment is not audio — record with ● or add audio first" });
+
+            if (!store.TryGetData(id, out var data) || data is null)
+                return Results.NotFound(new { error = $"attachment '{id}' not found" });
+
+            // Review NIT-3: a 0-byte audio attachment must answer the honest 400 (the
+            // /voice/transcribe precedent) — feeding empty bytes to the sidecar would
+            // throw ArgumentException inside VoiceSidecarClient and surface as an
+            // unhandled 500.
+            if (data.Length == 0)
+                return Results.BadRequest(new { error =
+                    "audio attachment is empty — nothing to transcribe" });
+
+            try
+            {
+                // RAM-only (§6.1): the store bytes feed the sidecar directly; nothing here
+                // writes the audio (or the transcript) to disk.
+                var transcript = await voice.TranscribeAsync(data, voice.DefaultLanguage, ct)
+                    .ConfigureAwait(false);
+
+                // §6.1 Wave 3a: transcribing an attachment is a user interaction —
+                // TEXT-FREE label (the transcript never enters the worklog JSONL).
+                if (interaction is not null)
+                    await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                        "voice: attachment transcribed");
+
+                return Results.Json(transcript); // {text, language, duration_s}
+            }
+            catch (VoiceSidecarException ex) when (ex.StatusCode is >= 400 and < 500)
+            {
+                return Results.Json(new { error = ex.Message },
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+            catch (VoiceSidecarException ex) when (ex.StatusCode == 503)
+            {
+                return Results.Json(new { error = $"voice sidecar unavailable: {ex.Message}" },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+            catch (VoiceSidecarException)
+            {
+                return Results.Json(new { error = "voice sidecar failed" },
+                    statusCode: StatusCodes.Status502BadGateway);
+            }
+            catch (ManagedProcessException ex)
+            {
+                return Results.Json(new { error = $"voice sidecar unavailable: {ex.Message}" },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
             }
         });
     }

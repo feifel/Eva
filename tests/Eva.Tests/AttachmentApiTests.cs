@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Eva.Backend.Services.Attachments;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Eva.Tests;
 
@@ -276,12 +278,82 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         Assert.Equal(HttpStatusCode.OK, stopAgain.StatusCode);
     }
 
+    // -- ▾ "Speech to text" seam (Wave 10, §5.2): on-demand STT of an audio attachment ----------
+
+    [Fact]
+    public async Task Transcribe_AudioAttachment_ReturnsTheSidecarTranscript_RamOnly()
+    {
+        using var client = factory.CreateClient();
+
+        // file an audio attachment through the normal ● record flow (fake provider +
+        // fake sidecar — EvaApiFactory), then transcribe it through the new seam
+        using var start = await client.PostAsync("/api/recordings/start", null);
+        Assert.Equal(HttpStatusCode.OK, start.StatusCode);
+        using var stop = await client.PostAsync("/api/recordings/stop", null);
+        Assert.Equal(HttpStatusCode.Created, stop.StatusCode);
+        var id = (await stop.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
+
+        using var response = await client.PostAsync($"/api/attachments/{id}/transcribe", null);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("fake sidecar transcript", body.GetProperty("text").GetString()); // FakeSidecarStub default
+        Assert.Equal("en", body.GetProperty("language").GetString());
+        Assert.Equal(1.23, body.GetProperty("duration_s").GetDouble());
+
+        // the attachment list is untouched — transcription is non-destructive (§5.2)
+        var list = await client.GetFromJsonAsync<JsonElement>("/api/attachments");
+        Assert.Contains(list.EnumerateArray(), a => a.GetProperty("id").GetString() == id);
+
+        // §6.1: the transcript path never persists the audio bytes either
+        await AssertNoBytesUnderAsync(factory.Root, "RIFF");
+    }
+
+    [Fact]
+    public async Task Transcribe_NonAudioAttachment_IsAnHonestBadRequest()
+    {
+        using var client = factory.CreateClient();
+
+        using var add = await client.PostAsJsonAsync("/api/attachments/text", new { text = "not audio" });
+        Assert.Equal(HttpStatusCode.Created, add.StatusCode);
+        var id = (await add.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
+
+        using var response = await client.PostAsync($"/api/attachments/{id}/transcribe", null);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("not audio", await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Transcribe_UnknownAttachment_IsNotFound()
+    {
+        using var client = factory.CreateClient();
+
+        using var response = await client.PostAsync("/api/attachments/no-such-id/transcribe", null);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Transcribe_ZeroByteAudio_IsAnHonestBadRequest_NeverA500()
+    {
+        // Review NIT-3: feeding 0 bytes to the sidecar threw ArgumentException inside
+        // VoiceSidecarClient → unhandled 500. The honest shape is the 400 the
+        // /voice/transcribe path answers for empty audio.
+        using var client = factory.CreateClient();
+
+        var store = factory.Services.GetRequiredService<AttachmentStore>();
+        var item = store.Add(AttachmentKind.Audio, Array.Empty<byte>(), AttachmentSource.Record);
+
+        using var response = await client.PostAsync($"/api/attachments/{item.Id}/transcribe", null);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("empty", await response.Content.ReadAsStringAsync());
+    }
+
     // -- §9 origin guard + state fold-in ----------------------------------------------------------
 
     [Theory]
     [InlineData("GET", "/api/attachments")]
     [InlineData("DELETE", "/api/attachments/abc")]
     [InlineData("POST", "/api/attachments/text")]
+    [InlineData("POST", "/api/attachments/abc/transcribe")]
     [InlineData("POST", "/api/recordings/start")]
     [InlineData("POST", "/api/recordings/stop")]
     [InlineData("GET", "/api/recordings/state")]

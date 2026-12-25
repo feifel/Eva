@@ -43,6 +43,14 @@ public static class Program
             client.BaseAddress = config.BaseUrl;
             client.Timeout = TimeSpan.FromMinutes(5);
         });
+        // Wave 10 (§5.2): 🎤 Talk (record → STT → transcript into the prompt) and
+        // ▾ "Speech to text" (on-demand STT of an audio attachment). STT lazy-starts
+        // the sidecar — the first call can take seconds — generous budget like actions.
+        services.AddHttpClient<IVoiceApiClient, VoiceApiClient>(client =>
+        {
+            client.BaseAddress = config.BaseUrl;
+            client.Timeout = TimeSpan.FromMinutes(5);
+        });
         // Temporary M365 test-token dialog (inactive unless the backend reports the mode).
         services.AddHttpClient<IM365TokenApiClient, M365TokenApiClient>(client =>
         {
@@ -80,7 +88,8 @@ public static class Program
                 // backend initialises but then segfaults inside libSkiaSharp when it
                 // actually draws (the default [Glx, Software] fallback never kicks in
                 // because Glx "succeeds" at init). Software rendering is plenty for the
-                // compact §5.1 widget (400×280 default, 380×240 min) and is the stable
+                // compact §5.1 widget (400×156 default = min height, 380 min width —
+                // Wave 10 content-hugging height) and is the stable
                 // path. Revisit with Glx-first + a
                 // GlxRendererBlacklist entry once the GPU renderer string is known.
                 RenderingMode = new[] { X11RenderingMode.Software },

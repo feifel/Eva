@@ -155,6 +155,46 @@ public sealed class WidgetViewModelTests
     }
 
     [Fact]
+    public void Glyphs_NoBareQuestionMark_MappedTypesAndNeutralFallback()
+    {
+        // Wave-10 fix round (ui-review SHOULD-3): physically-present request folders
+        // without a glyph rendered a bare "?" + backlog dot — an error state on a
+        // first-class surface. The map must cover the shipped folders, and ANY unmapped
+        // type must get the neutral ◇ fallback (tooltip keeps the label), never "?".
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout());
+
+        vm.ApplyCounts(new Dictionary<string, int>
+        {
+            ["Mails"] = 1,
+            ["General"] = 2,        // manual intake (§6.10) — was a bare "?"
+            ["MyJiraView"] = 0,     // Jira saved view — was a bare "?"
+            ["MyInvolveView"] = 1,  // Jira "involved in" view — was a bare "?"
+            ["SomeUnknownType"] = 3, // not in the map → neutral fallback
+        });
+
+        var mappedGlyphs = WidgetViewModel.TaskTypeGlyphs.Values.ToHashSet();
+        mappedGlyphs.Add(WidgetViewModel.UnmappedTaskTypeGlyph);
+
+        foreach (var icon in vm.RequestIcons)
+        {
+            Assert.NotEqual("?", icon.Glyph); // NEVER a bare question mark
+            Assert.Contains(icon.Glyph, mappedGlyphs);
+        }
+
+        // The shipped folders must render their REAL glyph, not the fallback.
+        Assert.Equal("🗂", vm.RequestIcons.First(i => i.TaskType == "General").Glyph);
+        Assert.Equal("🔍", vm.RequestIcons.First(i => i.TaskType == "MyJiraView").Glyph);
+        Assert.Equal("🔍", vm.RequestIcons.First(i => i.TaskType == "MyInvolveView").Glyph);
+        Assert.Equal(WidgetViewModel.UnmappedTaskTypeGlyph,
+            vm.RequestIcons.First(i => i.TaskType == "SomeUnknownType").Glyph);
+
+        // No mapped glyph may itself be the bare "?" (pins the dictionary, not just
+        // the rendering path).
+        Assert.DoesNotContain("?", WidgetViewModel.TaskTypeGlyphs.Values);
+    }
+
+    [Fact]
     public void Counts_VanishedType_RemovesItsIcon_AndReapplyUpdatesInPlace()
     {
         Strings.Load("en");
@@ -182,7 +222,9 @@ public sealed class WidgetViewModelTests
         Assert.True(vm.IsRecording);
         Assert.Equal(1, attachments.RecordStartCalls);
         Assert.Equal(300, vm.RecordingMaxSeconds);
-        Assert.Equal(string.Format("Recording… (max {0} s) — click ● to stop", 300), vm.HintText);
+        // Wave-10 fix round (SHOULD-2): the glyph swaps to the backend-reported elapsed
+        // while recording — the hint must name what the user actually sees/clicks.
+        Assert.Equal(string.Format("Recording… (max {0} s) — click the timer to stop", 300), vm.HintText);
         Assert.Equal("0:00", vm.RecordLabel);
     }
 
@@ -660,7 +702,8 @@ public sealed class WidgetViewModelTests
             clipboard ?? new FakeClipboard(null),
             flyout,
             attachments ?? new FakeAttachmentApi(),
-            actions ?? new FakeActionsApi());
+            actions ?? new FakeActionsApi(),
+            new UnusedVoiceApi());
         // Headless: apply async pushes synchronously (no Avalonia dispatcher running).
         vm.UiInvoke = static action => action();
         return vm;
@@ -908,5 +951,22 @@ public sealed class WidgetViewModelTests
     private sealed class FakeClipboard(string? text) : IClipboardService
     {
         public Task<string?> GetTextAsync() => Task.FromResult(text);
+    }
+
+    /// <summary>Voice client that must never run in the non-voice widget paths (Wave 10).</summary>
+    private sealed class UnusedVoiceApi : IVoiceApiClient
+    {
+        public Task<VoiceRecordStartDto> StartRecordingAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException("the non-voice widget paths never touch Talk");
+
+        public Task<VoiceTranscriptDto> StopRecordingAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException("the non-voice widget paths never touch Talk");
+
+        public Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException("the non-voice widget paths never touch Talk");
+
+        public Task<VoiceTranscriptDto> TranscribeAttachmentAsync(
+            string attachmentId, CancellationToken ct = default) =>
+            throw new NotSupportedException("the non-voice widget paths never transcribe");
     }
 }

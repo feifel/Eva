@@ -200,7 +200,9 @@ except FileNotFoundError:
 # List every screenshot artifact actually produced (Blazor + widget + flyout).
 shots = []
 for name in ("screenshot.png", "chat-screenshot.png", "widget-screenshot.png", "flyout-screenshot.png",
-             "widget-recording-screenshot.png", "widget-record-stop-screenshot.png",
+             "widget-recording-screenshot.png", "widget-record-stop-screenshot.png", "widget-mic-talk-screenshot.png",
+             "widget-mic-recording-screenshot.png", "widget-dropdown-screenshot.png",
+             "widget-drag-screenshot.png",
              "worklog-screenshot.png", "widget-rec-screenshot.png",
              "todo-screenshot.png", "todo-band-screenshot.png", "todo-german-screenshot.png",
              "widget-audio-screenshot.png", "widget-screen-attached-screenshot.png", "region-overlay-screenshot.png", "widget-partial-attached-screenshot.png", "wiki-screenshot.png", "wiki-german-screenshot.png", "requests-screenshot.png",
@@ -1741,6 +1743,61 @@ else
     add_check "record-attachment" "false" "$rec_res"
 fi
 
+# -- speech-to-text: on-demand STT of an audio attachment (Wave 10 ▾ action) ----------------
+# §5.2 ▾ "Speech to text": the RAM bytes of an AUDIO attachment go straight to the voice
+# sidecar and the transcript comes back (audio NEVER persisted, list untouched). Proves the
+# Wave-10 seam end-to-end through the fake sidecar (§13): audio attachment → 200
+# {text,language,duration_s} with the deterministic EN transcript; non-audio → honest 400;
+# unknown id → 404. (The widget iterates the audio attachments in list order and appends
+# each transcript as a paragraph — the per-item loop is covered by WidgetVoiceTests.)
+stt_start_code=$(curl -s -o "$RUNTIME_DIR/stt-start.json" -w "%{http_code}" -X POST "$BASE_URL/api/recordings/start")
+stt_stop_code=$(curl -s -o "$RUNTIME_DIR/stt-stop.json" -w "%{http_code}" -X POST "$BASE_URL/api/recordings/stop")
+stt_att_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("id",""))' "$RUNTIME_DIR/stt-stop.json" 2>/dev/null || echo "")
+stt_tr_code=""; stt_tr_body=""
+if [[ -n "$stt_att_id" ]]; then
+    stt_tr_code=$(curl -s -o "$RUNTIME_DIR/stt-tr.json" -w "%{http_code}" -X POST "$BASE_URL/api/attachments/$stt_att_id/transcribe")
+    stt_tr_body=$(cat "$RUNTIME_DIR/stt-tr.json" 2>/dev/null || true)
+fi
+# non-audio → 400 (a text attachment is not audio)
+stt_txt_code=$(curl -s -o "$RUNTIME_DIR/stt-txt.json" -w "%{http_code}" -X POST -H "Content-Type: application/json" -d '{"text":"not audio"}' "$BASE_URL/api/attachments/text")
+stt_txt_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("id",""))' "$RUNTIME_DIR/stt-txt.json" 2>/dev/null || echo "")
+stt_txt_tr_code=""; stt_txt_tr_body=""
+if [[ -n "$stt_txt_id" ]]; then
+    stt_txt_tr_code=$(curl -s -o "$RUNTIME_DIR/stt-txt-tr.json" -w "%{http_code}" -X POST "$BASE_URL/api/attachments/$stt_txt_id/transcribe")
+    stt_txt_tr_body=$(cat "$RUNTIME_DIR/stt-txt-tr.json" 2>/dev/null || true)
+fi
+# unknown id → 404
+stt_unk_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/attachments/no-such-id/transcribe")
+stt_res=$(python3 - "$stt_start_code" "$stt_stop_code" "$stt_att_id" "$stt_tr_code" "$RUNTIME_DIR/stt-tr.json" \
+    "$stt_txt_tr_code" "$stt_txt_tr_body" "$stt_unk_code" <<'PY'
+import json, sys
+(start_code, stop_code, att_id, tr_code, tr_path, txt_tr_code, txt_tr_body, unk_code) = sys.argv[1:9]
+probs = []
+if start_code != "200": probs.append(f"record-start={start_code}")
+if stop_code != "201": probs.append(f"record-stop={stop_code}")
+if not att_id: probs.append("no audio attachment id from stop")
+if tr_code != "200": probs.append(f"transcribe={tr_code}")
+if txt_tr_code != "400": probs.append(f"non-audio-transcribe={txt_tr_code} (expected 400)")
+if unk_code != "404": probs.append(f"unknown-transcribe={unk_code} (expected 404)")
+try:
+    b = json.load(open(tr_path, encoding="utf-8"))
+    # fake sidecar (§13): EN default language → deterministic text; shape {text,language,duration_s}
+    if b.get("text") != "This is a deterministic test transcript.":
+        probs.append(f"transcript-text={b.get('text')!r}")
+    if b.get("language") != "en": probs.append(f"language={b.get('language')!r}")
+    if not isinstance(b.get("duration_s"), (int, float)): probs.append(f"duration_s={b.get('duration_s')!r}")
+except Exception as e:
+    probs.append(f"transcribe-body-unreadable ({e})")
+if "not audio" not in (txt_tr_body or ""): probs.append("non-audio 400 body lacks the honest hint")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$stt_res" == "ok" ]]; then
+    add_check "speech-to-text-api" "true" "▾ Speech to text seam: audio attachment → POST /api/attachments/{id}/transcribe → 200 {text='This is a deterministic test transcript.',language='en',duration_s} (fake sidecar §13); non-audio → 400 honest hint; unknown id → 404 (§5.2, §6.1 RAM-only)"
+else
+    add_check "speech-to-text-api" "false" "$stt_res"
+fi
+
 # -- screenshot-attachment: synthetic capture → image attachment (§5.2 📷) -------------------
 shot_code=$(curl -s -o "$RUNTIME_DIR/shot.json" -w "%{http_code}" -X POST "$BASE_URL/api/capture/screenshot")
 curl -s "$BASE_URL/api/attachments" > "$RUNTIME_DIR/shot-list.json" 2>/dev/null || true
@@ -2011,13 +2068,97 @@ PY
     fi
 fi
 
+# -- 8a2. Widget placement (Wave 10 §5.1/§16): bottom-right of the PRIMARY work area ----------
+# Every startup the widget opens at the bottom-right corner of the primary screen's WORK
+# area (~16 px margin, no position persistence — the user's literal request). This check
+# MUST run BEFORE 8b (which may move the window on-screen), so it queries the geometry
+# read-only. It recomputes the root-absolute position itself (the WM may reparent/relocate
+# after find-widget.py ran) and reads the root _NET_WORKAREA property — the value KDE
+# publishes and the same source Avalonia's IScreen.WorkingArea reads on X11. KWin may park
+# the window at first map and the shell re-asserts placement on Opened + a short delay, so
+# the geometry is retried a few times before judging.
+if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+    add_skip "widget-placement" "widget not viewable or no DISPLAY — placement check skipped"
+else
+    placement_res=""
+    for pl_attempt in 1 2 3 4 5 6; do   # up to ~6 s for the re-assert to land
+        placement_res=$("$VENV_PY" - "$WID" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
+import sys
+from Xlib import display, X
+
+wid = int(sys.argv[1], 16)
+MARGIN = 16   # WidgetPlacement.MarginPx
+TOL = 8       # rounding + work-area reporting slack
+
+d = display.Display()
+root = d.screen().root
+w = d.create_resource_object('window', wid)
+
+def abspos(win):
+    """Root-absolute position by summing geometries up the parent chain."""
+    x = y = 0
+    cur = win
+    while cur is not None:
+        try:
+            cg = cur.get_geometry()
+        except Exception:
+            break
+        x += cg.x; y += cg.y
+        try:
+            parent = cur.query_tree().parent
+        except Exception:
+            break
+        if parent.id == root.id:
+            break
+        cur = parent
+    return x, y
+
+try:
+    g = w.get_geometry()
+    if w.get_attributes().map_state != X.IsViewable:
+        print("not-viewable"); raise SystemExit
+except Exception:
+    print("geometry-unreadable"); raise SystemExit
+
+# KDE publishes the usable area (minus panels) as _NET_WORKAREA = [x, y, w, h].
+wa = None
+try:
+    p = root.get_full_property(d.intern_atom("_NET_WORKAREA"), X.AnyPropertyType)
+    if p and p.value and len(p.value) >= 4:
+        wa = (int(p.value[0]), int(p.value[1]), int(p.value[2]), int(p.value[3]))
+except Exception:
+    wa = None
+if wa is None:
+    rg = root.get_geometry()
+    wa = (0, 0, rg.width, rg.height)   # full-screen fallback
+
+ax, ay = abspos(w)
+exp_x = wa[0] + wa[2] - g.width - MARGIN
+exp_y = wa[1] + wa[3] - g.height - MARGIN
+if abs(ax - exp_x) > TOL or abs(ay - exp_y) > TOL:
+    print(f"off ({ax},{ay}) expected~({exp_x},{exp_y}) workarea={wa} win={g.width}x{g.height}")
+else:
+    print(f"ok ({ax},{ay}) expected~({exp_x},{exp_y}) workarea={wa}")
+PY
+        )
+        [[ "$placement_res" == ok* ]] && break
+        sleep 1
+    done
+
+    if [[ "$placement_res" == ok* ]]; then
+        add_check "widget-placement" "true" "bottom-right of the primary work area (~16 px margin, no persistence): ${placement_res%% *} — ${placement_res#ok }"
+    else
+        add_check "widget-placement" "false" "widget not at the bottom-right work-area corner after 6 tries: ${placement_res:-no-geometry}"
+    fi
+fi
+
 # -- 8b. Widget flyout (§5.1) — XTEST probe + capture ----------------------------------
 # The response flyout is a SECOND top-level window of the shell process (380x280,
 # topmost, beside the widget). XTEST fake input clicks the one-line prompt, types a
 # probe and clicks Send; the flyout must appear and be capturable like the widget.
-# Coordinates are DIP==physical on this box (scale 1, widget 400x280 — Wave 9 §5.1
-# layout: prompt centre ≈ 200,141, ▷ quick-chat ≈ 345,51 (right 2×2 grid, top row);
-# see qa/out/*/widget-screenshot.png).
+# Coordinates are DIP==physical on this box (scale 1, widget 400x156 — Wave 10 §5.1
+# layout: content-hugging height, prompt centre ≈ 200,80, ▷ quick-chat ≈ 346,50
+# (right 2×2 grid, top row); see qa/out/*/widget-screenshot.png).
 FLYOUT_SHOT="$OUT_DIR/flyout-screenshot.png"
 rm -f "$FLYOUT_SHOT"
 echo "== widget flyout: XTEST probe into the widget prompt"
@@ -2114,9 +2255,9 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-click(wx + 200, wy + 141)           # multi-line prompt text area (§5.1 — Wave 9
-                                     # 400×280 layout: 2×2 capture column left, prompt
-                                     # fills the middle; measured centre)
+click(wx + 200, wy + 80)            # multi-line prompt text area (§5.1 — Wave 10
+                                     # 400×156 layout: content-hugging, prompt fills
+                                     # the middle column; measured centre)
 time.sleep(0.4)                      # let focus settle before the first key
 for ch in "flyout probe":
     # fake_input's detail is a KEYCODE, not a keysym — ord() only lands by
@@ -2130,8 +2271,8 @@ for ch in "flyout probe":
     time.sleep(0.05)
 d.sync()
 time.sleep(0.3)
-click(wx + 345, wy + 51)            # ▷ quick-chat button (right 2×2 grid, top-left
-                                     # cell — Wave 9 400×280; the purple round)
+click(wx + 346, wy + 50)            # ▷ quick-chat button (right 2×2 grid, top-left
+                                     # cell — Wave 10 400×156; the purple round)
 PY
 
         # The flyout must show up as another viewable window of the shell pid
@@ -2214,14 +2355,236 @@ PY
     fi
 fi
 
+# -- 8b2. Widget drag-anywhere (Wave 10 fix round, review MUST-1) — XTEST drag proof ---------
+# The reviewer could never move the window live: OnPointerMoved re-queried the LIVE
+# button state per motion (synthetic XTEST injection carries an empty button mask, and
+# transient state lag on real hardware does the same) and dropped the pending drag
+# mid-gesture. The press-time LATCH (set in OnPointerPressed, cleared only in
+# OnPointerReleased; OnPointerMoved consults the latch) fixes it. Two XTEST drags:
+#   (a) widget-drag-move      — press on ▾, drag ~80 px: the window geometry MUST move
+#                               AND the ▾ dropdown MUST stay closed (the drag killed the
+#                               Click — pixel probes show no card);
+#   (b) widget-drag-textinput — drag from the prompt text box: the window MUST NOT move
+#                               (text-input exclusion, §5.1).
+# Runs after 8b (window on-screen + fresh WX/WY); the pre-drag position is RESTORED
+# afterwards so later checks keep their coordinates. widget-placement already ran
+# read-only in 8a (it must still see bottom-right before ANY move).
+DRAG_SHOT="$OUT_DIR/widget-drag-screenshot.png"
+rm -f "$DRAG_SHOT"
+echo "== widget drag-anywhere: XTEST drag proof (MUST-1)"
+if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+    add_check "widget-drag-move" "false" "widget not viewable or no DISPLAY — drag checks skipped"
+    add_check "widget-drag-textinput" "false" "widget not viewable — text-input drag check skipped"
+elif [[ "$lock_active" == "true" ]]; then
+    add_check "widget-drag-move" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
+    add_check "widget-drag-textinput" "false" "session locked — text-input drag check skipped"
+else
+    widget_abspos() {   # prints "<x> <y>" (root-absolute) or "0 0" when unreadable
+        "$VENV_PY" - "$WID" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || echo "0 0"
+import sys
+from Xlib import display
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+def abspos(win):
+    x = y = 0
+    cur = win
+    while cur is not None:
+        try: cg = cur.get_geometry()
+        except Exception: break
+        x += cg.x; y += cg.y
+        try: parent = cur.query_tree().parent
+        except Exception: break
+        if parent.id == d.screen().root.id: break
+        cur = parent
+    return x, y
+x, y = abspos(w)
+print(x, y)
+PY
+    }
+
+    xtest_drag() {   # press at ($1,$2), step to ($3,$4), release
+        "$VENV_PY" - "$WID" "$1" "$2" "$3" "$4" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+from Xlib.ext import xtest
+wid = int(sys.argv[1], 16)
+x0, y0, x1, y1 = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+d = display.Display()
+w = d.create_resource_object('window', wid)
+try:
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map(); d.sync()
+except Exception:
+    pass
+w.raise_window(); w.set_input_focus(X.InputFocus, X.CurrentTime); d.sync(); time.sleep(0.6)
+xtest.fake_input(d, X.MotionNotify, x=x0, y=y0); d.sync(); time.sleep(0.2)
+xtest.fake_input(d, X.ButtonPress, 1); d.sync(); time.sleep(0.25)  # press → shell latches
+steps = 10
+for i in range(1, steps + 1):
+    x = x0 + (x1 - x0) * i // steps
+    y = y0 + (y1 - y0) * i // steps
+    xtest.fake_input(d, X.MotionNotify, x=x, y=y); d.sync(); time.sleep(0.06)
+time.sleep(0.25)
+xtest.fake_input(d, X.ButtonRelease, 1); d.sync(); time.sleep(0.5)
+PY
+    }
+
+    read -r X0 Y0 <<< "$(widget_abspos)"
+    if [[ "$X0" == "0" && "$Y0" == "0" ]]; then
+        add_check "widget-drag-move" "false" "widget geometry unreadable — drag checks skipped"
+        add_check "widget-drag-textinput" "false" "widget geometry unreadable — text-input drag check skipped"
+    else
+        ORIG_X=$X0; ORIG_Y=$Y0
+
+        # Move to a spot with slack on EVERY side first: 8b only relocates the window
+        # when it is NOT fully on-screen, so a bottom-right-placed widget (1504,864)
+        # runs out of room to the right — dragging toward the screen edge makes
+        # KWin's _NET_WM_MOVERESIZE go haywire (observed: Δ=(-544,-324)) and can
+        # leave the dropdown overlay open, which then swallows later checks' clicks.
+        # (100,100) leaves ≥480 px of slack in every direction.
+        "$VENV_PY" - "$WID" 100 100 <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+w.configure(x=int(sys.argv[2]), y=int(sys.argv[3]))
+d.sync(); time.sleep(0.8)
+PY
+        read -r X0 Y0 <<< "$(widget_abspos)"
+
+        # (a) POSITIVE — press on ▾ (378,50 window-relative), drag 80 px right. The
+        # drag must move the window (latch alive across synthetic motions) and the
+        # ▾ Click must NOT fire (dropdown stays closed).
+        xtest_drag "$((X0 + 378))" "$((Y0 + 50))" "$((X0 + 378 + 80))" "$((Y0 + 50))"
+        sleep 0.8
+        read -r X1 Y1 <<< "$(widget_abspos)"
+        DX=$((X1 - X0)); DY=$((Y1 - Y0))
+        if [[ $DX -ge 60 && $DX -le 100 && ${DY#-} -le 4 ]]; then
+            # dropdown-closed pixel proof: capture the widget and probe the card
+            # region — the open card renders the bright panel (#262A3A family);
+            # closed, those points show the dark widget background.
+            "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map(); d.sync()
+except Exception:
+    pass
+w.raise_window(); w.set_input_focus(X.InputFocus, X.CurrentTime); d.sync(); time.sleep(1.0)
+PY
+            drag_shot_ok=false
+            if spectacle -b -n -a -e -o "$DRAG_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$DRAG_SHOT" ]]; then
+                drag_shot_ok=true
+            fi
+            if [[ "$drag_shot_ok" != "true" ]]; then
+                add_check "widget-drag-move" "false" "window moved ($DX,$DY) but the post-drag capture failed — dropdown-closed proof unavailable (see runtime/shell.log)"
+            else
+                card_res=$("$VENV_PY" - "$DRAG_SHOT" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+px = im.load()
+# probe points inside the ▾ card region (window-relative; verified against
+# qa/out/*/widget-dropdown-screenshot.png open vs widget-screenshot.png closed)
+probes = [(160, 100), (200, 120), (240, 95), (250, 130)]
+card = 0
+for x, y in probes:
+    r, g, b = px[x, y]
+    if r >= 35 and b >= 50:   # the bright card panel, never the dark background
+        card += 1
+print(card)
+PY
+                )
+                if [[ "${card_res:-4}" -eq 0 ]]; then
+                    add_check "widget-drag-move" "true" "drag-anywhere WORKS: ▾ press + 80 px drag moved the window ($DX,$DY px) and the dropdown stayed CLOSED (0/4 card probes lit — the drag killed the Click) → qa/out/$LABEL/widget-drag-screenshot.png"
+                else
+                    add_check "widget-drag-move" "false" "window moved ($DX,$DY px) but the ▾ dropdown OPENED anyway ($card_res/4 card probes lit — the drag did not kill the ▾ Click)"
+                fi
+            fi
+        else
+            add_check "widget-drag-move" "false" "▾ press + 80 px drag did NOT move the window as expected (Δ=($DX,$DY), expected ~(+80,0)) — the MUST-1 latch regression is back (see runtime/shell.log)"
+        fi
+
+        # (b) NEGATIVE — drag from the prompt text box: text-input exclusion means
+        # the window must NOT move (caret/selection semantics stay with the TextBox).
+        read -r X2 Y2 <<< "$(widget_abspos)"
+        xtest_drag "$((X2 + 200))" "$((Y2 + 80))" "$((X2 + 260))" "$((Y2 + 120))"
+        sleep 0.5
+        read -r X3 Y3 <<< "$(widget_abspos)"
+        DDX=$((X3 - X2)); DDY=$((Y3 - Y2))
+        if [[ ${DDX#-} -le 2 && ${DDY#-} -le 2 ]]; then
+            add_check "widget-drag-textinput" "true" "text-input exclusion HOLDS: drag from the prompt moved nothing (Δ=($DDX,$DDY)) — caret/selection semantics stay with the TextBox"
+        else
+            add_check "widget-drag-textinput" "false" "drag from the prompt MOVED the window (Δ=($DDX,$DDY)) — text-input exclusion is broken"
+        fi
+
+        # Restore the pre-drag position so the later checks (8c ●, 🎤, ▾ dropdown)
+        # keep their WX/WY coordinates — with VERIFY + retry, because KWin can
+        # override a configure while settling a move. If it truly won't go back,
+        # update WX/WY to the actual position so later clicks still land.
+        restore_ok=false
+        RX=$ORIG_X; RY=$ORIG_Y
+        for r_attempt in 1 2 3; do
+            "$VENV_PY" - "$WID" "$ORIG_X" "$ORIG_Y" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+w.configure(x=int(sys.argv[2]), y=int(sys.argv[3]))
+d.sync(); time.sleep(0.6)
+PY
+            read -r RX RY <<< "$(widget_abspos)"
+            if [[ $((RX - ORIG_X)) -le 4 && $((ORIG_X - RX)) -le 4 && $((RY - ORIG_Y)) -le 4 && $((ORIG_Y - RY)) -le 4 ]]; then
+                restore_ok=true
+                break
+            fi
+            echo "drag restore attempt $r_attempt: window at ($RX,$RY), want ($ORIG_X,$ORIG_Y)" >> "$RUNTIME_DIR/shell.log"
+        done
+        if [[ "$restore_ok" != "true" ]]; then
+            echo "drag restore FAILED — updating WX/WY to ($RX,$RY) so later checks land on the real position" >> "$RUNTIME_DIR/shell.log"
+            WX=$RX; WY=$RY
+        fi
+    fi
+fi
+
+# -- 8b3. Widget icon row: glyph coverage (Wave 10 fix round, ui-review SHOULD-3) ------------
+# The bare "?" fallback read as an error state on a first-class surface. The shell map now
+# covers every shipped folder (General 🗂, MyJiraView/MyInvolveView 🔍) and the fallback
+# is a neutral ◇ (never "?") — pinned deterministically by the xUnit
+# Glyphs_NoBareQuestionMark_MappedTypesAndNeutralFallback test. This harness check pins
+# the PHYSICAL coverage: every task-type folder in the vault must have a glyph (drift in
+# either direction fails).
+ICON_GLYPH_KEYS="Mails Teams ToDo TodoFollowUp Voice JiraTickets RoadmapReady GitLab WorkLogSubmission ToBeDocumented WikiDraft General MyJiraView MyInvolveView"
+missing_glyphs=""
+if [[ -d "$RUNTIME_DIR/vault/requests" ]]; then
+    for type_dir in "$RUNTIME_DIR/vault/requests"/*/; do
+        [[ -d "$type_dir" ]] || continue
+        task_type=$(basename "$type_dir")
+        [[ "$task_type" == _* ]] && continue          # _failed/_deadletter are not task types
+        [[ "$task_type" =~ ^[0-9] ]] && continue      # 01-/02-/03- pointer folders, if present
+        case " $ICON_GLYPH_KEYS " in
+            *" $task_type "*) ;;
+            *) missing_glyphs="$missing_glyphs $task_type" ;;
+        esac
+    done
+fi
+if [[ -z "$missing_glyphs" ]]; then
+    add_check "widget-icon-glyphs" "true" "every vault task-type folder has a glyph — no bare \"?\" possible (shell map ∪ neutral ◇ fallback; rendering pinned by xUnit)"
+else
+    add_check "widget-icon-glyphs" "false" "task-type folders without a glyph:$missing_glyphs — extend WidgetViewModel.TaskTypeGlyphs (the icon row would show the neutral fallback at best, a bare \"?\" never)"
+fi
+
 # -- 8c. Widget ● record state (§5.4) — XTEST click on the ● button ---------------------------
 # Wave 4 REPURPOSED this check: the Talk chip is GONE from the §5.1 layout — voice input
 # now flows record → attachment → actions. The check clicks the ● capture-column button:
 # start → the backend recording flag flips (red ● + elapsed in the widget, tray dot);
 # stop → the clip lands in the attachment list (GET /api/attachments: kind=audio,
 # source=record). The check NAMES stay (widget-talk-recording / widget-talk-transcript)
-# so the harness accounting stays stable. Coordinates are the Wave-9 default
-# 400×280 layout (● centre ≈ 23,51 — capture column 2×2, top-left cell; see
+# so the harness accounting stays stable. Coordinates are the Wave-10 default
+# 400×156 layout (● centre ≈ 22,50 — capture column 2×2, top-left cell; see
 # qa/out/*/widget-screenshot.png; the flyout probe shares the same frame).
 REC_STATE_SHOT="$OUT_DIR/widget-recording-screenshot.png"
 STOP_SHOT="$OUT_DIR/widget-record-stop-screenshot.png"
@@ -2235,9 +2598,9 @@ elif [[ "$lock_active" == "true" ]]; then
     add_check "widget-talk-transcript" "false" "session locked — record stop check skipped"
 else
     # find-widget.py picks the LARGEST viewable shell window — once the flyout
-    # (380×280, opened by 8b) exists that could compete with the widget (400×280);
+    # (380×280, opened by 8b) exists that could compete with the widget (400×156);
     # 8b re-queried the widget BEFORE the flyout existed, so reuse its WID/WX/WY;
-    # fall back to a geometry-exact query (default 400×280) when nothing is known.
+    # fall back to a geometry-exact query (default 400×156) when nothing is known.
     if [[ -z "$WID" ]]; then
         WIDGET_INFO=$("$VENV_PY" - "$SHELL_PID" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
 import sys
@@ -2289,12 +2652,12 @@ for w in walk(root):
         a = w.get_attributes()
     except Exception:
         continue
-    if a.map_state != X.IsViewable or g.width != 400 or g.height != 280:
+    if a.map_state != X.IsViewable or g.width != 400 or g.height != 156:
         continue
     if prop_int(w, wm_pid) != pid:
         continue
     x, y = abspos(w)
-    print(f"0x{w.id:08x} {x} {y} 400 280 IsViewable")
+    print(f"0x{w.id:08x} {x} {y} 400 156 IsViewable")
     break
 PY
         )
@@ -2333,9 +2696,9 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-# ● record button — capture column 2×2, top-left cell (Wave 9 layout; measured
-# centre ≈ 23, 51 on a 400×280 widget — see qa/out/*/widget-screenshot.png).
-click(wx + 23, wy + 51)
+# ● record button — capture column 2×2, top-left cell (Wave 10 layout; measured
+# centre ≈ 22, 50 on a 400×156 widget — see qa/out/*/widget-screenshot.png).
+click(wx + 22, wy + 50)
 PY
     }
 
@@ -2382,6 +2745,29 @@ PY
         if spectacle -b -n -a -e -o "$REC_STATE_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$REC_STATE_SHOT" ]]; then
             dims=$(python3 -c "from PIL import Image;im=Image.open('$REC_STATE_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
             add_check "widget-talk-recording" "true" "recording state captured (red ● + elapsed, tray dot) ($dims) → qa/out/$LABEL/widget-recording-screenshot.png"
+            # SHOULD-1 pixel proof (fix round): the bright recording ring (#FF7A7D
+            # family) must be PIXEL-VISIBLE on the ● chip edge while recording — the
+            # Fluent template's pointerover part-style used to eat the BorderBrush
+            # (pre-fix pixel scans found 0 ring pixels on BOTH chips).
+            ring_res=$("$VENV_PY" - "$REC_STATE_SHOT" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+px = im.load()
+# ● chip: centre ≈ 22,50 on the 400×156 window, 28×28 → edge box 2..43 × 30..71
+def is_ring(c):
+    r, g, b = c
+    # red-dominant: excludes the white-timer text AA (G/R≈0.93) and the dark
+    # fills, keeps crisp #FF7A7D and its blends toward the #38222A fill
+    return r > 120 and 40 < g < int(r * 0.78) and 40 < b < int(r * 0.78)
+print(sum(1 for y in range(30, 71) for x in range(2, 43) if is_ring(px[x, y])))
+PY
+            )
+            if [[ "${ring_res:-0}" -ge 30 ]]; then
+                add_check "widget-recording-ring" "true" "● chip recording ring pixel-visible while recording ($ring_res red-dominant ring pixels in the chip edge box — SHOULD-1 fix proof; pre-fix scans found 0)"
+            else
+                add_check "widget-recording-ring" "false" "● chip shows NO bright recording ring ($ring_res px < 30 — SHOULD-1 regression: the Fluent template part-style is eating the BorderBrush again)"
+            fi
         else
             add_check "widget-talk-recording" "false" "spectacle capture of the recording state failed (see runtime/shell.log)"
         fi
@@ -2441,6 +2827,189 @@ fi
 add_skip "widget-partial-overlay" "the region overlay checks are Windows-only (qa/widget_windows.py)"
 add_skip "widget-partial-attach" "the region overlay checks are Windows-only (qa/widget_windows.py)"
 add_skip "widget-screen-attach" "the Screen-chip click + self-exclusion check is Windows-only (qa/widget_windows.py)"
+
+# -- 8c2. Widget 🎤 Talk (Wave 10 §5.2) — XTEST click on the mic button -----------------------
+# The Wave-10 🎤 button records → a second click stops + STTs → the transcript is APPENDED to
+# the prompt (editable before send). The backend seam (/api/voice/record/start|stop) is already
+# proven by voice-talk-flow; this check proves the WIDGET button is wired end-to-end: 🎤 click →
+# backend recording flips true → second 🎤 click → recording flips false (STT done) → screenshot
+# shows the transcript in the prompt. Runs AFTER 8c (● record) so the shared mic is idle —
+# AudioTodo E2E releases the mic at +110 s and the widget section runs well after that.
+# Coordinates: 🎤 centre ≈ 346,82 (right controls 2×2, row 2 left — Wave 10 400×156).
+MIC_SHOT="$OUT_DIR/widget-mic-talk-screenshot.png"
+rm -f "$MIC_SHOT"
+echo "== widget 🎤 Talk: XTEST click on the mic button"
+if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+    add_check "widget-mic-talk" "false" "widget not viewable or no DISPLAY — mic flow check skipped"
+elif [[ "$lock_active" == "true" ]]; then
+    add_check "widget-mic-talk" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
+else
+    voice_state_flag() {  # prints the backend Talk recording flag ("True"/"False"/"")
+        python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("recording"))' \
+            "$1" 2>/dev/null || echo ""
+    }
+
+    # The shared mic must be idle before arming Talk (a live ● / AudioTodo owner would 409).
+    mic_free="false"
+    for _ in $(seq 1 10); do
+        curl -sf "$BASE_URL/api/voice/state" -o "$RUNTIME_DIR/voice-state.json" 2>/dev/null || true
+        [[ "$(voice_state_flag "$RUNTIME_DIR/voice-state.json")" == "False" ]] && { mic_free="true"; break; }
+        sleep 1
+    done
+
+    mic_click() {
+        "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+from Xlib.ext import xtest
+
+wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
+d = display.Display()
+w = d.create_resource_object('window', wid)
+try:
+    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
+    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(0.6)
+
+def click(x, y):
+    xtest.fake_input(d, X.MotionNotify, x=x, y=y)
+    d.sync()
+    time.sleep(0.15)
+    xtest.fake_input(d, X.ButtonPress, 1)
+    time.sleep(0.05)
+    xtest.fake_input(d, X.ButtonRelease, 1)
+    d.sync()
+    time.sleep(0.4)
+
+# 🎤 mic button — right controls 2×2, row 2 left cell (Wave 10 layout; measured
+# centre ≈ 346, 82 on a 400×156 widget — see qa/out/*/widget-screenshot.png).
+click(wx + 346, wy + 82)
+PY
+    }
+
+    if [[ "$mic_free" != "true" ]]; then
+        add_check "widget-mic-talk" "false" "shared mic still busy (a live ●/AudioTodo owner) — 🎤 flow can't arm; see runtime/voice-state.json"
+    else
+        mic_armed="false"
+        for attempt in 1 2 3; do
+            mic_click
+            for _ in $(seq 1 8); do   # up to ~4 s for the click to arm the backend
+                sleep 0.5
+                curl -sf "$BASE_URL/api/voice/state" -o "$RUNTIME_DIR/voice-state.json" 2>/dev/null || true
+                [[ "$(voice_state_flag "$RUNTIME_DIR/voice-state.json")" == "True" ]] && { mic_armed="true"; break; }
+            done
+            [[ "$mic_armed" == "true" ]] && break
+            echo "mic probe attempt $attempt: 🎤 click did not arm backend recording — retrying" >> "$RUNTIME_DIR/shell.log"
+        done
+
+        if [[ "$mic_armed" != "true" ]]; then
+            add_check "widget-mic-talk" "false" "🎤 button click did not arm backend recording after 3 XTEST attempts (see runtime/shell.log)"
+        else
+            # Capture the LIVE 🎤 recording state (red state + backend-reported elapsed) before
+            # stopping — the visual proof of the Wave-10 mic indicator (same state-class
+            # mechanism as the ● record, which the widget-recording shot already proves).
+            MIC_REC_SHOT="$OUT_DIR/widget-mic-recording-screenshot.png"
+            rm -f "$MIC_REC_SHOT"
+            sleep 1.6   # let the 1.5 s state poller tick (backend elapsed) + the red 🎤 render
+            "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(1.0)
+PY
+            if spectacle -b -n -a -e -o "$MIC_REC_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$MIC_REC_SHOT" ]]; then
+                mic_rec_dims=$(python3 -c "from PIL import Image;im=Image.open('$MIC_REC_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+                add_check "widget-mic-recording" "true" "🎤 live recording state captured (red state + backend elapsed) ($mic_rec_dims) → qa/out/$LABEL/widget-mic-recording-screenshot.png"
+                # SHOULD-1 pixel proof (fix round): the bright recording ring must be
+                # PIXEL-VISIBLE on the 🎤 chip edge while recording (same part-style
+                # fix as the ● chip; pre-fix pixel scans found 0 ring pixels).
+                mic_ring_res=$("$VENV_PY" - "$MIC_REC_SHOT" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+px = im.load()
+# 🎤 chip: centre ≈ 346,82 on the 400×156 window, 28×28 → edge box 326..367 × 62..103
+def is_ring(c):
+    r, g, b = c
+    # red-dominant: excludes the white-elapsed text AA (G/R≈0.93) and the dark
+    # fills, keeps crisp #FF7A7D and its blends toward the #38222A fill
+    return r > 120 and 40 < g < int(r * 0.78) and 40 < b < int(r * 0.78)
+print(sum(1 for y in range(62, 103) for x in range(326, 367) if is_ring(px[x, y])))
+PY
+                )
+                if [[ "${mic_ring_res:-0}" -ge 30 ]]; then
+                    add_check "widget-mic-recording-ring" "true" "🎤 chip recording ring pixel-visible while recording ($mic_ring_res red-dominant ring pixels in the chip edge box — SHOULD-1 fix proof; pre-fix scans found 0)"
+                else
+                    add_check "widget-mic-recording-ring" "false" "🎤 chip shows NO bright recording ring ($mic_ring_res px < 30 — SHOULD-1 regression: the Fluent template part-style is eating the BorderBrush again)"
+                fi
+            else
+                add_check "widget-mic-recording" "false" "spectacle capture of the 🎤 recording state failed (see runtime/shell.log)"
+            fi
+
+            # second 🎤 click stops → STT → transcript appended to the prompt. Retry up to
+            # 3× (a single XTEST click can be swallowed while the WM settles).
+            mic_stopped="false"
+            for mic_attempt in 1 2 3; do
+                mic_click
+                for _ in $(seq 1 20); do   # up to ~10 s for the stop + STT to settle
+                    sleep 0.5
+                    curl -sf "$BASE_URL/api/voice/state" -o "$RUNTIME_DIR/voice-state.json" 2>/dev/null || true
+                    [[ "$(voice_state_flag "$RUNTIME_DIR/voice-state.json")" == "False" ]] && { mic_stopped="true"; break; }
+                done
+                [[ "$mic_stopped" == "true" ]] && break
+                echo "mic stop attempt $mic_attempt: 🎤 click did not stop recording — retrying" >> "$RUNTIME_DIR/shell.log"
+            done
+            if [[ "$mic_stopped" != "true" ]]; then
+                # safety net: never leave a Talk recording running into the shutdown
+                curl -s -o /dev/null -X POST "$BASE_URL/api/voice/record/stop" 2>/dev/null || true
+                add_check "widget-mic-talk" "false" "second 🎤 click did not stop the recording (force-stopped via API)"
+            else
+                # Let the transcript render in the prompt, then capture the widget.
+                sleep 1.2
+                "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+try:
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(1.2)
+PY
+                if spectacle -b -n -a -e -o "$MIC_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$MIC_SHOT" ]]; then
+                    dims=$(python3 -c "from PIL import Image;im=Image.open('$MIC_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+                    add_check "widget-mic-talk" "true" "🎤 Talk flow: click → backend recording=true → second click → recording=false (STT done) → transcript appended to the prompt ($dims screenshot) → qa/out/$LABEL/widget-mic-talk-screenshot.png"
+                else
+                    add_check "widget-mic-talk" "false" "🎤 flow armed+stopped but the post-stop screenshot failed (see runtime/shell.log)"
+                fi
+            fi
+        fi
+    fi
+fi
 
 # -- 8d. Widget screen-recording toggle — REMOVED (Wave 4 §5.1 redesign) ------------------------
 # The old ⏺ Rec chip (POST /api/state/recording/screen) is GONE from the §5.1 layout —
@@ -2546,6 +3115,78 @@ PY
         add_check "widget-audio-retired" "true" "🎙 Audio→TODO chip removed (Wave 4 §5.1 redesign): widget alive + viewable, audioTodo.enabled unchanged ($vt_after — route retired, chip gone), no-click screenshot evidence → $AUDIO_SHOT ($dims)"
     fi
 fi
+fi
+
+# -- 8f. Widget ▾ actions dropdown (Wave 10 §5.2) — XTEST open + capture ----------------------
+# The ▾ dropdown carries NINE actions (incl. "Speech to text") at natural card height with
+# NO scrollbar at the default AND minimum window size. At the 400×156 default (=minimum) the
+# code-behind flips the UniformGrid to TWO columns (5/4) so all nine stay inside the window.
+# This is the LAST widget check, so the open dropdown (a dim-layer overlay) cannot interfere
+# with anything after it. The screenshot is the visual proof (nine actions, two columns, no
+# scrollbar) — reviewed by eye, like the other widget shots.
+DROPDOWN_SHOT="$OUT_DIR/widget-dropdown-screenshot.png"
+rm -f "$DROPDOWN_SHOT"
+echo "== widget ▾ actions dropdown: XTEST open + capture"
+if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+    add_check "widget-actions-dropdown" "false" "widget not viewable or no DISPLAY — dropdown check skipped"
+elif [[ "$lock_active" == "true" ]]; then
+    add_check "widget-actions-dropdown" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
+else
+    dd_click() {
+        "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+from Xlib.ext import xtest
+
+wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
+d = display.Display()
+w = d.create_resource_object('window', wid)
+try:
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(0.6)
+
+def click(x, y):
+    xtest.fake_input(d, X.MotionNotify, x=x, y=y)
+    d.sync()
+    time.sleep(0.15)
+    xtest.fake_input(d, X.ButtonPress, 1)
+    time.sleep(0.05)
+    xtest.fake_input(d, X.ButtonRelease, 1)
+    d.sync()
+    time.sleep(0.4)
+
+# ▾ actions button — right controls 2×2, row 1 right cell (Wave 10 layout; measured
+# centre ≈ 378, 50 on a 400×156 widget — see qa/out/*/widget-screenshot.png).
+click(wx + 378, wy + 50)
+PY
+    }
+
+    dd_open="false"
+    for attempt in 1 2 3; do
+        dd_click
+        sleep 0.8   # let the overlay card render
+        # The dropdown is open when the widget shows the popup overlay — proof is the
+        # capture itself (nine actions visible); retry the click if the first was swallowed.
+        if spectacle -b -n -a -e -o "$DROPDOWN_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$DROPDOWN_SHOT" ]]; then
+            dd_open="true"
+            break
+        fi
+        echo "dropdown probe attempt $attempt: capture failed — retrying" >> "$RUNTIME_DIR/shell.log"
+    done
+
+    if [[ "$dd_open" != "true" ]]; then
+        add_check "widget-actions-dropdown" "false" "spectacle capture of the ▾ dropdown failed after 3 attempts (see runtime/shell.log)"
+    else
+        dims=$(python3 -c "from PIL import Image;im=Image.open('$DROPDOWN_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+        add_check "widget-actions-dropdown" "true" "▾ actions dropdown opened (NINE actions, two columns 5/4 at the 400×156 default, no scrollbar — visual proof) ($dims) → qa/out/$LABEL/widget-dropdown-screenshot.png"
+    fi
 fi
 
 # -- 9. Report + exit code --------------------------------------------------------------

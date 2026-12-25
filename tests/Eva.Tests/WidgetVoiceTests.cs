@@ -82,6 +82,286 @@ public sealed class WidgetVoiceTests
         Assert.False(vm.IsRecording);
     }
 
+    // -- Wave 10 (§5.2): 🎤 Talk — record → STT → transcript appended to the prompt ----------
+
+    [Fact]
+    public async Task Mic_Start_ArmsTheRecordingState_WithBackendElapsed()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi();
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+        Assert.Equal("🎤", vm.MicLabel); // idle glyph
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+
+        Assert.True(vm.IsVoiceRecording);
+        Assert.Equal(1, voice.StartCalls);
+        Assert.StartsWith("Recording…", vm.HintText); // the cap hint comes from the backend contract
+        Assert.Equal("0:00", vm.MicLabel); // live → backend-reported elapsed (never 🎤)
+
+        voice.Recording = true;
+        voice.Elapsed = 9.3;
+        await vm.PollMicStateOnceAsync();
+        Assert.Equal(9.3, vm.VoiceElapsedSeconds); // backend-reported, never a local stopwatch
+        Assert.Equal("0:09", vm.MicLabel);
+    }
+
+    [Fact]
+    public async Task Mic_Stop_AppendsTheTranscriptToThePrompt_Editable()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi();
+        voice.StopTranscripts.Enqueue(new VoiceTranscriptDto("hello from the mic", "en", 2.0));
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+        await vm.ToggleMicCommand.ExecuteAsync(null); // second click stops + transcribes
+
+        Assert.False(vm.IsVoiceRecording);
+        Assert.Equal(1, voice.StopCalls);
+        Assert.Equal("hello from the mic", vm.PromptText); // APPENDED (prompt was empty)
+        Assert.Equal(Strings.Get("mic.transcribed"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task Mic_Stop_KeepsExistingPromptText_AppendSemantics()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi();
+        voice.StopTranscripts.Enqueue(new VoiceTranscriptDto("mic words", "en", 1.0));
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+        vm.PromptText = "existing text";
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+
+        Assert.Equal("existing text\n\nmic words", vm.PromptText); // paragraph append, never clobber
+    }
+
+    [Fact]
+    public async Task Mic_Start_Conflict409_ShowsTheHonestBusyHint()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi { StartStatus = 409 };
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+
+        Assert.False(vm.IsVoiceRecording); // never a silent double-record
+        Assert.Equal(Strings.Get("mic.conflict"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task Mic_Start_WhileRecordLive_DoesNotCallTheBackend()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var voice = new FakeVoiceApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        await vm.ToggleRecordCommand.ExecuteAsync(null); // ● record is live → VM knows
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+
+        // The ● session owns the shared mic — the local mirror answers instantly
+        // (the backend would 409 anyway); no call, no state flip.
+        Assert.Equal(0, voice.StartCalls);
+        Assert.False(vm.IsVoiceRecording);
+        Assert.Equal(Strings.Get("mic.conflict"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task Mic_ExternalEnd_RecoversTheTranscriptViaThePoll()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi();
+        voice.StopTranscripts.Enqueue(new VoiceTranscriptDto("watchdog recovery", "en", 120.0));
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+        voice.Recording = false; // the 120 s watchdog fired server-side — the poll must SEE it
+        await vm.PollMicStateOnceAsync();
+        await Task.Delay(60); // the recovery runs fire-and-forget on the UI invoke
+
+        Assert.False(vm.IsVoiceRecording);
+        Assert.Equal(1, voice.StopCalls); // the buffer is recovered, never dropped
+        Assert.Equal("watchdog recovery", vm.PromptText);
+    }
+
+    [Fact]
+    public async Task Mic_Stop_Conflict409_NoInventedTranscript()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi { StopStatus = 409 };
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+
+        Assert.Equal("", vm.PromptText); // nothing recoverable — never fabricate
+        Assert.Equal(Strings.Get("mic.recordingEnded"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task Mic_Stop_GenericFailure_ReArmsTheRecordingStateForRetry()
+    {
+        // Review MINOR-1: a non-409 stop failure (network down / 5xx) must NOT leave
+        // the widget idle while the backend may still record — mirror the ● flow's
+        // StopRecordingAsync catch: restore the honest recording state + polling so
+        // the user can retry (the poll then self-heals once the backend settles).
+        Strings.Load("en");
+        var voice = new FakeVoiceApi { StopStatus = 500 };
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+        await vm.ToggleMicCommand.ExecuteAsync(null); // stop → generic 500
+
+        Assert.True(vm.IsVoiceRecording); // re-armed — never idle-with-a-hot-mic
+        Assert.Equal(1, voice.StopCalls); // exactly one stop attempt so far
+        Assert.False(string.IsNullOrWhiteSpace(vm.HintText)); // the failure is surfaced
+
+        // Self-heal proof: once the backend state settles, the re-armed poll runs the
+        // shared stop path and the recording state clears (no orphan poll timer).
+        voice.StopStatus = 0;
+        await vm.PollMicStateOnceAsync();
+        await Task.Delay(60);
+        Assert.False(vm.IsVoiceRecording);
+    }
+
+    // -- Wave 10 (§5.2): ▾ "Speech to text" — on-demand STT of the audio attachments ----------
+
+    [Fact]
+    public async Task SpeechToText_NoAudioAttachment_HonestHint()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi();
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Empty(voice.TranscribedAttachmentIds); // no call without audio
+        Assert.Equal(Strings.Get("action.speechToText.noAudio"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task SpeechToText_NonAudioAttachmentsIgnored_HonestHint()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("t1", "text", DateTimeOffset.UnixEpoch, 10, "clipboard"));
+        attachments.Items.Add(new AttachmentDto("i1", "image", DateTimeOffset.UnixEpoch, 10, "screenshot"));
+        var voice = new FakeVoiceApi();
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        await vm.RefreshAttachmentsAsync(); // server truth → the VM collection
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Empty(voice.TranscribedAttachmentIds);
+        Assert.Equal(Strings.Get("action.speechToText.noAudio"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task SpeechToText_CanonicalOrder_AppendsAsParagraphs()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        // Equal timestamps → the stable OrderBy(CreatedAt) keeps the list order.
+        attachments.Items.Add(new AttachmentDto("a1", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        attachments.Items.Add(new AttachmentDto("a2", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        attachments.Items.Add(new AttachmentDto("a3", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        var voice = new FakeVoiceApi();
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("first", "en", 1.0));
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("second", "en", 1.0));
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("third", "en", 1.0));
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Equal(["a1", "a2", "a3"], voice.TranscribedAttachmentIds);
+        Assert.Equal("first\n\nsecond\n\nthird", vm.PromptText); // each a paragraph
+        Assert.Equal(Strings.Get("action.speechToText.done"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task SpeechToText_OrdersByCreatedAt_NotCollectionOrder()
+    {
+        // Review MINOR-2: the collection order wobbles (AddAttachment inserts at 0;
+        // the API list can arrive newest-first) — CreatedAt is the stable identity,
+        // so the transcript paragraphs must follow CreatedAt, never list order.
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var baseTime = DateTimeOffset.UnixEpoch.AddHours(12);
+        attachments.Items.Add(new AttachmentDto("a3", "audio", baseTime.AddMinutes(2), 10, "record"));
+        attachments.Items.Add(new AttachmentDto("a2", "audio", baseTime.AddMinutes(1), 10, "record"));
+        attachments.Items.Add(new AttachmentDto("a1", "audio", baseTime, 10, "record")); // list = newest-first
+        var voice = new FakeVoiceApi();
+        // FIFO pairs with the CALL order — enqueue in the expected CreatedAt call order
+        // (a1 first); a list-order implementation would dequeue these mismatched.
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("first", "en", 1.0));
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("second", "en", 1.0));
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("third", "en", 1.0));
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Equal(["a1", "a2", "a3"], voice.TranscribedAttachmentIds); // CreatedAt order
+        Assert.Equal("first\n\nsecond\n\nthird", vm.PromptText);
+    }
+
+    [Fact]
+    public async Task SpeechToText_KeepsExistingPromptText_AppendSemantics()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        var voice = new FakeVoiceApi();
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("spoken words", "en", 1.0));
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        vm.PromptText = "before";
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Equal("before\n\nspoken words", vm.PromptText);
+    }
+
+    [Fact]
+    public async Task SpeechToText_EmptyTranscript_HonestHint_NoPromptChange()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        var voice = new FakeVoiceApi();
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("   ", "en", 1.0));
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Equal("", vm.PromptText);
+        Assert.Equal(Strings.Get("action.speechToText.empty"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task SpeechToText_FailedLeg_AbortsTheBatch_NoHalfPrompt()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        attachments.Items.Add(new AttachmentDto("a2", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        var voice = new FakeVoiceApi { TranscribeStatus = 503 };
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Equal("", vm.PromptText); // one honest state, no half-prompts
+        Assert.Single(voice.TranscribedAttachmentIds); // stopped at the failed leg
+        Assert.Contains("sidecar failed", vm.HintText); // the backend's message surfaces
+        Assert.False(vm.IsTranscribing);
+    }
+
     // -- i18n parity (§10): en/de key sets and format placeholders must not drift ------------------
 
     [Fact]
@@ -146,7 +426,10 @@ public sealed class WidgetVoiceTests
 
     // -- fixtures -------------------------------------------------------------------------------
 
-    private static WidgetViewModel Build(FakeFlyout flyout, FakeAttachmentApi attachments)
+    private static WidgetViewModel Build(
+        FakeFlyout flyout,
+        FakeAttachmentApi attachments,
+        FakeVoiceApi? voice = null)
     {
         var vm = new WidgetViewModel(
             new NoopWindowActions(),
@@ -157,7 +440,8 @@ public sealed class WidgetVoiceTests
             new NullClipboard(),
             flyout,
             attachments,
-            new UnusedActionsApi());
+            new UnusedActionsApi(),
+            voice ?? new FakeVoiceApi());
         // Headless: apply async pushes synchronously (no Avalonia dispatcher running).
         vm.UiInvoke = static action => action();
         return vm;
@@ -305,5 +589,73 @@ public sealed class WidgetVoiceTests
     private sealed class NullClipboard : IClipboardService
     {
         public Task<string?> GetTextAsync() => Task.FromResult<string?>(null);
+    }
+
+    /// <summary>
+    /// Fake Talk/STT client (Wave 10): scriptable start/stop/transcribe outcomes so the
+    /// VM tests drive the honest branches (409 conflicts, empty transcripts, multi-item
+    /// attachment order) without a sidecar.
+    /// </summary>
+    private sealed class FakeVoiceApi : IVoiceApiClient
+    {
+        /// <summary>Queue of stop-recording transcripts (FIFO); default when empty.</summary>
+        public Queue<VoiceTranscriptDto> StopTranscripts { get; } = [];
+
+        /// <summary>Queue of attachment-transcription transcripts (FIFO), consumed in
+        /// the order the VM calls TranscribeAttachmentAsync.</summary>
+        public Queue<VoiceTranscriptDto> AttachmentTranscripts { get; } = [];
+
+        public List<string> TranscribedAttachmentIds { get; } = [];
+
+        public int StartCalls { get; private set; }
+        public int StopCalls { get; private set; }
+
+        public bool Recording { get; set; }
+        public double Elapsed { get; set; }
+
+        /// <summary>Status code the start call throws as (0 = success).</summary>
+        public int StartStatus { get; set; }
+
+        /// <summary>Status code the stop call throws as (0 = success).</summary>
+        public int StopStatus { get; set; }
+
+        /// <summary>Status code the attachment transcribe call throws as (0 = success).</summary>
+        public int TranscribeStatus { get; set; }
+
+        public Task<VoiceRecordStartDto> StartRecordingAsync(CancellationToken ct = default)
+        {
+            StartCalls++;
+            if (StartStatus != 0)
+                throw new ApiException(StartStatus, "mic owner conflict");
+            Recording = true;
+            return Task.FromResult(new VoiceRecordStartDto(true, 120, false));
+        }
+
+        public Task<VoiceTranscriptDto> StopRecordingAsync(CancellationToken ct = default)
+        {
+            StopCalls++;
+            Recording = false;
+            if (StopStatus != 0)
+                throw new ApiException(StopStatus, "no recording in progress");
+            var transcript = StopTranscripts.Count > 0
+                ? StopTranscripts.Dequeue()
+                : new VoiceTranscriptDto("fake talk transcript", "en", 1.0);
+            return Task.FromResult(transcript);
+        }
+
+        public Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default) =>
+            Task.FromResult(new VoiceStateDto(Recording, false, Elapsed, 0, "", "en"));
+
+        public Task<VoiceTranscriptDto> TranscribeAttachmentAsync(
+            string attachmentId, CancellationToken ct = default)
+        {
+            TranscribedAttachmentIds.Add(attachmentId);
+            if (TranscribeStatus != 0)
+                throw new ApiException(TranscribeStatus, "sidecar failed");
+            var transcript = AttachmentTranscripts.Count > 0
+                ? AttachmentTranscripts.Dequeue()
+                : new VoiceTranscriptDto($"transcript of {attachmentId}", "en", 1.0);
+            return Task.FromResult(transcript);
+        }
     }
 }

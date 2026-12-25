@@ -4,8 +4,8 @@
         x:Class="Eva.Shell.Views.WidgetView"
         x:DataType="vm:WidgetViewModel"
         Title="{Binding AppTitle}"
-        Width="400" Height="280"
-        MinWidth="380" MinHeight="240"
+        Width="400" Height="156"
+        MinWidth="380" MinHeight="156"
         Topmost="True"
         CanResize="True"
         SystemDecorations="None"
@@ -15,20 +15,28 @@
         FontFamily="Inter"
         FontSize="12">
 
-  <!-- §5.1 Wave-9 layout (the ASCII sketch is binding; Wave 9 restores its 2×2 grids
-       and compacts the metrics):
+  <!-- §5.1 Wave-10 layout (the ASCII sketch is binding; Wave 9 restored its 2×2 grids,
+       Wave 10 adds the 🎤 mic + resize-anywhere + content-hugging height):
        Row 0 — request-type icons (ALWAYS the full set, §5.1/§16 Wave 9; green dot =
                §5.6 backlog) · ◎ bullseye · ✕ hide-to-tray · □ maximized
        Row 1 — capture column 2×2 (● 📷 / 📎 +) + multi-line prompt (grows with the
-               window) + right controls 2×2 (▷ ▾ / ⚙ — ⚙ on the second row)
+               window) + right controls 2×2 (▷ ▾ / 🎤 ⚙ — Wave 10: 🎤 Talk on row 2,
+               left of ⚙; record → click again → STT → transcript appended to the prompt)
        Row 2 — reserved hint strip + resize grip (§5.1: resizable — the prompt grows).
-       Frameless, always-on-top, dark; drag anywhere that is not an interactive control;
-       the bottom-right grip resizes. The Talk button is GONE (§5.4: voice input flows
-       record → attachment → actions). Popups are in-widget overlay cards (deterministic
-       on this WM stack — no overlay-layer/placement quirks; click the dim layer to
-       close); the ▾ actions dropdown shows ALL actions without a scrollbar at the
-       default AND minimum window size (§5.1 Wave 9) — scroll fallback only for the
-       unbounded lists (📎 attachments, cache picker). -->
+       Wave 10 window behaviour: DEFAULT HEIGHT HUGS THE CONTENT (icon row + capture
+       grids + prompt + hint + margins — the Wave-9 280 px dead space is gone); the
+       minimum is dropdown-driven (the ▾ card must fit at default AND minimum, §5.1).
+       RESIZE ON EVERY EDGE/CORNER (~6 px hit zones inside the existing margins so no
+       control is covered; the bottom-right grip stays the visible affordance) and
+       DRAG ANYWHERE: pressing on any icon/button/empty area and dragging past a small
+       movement threshold moves the window — ordinary clicks still fire, the prompt
+       keeps caret/selection (text input is never drag-hijacked). Placement: bottom-right
+       of the primary work area at every startup (§16, no position persistence).
+       Popups are in-widget overlay cards (deterministic on this WM stack — no
+       overlay-layer/placement quirks; click the dim layer to close); the ▾ actions
+       dropdown carries NINE actions (§5.2 incl. "Speech to text") and shows them ALL
+       without a scrollbar at default AND minimum window size — adaptive: single column
+       when the window is tall enough, 2-column (5/4) grid when it is too short. -->
   <Border Classes="widget-root" CornerRadius="10"
           ToolTip.Tip="{Binding VersionText}"
           Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
@@ -146,8 +154,10 @@
                    TextWrapping="Wrap"
                    HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
 
-          <!-- Right controls (§5.1 sketch) — 2×2: ▷ ▾ / ⚙ (⚙ on the second row, right
-               column). ▷ quick chat (flyout response) · ▾ actions (§5.2) · ⚙ settings. -->
+          <!-- Right controls (§5.1 sketch, Wave 10) — 2×2: ▷ ▾ / 🎤 ⚙ (🎤 Talk on the
+               second row, left of ⚙). ▷ quick chat (flyout response) · ▾ actions (§5.2)
+               · 🎤 Talk (record → click again → STT → transcript appended to the prompt)
+               · ⚙ settings. -->
           <Grid Grid.Column="2" ColumnDefinitions="Auto,Auto" RowDefinitions="Auto,Auto"
                 ColumnSpacing="4" RowSpacing="4" VerticalAlignment="Top">
             <Button Grid.Row="0" Grid.Column="0"
@@ -162,6 +172,15 @@
                     ToolTip.Tip="{Binding ActionsTitle}" Width="28" Height="28">
               <TextBlock Text="▾" FontSize="13" LineHeight="15"
                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Button>
+            <!-- 🎤 Talk (Wave 10): idle glyph vs backend-reported elapsed while live;
+                 the "recording" state class is assigned from code-behind (same pattern
+                 as ● — dotted Classes bindings do not render on Avalonia 11.3.24). -->
+            <Button x:Name="MicButton" Grid.Row="1" Grid.Column="0"
+                    Classes="capture-btn" Command="{Binding ToggleMicCommand}"
+                    ToolTip.Tip="{Binding TooltipMic}" Width="28" Height="28">
+              <TextBlock Text="{Binding MicLabel}" FontSize="11" LineHeight="13"
+                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Button>
             <Button Grid.Row="1" Grid.Column="1"
                     Classes="capture-btn" Command="{Binding ToggleSettingsCommand}"
@@ -289,36 +308,43 @@
           </StackPanel>
         </Border>
 
-        <!-- ▾ actions dropdown (§5.2) — ALL 8 actions at NATURAL card height, NO
-             scrollbar at the default AND minimum window size (§5.1 Wave 9; the Wave-4
-             MaxHeight=165 + ScrollViewer was the deviation). Compact 23 px rows
-             (menu-compact) + tightened card padding: 8×23 + 7×1 spacing + title +
-             padding ≈ 224 px ≤ 240 minimum height. The scroll fallback stays ONLY for
-             the unbounded lists (📎 attachments, cache picker). -->
-        <Border Classes="popup-card" IsVisible="{Binding IsActionsOpen}"
+        <!-- ▾ actions dropdown (§5.2) — ALL NINE actions (Wave 10 added "Speech to
+             text") at NATURAL card height, NO scrollbar at the default AND minimum
+             window size (§5.1; the Wave-4 MaxHeight=165 + ScrollViewer was the
+             deviation). ADAPTIVE (Wave 10): a UniformGrid the code-behind flips between
+             ONE column (window tall enough for the 9-row card) and a TWO-column (5/4)
+             grid (window too short — the card stays inside the window at the minimum
+             height). Compact 23 px rows (menu-compact) + tightened card padding. The
+             scroll fallback stays ONLY for the unbounded lists (📎 attachments, cache
+             picker). -->
+        <Border x:Name="ActionsCard" Classes="popup-card" IsVisible="{Binding IsActionsOpen}"
                 HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0">
-          <StackPanel Spacing="1" MinWidth="200">
+          <StackPanel Spacing="1" x:Name="ActionsInner" MinWidth="200">
             <Grid>
               <TextBlock Text="{Binding ActionsTitle}" Classes="popup-title"/>
               <Button Classes="popup-close" Command="{Binding CloseActionsCommand}" Content="✕"
                       HorizontalAlignment="Right"/>
             </Grid>
-            <Button Classes="menu-item menu-compact" Command="{Binding SendToNewChatCommand}"
-                    Content="{Binding ActionNewChatLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding QuickSendCommand}"
-                    Content="{Binding ActionQuickChatLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding AddToTodoCommand}"
-                    Content="{Binding ActionTodoLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding OpenWorklogConfirmCommand}"
-                    Content="{Binding ActionWorklogLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding RefineCommand}"
-                    Content="{Binding ActionRefineLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="de"
-                    Content="{Binding ActionSpeakDeLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="en"
-                    Content="{Binding ActionSpeakEnLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="{x:Null}"
-                    Content="{Binding ActionPickCacheLabel}"/>
+            <UniformGrid x:Name="ActionsGrid" Columns="1" Rows="0">
+              <Button Classes="menu-item menu-compact" Command="{Binding SendToNewChatCommand}"
+                      Content="{Binding ActionNewChatLabel}"/>
+              <Button Classes="menu-item menu-compact" Command="{Binding QuickSendCommand}"
+                      Content="{Binding ActionQuickChatLabel}"/>
+              <Button Classes="menu-item menu-compact" Command="{Binding AddToTodoCommand}"
+                      Content="{Binding ActionTodoLabel}"/>
+              <Button Classes="menu-item menu-compact" Command="{Binding OpenWorklogConfirmCommand}"
+                      Content="{Binding ActionWorklogLabel}"/>
+              <Button Classes="menu-item menu-compact" Command="{Binding RefineCommand}"
+                      Content="{Binding ActionRefineLabel}"/>
+              <Button Classes="menu-item menu-compact" Command="{Binding SpeechToTextCommand}"
+                      Content="{Binding ActionSpeechToTextLabel}"/>
+              <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="de"
+                      Content="{Binding ActionSpeakDeLabel}"/>
+              <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="en"
+                      Content="{Binding ActionSpeakEnLabel}"/>
+              <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="{x:Null}"
+                      Content="{Binding ActionPickCacheLabel}"/>
+            </UniformGrid>
           </StackPanel>
         </Border>
 
@@ -448,14 +474,31 @@
     <!-- ● record while live (§5.4): dominant red state — bright border + reddish fill;
          the glyph swaps to the backend-reported elapsed (RecordLabel). Class assigned
          from code-behind (dotted Classes bindings did not render on Avalonia 11.3.24 —
-         see WidgetView.BindStateClasses). BorderThickness stays 1 → no reflow. -->
+         see WidgetView.BindStateClasses). BorderThickness stays 1 → no reflow.
+         Wave-10 fix round (ui-review SHOULD-1): the ring rides the TEMPLATE PART, not
+         the Button — the Fluent 11.3 Button template's root IS the ContentPresenter,
+         and its theme ":pointerover /template/ ContentPresenter" part-style sets
+         BorderBrush outright (ButtonBorderBrushPointerOver), overriding whatever the
+         Button-level BorderBrush style reaches via TemplateBinding. Pixel-proved: the
+         #FF7A7D ring never reached the pixels on hover. Setting the part in BOTH the
+         base and pointerover rules keeps the ring visible in every state. -->
     <Style Selector="Button.capture-btn.recording">
       <Setter Property="Background" Value="#38222A"/>
       <Setter Property="BorderBrush" Value="#FF7A7D"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
+    <Style Selector="Button.capture-btn.recording /template/ ContentPresenter">
+      <Setter Property="BorderBrush" Value="#FF7A7D"/>
+    </Style>
     <Style Selector="Button.capture-btn.recording:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#4A2C36"/>
+      <Setter Property="BorderBrush" Value="#FF7A7D"/>
+    </Style>
+    <!-- 🎤 while a ● capture owns the shared mic (Wave-10 fix round, optional polish):
+         dimmed so the collision is visible BEFORE the click; the honest conflict hint
+         still answers a click. Class assigned from code-behind (SyncStateClasses). -->
+    <Style Selector="Button.capture-btn.mic-muted">
+      <Setter Property="Opacity" Value="0.45"/>
     </Style>
 
     <!-- 📎 count overlay badge. -->
@@ -646,9 +689,10 @@
     </Style>
 
     <!-- Compact fixed-height menu rows (~24 px per §5.1 Wave 9) for the BOUNDED
-         dropdowns (▾ actions, + add menu) — the ▾ actions card fits ALL 8 actions
-         without a scrollbar at the 380×240 minimum. Wrapping lists (the §5.3 prompt
-         rows) keep the natural-height menu-item. -->
+         dropdowns (▾ actions, + add menu) — the ▾ actions card fits ALL NINE actions
+         without a scrollbar at the 400×156 default (= minimum; Wave 10: two-column
+         5/4 grid below 250 px height). Wrapping lists (the §5.3 prompt rows) keep the
+         natural-height menu-item. -->
     <Style Selector="Button.menu-compact">
       <Setter Property="Height" Value="23"/>
     </Style>

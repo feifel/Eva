@@ -68,6 +68,28 @@ public partial class App : Application
             window.BindStateClasses(viewModel);
             tray.AttachWindow(window);
             desktop.MainWindow = window;
+
+            // §16 Wave 10: bottom-right of the primary work area at every startup — no
+            // position persistence. The WM can settle a fresh frameless window elsewhere
+            // on first map (KWin observed parking it off-screen), so the placement is
+            // re-asserted once after the window is up; every later Show() (tray restore)
+            // re-places through the same Opened hook.
+            WidgetPlacement.PlaceBottomRight(window);
+            var placementReasserted = false;
+            window.Opened += (_, _) =>
+            {
+                WidgetPlacement.PlaceBottomRight(window);
+                if (placementReasserted)
+                    return;
+                placementReasserted = true;
+                Dispatcher.UIThread.Post(async () =>
+                {
+                    await Task.Delay(300);
+                    if (window.IsVisible)
+                        WidgetPlacement.PlaceBottomRight(window);
+                }, DispatcherPriority.Background);
+            };
+
             window.Show();
 
             // -- Response flyout (§5.1) — anchored next to the widget ----------------------
