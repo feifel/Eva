@@ -321,7 +321,7 @@
                        that still carries proposed actions. *@
                     @if (_selected.Status == "proposed" && _selected.Actions.Any(a => a.Status == "proposed"))
                     {
-                        <p class="worklog-detail-hint">@Strings.Get("request.approveSubsetHint")</p>
+                        <p class="worklog-detail-hint request-approve-hint">@Strings.Get("request.approveSubsetHint")</p>
                     }
                 }
             </div>
@@ -1134,7 +1134,7 @@
              && request.TaskType == _selectedTaskType ? "active" : "")"
          role="button" tabindex="0"
          @onclick="() => OpenDetailAsync(request)">
-        <span class="request-stage-badge @StageOf(request.Status)"
+        <span class="request-stage-badge @StageTone(request.Status)"
               title="@StageTooltip(request.Status)"
               aria-label="@StageTooltip(request.Status)">@StageGlyph(request.Status)</span>
         <span class="request-row-main">
@@ -1326,14 +1326,30 @@
         _ => "queue",
     };
 
-    /// <summary>Stage badge glyph: the §6.10 folder number the status maps to.</summary>
-    private static string StageGlyph(string status) => StageOf(status) switch
+    /// <summary>Stage badge glyph: the §6.10 folder number the status maps to.
+    /// Terminal splits by outcome (ui-review SHOULD-1): completed renders a neutral ✓
+    /// (archive/done), rejected keeps the red ✗ — a red ✗ beside the green "Completed"
+    /// chip read the same row as both "done" and "failed".</summary>
+    private static string StageGlyph(string status) => status switch
     {
-        "queue" => "01",
-        "review" => "02",
-        "executing" => "03",
-        "terminal" => "✗",
-        _ => "•",
+        "completed" => "✓",
+        _ => StageOf(status) switch
+        {
+            "queue" => "01",
+            "review" => "02",
+            "executing" => "03",
+            "terminal" => "✗",
+            _ => "•",
+        },
+    };
+
+    /// <summary>CSS tone class of the stage badge, mirroring the glyph split:
+    /// completed → the neutral archive "done" tone, rejected → the danger-red
+    /// "terminal" tone (ui-review SHOULD-1).</summary>
+    private static string StageTone(string status) => status switch
+    {
+        "completed" => "done",
+        _ => StageOf(status),
     };
 
     private static string StageTooltip(string status) =>
@@ -1368,8 +1384,19 @@
         {
             reference = reference[(kind.Length + 1)..];
         }
+        // A bare 32-hex externalId (manual intake, graph message ids, …) is display
+        // noise at full length — show the first 8 chars; the title tooltip (bound to
+        // the full SourceReference on the span) carries the complete value (NIT-4).
+        if (IsHexId(reference))
+        {
+            return reference[..8] + "…";
+        }
         return Snippet(reference, 40);
     }
+
+    /// <summary>True when <paramref name="value"/> is exactly a 32-character hex id.</summary>
+    private static bool IsHexId(string value) =>
+        value.Length == 32 && value.All(char.IsAsciiHexDigit);
 
     /// <summary>Priority label: title-case of the wire value ("normal" → "Normal").</summary>
     private static string PriorityLabel(string? priority) =>

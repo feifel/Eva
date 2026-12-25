@@ -255,7 +255,12 @@
 
             @if (_selected is null)
             {
-                <p class="worklog-detail-hint">@Strings.Get("worklog.detailHint")</p>
+                @* Centered glyph + hint (same designed empty state as the TODO /
+                   Requests / Wiki detail columns) — cross-tab consistency (NIT-2). *@
+                <div class="todo-detail-empty">
+                    <span class="todo-detail-empty-icon" aria-hidden="true">📒</span>
+                    <p class="worklog-detail-hint">@Strings.Get("worklog.detailHint")</p>
+                </div>
             }
             else
             {

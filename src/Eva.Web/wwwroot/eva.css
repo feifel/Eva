@@ -1063,6 +1063,15 @@ body {
     max-width: 30ch;
 }
 
+/* The destructive-action guard hint (Requests approve subset) is a dense paragraph,
+   not a one-line microcopy — 30ch wrapped it at ~38ch leaving dead space in the
+   full-width bar. 65ch exceeds the 330px column, so it fills the column instead
+   (ui-review NIT-3). The warning stays visible (never a tooltip) — it guards an
+   irreversible action. */
+.request-approve-hint {
+    max-width: 65ch;
+}
+
 /* Designed empty state for the TODO detail column (ui-review phase 5 fix 4):
    icon anchor + centered hint instead of floating text in a 330px column. */
 .todo-detail-empty {
@@ -2088,6 +2097,15 @@ body {
     border-color: #5a3a3e;
     color: #d8a0a6;
     background: #2b1d20;
+}
+
+/* Terminal, split by outcome (ui-review SHOULD-1): completed is a neutral archive
+   grey ✓ — the danger-red ✗/terminal tone is reserved for rejected, so a completed
+   row never reads as failed next to its green chip. */
+.request-stage-badge.done {
+    border-color: #3a4150;
+    color: var(--eva-muted);
+    background: #23272e;
 }
 
 .request-row-main {
