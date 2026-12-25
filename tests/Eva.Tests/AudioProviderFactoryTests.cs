@@ -48,4 +48,34 @@ public sealed class AudioProviderFactoryTests
         Assert.IsType<FakeAudioCaptureProvider>(recorder);
         Assert.Same(capture, recorder);
     }
+
+    [Fact]
+    public void UnknownProviderName_Throws_HonestMessage_NeverFallsBackToFake()
+    {
+        // MINOR-3 (CR f3bf529): an unrecognized name (the typo class) must THROW —
+        // the silent fake fallback IS the 2026-12-25 root-cause defect class.
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => Create(("audio:provider", "extenal")));
+        Assert.Contains("extenal", ex.Message, StringComparison.Ordinal); // names the bad value
+        Assert.Contains("fake", ex.Message, StringComparison.Ordinal); // names the valid set
+        Assert.Contains("external", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("wasapi", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Wasapi_IsWindowsOnly_ElsewhereItThrows_NeverSynthetic()
+    {
+        // MINOR-3: `wasapi` on a non-Windows host used to fall through to fake silently.
+        if (OperatingSystem.IsWindows())
+        {
+            // Valid there — the selection contract is covered by the default test.
+            var (capture, _) = Create(("audio:provider", "wasapi"));
+            Assert.IsType<DeviceAudioCapture>(capture);
+            return;
+        }
+
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => Create(("audio:provider", "wasapi")));
+        Assert.Contains("Windows-only", ex.Message, StringComparison.Ordinal);
+    }
 }

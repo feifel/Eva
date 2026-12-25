@@ -21,6 +21,12 @@ namespace Eva.Backend.Services.Audio;
 /// capture path is now the default on every platform; machines without pw-record/arecord
 /// get an honest <see cref="InvalidOperationException"/> from
 /// <c>ExternalMicrophoneCapture.BuildCaptureCommand</c> instead of silently wrong audio.
+///
+/// <b>Unknown names THROW (MINOR-3, CR f3bf529):</b> an unrecognized <c>audio:provider</c>
+/// (a typo, or <c>wasapi</c> on a non-Windows host) must never fall back to the synthetic
+/// provider — that silent fallback IS the root-cause defect class. The throw names the bad
+/// value and the valid set, so a config mistake fails loudly at startup instead of producing
+/// "audible audio → empty transcript". <c>fake</c> is reachable ONLY via its own literal.
 /// </remarks>
 public static class AudioProviderFactory
 {
@@ -37,15 +43,32 @@ public static class AudioProviderFactory
             ?? (OperatingSystem.IsWindows() ? WasapiProviderName : ExternalProviderName);
         var device = configuration["audio:device"];
 
-        if (providerName.Equals(WasapiProviderName, StringComparison.OrdinalIgnoreCase)
-            && OperatingSystem.IsWindows())
+        var isWasapi = providerName.Equals(WasapiProviderName, StringComparison.OrdinalIgnoreCase);
+        var isExternal = providerName.Equals(ExternalProviderName, StringComparison.OrdinalIgnoreCase);
+        var isFake = providerName.Equals(FakeProviderName, StringComparison.OrdinalIgnoreCase);
+
+        if (!isWasapi && !isExternal && !isFake)
+            throw new InvalidOperationException(
+                $"Unknown audio:provider '{providerName}' — valid values: " +
+                $"'{WasapiProviderName}' (Windows), '{ExternalProviderName}' " +
+                "(pw-record/arecord), or " +
+                $"'{FakeProviderName}' (synthetic — an explicit test/QA opt-in only, §13). " +
+                "Refusing to guess: an unknown name must never fall back to synthetic audio " +
+                "(the 2026-12-25 empty-transcript root-cause class).");
+
+        if (isWasapi)
         {
+            if (!OperatingSystem.IsWindows())
+                throw new InvalidOperationException(
+                    $"audio:provider '{providerName}' is Windows-only — on this OS use " +
+                    $"'{ExternalProviderName}' (pw-record/arecord) or '{FakeProviderName}' " +
+                    "(explicit test/QA opt-in). Falling back to synthetic audio is never allowed.");
             var wasapi = new DeviceAudioCapture(new WasapiDeviceFactory(), log, device);
             log.LogInformation("Audio capture: WASAPI (opened only on Talk / Audio→TODO)");
             return (wasapi, wasapi);
         }
 
-        if (providerName.Equals(ExternalProviderName, StringComparison.OrdinalIgnoreCase))
+        if (isExternal)
         {
             var external = new ExternalMicrophoneCapture(log, device);
             log.LogInformation("Audio capture: external (pw-record/arecord{Device})",

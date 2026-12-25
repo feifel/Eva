@@ -49,6 +49,7 @@ public sealed class TodoMigrationService
     private readonly TodoRepository _todoRepository;
     private readonly RequestPipelineService _requests;
     private readonly RequestRepository _requestRepository;
+    private readonly TodoProposalService _proposals;
     private readonly ILogger<TodoMigrationService> _logger;
 
     public TodoMigrationService(
@@ -58,6 +59,7 @@ public sealed class TodoMigrationService
         TodoRepository todoRepository,
         RequestPipelineService requests,
         RequestRepository requestRepository,
+        TodoProposalService proposals,
         ILogger<TodoMigrationService>? logger = null)
     {
         _settings = settings;
@@ -66,6 +68,7 @@ public sealed class TodoMigrationService
         _todoRepository = todoRepository;
         _requests = requests;
         _requestRepository = requestRepository;
+        _proposals = proposals;
         _logger = logger ?? NullLogger<TodoMigrationService>.Instance;
     }
 
@@ -198,11 +201,11 @@ public sealed class TodoMigrationService
         // Crash-window idempotence: the request may already exist from an interrupted
         // earlier pass (sourceRef = the provenance reference). Skip creation, consume.
         var provenance = ProvenancePrefix + todo.Id;
-        if (!await _requestRepository.ExistsBySourceRefAsync("ToDo", provenance, ct))
+        if (!await _requestRepository.ExistsBySourceRefAsync(TaskTypeNames.TodoTaskType, provenance, ct))
         {
             var actions = BuildActions(todo);
             var input = new CreateRequestInput(
-                TaskType: "ToDo",
+                TaskType: TaskTypeNames.TodoTaskType,
                 Subject: todo.Title,
                 Body: todo.Body,
                 Priority: null,
@@ -221,7 +224,54 @@ public sealed class TodoMigrationService
             if (actions.Count > 0)
                 await _requests.CreateWithProposalAsync(input, actions, model: "legacy-migration", ct: ct);
             else
-                await _requests.CreateAsync(input, ct, RequestLogEvent.ActorUser);
+            {
+                // §5.5's ≥1-proposal guarantee is UNIVERSAL (MINOR-2, CR f3bf529): the
+                // proposer scan skips ToDo requests (the inline pass owns their proposals
+                // — see RequestProposerService.ScanAsync), so an action-less migrated todo
+                // would otherwise sit in 01-Requests forever without a suggestion. Run the
+                // SAME inline pass the live creation paths run. It is best-effort BY
+                // CONTRACT (vault-write failures are caught inside → 0 proposals, it never
+                // throws), so it cannot wedge the migration — but a hard failure must not
+                // leave the guarantee broken either: do NOT consume the file, the leftover
+                // check keeps the marker unset and the NEXT startup retries via the
+                // skip-path heal below (the request exists → the inline pass re-runs).
+                var created = await _requests.CreateAsync(input, ct, RequestLogEvent.ActorUser);
+                var proposals = await _proposals.EnsureProposalsAsync(created.Id, ct);
+                if (proposals == 0)
+                {
+                    _logger.LogWarning(
+                        "todo migration: todo {Id} migrated but the inline proposal pass hard-failed " +
+                        "(0 proposals) — the todos/ file stays, the next startup retries the proposal",
+                        todo.Id);
+                    return false;
+                }
+            }
+        }
+        else
+        {
+            // Recovery seam (MINOR-2 hard-failure path): the request already exists but
+            // may still be REQUESTED and action-less — the previous pass committed the
+            // create while the inline proposal pass never ran (crash, or the hard-fail
+            // above). Re-run the inline pass; the proposer scan will NEVER do it (it
+            // skips ToDo requests), so this heal is the only auto-recovery. The status
+            // transition is the ground truth: still 'requested' after the heal → don't
+            // consume, retry on the next startup.
+            var existing = (await _requestRepository.QueryAsync(
+                TaskTypeNames.TodoTaskType, null, provenance, 0, 1, ct)).FirstOrDefault();
+            if (existing is not null && existing.Status == "requested")
+            {
+                await _proposals.EnsureProposalsAsync(existing.Id, ct);
+                var healed = (await _requestRepository.QueryAsync(
+                    TaskTypeNames.TodoTaskType, null, provenance, 0, 1, ct)).FirstOrDefault();
+                if (healed is null || healed.Status != "proposed")
+                {
+                    _logger.LogWarning(
+                        "todo migration: todo {Id}'s request is still 'requested' after the " +
+                        "proposal heal — the todos/ file stays, the next startup retries",
+                        todo.Id);
+                    return false;
+                }
+            }
         }
 
         // CONSUMPTION: the durable file leaves todos/ for good (vault-first delete +

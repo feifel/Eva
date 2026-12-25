@@ -2,9 +2,10 @@
 
 The user-visible bug: quiet headset/room-mic speech passes the backend silence
 gate (RMS > −50 dBFS — "audible") yet faster-whisper's DEFAULT Silero VAD
-(threshold 0.5, min_speech_duration_ms 250) rejects it → zero segments → an
-EMPTY transcript ("No speech detected"). These tests pin the fix in
-`WhisperSttEngine.transcribe`:
+(1.2.1 VadOptions: threshold 0.5, min_speech_duration_ms 0, speech_pad_ms 400;
+the transcribe path overrides min_silence_duration_ms to 160) rejects it →
+zero segments → an EMPTY transcript ("No speech detected"). These tests pin
+the fix in `WhisperSttEngine.transcribe`:
 
   * pass 1 = VAD-filtered; non-empty result → returned immediately (one call),
   * pass 1 empty → pass 2 WITHOUT the VAD; its text is returned,

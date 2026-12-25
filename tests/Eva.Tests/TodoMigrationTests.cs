@@ -20,7 +20,7 @@ public sealed class TodoMigrationTests : IDisposable
 
     private TodoMigrationService Migration() => new(
         new SettingsRepository(_rig.Cache), _rig.Vault, _rig.VaultService,
-        _rig.Repository, _rig.Requests, _rig.RequestRepository);
+        _rig.Repository, _rig.Requests, _rig.RequestRepository, _rig.Proposals);
 
     /// <summary>Remaining durable todo files (the folder itself is deleted when empty).</summary>
     private string[] RemainingTodoFiles()
@@ -65,7 +65,13 @@ public sealed class TodoMigrationTests : IDisposable
         Assert.Equal("Migrate me", plainRequest.Subject);
         var plainDetail = await _rig.Requests.GetAsync("ToDo", plainRequest.Id);
         Assert.NotNull(plainDetail);
-        Assert.Equal(RequestStatus.Requested, plainDetail!.Request.Status); // no actions → plain create
+        // MINOR-2 (CR f3bf529): an action-less migrated todo rides the INLINE proposal
+        // pass — the §5.5 ≥1-proposal guarantee is universal (the proposer scan skips
+        // ToDo requests). The stub LLM answers "{}" → the deterministic fallback: due
+        // date set → todo.schedule_reminder.
+        Assert.Equal(RequestStatus.Proposed, plainDetail!.Request.Status);
+        var plainAction = Assert.Single(plainDetail.Actions);
+        Assert.Equal(ActionHandlerIds.TodoScheduleReminder, plainAction.Skill);
         Assert.Equal("todo-legacy:" + plain.Id, plainDetail.Request.Source!.Reference);
         Assert.Contains("the body", plainDetail.RequestMarkdown ?? string.Empty, StringComparison.Ordinal);
         Assert.Equal("2030-01-15", plainDetail.Request.TodoDue);
@@ -89,7 +95,10 @@ public sealed class TodoMigrationTests : IDisposable
         var doneDetail = await _rig.Requests.GetAsync("ToDo", doneRequest.Id);
         Assert.NotNull(doneDetail);
         Assert.True(doneDetail!.Request.TodoDone);
-        Assert.Equal(RequestStatus.Requested, doneDetail.Request.Status);
+        // MINOR-2: the done todo is action-less too → the inline pass proposes the
+        // no-due-date fallback (text.copy). The done flag stays orthogonal.
+        Assert.Equal(RequestStatus.Proposed, doneDetail.Request.Status);
+        Assert.Single(doneDetail.Actions);
         Assert.Equal("image", doneDetail.Request.TodoAttachmentKind);
         Assert.Equal("image/png", doneDetail.Request.TodoAttachmentMimeType);
         Assert.Equal(1234L, doneDetail.Request.TodoAttachmentSizeBytes);
@@ -138,8 +147,47 @@ public sealed class TodoMigrationTests : IDisposable
         Assert.Equal(1, migrated); // the leftover file was consumed
         Assert.True(allSucceeded);
 
-        // Still exactly ONE request — the existing one (the sourceRef check skips creation).
+        // Still exactly ONE request — the existing one (the sourceRef check skips
+        // creation).
         Assert.Single(await _rig.Requests.ListAsync("ToDo", null, null, 0, 50));
+        Assert.Empty(RemainingTodoFiles());
+
+        // The heal (MINOR-2 recovery seam): the pre-existing REQUESTED, action-less
+        // request got the inline proposal pass on this retry — it is PROPOSED now
+        // with the deterministic fallback action (no due date → text.copy). The
+        // proposer scan will never do this (it skips ToDo requests), so the heal is
+        // the only auto-recovery for a hard-failed proposal pass.
+        var single = Assert.Single(await _rig.Requests.ListAsync("ToDo", null, null, 0, 50));
+        var healed = await _rig.Requests.GetAsync("ToDo", single.Id);
+        Assert.Equal(RequestStatus.Proposed, healed!.Request.Status);
+        var act = Assert.Single(healed.Actions);
+        Assert.Equal(ActionHandlerIds.TextCopy, act.Skill);
+    }
+
+    [Fact]
+    public async Task CrashWindow_AlreadyProposed_HealLeavesItAlone_ConsumesTheFile()
+    {
+        // Crash AFTER the proposal commit but BEFORE the file deletion: the request
+        // is already PROPOSED with its legacy actions — the heal must NOT re-propose
+        // (no duplicate actions); it only consumes the leftover file.
+        var todo = await _rig.LegacyService.CreateAsync(new TodoCreateInput("Half migrated"));
+        await _rig.Requests.CreateWithProposalAsync(new CreateRequestInput(
+            TaskType: TaskTypeNames.TodoTaskType, Subject: todo.Title, Body: todo.Body,
+            Priority: null, ExternalId: "todo-legacy:" + todo.Id, Participants: null,
+            Source: new RequestSource(TodoVocabulary.ToWire(todo.Source), "todo-legacy:" + todo.Id, null),
+            CreatedAt: todo.CreatedAt),
+            [new ProposeActionInput(ActionHandlerIds.TextCopy, "legacy copy")],
+            model: "legacy-migration");
+
+        var (migrated, allSucceeded) = await Migration().MigrateAsync();
+        Assert.Equal(1, migrated);
+        Assert.True(allSucceeded);
+
+        var single = Assert.Single(await _rig.Requests.ListAsync("ToDo", null, null, 0, 50));
+        var detail = await _rig.Requests.GetAsync("ToDo", single.Id);
+        Assert.Equal(RequestStatus.Proposed, detail!.Request.Status);
+        var act = Assert.Single(detail.Actions); // still exactly ONE — no re-proposal
+        Assert.Equal(ActionHandlerIds.TextCopy, act.Skill);
         Assert.Empty(RemainingTodoFiles());
     }
 

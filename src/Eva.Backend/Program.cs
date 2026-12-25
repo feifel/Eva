@@ -701,6 +701,11 @@ try
         sp.GetRequiredService<TodoRepository>(),
         sp.GetRequiredService<RequestPipelineService>(),
         sp.GetRequiredService<RequestRepository>(),
+        // MINOR-2 (CR f3bf529): action-less migrated todos ride the SAME inline
+        // proposal pass the live creation paths run — the proposer scan skips ToDo
+        // requests, so this is the only path that gives a migrated todo its §5.5
+        // ≥1-proposal guarantee.
+        sp.GetRequiredService<TodoProposalService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoMigrationService>()));
 
     // -- Wiki embeddings (§6.7 contract, Phase 6 Unit 2) -------------------------------------------

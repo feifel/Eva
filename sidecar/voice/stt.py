@@ -222,8 +222,12 @@ class WhisperSttEngine:
         production paths, so the no-VAD pass never runs on silence there.
 
         "No speech detected" therefore now only means Whisper genuinely found
-        nothing even without VAD. Both attempts are logged (duration, pass
-        used, result length — no audio bytes) so the next report pinpoints
+        nothing even without VAD — but the flip side the honesty note above
+        records: on gate-passing-but-buried audio (SNR ≈ −12 dB in the repro
+        rounds) the no-VAD pass can HALLUCINATE text that is not really there,
+        so a VAD-empty pass that recovers on pass 2 is a signal to re-check the
+        recording, not a fidelity guarantee. Both attempts are logged (duration,
+        pass used, result length — no audio bytes) so the next report pinpoints
         the cause.
         """
         self.load()
