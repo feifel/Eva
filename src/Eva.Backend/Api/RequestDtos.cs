@@ -24,6 +24,12 @@ public sealed record RequestE2eProposeDto(IReadOnlyList<RequestE2eActionDto>? Ac
 /// <summary>One E2E proposal action.</summary>
 public sealed record RequestE2eActionDto(string? Skill, string? Summary, string? Payload);
 
+/// <summary>POST /api/requests/worklog-submission/collect body (Wave-6 built-in daily
+/// collector E2E seam, <c>requests:e2e</c> gated): <see cref="Force"/> bypasses the
+/// local hour gate — the harness test seam (the accelerated-run pattern; the executor's
+/// Zero-Delay seam precedent). Null/false = the normal hour-gated pass.</summary>
+public sealed record RequestWorkLogSubmissionCollectDto(bool? Force);
+
 /// <summary>GET /api/requests list item.</summary>
 /// <param name="SourceRef">The <c>metadata.json source.reference</c> value (Phase
 /// 10D-2a — additive; the 10D-2b bands group list items by their source object).

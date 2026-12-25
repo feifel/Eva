@@ -570,6 +570,98 @@ try {
     record('counter-backlog', false, err.message);
 }
 
+// -- worklog-submission-e2e (Wave 6, §6.10/§16 row 1092): the built-in daily
+//    collector — a seeded manual worklog entry (+ Jira ticket) → the e2e-gated
+//    collect seam (force bypasses the hour gate, time-of-day independent) →
+//    born-proposed request (02 pointer, FIXED sequence 00000, request.md = the
+//    day's worklog, proposal.md = the AI cleanup, the two deterministic actions)
+//    → approve BOTH → action-01 books the honest Wave-7 failure (5 attempts,
+//    ~15 s backoff — the poll budget covers it), action-02 creates a REAL wiki
+//    entry; ≥1 failed finalizes the request 'failed' (SPECS2 §7.3). The loop
+//    itself is disabled in the harness (requests__worklogSubmission__enabled=
+//    false) so the seam drives it deterministically; the loop is xUnit-covered.
+//    Same-day dedup re-proven with a second collect call. -----------------------
+try {
+    const problems = [];
+    const day = new Date().toISOString().slice(0, 10); // the collector's UTC day anchor
+    const entryText = `${unique} wave6 submission task`;
+    let submittedId = null;
+
+    // 1. Seed a manual worklog entry WITH a Jira ticket (the Tempo anchor, §6.1).
+    const seeded = await postJson('/api/worklog', { text: entryText, jiraTicket: 'EVA-4711' });
+    if (seeded.code !== 201) problems.push(`POST /api/worklog → HTTP ${seeded.code} ${JSON.stringify(seeded.body)?.slice(0, 120)}`);
+
+    // 2. Trigger the collect seam (requests:e2e gated; force bypasses the hour gate).
+    const collect = await sendJson('POST', '/api/requests/worklog-submission/collect', { force: true });
+    if (collect.code !== 200 || collect.json?.created !== true) {
+        problems.push(`collect seam → HTTP ${collect.code} ${JSON.stringify(collect.json)?.slice(0, 160)}`);
+    } else {
+        submittedId = collect.json.requestId;
+        if (!submittedId?.endsWith('-00000')) problems.push(`requestId '${submittedId}' lacks the FIXED 00000 sequence (§16)`);
+
+        // 3. Vault shape: pointer in 02, fixed-sequence data folder, all five files.
+        const [y, m, d, seq] = (submittedId ?? '').split('-');
+        const dataDir = path.join(vaultDir, 'requests', 'WorkLogSubmission', 'Data', y, m, d, seq);
+        const ptrDir = path.join(vaultDir, 'requests', 'WorkLogSubmission', 'Workflow', '02-AiActionProposals');
+        let ptrOk = false;
+        try { ptrOk = readdirSync(ptrDir).includes(`${submittedId}.ptr`); } catch { /* reported below */ }
+        if (!ptrOk) problems.push('no 02-AiActionProposals pointer for the born-proposed request');
+        for (const f of ['metadata.json', 'request.md', 'proposal.md', 'action-01.md', 'action-02.md']) {
+            let ok = false;
+            try { ok = readdirSync(dataDir).includes(f); } catch { /* reported below */ }
+            if (!ok) problems.push(`data folder lacks ${f}`);
+        }
+
+        // 4. Content: request.md = the day's worklog (entry + ticket), proposal.md
+        //    always lands a file, the two deterministic actions carry the right skills.
+        try {
+            const reqMd = readFileSync(path.join(dataDir, 'request.md'), 'utf8');
+            if (!reqMd.includes(entryText)) problems.push('request.md lacks the seeded entry text');
+            if (!reqMd.includes('EVA-4711')) problems.push('request.md lacks the Jira ticket (Tempo anchor)');
+            const proposal = readFileSync(path.join(dataDir, 'proposal.md'), 'utf8');
+            if (!proposal.trim()) problems.push('proposal.md is empty (the cleanup leg must always land a file)');
+            const a01 = readFileSync(path.join(dataDir, 'action-01.md'), 'utf8');
+            if (!a01.includes('jira.tempo.submit')) problems.push('action-01 is not jira.tempo.submit');
+            const a02 = readFileSync(path.join(dataDir, 'action-02.md'), 'utf8');
+            if (!a02.includes('worklog.report')) problems.push('action-02 is not worklog.report');
+        } catch (e) { problems.push(`vault content unreadable: ${e.message}`); }
+
+        // 5. Dedup on the DATE: a second same-day pass reports already-collected.
+        const again = await sendJson('POST', '/api/requests/worklog-submission/collect', { force: true });
+        if (again.json?.reason !== 'already-collected') problems.push(`second collect → reason '${again.json?.reason}' (expected already-collected)`);
+
+        // 6. Approve BOTH actions in ONE subset approve — action-01 books the honest
+        //    Wave-7 failure, action-02 creates the REAL wiki entry.
+        const approve = await sendJson('POST', `/api/requests/WorkLogSubmission/${submittedId}/approve`, { actions: ['action-01', 'action-02'] });
+        if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
+        const done = await pollRequestStatus('WorkLogSubmission', submittedId, ['completed', 'failed']);
+        if (!done) problems.push('request never reached a terminal state (executor loop)');
+        else {
+            if (done.status !== 'failed') problems.push(`final status '${done.status}' (expected failed — action-01 is the honest Wave-7 stub)`);
+            const a1 = (done.actions || []).find((a) => a.id === 'action-01');
+            const a2 = (done.actions || []).find((a) => a.id === 'action-02');
+            if (a1?.status !== 'failed') problems.push(`action-01 status '${a1?.status}' (expected failed)`);
+            else if (!/Wave 7/.test(a1.result ?? '')) problems.push(`action-01 result '${(a1.result ?? '').slice(0, 90)}' lacks the Wave-7 message`);
+            if (a2?.status !== 'executed') problems.push(`action-02 status '${a2?.status}' (expected executed)`);
+            else if (!/Wiki report created/.test(a2.result ?? '')) problems.push(`action-02 result '${(a2.result ?? '').slice(0, 90)}' lacks the wiki outcome`);
+        }
+
+        // 7. The wiki entry is REAL: listed via the API, titled for the day.
+        let wikiFound = false;
+        for (let i = 0; i < 20 && !wikiFound; i++) {
+            const wiki = await getJson('/api/wiki');
+            wikiFound = (Array.isArray(wiki) ? wiki : []).some((e) => e.title === `Worklog ${day}`);
+            if (!wikiFound) await sleep(500);
+        }
+        if (!wikiFound) problems.push(`no wiki entry titled "Worklog ${day}" (action-02 target wiki)`);
+    }
+    record('worklog-submission-e2e', problems.length === 0, problems.length === 0
+        ? `manual entry (+EVA-4711) → collect seam (force) → born-proposed WorkLogSubmission/${submittedId} (02 pointer, 00000, request.md entry+ticket, proposal.md, 2 actions); dedup re-proven; approve both → action-01 honest Wave-7 failure + action-02 REAL wiki entry "Worklog ${day}"; request finalized failed`
+        : problems.join('; '));
+} catch (err) {
+    record('worklog-submission-e2e', false, err.message);
+}
+
 // -- chat-confirm-bound: "ok, please do this" executes the PENDING action bound to the conv --
 try {
     const { frames } = await streamChat({ text: `bind probe ${unique}` });
@@ -1156,6 +1248,42 @@ try {
             record('todo-ui', false, err.message);
         }
 
+        // -- todo-waiting-cue (Wave-5b m1): an APPROVED-but-unbooked action renders
+        //    the "waiting in 03" cue in the todo row strip WITHOUT a "Do it" button
+        //    (the direct-execution seam 409s on approved actions). The executor loop
+        //    (requests__executeScanSeconds=2) books it quickly, so the check races
+        //    the transient window with fresh todos until it catches the cue. --------
+        try {
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');
+            await page.waitForSelector('.request-panel .todo-panel', { timeout: 15000 });
+
+            let caught = false;
+            let caughtTitle = '';
+            for (let attempt = 0; attempt < 5 && !caught; attempt++) {
+                const title = `${unique}-wait-${attempt}`;
+                const created = await postJson('/api/todos', { title, due: '2027-06-01' });
+                if (created.code !== 201) throw new Error(`todo create → HTTP ${created.code}`);
+                const approve = await sendJson('POST', `/api/requests/ToDo/${created.body.id}/approve`, {});
+                if (approve.code !== 200) throw new Error(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
+                // Reload immediately — the executor books within ~2 s; race the window.
+                await page.reload({ waitUntil: 'load' });
+                if (!await clickTab(page, 'Requests')) continue;
+                await page.waitForSelector('.request-panel .todo-panel', { timeout: 15000 });
+                const row = page.locator(`.request-panel .todo-panel .todo-row:has-text("${title}")`);
+                if (await row.locator('.todo-action-waiting').count() > 0) {
+                    // the strip carries the cue and NO "Do it" button (m1)
+                    if (await row.locator('.todo-doit').count() === 0) { caught = true; caughtTitle = title; }
+                }
+                // executor booked it already (or the cue raced the render) → next attempt
+            }
+            if (!caught) throw new Error('the approved-but-unbooked "waiting in 03" cue never rendered across 5 approve→UI cycles');
+            await page.screenshot({ path: path.join(outDirArg, 'todo-waiting-screenshot.png'), fullPage: true });
+            record('todo-waiting-cue', true, `todo "${caughtTitle}" row strip shows the "waiting in 03" cue WITHOUT a Do-it button (approved-but-unbooked, m1) → todo-waiting-screenshot.png`);
+        } catch (err) {
+            record('todo-waiting-cue', false, err.message);
+        }
+
         // -- todo-voice-accept: Wave 5a (§16) — the voice extraction pass files a ToDo
         // request DIRECTLY (source=voice; the legacy Voice-request hop is gone). The
         // §5.4 DoD: the voice todo appears with its ≥1 proposal, and approving the
@@ -1296,6 +1424,87 @@ try {
                 : problems.join('; '));
         } catch (err) {
             record('requests-ui', false, err.message);
+        }
+
+        // -- requests-action-approve-confirm (Wave-5b M1): the per-action "Approve
+        //    this action" is a TWO-STEP confirm — click 1 ARMS it (.confirm tint +
+        //    the consequence label) with ZERO approve side effects; click 2 executes
+        //    the subset approve and the UNSELECTED siblings flip to rejected in the
+        //    SAME transition. Blazor runs a SERVER circuit (the UI's API calls go
+        //    through the server-side loopback HttpClient, never the browser network
+        //    stack), so the zero-side-effect proof is STATE-based: after click 1 the
+        //    action/request must STILL be proposed and log.jsonl must carry no
+        //    request.approved event; after click 2 the subset semantics land. -----
+        try {
+            // setup: a General request with TWO proposed actions (propose seam; the
+            // proposer scan loop may race it — reject + recreate on a 409).
+            let twoStep = null;
+            for (let attempt = 0; attempt < 3 && !twoStep; attempt++) {
+                const subject = `${unique}-twostep-${attempt}`;
+                const created = await sendJson('POST', '/api/requests', { taskType: 'General', subject, body: 'two-step approve probe' });
+                if (created.code !== 201) throw new Error(`create → HTTP ${created.code}`);
+                const proposed = await sendJson('POST', `/api/requests/General/${created.json.id}/propose`, {
+                    actions: [
+                        { skill: 'todo.create', summary: 'two-step A (approved by the probe)' },
+                        { skill: 'wiki.create_entry', summary: 'two-step B (must flip to rejected)' },
+                    ],
+                });
+                if (proposed.code === 200) twoStep = { id: created.json.id, subject };
+                else if (proposed.code === 409) await sendJson('POST', `/api/requests/General/${created.json.id}/reject`, {}); // the loop beat us — retry clean
+                else throw new Error(`propose → HTTP ${proposed.code} ${JSON.stringify(proposed.json)?.slice(0, 120)}`);
+            }
+            if (!twoStep) throw new Error('could not set up a two-proposed-action request (proposer loop raced 3×)');
+
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');
+            await page.waitForSelector('.request-panel .request-subtabs', { timeout: 15000 });
+            await page.locator('.request-panel .request-subtab', { hasText: 'General' }).first().click();
+            await page.locator('.request-panel .request-row')
+                .filter({ has: page.locator(`.request-row-title:text-is("${twoStep.subject}")`) })
+                .first().click();
+            await page.waitForSelector('.request-panel .request-filetab', { timeout: 10000 });
+            // action-01 tab → the per-action approve button (proposed state only)
+            await page.locator('.request-panel .request-filetab', { hasText: 'action-01' }).first().click();
+            const approveBtn = page.locator('.request-panel .request-action-approve').first();
+            await approveBtn.waitFor({ state: 'visible', timeout: 10000 });
+
+            // click 1 — ARM: confirm class + consequence label + zero side effects.
+            await approveBtn.click();
+            await page.waitForFunction(() => {
+                const b = document.querySelector('.request-panel .request-action-approve');
+                return b && b.classList.contains('confirm');
+            }, undefined, { timeout: 5000 });
+            const armedLabel = ((await approveBtn.textContent()) ?? '').trim();
+            await page.screenshot({ path: path.join(outDirArg, 'requests-approve-confirm-screenshot.png'), fullPage: true });
+
+            // zero-side-effect proof: the action/request are STILL proposed and no
+            // request.approved event exists (any approve POST would transition in
+            // the same gated commit — the server circuit leaves no browser trace).
+            let clean = false;
+            for (let i = 0; i < 10 && !clean; i++) {
+                const d = await getJson(`/api/requests/General/${twoStep.id}`);
+                const a1 = (d?.actions || []).find((a) => a.id === 'action-01');
+                const approvedEvents = (d?.log || []).filter((e) => e.event === 'request.approved').length;
+                clean = d?.status === 'proposed' && a1?.status === 'proposed' && approvedEvents === 0;
+                if (!clean) await sleep(300);
+            }
+            if (!clean) throw new Error('click 1 (arm) produced an approve side effect — the two-step confirm must be click-safe');
+
+            // click 2 — EXECUTE the subset approve.
+            await approveBtn.click();
+            // subset semantics: action-02 (unselected) flips to rejected in the SAME commit.
+            let flipped = false;
+            for (let i = 0; i < 40 && !flipped; i++) {
+                const d = await getJson(`/api/requests/General/${twoStep.id}`);
+                const a1 = (d?.actions || []).find((a) => a.id === 'action-01');
+                const a2 = (d?.actions || []).find((a) => a.id === 'action-02');
+                if (a1?.status === 'approved' && a2?.status === 'rejected') flipped = true;
+                else await sleep(500);
+            }
+            if (!flipped) throw new Error('after the per-action approve, action-02 did not flip to rejected (subset semantics)');
+            record('requests-action-approve-confirm', true, `two-step per-action approve proven: click 1 armed (.confirm tint + "${armedLabel.slice(0, 60)}") with ZERO approve side effects (still proposed, no request.approved event) → click 2 executed the subset; unselected action-02 flipped to rejected in the same transition → requests-approve-confirm-screenshot.png`);
+        } catch (err) {
+            record('requests-action-approve-confirm', false, err.message);
         }
 
         // -- Phase-6: Wiki tab (§5.5 tab 4) — the inbox band is GONE (Phase 10D-2a:

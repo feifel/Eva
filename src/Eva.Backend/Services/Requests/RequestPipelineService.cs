@@ -234,11 +234,18 @@ public sealed class RequestPipelineService
     /// propose would leave a 01-orphan the generic proposer would re-propose with the
     /// WRONG skill. Mirrors the cache + emits <c>request-updated</c> (kind
     /// <c>proposed</c>) — ONE event for the whole transition.
+    /// <paramref name="proposalMarkdown"/> optionally REPLACES the standard action-list
+    /// <c>proposal.md</c> with the producer's own content (Wave 6, §16 WorkLogSubmission:
+    /// "proposal.md = AI cleanup") — the action-NN.md files always carry the actions.
+    /// <paramref name="fixedSequence"/> pins the id sequence (Wave 6: the daily worklog
+    /// submission is fixed at 00000 — §16); null keeps the general per-day allocation.
     /// </summary>
     public async Task<RequestRecord> CreateWithProposalAsync(
         CreateRequestInput input,
         IReadOnlyList<ProposeActionInput> actions,
         string? model = null,
+        string? proposalMarkdown = null,
+        int? fixedSequence = null,
         CancellationToken ct = default)
     {
         if (actions is null || actions.Count == 0)
@@ -260,7 +267,12 @@ public sealed class RequestPipelineService
         await _gate.WaitAsync(ct);
         try
         {
-            var now = _clock();
+            // m2 (Wave-6 review): honor the producer's CreatedAt like CreateAsync:185
+            // does — the WorkLogSubmission collector's day anchor and the pipeline
+            // clock can straddle UTC midnight across the 15 s LLM leg; without this
+            // the request files under the NEXT day's folder and the next day's pass
+            // silently skips it ("folder exists").
+            var now = input.CreatedAt ?? _clock();
             var record = new RequestRecord(
                 Id: string.Empty, // the store allocates yyyy-MM-dd-#####
                 TaskType: taskType,
@@ -281,7 +293,7 @@ public sealed class RequestPipelineService
                 TodoAttachmentName: input.TodoAttachmentName);
 
             var (created, _, written) = await _store.CreateProposedRequestAsync(
-                record, input.Body, actions, model, ct);
+                record, input.Body, actions, model, proposalMarkdown, fixedSequence, ct);
             _logger.LogInformation(
                 "request {Id} created+proposed ({TaskType}, {Actions} actions, model {Model})",
                 created.Id, taskType, written.Count, model ?? "(default)");

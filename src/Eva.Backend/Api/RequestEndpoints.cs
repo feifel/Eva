@@ -375,6 +375,36 @@ public static class RequestEndpoints
             }
         });
 
+        // -- E2E seam: the Wave-6 built-in daily collector (requests:e2e:enabled — DEFAULT OFF) --
+        //    One WorkLogSubmissionCollectorService pass — the harness drives the whole daily
+        //    submission flow WITHOUT waiting for the configured hour (`force` bypasses the
+        //    hour gate; the seen-index dedup still guarantees one request per day). The
+        //    born-proposed request (02 pointer, fixed sequence 00000, proposal + the two
+        //    deterministic actions) lands in ONE commit; the response carries the honest
+        //    outcome vocabulary (created | not-due | already-collected | no-config |
+        //    no-entries | failed). Disabled → 404 (the seam is not production surface).
+        api.MapPost("/requests/worklog-submission/collect", async (
+            [FromBody] RequestWorkLogSubmissionCollectDto? dto,
+            WorkLogSubmissionCollectorService collector,
+            RequestPipelineService requests,
+            CancellationToken ct) =>
+        {
+            if (!requests.E2eEnabled)
+                return Results.NotFound(new { error = "request pipeline e2e seam is disabled (requests:e2e:enabled)" });
+
+            var outcome = await collector.CollectOnceAsync(dto?.Force ?? false, ct);
+            return Results.Json(new
+            {
+                Created = string.Equals(outcome.Reason, WorkLogSubmissionOutcome.Created, StringComparison.Ordinal),
+                outcome.Reason,
+                outcome.RequestId,
+                TaskType = WorkLogSubmissionCollectorService.TaskType,
+                Status = outcome.RequestId is null ? null : "proposed",
+                outcome.Detail,
+                outcome.CleanedByLlm,
+            });
+        });
+
         return api;
     }
 

@@ -247,8 +247,15 @@ public sealed record TaskTypeConfig(
     int? PollIntervalMinutes,
     IReadOnlyDictionary<string, string> Settings)
 {
-    /// <summary>Adapter engine names (§6.10/SPECS2 §5.1).</summary>
-    public static readonly IReadOnlyList<string> Adapters = ["graph", "jira", "gitlab", "manual", "custom"];
+    /// <summary>Adapter engine names (§6.10/SPECS2 §5.1). <c>worklog</c> is the Wave-6
+    /// built-in daily collector (§6.10 WorkLogSubmission): the config resolves through
+    /// the collector registry like every adapter, but the daily collection + born-proposed
+    /// filing run in <see cref="WorkLogSubmissionCollectorService"/> — the generic
+    /// <see cref="RequestCollectorService"/> files via <c>CreateAsync</c> (requested,
+    /// 01-Requests), which cannot carry a born-proposed request (02, fixed sequence,
+    /// proposal + two deterministic actions).</summary>
+    public static readonly IReadOnlyList<string> Adapters =
+        ["graph", "jira", "gitlab", "manual", "custom", "worklog"];
 
     public static TaskTypeConfig? TryParse(string json)
     {
@@ -307,25 +314,41 @@ public sealed record TaskTypeConfig(
 /// Request id format (§6.10/SPECS2 §3.2): <c>yyyy-MM-dd-#####</c> — the creation date
 /// (local time) plus a zero-padded, monotonically increasing sequence PER TASK TYPE PER
 /// DAY starting at 00001. Action pointer files append <c>-action-NN</c>.
+///
+/// <para><b>Wave 6 exception (§16 WorkLogSubmission):</b> the daily worklog submission
+/// request is pinned to sequence <c>00000</c> ("the sequence is fixed at 0000") — one
+/// request per day, deduped on the DATE via the seen index. The general allocation
+/// (<see cref="RequestVaultStore.AllocateIdAsync"/>) still starts at 00001; sequence 0
+/// is the fixed-daily-sequence sentinel, accepted by the format/parser so every
+/// id-validating surface (detail view, metadata parse, seen index, executor/proposer
+/// gates) addresses it like any other id.</para>
 /// </summary>
 public static class RequestIds
 {
     public const int SequenceWidth = 5;
 
-    /// <summary>Renders <c>yyyy-MM-dd-#####</c>.</summary>
+    /// <summary>The fixed daily-sequence sentinel (§16 WorkLogSubmission — "sequence
+    /// 0000", rendered 5-wide as <c>00000</c>).</summary>
+    public const int FixedDailySequence = 0;
+
+    /// <summary>Renders <c>yyyy-MM-dd-#####</c> (sequence ≥ 0; the general allocation
+    /// starts at 00001, the fixed daily submission uses 00000 — §16).</summary>
     public static string Format(DateTimeOffset date, int sequence)
     {
-        if (sequence < 1)
-            throw new ArgumentOutOfRangeException(nameof(sequence), "sequence starts at 00001");
+        if (sequence < 0)
+            throw new ArgumentOutOfRangeException(nameof(sequence), "sequence starts at 00000 (00001 for general allocation)");
         return string.Create(
             CultureInfo.InvariantCulture,
             $"{date:yyyy-MM-dd}-{sequence.ToString().PadLeft(SequenceWidth, '0')}");
     }
 
     /// <summary>
-    /// Parses a request id. Accepts the bare <c>yyyy-MM-dd-#####</c> form; action
-    /// suffixes (<c>-action-NN</c>) are split off first. Returns false on any deviation
-    /// (wrong width, non-numeric sequence, non-existent calendar date, sequence &lt; 1).
+    /// Parses a request id. Accepts the BARE <c>yyyy-MM-dd-#####</c> form ONLY —
+    /// holders of action pointer names strip the <c>-action-NN</c> suffix first
+    /// (the <see cref="RequestVaultStore.AllocateIdAsync"/> pattern). Returns false on
+    /// any deviation (wrong width, non-numeric sequence, non-existent calendar date,
+    /// sequence &lt; 0). Sequence 0 is valid — the fixed daily-sequence sentinel
+    /// (§16 WorkLogSubmission).
     /// </summary>
     public static bool TryParse(string id, out DateTimeOffset date, out int sequence)
     {
@@ -339,7 +362,7 @@ public static class RequestIds
         var seqPart = id[11..];
         if (id[10] != '-')
             return false;
-        if (!int.TryParse(seqPart, NumberStyles.None, CultureInfo.InvariantCulture, out var seq) || seq < 1)
+        if (!int.TryParse(seqPart, NumberStyles.None, CultureInfo.InvariantCulture, out var seq) || seq < 0)
             return false;
         if (!DateTimeOffset.TryParseExact(datePart, "yyyy-MM-dd", CultureInfo.InvariantCulture,
                 DateTimeStyles.None, out var parsed))
@@ -584,17 +607,18 @@ public static class RequestVocabulary
 public static class TaskTypeNames
 {
     /// <summary>
-    /// The CODE-REGISTERED task types Eva itself produces (Phase 10D-2a producers):
-    /// <c>Voice</c> (audio→TODO extraction, §5.4), <c>WikiDraft</c> (the template-3
-    /// wiki draft flow, §5.5) and <c>TodoFollowUp</c> (the ≥1-proposal-per-todo
-    /// guarantee, §5.5). The registry is the canonical name list for these internal
+    /// The CODE-REGISTERED task types Eva itself produces (Phase 10D-2a producers +
+    /// Wave 6): <c>Voice</c> (audio→TODO extraction, §5.4), <c>WikiDraft</c> (the
+    /// template-3 wiki draft flow, §5.5), <c>TodoFollowUp</c> (the ≥1-proposal-per-todo
+    /// guarantee, §5.5) and <c>WorkLogSubmission</c> (the built-in daily worklog
+    /// collector, §6.10/§16). The registry is the canonical name list for these internal
     /// producers — it is NOT an allow-list gate: <see cref="EnsureValid"/> stays
     /// format-only because external/config-driven adapters (Phase 10E/11 — JIRA etc.)
     /// and manual intake register their own PascalCase types at runtime ("no-code"
-    /// criterion per §6.10 applies to the config adapters, not to these three).
+    /// criterion per §6.10 applies to the config adapters, not to these).
     /// </summary>
     public static readonly IReadOnlyList<string> Known =
-        ["Voice", "WikiDraft", "TodoFollowUp", "ToDo"];
+        ["Voice", "WikiDraft", "TodoFollowUp", "ToDo", "WorkLogSubmission"];
 
     /// <summary>True when <paramref name="taskType"/> is one of the registered
     /// producer types (exact, case-sensitive match).</summary>
@@ -1224,6 +1248,24 @@ public sealed record RequestOptions
     /// </summary>
     public bool BacklogLoopEnabled { get; init; } = true;
 
+    /// <summary>
+    /// WorkLogSubmission collector loop interval (<c>requests:worklogSubmission:scanSeconds</c>,
+    /// default 60, clamped 1..3600 by the loop service) — the trigger cadence of §6.10's
+    /// built-in daily collector (Wave 6): the loop only decides how OFTEN the hour gate +
+    /// seen-index dedup are re-checked; the collection itself happens once per day, at/after
+    /// the config's local hour (default 18:00).
+    /// </summary>
+    public int WorkLogSubmissionScanSeconds { get; init; } = 60;
+
+    /// <summary>
+    /// Kill-switch for the WorkLogSubmission collector loop
+    /// (<c>requests:worklogSubmission:enabled</c>, DEFAULT TRUE — the daily submission is
+    /// live in production per the Wave-6 lead decision). An explicit <c>false</c> stops the
+    /// loop entirely — the test factory uses it so the background pass never races
+    /// request-state assertions inside API tests.
+    /// </summary>
+    public bool WorkLogSubmissionLoopEnabled { get; init; } = true;
+
     public static RequestOptions Bind(IConfiguration configuration)
     {
         var options = new RequestOptions();
@@ -1278,6 +1320,14 @@ public sealed record RequestOptions
         // Only an explicit "false" disables the backlog counter service — absent/invalid stays live.
         if (bool.TryParse(configuration["requests:backlogLoop:enabled"], out var backlogLoop) && !backlogLoop)
             options = options with { BacklogLoopEnabled = false };
+
+        if (int.TryParse(configuration["requests:worklogSubmission:scanSeconds"], out var wlScan) &&
+            wlScan is > 0 and <= 3600)
+            options = options with { WorkLogSubmissionScanSeconds = wlScan };
+
+        // Only an explicit "false" disables the worklog-submission loop — absent/invalid stays live.
+        if (bool.TryParse(configuration["requests:worklogSubmission:enabled"], out var wlLoop) && !wlLoop)
+            options = options with { WorkLogSubmissionLoopEnabled = false };
         return options;
     }
 }

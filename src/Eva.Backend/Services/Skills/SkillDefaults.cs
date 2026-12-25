@@ -4,9 +4,12 @@ namespace Eva.Backend.Services.Skills;
 
 /// <summary>
 /// The v1 skill contracts (§6.8 handler table = the v1 skill implementations, §6.10:
-/// "existing handlers migrate 1:1 as v1 skills"). Seeded into the vault when
-/// <c>skills/</c> is empty (idempotent vault seeding) — the seeded files are
-/// plain vault data the user may edit; Eva never overwrites an existing skill.
+/// "existing handlers migrate 1:1 as v1 skills") + the Wave-6 WorkLogSubmission/
+/// ToBeDocumented contracts (§16 row 1092: "action-01 = Jira Tempo submission,
+/// action-02 = EasyStep or Wiki report"; the ToBeDocumented manual-intake skill).
+/// Seeded into the vault at startup — missing defaults are REPAIRED into a non-empty
+/// skills/ folder (the vault is the source of truth — existing skill folders are
+/// user-owned and NEVER touched).
 ///
 /// <c>implementedBy</c> is EXACTLY the registered <see cref="ActionHandlerIds"/> value
 /// (the handlers stay the executor's resolution target — skills are the contract
@@ -86,6 +89,36 @@ public static class SkillDefaults
             InputContract: "YAML payload with: to (required), text (required, max 1000 characters).",
             ValidationRules: "to must not be empty; text must not be empty and must stay within 1000 characters.",
             Safety: "Deep link only — Eva never posts a message; the text rides in the URL (visible in browser history), so keep it free of secrets."),
+
+        new(
+            Name: "jira.tempo.submit",
+            Purpose: "Submit a day's worklog entries to Jira Tempo, grouped per Jira ticket number.",
+            WhenToUse: "The request is a daily worklog submission (WorkLogSubmission) whose entries carry Jira ticket numbers.",
+            TaskTypes: ["WorkLogSubmission"],
+            ImplementedBy: ActionHandlerIds.JiraTempoSubmit,
+            InputContract: "YAML payload with: day (required, yyyy-MM-dd), entries (required, the worklog markdown), tickets (optional, comma-joined), unticketed (optional count).",
+            ValidationRules: "day and entries must not be empty.",
+            Safety: "Honest stub until the JIRA wave (§14.1 row 7): the handler books a FAILED outcome, never a fake Tempo submission. Wave 7 wires the real adapter — Jira credentials resolve through ISecretStore, never the config (§6.9)."),
+
+        new(
+            Name: "worklog.report",
+            Purpose: "Create the daily worklog report in the configured target (a Wiki entry, or EasyStep once its adapter lands).",
+            WhenToUse: "The request is a daily worklog submission (WorkLogSubmission) that needs a report artifact.",
+            TaskTypes: ["WorkLogSubmission"],
+            ImplementedBy: ActionHandlerIds.WorkLogReport,
+            InputContract: "YAML payload with: day (required), target (required, wiki | easystep), title (optional), entries (required, the worklog markdown).",
+            ValidationRules: "day, target and entries must not be empty; target must be one of wiki, easystep.",
+            Safety: "Target wiki writes an ACCEPTED wiki entry (the request approval IS the review gate — no second inbox gate, lead decision 10D-2a-1). Target easystep is an honest stub (failed outcome) until the adapter lands — never a fake success."),
+
+        new(
+            Name: "todo.document",
+            Purpose: "Create a todo whose task is documenting the requested topic.",
+            WhenToUse: "The request is a topic that still needs documentation (ToBeDocumented manual intake).",
+            TaskTypes: ["ToBeDocumented"],
+            ImplementedBy: ActionHandlerIds.TodoCreate,
+            InputContract: "YAML payload with: title (required, the topic to document), body (optional notes).",
+            ValidationRules: "title must not be empty.",
+            Safety: "Creates a NEW todo only — never modifies, completes or deletes an existing one."),
 
         new(
             Name: SkillRecord.NoActionName,

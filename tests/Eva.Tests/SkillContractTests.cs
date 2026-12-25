@@ -225,9 +225,9 @@ public sealed class SkillContractTests
     // -- the v1 defaults (§6.8 handler table = the v1 skill implementations) ---------------
 
     [Fact]
-    public void SkillDefaults_AreTheEightV1Contracts_WithRegisteredHandlerIds()
+    public void SkillDefaults_AreTheElevenContracts_WithRegisteredHandlerIds()
     {
-        Assert.Equal(8, SkillDefaults.All.Count);
+        Assert.Equal(11, SkillDefaults.All.Count);
 
         var names = SkillDefaults.All.Select(s => s.Name).ToList();
         Assert.Contains("todo.create", names);
@@ -237,13 +237,29 @@ public sealed class SkillContractTests
         Assert.Contains("url.open", names);
         Assert.Contains("mail.draft", names);
         Assert.Contains("teams.draft", names);
+        Assert.Contains("jira.tempo.submit", names); // Wave 6 (§16 row 1092)
+        Assert.Contains("worklog.report", names);    // Wave 6 (§16 row 1092)
+        Assert.Contains("todo.document", names);     // Wave 6 (ToBeDocumented manual intake)
         Assert.Contains(SkillRecord.NoActionName, names);
+
+        // The Wave-6 contracts are task-type SCOPED (the proposal gate never matches
+        // them for foreign types); everything else stays the v1 [*] wildcard.
+        var scoped = new HashSet<string>(StringComparer.Ordinal)
+            { "jira.tempo.submit", "worklog.report", "todo.document" };
 
         foreach (var skill in SkillDefaults.All)
         {
             Assert.True(SkillNames.IsValid(skill.Name), $"{skill.Name} must be a valid folder name");
             Assert.Equal(skill.Name, skill.Name.Trim());
-            Assert.Contains(SkillRecord.AllTaskTypesMarker, skill.TaskTypes); // v1: every skill applies everywhere
+            if (scoped.Contains(skill.Name))
+            {
+                Assert.DoesNotContain(SkillRecord.AllTaskTypesMarker, skill.TaskTypes);
+                Assert.All(skill.TaskTypes, t => Assert.False(string.IsNullOrWhiteSpace(t)));
+            }
+            else
+            {
+                Assert.Contains(SkillRecord.AllTaskTypesMarker, skill.TaskTypes); // v1: applies everywhere
+            }
             Assert.False(string.IsNullOrWhiteSpace(skill.Purpose));
             Assert.False(string.IsNullOrWhiteSpace(skill.WhenToUse));
 

@@ -69,6 +69,7 @@ rm -f "$OUT_DIR/widget-recording-screenshot.png" "$OUT_DIR/widget-record-stop-sc
 rm -f "$OUT_DIR/worklog-screenshot.png" "$OUT_DIR/widget-rec-screenshot.png"
 rm -f "$OUT_DIR/todo-screenshot.png" "$OUT_DIR/todo-band-screenshot.png" "$OUT_DIR/todo-german-screenshot.png" "$OUT_DIR/requests-screenshot.png"
 rm -f "$OUT_DIR/region-overlay-screenshot.png" "$OUT_DIR/widget-partial-attached-screenshot.png" "$OUT_DIR/widget-screen-attached-screenshot.png" "$OUT_DIR/widget-audio-screenshot.png" "$OUT_DIR/wiki-screenshot.png" "$OUT_DIR/wiki-german-screenshot.png"
+rm -f "$OUT_DIR/todo-waiting-screenshot.png" "$OUT_DIR/requests-approve-confirm-screenshot.png"
 
 BACKEND_PID=""
 SHELL_PID=""
@@ -351,6 +352,8 @@ echo "== starting backend (pid tracked)"
     requests__executeScanSeconds=2 \
     requests__collectors__graphFake__enabled=true \
     requests__collectors__scanSeconds=3 \
+    requests__e2e__enabled=true \
+    requests__worklogSubmission__enabled=false \
     exec dotnet "$BACKEND_DLL"
 ) > "$RUNTIME_DIR/app.log" 2>&1 &
 BACKEND_PID=$!
@@ -1908,7 +1911,7 @@ print("e2e folded:", ", ".join(f"{r['name']}={'pass' if r['pass'] else 'FAIL'}" 
 PY
 else
     tail -10 "$RUNTIME_DIR/e2e.log" >&2
-    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors todo-crud todo-doit requests-lifecycle chat-confirm-bound chat-confirm-unbound todo-ui todo-voice-accept requests-ui todo-german wiki-manual-create wiki-draft-request wiki-draft-approve wiki-draft-refine wiki-draft-reject wiki-search-fts wiki-context-toggle wiki-conflict wiki-ui wiki-german; do
+    for name in chat-stream chat-persist chat-search chat-cancel blazor-interactive blazor-screenshot chat-screenshot worklog-ui tab-wiki-switch browser-errors todo-crud todo-doit requests-lifecycle chat-confirm-bound chat-confirm-unbound todo-ui todo-voice-accept requests-ui todo-german wiki-manual-create wiki-draft-request wiki-draft-approve wiki-draft-refine wiki-draft-reject wiki-search-fts wiki-context-toggle wiki-conflict wiki-ui wiki-german worklog-submission-e2e todo-waiting-cue requests-action-approve-confirm; do
         add_check "$name" "false" "run.mjs produced no e2e.json (see runtime/e2e.log)"
     done
 fi

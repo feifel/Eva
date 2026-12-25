@@ -15,13 +15,13 @@ public sealed class SkillSeedingTests : IDisposable
     public void Dispose() => _rig.Dispose();
 
     [Fact]
-    public async Task Seed_EmptyVault_WritesTheEightDefaultsPlusAgentsMd()
+    public async Task Seed_EmptyVault_WritesTheElevenDefaultsPlusAgentsMd()
     {
         Assert.False(_rig.Seeder.HasAnySkill());
 
         var seeded = await _rig.Seeder.SeedDefaultsAsync();
 
-        Assert.Equal(9, seeded); // 8 skills + Agents.md
+        Assert.Equal(12, seeded); // 11 skills + Agents.md
         Assert.True(_rig.Seeder.HasAnySkill());
 
         foreach (var skill in SkillDefaults.All)
@@ -76,9 +76,9 @@ public sealed class SkillSeedingTests : IDisposable
 
         var seeded = await _rig.Seeder.SeedDefaultsAsync();
 
-        // 7 of the 8 defaults are missing (todo.create is the user's edited copy) —
-        // Agents.md already exists → 7 files written by the repair.
-        Assert.Equal(7, seeded);
+        // 10 of the 11 defaults are missing (todo.create is the user's edited copy) —
+        // Agents.md already exists → 10 files written by the repair.
+        Assert.Equal(10, seeded);
         var edited = await File.ReadAllTextAsync(_rig.Vault.Resolve("skills/todo.create/Skill.md"));
         Assert.Contains("MY CUSTOM PURPOSE", edited, StringComparison.Ordinal); // preserved — never overwritten
         Assert.True(File.Exists(_rig.Vault.Resolve("skills/MyOwn/Skill.md"))); // untouched
@@ -117,8 +117,8 @@ public sealed class SkillSeedingTests : IDisposable
 
         var seeded = await _rig.Seeder.SeedDefaultsAsync();
 
-        // 6 missing defaults (8 - 2 existing) + Agents.md = 7 files.
-        Assert.Equal(7, seeded);
+        // 9 missing defaults (11 - 2 existing) + Agents.md = 10 files.
+        Assert.Equal(10, seeded);
         var todo = await File.ReadAllTextAsync(_rig.Vault.Resolve("skills/todo.create/Skill.md"));
         Assert.Contains("user-edited contract", todo, StringComparison.Ordinal); // user file preserved
         var url = await File.ReadAllTextAsync(_rig.Vault.Resolve("skills/url.open/Skill.md"));
@@ -164,7 +164,7 @@ public sealed class SkillSeedingTests : IDisposable
         Assert.False(_rig.Seeder.HasAnySkill());
 
         var seeded = await _rig.Seeder.SeedDefaultsAsync();
-        Assert.Equal(9, seeded); // 8 skills + Agents.md — the stray nesting is irrelevant
+        Assert.Equal(12, seeded); // 11 skills + Agents.md — the stray nesting is irrelevant
         Assert.True(_rig.Seeder.HasAnySkill());
     }
 
@@ -174,10 +174,10 @@ public sealed class SkillSeedingTests : IDisposable
         await _rig.Seeder.SeedDefaultsAsync();
 
         var skills = await _rig.Discovery.DiscoverAsync();
-        Assert.Equal(8, skills.Count);
+        Assert.Equal(11, skills.Count);
 
         var mails = await _rig.Discovery.ForTaskTypeAsync("Mails");
-        Assert.Equal(8, mails.Count); // every v1 default carries the [*] wildcard
+        Assert.Equal(8, mails.Count); // the v1 defaults carry the [*] wildcard; the three Wave-6 contracts are task-type scoped (WorkLogSubmission / ToBeDocumented)
 
         var noAction = await _rig.Discovery.FindAsync(SkillRecord.NoActionName);
         Assert.NotNull(noAction);

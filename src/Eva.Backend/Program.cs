@@ -355,6 +355,15 @@ try
 
     builder.Services.AddSingleton<IActionHandler, MailDraftActionHandler>();
     builder.Services.AddSingleton<IActionHandler, TeamsDraftActionHandler>();
+    // Wave 6 (§16 WorkLogSubmission): the two daily-submission handlers — jira.tempo.submit
+    // is an HONEST STUB until the JIRA wave (§14.1 row 7); worklog.report creates a REAL
+    // wiki entry for target "wiki" (the end-to-end proof path) and an honest stub for
+    // target "easystep" until that adapter lands.
+    builder.Services.AddSingleton<IActionHandler>(sp => new JiraTempoSubmitActionHandler(
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<JiraTempoSubmitActionHandler>()));
+    builder.Services.AddSingleton<IActionHandler>(sp => new WorkLogReportActionHandler(
+        sp.GetRequiredService<WikiService>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorkLogReportActionHandler>()));
 
     builder.Services.AddSingleton(sp => new ActionHandlerRegistry(
         sp.GetRequiredService<IEnumerable<IActionHandler>>(),
@@ -562,6 +571,29 @@ try
     builder.Services.AddSingleton(sp => new RequestCollectorConfigSeeder(
         sp.GetRequiredService<VaultStore>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestCollectorConfigSeeder>()));
+
+    // -- WorkLogSubmission built-in daily collector (Wave 6, §6.10 + §16 row 1092) ----------
+    //    One request per day at/after the config's local hour (default 18:00) from the
+    //    day's worklog: born-proposed (02 pointer, fixed sequence 00000, ONE commit)
+    //    with proposal.md = the AI cleanup (bounded LLM leg, fallback = the worklog
+    //    text itself) + TWO deterministic actions (jira.tempo.submit / worklog.report —
+    //    honest stubs until Wave 7 / the EasyStep adapter; wiki target is REAL).
+    //    The generic collector engine stays untouched (it files via CreateAsync —
+    //    requested/01 — which cannot carry this shape); the "worklog" adapter marker
+    //    keeps the seeded config resolvable. Loop: requests:worklogSubmission:scanSeconds
+    //    (default 60), kill-switch requests:worklogSubmission:enabled (default true).
+    builder.Services.AddSingleton<IRequestCollector, WorkLogSubmissionAdapter>();
+    builder.Services.AddSingleton(sp => new WorkLogSubmissionCollectorService(
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<WorklogQueryService>(),
+        sp.GetRequiredService<ILlmProvider>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorkLogSubmissionCollectorService>()));
+    builder.Services.AddHostedService(sp => new WorkLogSubmissionLoopService(
+        sp.GetRequiredService<WorkLogSubmissionCollectorService>(),
+        sp.GetRequiredService<RequestOptions>().WorkLogSubmissionScanSeconds,
+        enabled: sp.GetRequiredService<RequestOptions>().WorkLogSubmissionLoopEnabled,
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorkLogSubmissionLoopService>()));
 
     // -- Legacy proposal migration + freeze (§6.10, Phase 10D-2a) ---------------------------------
     //    One-time, idempotent migration of the PENDING legacy proposals (voice/proposals.json,

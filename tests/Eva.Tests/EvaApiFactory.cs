@@ -75,6 +75,12 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         // Same reasoning for the collector scan loop (10E-a, live by default): a
         // background collection pass must never race request-state assertions.
         Environment.SetEnvironmentVariable("REQUESTS__COLLECTORS__ENABLED", "false");
+        // Wave 6: same reasoning for the built-in daily WorkLogSubmission collector loop
+        // (requests:worklogSubmission:enabled, default true in production): a background
+        // collection pass must never race request-state assertions. The collector itself
+        // is covered at the service level (WorkLogSubmissionCollectorTests) and through
+        // the E2E-gated /requests/worklog-submission/collect endpoint.
+        Environment.SetEnvironmentVariable("REQUESTS__WORKLOGSUBMISSION__ENABLED", "false");
         // Wave 3a (§6.1 idle capture): the capture service scans on a timer and files
         // idle-capture entries into the shared vault — a background write that must
         // never race worklog-state assertions (and whose PNG writes belong to the
@@ -120,6 +126,7 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
                                      "REQUESTS__LEGACYMIGRATION__ENABLED",
                                      "REQUESTS__TODOMIGRATION__ENABLED",
                                      "REQUESTS__COLLECTORS__ENABLED",
+                                     "REQUESTS__WORKLOGSUBMISSION__ENABLED",
                                      "WORKLOG__IDLECAPTURE__ENABLED" })
             Environment.SetEnvironmentVariable(key, null);
         TestDirectory.Delete(Root);

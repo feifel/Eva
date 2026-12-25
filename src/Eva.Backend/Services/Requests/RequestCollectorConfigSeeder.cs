@@ -40,6 +40,24 @@ public sealed class RequestCollectorConfigSeeder
 
     public const string ConfigFileName = "config.json";
 
+    // -- Wave 6 (§6.10 WorkLogSubmission, §16 row 1092) ------------------------------------------
+    //    The built-in daily collector's config: adapter "worklog" (the registry marker —
+    //    the actual daily collection runs in WorkLogSubmissionCollectorService, born-proposed
+    //    filing cannot ride the generic CreateAsync path), the local hour the daily request
+    //    opens at (default 18:00), the action-02 report target (wiki | easystep, default
+    //    wiki) and the attachment cap (25 — the §6.10 default; this collector files no
+    //    attachments, the cap rides for uniformity). No pollIntervalMinutes: the daily
+    //    cadence is the hour gate, not a poll interval.
+
+    /// <summary>The WorkLogSubmission task type this seeder fills.</summary>
+    public const string WorkLogSubmissionTaskType = "WorkLogSubmission";
+
+    /// <summary>The default local hour (18:00 — §6.10).</summary>
+    public const string WorkLogSubmissionDefaultHour = "18:00";
+
+    /// <summary>The default action-02 report target (§16: "EasyStep or Wiki report").</summary>
+    public const string WorkLogSubmissionDefaultTarget = "wiki";
+
     private readonly VaultStore _vault;
     private readonly ILogger<RequestCollectorConfigSeeder> _logger;
 
@@ -68,11 +86,27 @@ public sealed class RequestCollectorConfigSeeder
             seeded++;
         }
 
+        // Wave 6: the built-in daily collector's config (same idempotent discipline —
+        // written ONLY when missing, user-edited configs are never touched).
+        var worklogRelative =
+            $"{RequestVaultStore.RootDirectory}/{WorkLogSubmissionTaskType}/{ConfigFileName}";
+        if (!File.Exists(_vault.Resolve(worklogRelative)))
+        {
+            await _vault.WriteRecordAsync(
+                worklogRelative,
+                SerializeWorkLogSubmissionConfig(),
+                commitMessage: string.Empty,
+                expectedHash: null,
+                commit: false,
+                ct: ct);
+            seeded++;
+        }
+
         if (seeded > 0)
         {
             await _vault.CommitPendingAsync("requests: seed collector configs", ct);
             _logger.LogInformation("collector: seeded {Count} default config(s): {Types}",
-                seeded, string.Join(", ", Defaults.Select(d => d.TaskType)));
+                seeded, string.Join(", ", Defaults.Select(d => d.TaskType).Append(WorkLogSubmissionTaskType)));
         }
 
         return seeded;
@@ -93,6 +127,26 @@ public sealed class RequestCollectorConfigSeeder
           "pollIntervalMinutes": {{pollIntervalMinutes}},
           "settings": {
             "kind": "{{kind}}",
+            "maxAttachmentMb": "{{RequestAttachments.DefaultMaxAttachmentMb}}"
+          }
+        }
+        """ + "\n";
+
+    /// <summary>
+    /// Renders the WorkLogSubmission seed config (Wave 6, §6.10): the adapter marker
+    /// ("worklog" — resolves through the collector registry), the local hour, the
+    /// action-02 target and the attachment cap. All settings are STRINGS (the only
+    /// value shape <see cref="TaskTypeConfig"/> keeps). No secrets (§6.10/§6.9) and no
+    /// poll interval — the daily cadence is the hour gate.
+    /// </summary>
+    public static string SerializeWorkLogSubmissionConfig() =>
+        $$"""
+        {
+          "taskType": "{{WorkLogSubmissionTaskType}}",
+          "adapter": "{{WorkLogSubmissionCollectorService.AdapterId}}",
+          "settings": {
+            "hour": "{{WorkLogSubmissionDefaultHour}}",
+            "reportTarget": "{{WorkLogSubmissionDefaultTarget}}",
             "maxAttachmentMb": "{{RequestAttachments.DefaultMaxAttachmentMb}}"
           }
         }

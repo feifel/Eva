@@ -11,6 +11,13 @@ namespace Eva.Backend.Services.Actions;
 /// form a DI cycle — the registry hosts <c>todo.create</c>, which proposes for new
 /// todos). The registry's own resolution remains the authoritative check at attach
 /// and execution time.
+///
+/// Wave 6 adds the two WorkLogSubmission handler ids (§16 row 1092):
+/// <c>jira.tempo.submit</c> (honest stub until the JIRA wave — §14.1 row 7) and
+/// <c>worklog.report</c> (wiki target = real entry creation; easystep target = honest
+/// stub). They join the known set so the skill contracts resolve
+/// (<see cref="Services.Skills.SkillRecord.HasResolvableImplementation"/>) and the
+/// executor can resolve them at run time.
 /// </summary>
 public static class ActionHandlerIds
 {
@@ -22,9 +29,20 @@ public static class ActionHandlerIds
     public const string MailDraft = "mail.draft";
     public const string TeamsDraft = "teams.draft";
 
-    /// <summary>The v1 registered set (validation for proposals + tests).</summary>
+    /// <summary>Wave 6 (§16 WorkLogSubmission): Jira Tempo worklog submission — honest
+    /// stub until the JIRA wave (§14.1 row 7).</summary>
+    public const string JiraTempoSubmit = "jira.tempo.submit";
+
+    /// <summary>Wave 6 (§16 WorkLogSubmission): the daily worklog report — target
+    /// <c>wiki</c> creates a real wiki entry; target <c>easystep</c> is an honest stub
+    /// until the EasyStep adapter lands.</summary>
+    public const string WorkLogReport = "worklog.report";
+
+    /// <summary>The registered set (validation for proposals + tests) — v1 plus the
+    /// Wave-6 WorkLogSubmission pair.</summary>
     public static readonly IReadOnlyList<string> V1 =
-        [TodoCreate, TodoScheduleReminder, WikiCreateEntry, TextCopy, UrlOpen, MailDraft, TeamsDraft];
+        [TodoCreate, TodoScheduleReminder, WikiCreateEntry, TextCopy, UrlOpen, MailDraft, TeamsDraft,
+         JiraTempoSubmit, WorkLogReport];
 
     public static bool IsKnown(string handlerId) =>
         V1.Contains(handlerId, StringComparer.OrdinalIgnoreCase);

@@ -269,7 +269,7 @@ public sealed class RequestCollectorTests : IDisposable
     {
         var seeder = new RequestCollectorConfigSeeder(_rig.Vault);
 
-        Assert.Equal(2, await seeder.SeedDefaultsAsync());
+        Assert.Equal(3, await seeder.SeedDefaultsAsync()); // Mails + Teams + WorkLogSubmission (Wave 6)
 
         var mails = await File.ReadAllTextAsync(
             _rig.Vault.Resolve("requests/Mails/config.json"));
@@ -299,13 +299,28 @@ public sealed class RequestCollectorTests : IDisposable
         // No secrets in the seeds (§6.10/§6.9) — the adapter resolves credentials
         // through sign-in, never through the config.
         Assert.DoesNotContain("token", mails, StringComparison.OrdinalIgnoreCase);
+
+        // Wave 6: the built-in daily collector's config is seeded too (§6.10
+        // WorkLogSubmission) — adapter marker "worklog", the default local hour
+        // (18:00), the wiki report target and the attachment cap. NO poll interval:
+        // the daily cadence is the hour gate.
+        var worklog = await File.ReadAllTextAsync(
+            _rig.Vault.Resolve("requests/WorkLogSubmission/config.json"));
+        var wlConfig = TaskTypeConfig.TryParse(worklog);
+        Assert.NotNull(wlConfig);
+        Assert.Equal("WorkLogSubmission", wlConfig!.TaskType);
+        Assert.Equal("worklog", wlConfig.Adapter);
+        Assert.Null(wlConfig.PollIntervalMinutes); // no poll interval — the hour gate drives the cadence
+        Assert.Equal("18:00", wlConfig.Settings["hour"]);
+        Assert.Equal("wiki", wlConfig.Settings["reportTarget"]);
+        Assert.Equal("25", wlConfig.Settings["maxAttachmentMb"]);
     }
 
     [Fact]
     public async Task Seeder_IsIdempotent_AndNeverOverwritesUserEdits()
     {
         var seeder = new RequestCollectorConfigSeeder(_rig.Vault);
-        Assert.Equal(2, await seeder.SeedDefaultsAsync());
+        Assert.Equal(3, await seeder.SeedDefaultsAsync()); // Mails + Teams + WorkLogSubmission (Wave 6)
 
         // The user edits the Mails config (different adapter + interval + settings).
         var edited = """{"taskType": "Mails", "adapter": "manual", "pollIntervalMinutes": 5, "settings": {"folder": "Archive"}}""";

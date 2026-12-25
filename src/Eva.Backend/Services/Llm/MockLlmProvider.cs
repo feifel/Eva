@@ -88,6 +88,20 @@ public sealed class MockLlmProvider : ILlmProvider
         if (lastUser.Contains(RequestProposalPrompts.RequestMarker, StringComparison.Ordinal))
             return BuildRequestProposal(lastUser);
 
+        // WorkLogSubmission cleanup requests (Wave 6, §16 "proposal.md = AI cleanup"):
+        // a deterministic, formatting-only rewrite of the worklog section — so the whole
+        // cleanup leg (prompt → provider → proposal.md) runs without a model (§13).
+        // Honest by construction: the same trim/blank-collapse pass as the refiner —
+        // it never fabricates words. A malformed prompt (no worklog tags) degrades to
+        // the raw prompt text minus the marker line — never an empty proposal.
+        if (lastUser.Contains(WorkLogSubmissionPrompts.CleanupMarker, StringComparison.Ordinal))
+        {
+            var worklog = WorkLogSubmissionPrompts.ExtractWorklog(lastUser);
+            return worklog is not null
+                ? Refine(worklog)
+                : Refine(lastUser[WorkLogSubmissionPrompts.CleanupMarker.Length..]);
+        }
+
         // Proposal requests: deterministic, todo-aware JSON (never the echo — the
         // proposal parser would reject it and everything would fall back, hiding the
         // mock path from tests).

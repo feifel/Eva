@@ -256,8 +256,18 @@ public sealed class RequestVaultStore
             foreach (var dir in Directory.EnumerateDirectories(dataDayDir))
             {
                 var name = Path.GetFileName(dir);
-                if (RequestIds.TryParse(name, out var date, out var seq) &&
-                    date == createdAt.Date && seq > max)
+                // M1 (Wave-6 review): the folder name is the 5-char sequence segment
+                // ("00001") — NOT a 16-char request id, so RequestIds.TryParse never
+                // matched and this branch was DEAD since 10B: a post-restart same-day
+                // allocation whose pointers were all consumed re-allocated an existing
+                // sequence and WriteUncommittedAsync (expectedHash: null) silently
+                // overwrote the permanent audit record. The folder is already inside
+                // the correct day directory, so a strict int parse is the whole check;
+                // the strict `>` keeps the fixed-daily 00000 pin (§16) out of the
+                // general max.
+                if (int.TryParse(name, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var seq) &&
+                    seq > max)
                     max = seq;
             }
         }
@@ -371,13 +381,28 @@ public sealed class RequestVaultStore
             string? body,
             IReadOnlyList<ProposeActionInput> actions,
             string? model,
+            string? proposalMarkdown = null,
+            int? fixedSequence = null,
             CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct);
         try
         {
             var taskType = TaskTypeNames.EnsureValid(record.TaskType);
-            var id = await AllocateIdAsync(taskType, record.CreatedAt, ct);
+            // n3 (Wave-6 review): the fixed-sequence seam exists ONLY for the daily pin
+            // (§16 WorkLogSubmission = 00000) — a foreign value would collide with the
+            // general allocation's own sequence space.
+            if (fixedSequence is not null and not RequestIds.FixedDailySequence)
+                throw new ArgumentOutOfRangeException(nameof(fixedSequence),
+                    $"fixedSequence must be null or RequestIds.FixedDailySequence ({RequestIds.FixedDailySequence})");
+            // Wave 6 (§16 WorkLogSubmission): the FIXED-DAILY-SEQUENCE pin — the daily
+            // worklog submission is the only request of its day, sequence 00000 forever.
+            // The general allocation (≥ 00001) stays untouched for every other producer;
+            // a 00000 folder never inflates the general max (TryParse accepts seq 0,
+            // the scan takes seq > max starting from 0).
+            var id = fixedSequence is null
+                ? await AllocateIdAsync(taskType, record.CreatedAt, ct)
+                : RequestIds.Format(record.CreatedAt, fixedSequence.Value);
             var dataPath = DataFolderPath(taskType, record.CreatedAt, SequenceOf(id));
             record = record with { Id = id, TaskType = taskType, DataPath = dataPath, Status = RequestStatus.Proposed };
 
@@ -401,8 +426,13 @@ public sealed class RequestVaultStore
                 written.Add(actionRecord);
             }
 
+            // proposal.md — the producer's OWN content (Wave 6, §16 WorkLogSubmission:
+            // "proposal.md = AI cleanup") when supplied, verbatim; otherwise the standard
+            // action-list proposal. The action list ALWAYS lives in the action-NN.md files
+            // (the UI renders those individually), so the override never hides an action.
             await WriteUncommittedAsync(
-                $"{dataPath}/proposal.md", SerializeProposal(record.CreatedAt, written, model), ct);
+                $"{dataPath}/proposal.md",
+                proposalMarkdown ?? SerializeProposal(record.CreatedAt, written, model), ct);
 
             // log.jsonl — the creation line + the proposal line in ONE write (the file
             // is created here; AppendLogEventAsync's read-repair semantics are for the
