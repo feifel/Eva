@@ -86,7 +86,7 @@ public sealed class VoiceApiTests
         Assert.False(state!.Recording);
         Assert.True(state.SidecarRunning); // stub host
         Assert.Equal("nina", state.DefaultVoice);
-        Assert.Equal("en", state.DefaultLanguage);
+        Assert.Equal("de", state.DefaultLanguage); // Wave-4 default (2026-12-25, §6.5/§16)
     }
 
     // -- Talk flow (§5.2) -------------------------------------------------------------

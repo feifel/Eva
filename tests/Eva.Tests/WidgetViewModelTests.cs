@@ -544,7 +544,7 @@ public sealed class WidgetViewModelTests
         Assert.Equal(Strings.Get("action.worklog.empty"), vm.HintText);
     }
 
-    // -- ▾ Read aloud DE / EN -------------------------------------------------------------------------
+    // -- ▾ Read aloud DE / EN ----------------------------------------------------------------
 
     [Theory]
     [InlineData("de")]
@@ -561,6 +561,27 @@ public sealed class WidgetViewModelTests
         var call = Assert.Single(actions.SpeakCalls);
         Assert.Equal("hello world", call.Input);
         Assert.Equal(language, call.Language);
+        Assert.Equal(Strings.Get("action.speak.done"), vm.HintText);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task Speak_NoLanguageDefaultsToGerman(string? language)
+    {
+        // Wave-4 (2026-12-25, §16): DE is the default TTS language — a missing/empty
+        // parameter must send "de" (user-verified: DE conditioning pronounces English
+        // text correctly; EN conditioning does not the reverse), never a hard-coded
+        // "en"/"auto".
+        Strings.Load("en");
+        var actions = new FakeActionsApi();
+        var vm = Build(new FakeFlyout(), actions: actions);
+        vm.PromptText = "Guten Tag";
+
+        await vm.SpeakCommand.ExecuteAsync(language);
+
+        var call = Assert.Single(actions.SpeakCalls);
+        Assert.Equal("de", call.Language);
         Assert.Equal(Strings.Get("action.speak.done"), vm.HintText);
     }
 

@@ -23,8 +23,15 @@ public sealed record VoiceSidecarOptions
     /// <summary>Default TTS voice (§6.5: English voice by default — Libra's <c>nina</c>).</summary>
     public string DefaultVoice { get; init; } = "nina";
 
-    /// <summary>Default TTS/STT language (§10: English default, German selectable).</summary>
-    public string DefaultLanguage { get; init; } = "en";
+    /// <summary>
+    /// Default TTS language (§10/§6.5, Wave-4 decision 2026-12-25): <c>de</c> —
+    /// user-verified empirically that DE conditioning pronounces ENGLISH text
+    /// correctly, while EN conditioning degrades German text to unnatural German
+    /// (libra_tts has no reliable auto mode — see §16). <c>en</c> stays selectable
+    /// per request as a manual override. Unknown/blank config values degrade to
+    /// <c>de</c>; the sidecar contract only ever receives concrete en|de.
+    /// </summary>
+    public string DefaultLanguage { get; init; } = "de";
 
     /// <summary>
     /// Playback command for Read-aloud (§5.3 template 1). <c>null</c> → auto-detect
@@ -117,7 +124,7 @@ public sealed record VoiceSidecarOptions
             AppPath = EvaPaths.ExpandUserPath(app),
             IdleTimeout = idleMinutes is > 0 ? TimeSpan.FromMinutes(idleMinutes.Value) : TimeSpan.FromMinutes(5),
             DefaultVoice = FirstNonEmpty(section["defaultVoice"], "nina"),
-            DefaultLanguage = FirstNonEmpty(section["defaultLanguage"], "en"),
+            DefaultLanguage = NormalizeDefaultLanguage(section["defaultLanguage"]),
             PlaybackCommand = NullIfEmpty(section["playbackCommand"]),
             StreamPlaybackCommand = NullIfEmpty(section["streamPlaybackCommand"]),
             PlaybackPrebufferMs = section.GetValue<int?>("playbackPrebufferMs") is { } preMs and >= 0
@@ -157,4 +164,17 @@ public sealed record VoiceSidecarOptions
 
     private static string? NullIfEmpty(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>
+    /// Wave-4 (2026-12-25): <c>en</c>/<c>de</c> pass through (trimmed, lowercased);
+    /// anything else — missing, blank, unknown — degrades to the German default
+    /// (§16: DE conditioning is empirically correct for both languages). Lenient by
+    /// design: a stale config value must not brick read-aloud, and the sidecar only
+    /// ever receives a concrete en|de.
+    /// </summary>
+    private static string NormalizeDefaultLanguage(string? value)
+    {
+        var normalized = value?.Trim().ToLowerInvariant();
+        return normalized is "en" or "de" ? normalized : "de";
+    }
 }

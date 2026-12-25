@@ -26,7 +26,9 @@ public sealed record SpeakOutcome(
 /// </summary>
 public sealed class VoiceService
 {
-    /// <summary>Languages the sidecar contract accepts for TTS (§10: EN default, DE selectable).
+    /// <summary>Languages the sidecar contract accepts for TTS (§10: EN/DE selectable;
+    /// §6.5 Wave-4 decision 2026-12-25: the DEFAULT is <c>de</c> — user-verified that DE
+    /// conditioning pronounces English text correctly, so no auto/detection exists).
     /// "auto" is an STT-only concept — TTS always speaks a concrete language.</summary>
     public static readonly IReadOnlyList<string> SupportedLanguages = ["en", "de"];
 

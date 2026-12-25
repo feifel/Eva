@@ -201,7 +201,7 @@ public sealed class VoiceServiceTests
     {
         var service = MakeService(new SpyMicrophoneCapture(), new FakeSidecarStub());
         Assert.Equal("auto", service.SttDefaultLanguage);
-        Assert.Equal("en", service.DefaultLanguage); // TTS default unchanged (§10)
+        Assert.Equal("de", service.DefaultLanguage); // TTS default: Wave-4 (2026-12-25, §16)
     }
 
     /// <summary>
@@ -273,7 +273,7 @@ public sealed class VoiceServiceTests
         Assert.False(outcome.Spoken);
         Assert.Equal(FakeSidecarStub.FakeWav, outcome.Wav);
         Assert.Equal("nina", outcome.Voice);   // default voice (§6.5)
-        Assert.Equal("en", outcome.Language);  // default language (§10)
+        Assert.Equal("de", outcome.Language);  // default language (Wave-4, 2026-12-25, §16)
         Assert.Equal(24000, outcome.SampleRateHz);
         Assert.True(outcome.DurationSeconds is > 0); // 0.1 s tone ≈ 0.1
     }

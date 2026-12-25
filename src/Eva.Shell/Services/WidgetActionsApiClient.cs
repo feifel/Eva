@@ -46,7 +46,8 @@ public interface IWidgetActionsApiClient
     /// <summary>POST /api/worklog — manual entry; jiraTicket optional (§6.1).</summary>
     Task CreateWorklogAsync(string text, string? jiraTicket, CancellationToken ct = default);
 
-    /// <summary>POST /api/voice/speak — streaming TTS playback (DE/EN read-aloud, §6.5).</summary>
+    /// <summary>POST /api/voice/speak — streaming TTS playback (DE/EN read-aloud, §6.5;
+    /// the backend default is "de" — Wave-4 decision, §16).</summary>
     Task SpeakAsync(string input, string language, CancellationToken ct = default);
 }
 

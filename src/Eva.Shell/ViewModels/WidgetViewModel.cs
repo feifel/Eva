@@ -1504,7 +1504,10 @@ public partial class WidgetViewModel : ObservableObject
         HintText = Strings.Get("action.speechToText.done");
     }
 
-    /// <summary>▾ "Read aloud DE / EN": streaming TTS of the prompt text (§6.5).</summary>
+    /// <summary>▾ "Read aloud DE / EN" — streaming TTS of the prompt text (§6.5). The
+    /// fallback language is <c>de</c> (Wave-4, 2026-12-25: user-verified that DE
+    /// conditioning pronounces English text correctly, EN conditioning does not the
+    /// reverse — §16); "de"/"en" are explicit overrides sent verbatim.</summary>
     [RelayCommand(AllowConcurrentExecutions = false)]
     private async Task Speak(string? language)
     {
@@ -1514,12 +1517,17 @@ public partial class WidgetViewModel : ObservableObject
 
         CloseAllPopups();
         IsSpeaking = true;
-        HintText = string.Format(Strings.Get("action.speak.working"),
-            language == "de" ? Strings.Get("language.de") : Strings.Get("language.en"));
+        // ONE effective language: the fallback ("de") and the hint label must never
+        // drift apart — the hint names exactly what is sent to the backend.
+        var lang = string.IsNullOrWhiteSpace(language) ? "de" : language;
+        var languageLabel = lang == "en"
+            ? Strings.Get("language.en")
+            : Strings.Get("language.de");
+        HintText = string.Format(Strings.Get("action.speak.working"), languageLabel);
 
         try
         {
-            await _actions.SpeakAsync(text, language ?? "en");
+            await _actions.SpeakAsync(text, lang);
             HintText = Strings.Get("action.speak.done");
         }
         catch (Exception ex)
