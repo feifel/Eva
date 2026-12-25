@@ -625,6 +625,16 @@ public static class TaskTypeNames
     public static readonly IReadOnlyList<string> Known =
         ["Voice", "WikiDraft", "TodoFollowUp", "ToDo", "WorkLogSubmission", "ToBeDocumented"];
 
+    /// <summary>The todo-owned task type. Its request's proposals are generated
+    /// INLINE at todo-creation time by TodoProposalService.EnsureProposalsAsync
+    /// (due date → reminder, else text.copy) — the generic proposer scan must
+    /// NEVER propose for it: it has no todo context and would emit
+    /// <c>todo.create</c> (duplicating an already-existing todo) while racing
+    /// the inline pass (observed 2026-12-25: the scan won the commit race,
+    /// RequestConflictException aborted the inline proposal). Single source of
+    /// truth — TodoRequestFacade.TaskType derives from it.</summary>
+    public const string TodoTaskType = "ToDo";
+
     /// <summary>True when <paramref name="taskType"/> is one of the registered
     /// producer types (exact, case-sensitive match).</summary>
     public static bool IsKnown(string? taskType) =>

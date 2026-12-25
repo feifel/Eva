@@ -368,6 +368,35 @@ public sealed class WidgetViewModelTests
         Assert.True(vm.HasNoAttachments);
     }
 
+    // -- 📎 popup ⬇ download (user request 2026-12-25) ----------------------------------------------
+
+    [Fact]
+    public async Task Attachment_Download_OpensTheBackendDownloadUrlInBrowser()
+    {
+        Strings.Load("en");
+        var browser = new RecordingBrowserLauncher();
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "audio", DateTimeOffset.UnixEpoch, 8192, "record"));
+        var vm = Build(new FakeFlyout(), browser: browser, attachments: attachments);
+        await vm.RefreshAttachmentsAsync();
+
+        var row = Assert.Single(vm.Attachments);
+        Assert.NotNull(row.DownloadCommand);
+        Assert.Equal(Strings.Get("attachments.download"), row.DownloadTooltip);
+
+        row.DownloadCommand!.Execute(null);
+
+        // the SAME browser-open seam as the □ maximized-view button — no Avalonia
+        // file-save dialog; the backend URL streams the RAM bytes with a
+        // Content-Disposition the browser turns into its save dialog.
+        Assert.Equal(
+            $"http://127.0.0.1:{ShellConfig.DefaultPort}/api/attachments/a1/download",
+            Assert.Single(browser.Urls));
+        // download is non-destructive: the row stays until the user removes it
+        Assert.Single(vm.Attachments);
+        Assert.Empty(attachments.Removed);
+    }
+
     [Fact]
     public async Task Attachment_RemoveFailure_KeepsTheRowAndSurfacesTheError()
     {

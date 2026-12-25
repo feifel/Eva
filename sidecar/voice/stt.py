@@ -193,13 +193,68 @@ class WhisperSttEngine:
                         device, compute_type)
 
     def transcribe(self, audio: np.ndarray, sample_rate: int, language: str) -> str:
+        """Two-pass transcription (2026-12-25 live-report fix).
+
+        Pass 1 runs faster-whisper's VAD filter with the library's defaults
+        (faster-whisper 1.2.1: Silero threshold 0.5, min_speech_duration_ms 0,
+        min_silence_duration_ms 160, speech_pad_ms 400). Silero's 0.5 threshold
+        is documented to reject quiet and low-SNR speech shapes that Whisper
+        itself can still transcribe — such a pass returns zero segments → an
+        EMPTY transcript even though the audio is clearly audible (the
+        user-visible symptom: "No speech detected" on recordings that contain
+        speech).
+
+        Honesty note (2026-12-25 dev-box repro rounds with the REAL engines):
+        the exact user shape could not be reproduced synthetically — attenuated
+        clean TTS speech passed the default VAD at SNR 0…+20 dB down to
+        −45 dBFS, and at SNR ≈ −12 dB the VAD was empty but the speech was too
+        buried for the no-VAD pass to recover cleanly (it hallucinated). This
+        fallback is therefore DEFENSIVE, not a confirmed repro: it catches the
+        quiet/low-SNR shapes Silero rejects while Whisper could still solve.
+
+        Pass 2 (only when pass 1 came back empty) re-runs WITHOUT the VAD so
+        Whisper itself judges the audio. Tuning decision: a full no-VAD retry
+        instead of merely lowering `min_speech_duration_ms` — any loosened
+        threshold still risks re-swallowing the same quiet speech, and the
+        fallback only fires on audio the VAD already rejected, so the extra
+        cost is bounded to the pathological case. The backend's silence gate
+        (WavSilence, −50 dBFS) filters true digital silence BEFORE STT in the
+        production paths, so the no-VAD pass never runs on silence there.
+
+        "No speech detected" therefore now only means Whisper genuinely found
+        nothing even without VAD. Both attempts are logged (duration, pass
+        used, result length — no audio bytes) so the next report pinpoints
+        the cause.
+        """
         self.load()
+        assert self._model is not None
+        duration_s = len(audio) / sample_rate if sample_rate else 0.0
+        n_samples = len(audio)
+
+        text = self._run_pass(audio, language, vad=True)
+        logger.info(
+            "STT pass=vad: %d samples @ %d Hz (%.2fs, %s) → %d chars",
+            n_samples, sample_rate, duration_s, language, len(text))
+        if text:
+            return text
+
+        logger.warning(
+            "STT pass=vad found no speech in %d samples @ %d Hz (%.2fs, %s) — "
+            "retrying WITHOUT the VAD filter (quiet-speech fallback)",
+            n_samples, sample_rate, duration_s, language)
+        text = self._run_pass(audio, language, vad=False)
+        logger.info(
+            "STT pass=full (no VAD): %d samples @ %d Hz (%.2fs, %s) → %d chars",
+            n_samples, sample_rate, duration_s, language, len(text))
+        return text
+
+    def _run_pass(self, audio: np.ndarray, language: str, *, vad: bool) -> str:
         assert self._model is not None
         segments, _info = self._model.transcribe(
             audio,
             language=language,
             beam_size=1,  # greedy: turbo is trained for it, ~2x faster on CPU
-            vad_filter=True,
+            vad_filter=vad,
         )
         return " ".join(seg.text.strip() for seg in segments).strip()
 

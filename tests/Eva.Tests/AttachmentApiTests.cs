@@ -400,10 +400,92 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         Assert.Contains("empty", await response.Content.ReadAsStringAsync());
     }
 
+    // -- ⬇ download (user request 2026-12-25) ------------------------------------------------------
+
+    [Fact]
+    public async Task Download_TextAttachment_ServesTheBytesWithAttachmentHeaders()
+    {
+        using var client = factory.CreateClient();
+        const string text = "download-leg payload ✓";
+
+        using var add = await client.PostAsJsonAsync("/api/attachments/text", new { text });
+        Assert.Equal(HttpStatusCode.Created, add.StatusCode);
+        var created = await add.Content.ReadFromJsonAsync<JsonElement>();
+        var id = created.GetProperty("id").GetString()!;
+
+        using var response = await client.GetAsync($"/api/attachments/{id}/download");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("text/plain", response.Content.Headers.ContentType!.MediaType);
+        var disposition = response.Content.Headers.ContentDisposition!;
+        Assert.Equal("attachment", disposition.DispositionType);
+        Assert.Equal($"eva-text-{id}.txt", disposition.FileName);
+
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Equal(text, body);
+
+        // §6.1: the download serves RAM bytes — it persists nothing backend-side.
+        await AssertNoBytesUnderAsync(factory.Root, "download-leg");
+    }
+
+    [Fact]
+    public async Task Download_AudioAttachment_ServesTheWavBytes()
+    {
+        using var client = factory.CreateClient();
+
+        using var start = await client.PostAsync("/api/recordings/start", null);
+        Assert.Equal(HttpStatusCode.OK, start.StatusCode);
+        using var stop = await client.PostAsync("/api/recordings/stop", null);
+        Assert.Equal(HttpStatusCode.Created, stop.StatusCode);
+        var filed = await stop.Content.ReadFromJsonAsync<JsonElement>();
+        var id = filed.GetProperty("id").GetString()!;
+
+        using var response = await client.GetAsync($"/api/attachments/{id}/download");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("audio/wav", response.Content.Headers.ContentType!.MediaType);
+        Assert.Equal($"eva-audio-{id}.wav",
+            response.Content.Headers.ContentDisposition!.FileName);
+
+        var bytes = await response.Content.ReadAsByteArrayAsync();
+        Assert.Equal(WavSize, bytes.Length);
+        // the RIFF/WAVE magic survives the round trip (the download IS the stored bytes)
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(bytes, 0, 4));
+        Assert.Equal("WAVE", Encoding.ASCII.GetString(bytes, 8, 4));
+    }
+
+    [Fact]
+    public async Task Download_ImageAttachment_ServesThePngBytes()
+    {
+        using var client = factory.CreateClient();
+
+        using var shot = await client.PostAsync("/api/capture/screenshot", null);
+        Assert.Equal(HttpStatusCode.Created, shot.StatusCode);
+        var filed = await shot.Content.ReadFromJsonAsync<JsonElement>();
+        var id = filed.GetProperty("id").GetString()!;
+
+        using var response = await client.GetAsync($"/api/attachments/{id}/download");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("image/png", response.Content.Headers.ContentType!.MediaType);
+        Assert.Equal($"eva-image-{id}.png",
+            response.Content.Headers.ContentDisposition!.FileName);
+
+        var bytes = await response.Content.ReadAsByteArrayAsync();
+        Assert.True(bytes.Length > 100); // a real 1024×576 PNG — not an empty stub
+        Assert.Equal(new byte[] { 0x89, 0x50, 0x4E, 0x47 }, bytes.Take(4)); // PNG magic
+    }
+
+    [Fact]
+    public async Task Download_UnknownId_Is404()
+    {
+        using var client = factory.CreateClient();
+        using var response = await client.GetAsync("/api/attachments/no-such-id/download");
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
     // -- §9 origin guard + state fold-in ----------------------------------------------------------
 
     [Theory]
     [InlineData("GET", "/api/attachments")]
+    [InlineData("GET", "/api/attachments/abc/download")]
     [InlineData("DELETE", "/api/attachments/abc")]
     [InlineData("POST", "/api/attachments/text")]
     [InlineData("POST", "/api/attachments/abc/transcribe")]

@@ -26,7 +26,6 @@ using Eva.Web.Components;
 using Microsoft.AspNetCore.Hosting.StaticWebAssets;
 using Serilog;
 using Serilog.Events;
-using Serilog.Extensions.Logging;
 
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
@@ -798,14 +797,26 @@ try
     builder.Services.AddSingleton<VoiceService>();
 
     // -- Microphone capture (§6.2/§6.5/§5.2 Talk) -------------------------------------
-    //    Default "fake" (synthetic WAV — tests/E2E never need a mic, §13); "external"
-    //    selects the real Linux path (pw-record/arecord subprocess → RAM-only WAV).
-    //    One shared instance backs both interfaces (the OS gives one capture stream).
-    using var audioLoggerProvider = new SerilogLoggerProvider(Log.Logger, dispose: false);
-    var audioCapture = AudioProviderFactory.Create(
-        builder.Configuration, audioLoggerProvider.CreateLogger("Eva.Audio"));
-    builder.Services.AddSingleton<IAudioCaptureProvider>(audioCapture.Capture);
-    builder.Services.AddSingleton<IMicrophoneCapture>(audioCapture.Recorder);
+    //    REAL capture by default on every platform (Windows: WASAPI; Linux: pw-record/
+    //    arecord "external"); "fake" (synthetic 440 Hz WAV, §13) stays an explicit
+    //    opt-in — EvaApiFactory registers it directly for xUnit, qa/run.sh exports
+    //    Audio__Provider=fake (the harness never opens the real mic). The old silent
+    //    fake-default on Linux made Talk transcribe synthetic audio instead of the mic
+    //    (2.0 s tone → 0 chars on audible speech — 2026-12-25 live-report root cause).
+    //    One shared instance backs both interfaces (the OS gives one capture stream);
+    //    creation is LAZY so the HOST's Serilog factory (file sink) logs the selected
+    //    provider — the previous eager bridge used the console-only bootstrap Log.Logger,
+    //    which silently swallowed every "Audio capture: …" line from the file log.
+    builder.Services.AddSingleton<IMicrophoneCapture>(sp =>
+        AudioProviderFactory.Create(
+            builder.Configuration,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Audio")).Recorder);
+    builder.Services.AddSingleton<IAudioCaptureProvider>(sp =>
+        sp.GetRequiredService<IMicrophoneCapture>() is IAudioCaptureProvider shared
+            ? shared
+            : throw new InvalidOperationException(
+                "The configured audio provider must implement both IAudioCaptureProvider " +
+                "and IMicrophoneCapture (see AudioProviderFactory)."));
 
     // -- Wave 2a: RAM-only attachment list + record/screenshot/bullseye (§5.2/§5.4,
     //    CR 2026-12-25) --------------------------------------------------------------------

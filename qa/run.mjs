@@ -1870,17 +1870,24 @@ try {
 
             // click 2 — EXECUTE the subset approve.
             await approveBtn.click();
-            // subset semantics: action-02 (unselected) flips to rejected in the SAME commit.
+            // Subset semantics (Wave-5b M1): action-02 (unselected) flips to rejected in
+            // the SAME commit. action-01 is asserted as `approved` OR `executed`: the
+            // executor scan (harness-accelerated, requests__executeScanSeconds) may
+            // legitimately execute it within ~a second of the approve — `executed` never
+            // reverts to `approved`, so a strict equality would race and flake (observed
+            // 2026-12-25: decline landed in the same transition per log.jsonl, but the
+            // executor beat the first poll). The invariant under test is the SUBSET
+            // decline; action-01's execution is proven by requests-lifecycle.
             let flipped = false;
             for (let i = 0; i < 40 && !flipped; i++) {
                 const d = await getJson(`/api/requests/General/${twoStep.id}`);
                 const a1 = (d?.actions || []).find((a) => a.id === 'action-01');
                 const a2 = (d?.actions || []).find((a) => a.id === 'action-02');
-                if (a1?.status === 'approved' && a2?.status === 'rejected') flipped = true;
+                if (a2?.status === 'rejected' && (a1?.status === 'approved' || a1?.status === 'executed')) flipped = true;
                 else await sleep(500);
             }
             if (!flipped) throw new Error('after the per-action approve, action-02 did not flip to rejected (subset semantics)');
-            record('requests-action-approve-confirm', true, `two-step per-action approve proven: click 1 armed (.confirm tint + "${armedLabel.slice(0, 60)}") with ZERO approve side effects (still proposed, no request.approved event) → click 2 executed the subset; unselected action-02 flipped to rejected in the same transition → requests-approve-confirm-screenshot.png`);
+            record('requests-action-approve-confirm', true, `two-step per-action approve proven: click 1 armed (.confirm tint + "${armedLabel.slice(0, 60)}") with ZERO approve side effects (still proposed, no request.approved event) → click 2 executed the subset; unselected action-02 flipped to rejected in the same transition, action-01 approved (executor may already show it executed) → requests-approve-confirm-screenshot.png`);
         } catch (err) {
             record('requests-action-approve-confirm', false, err.message);
         }

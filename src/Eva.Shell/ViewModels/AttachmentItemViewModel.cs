@@ -6,15 +6,20 @@ namespace Eva.Shell.ViewModels;
 
 /// <summary>
 /// One row of the 📎 attachments popup (§5.2): metadata only (kind/source/age/size —
-/// the bytes never leave the backend, §6.1; deliberately NO inline preview — a thumbnail
-/// would be the only pixel surface in the shell, and metadata chips keep the privacy
-/// discipline trivially airtight). Remove → DELETE /api/attachments/{id}.
+/// the bytes never leave the backend until an explicit user action, §6.1; deliberately
+/// NO inline preview — a thumbnail would be the only pixel surface in the shell, and
+/// metadata chips keep the privacy discipline trivially airtight).
+/// Remove → DELETE /api/attachments/{id}. ⬇ Download → opens the backend download
+/// URL in the default browser (user request 2026-12-25 — the §6.1 explicit-user-action
+/// exception; the browser's save dialog is the user's choice of location).
 /// </summary>
 public sealed partial class AttachmentItemViewModel : ObservableObject
 {
     public required AttachmentDto Item { get; init; }
 
     public System.Windows.Input.ICommand? RemoveCommand { get; init; }
+
+    public System.Windows.Input.ICommand? DownloadCommand { get; init; }
 
     /// <summary>Kind glyph: 🎙 audio · 🖼 image · 📄 text.</summary>
     public string Glyph => Item.Kind switch
@@ -38,6 +43,9 @@ public sealed partial class AttachmentItemViewModel : ObservableObject
 
     /// <summary>✕ tooltip — remove this attachment from the list.</summary>
     public string RemoveTooltip => Strings.Get("attachments.remove");
+
+    /// <summary>⬇ tooltip — download this attachment via the backend (browser save dialog).</summary>
+    public string DownloadTooltip => Strings.Get("attachments.download");
 
     private static string FormatAge(TimeSpan age)
     {

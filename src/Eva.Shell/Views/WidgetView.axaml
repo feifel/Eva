@@ -232,8 +232,10 @@
       <Grid IsVisible="{Binding IsAnyPopupOpen}">
         <Button Classes="popup-dim" Command="{Binding ClosePopupsCommand}"/>
 
-        <!-- 📎 attachments popup: metadata-only rows (kind/source/age/size + remove).
-             No inline previews — metadata chips keep the §6.1 privacy discipline airtight.
+        <!-- 📎 attachments popup: metadata-only rows (kind/source/age/size + ⬇ download + remove).
+             No inline previews — metadata chips keep the §6.1 privacy discipline airtight;
+             the ⬇ is an explicit user download (the §6.1 user-action exception), served by
+             the backend into the browser's save dialog.
              UNBOUNDED list → the scroll fallback is allowed here (§5.1 Wave 9: natural
              height only for the bounded ▾ actions dropdown). -->
         <Border Classes="popup-card" IsVisible="{Binding IsAttachmentsOpen}"
@@ -252,10 +254,13 @@
               <ItemsControl ItemsSource="{Binding Attachments}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate DataType="vm:AttachmentItemViewModel">
-                    <Grid ColumnDefinitions="*,Auto" Height="22" ColumnSpacing="6">
+                    <Grid ColumnDefinitions="*,Auto,Auto" Height="22" ColumnSpacing="4">
                       <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
                                  TextTrimming="CharacterEllipsis"/>
-                      <Button Grid.Column="1" Classes="popup-remove"
+                      <Button Grid.Column="1" Classes="popup-download"
+                              Command="{Binding DownloadCommand}"
+                              ToolTip.Tip="{Binding DownloadTooltip}" Content="⬇"/>
+                      <Button Grid.Column="2" Classes="popup-remove"
                               Command="{Binding RemoveCommand}"
                               ToolTip.Tip="{Binding RemoveTooltip}" Content="✕"/>
                     </Grid>
@@ -652,6 +657,25 @@
     </Style>
     <Style Selector="Button.popup-remove:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#B3454E"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <!-- ⬇ download (user request 2026-12-25): same row affordance metrics as the remove
+         button, calm blue hover (the remove hover stays red — destructive vs. export). -->
+    <Style Selector="Button.popup-download">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#9AA0B4"/>
+      <Setter Property="Width" Value="16"/>
+      <Setter Property="Height" Value="16"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="9"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.popup-download:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#3D6EB5"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
 

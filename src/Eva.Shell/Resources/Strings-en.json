@@ -25,6 +25,7 @@
   "attachments.tooltip": "Show attachments",
   "attachments.empty": "No attachments yet",
   "attachments.remove": "Remove attachment",
+  "attachments.download": "Download attachment",
   "attachment.age.now": "just now",
   "attachment.source.record": "recording",
   "attachment.source.screenshot": "screenshot",

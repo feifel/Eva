@@ -1798,6 +1798,83 @@ else
     add_check "speech-to-text-api" "false" "$stt_res"
 fi
 
+# -- attachment-download: ⬇ user-initiated download of RAM bytes (user request 2026-12-25) -----
+# GET /api/attachments/{id}/download serves the stored bytes with Content-Disposition
+# (the browser save dialog is the user's choice of location — §6.1 explicit-user-action
+# exception, documented next to the RAM-only rules). Proves: text body byte-exact,
+# audio RIFF + size + repeat-download hash identity, image PNG magic, 404 unknown,
+# foreign Origin 403, and that the download persists NOTHING under vault/data/config.
+dl_txt=$(curl -s -o "$RUNTIME_DIR/dl-text.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' \
+    -d '{"text":"download leg payload 4711"}' "$BASE_URL/api/attachments/text")
+dl_txt_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("id",""))' "$RUNTIME_DIR/dl-text.json" 2>/dev/null || echo "")
+dl_txt_code=""; dl_txt_ct=""; dl_txt_cd=""; dl_txt_body=""
+if [[ -n "$dl_txt_id" ]]; then
+    dl_txt_code=$(curl -s -o "$RUNTIME_DIR/dl-text.bin" -D "$RUNTIME_DIR/dl-text.hdr" -w "%{http_code}" "$BASE_URL/api/attachments/$dl_txt_id/download")
+    dl_txt_ct=$(grep -i '^content-type:' "$RUNTIME_DIR/dl-text.hdr" | tr -d '\r' | awk '{print $2}')
+    dl_txt_cd=$(grep -i '^content-disposition:' "$RUNTIME_DIR/dl-text.hdr" | tr -d '\r')
+    dl_txt_body=$(cat "$RUNTIME_DIR/dl-text.bin" 2>/dev/null || true)
+fi
+# audio leg: its own record cycle (mic owner is free after the speech-to-text section)
+curl -s -o /dev/null -X POST "$BASE_URL/api/recordings/start"
+curl -s -o "$RUNTIME_DIR/dl-rec.json" -X POST "$BASE_URL/api/recordings/stop"
+dl_aud_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("id",""))' "$RUNTIME_DIR/dl-rec.json" 2>/dev/null || echo "")
+dl_aud_code=""; dl_aud_ct=""; dl_aud_size=""; dl_aud_hash1=""; dl_aud_hash2=""; dl_aud_magic=""
+if [[ -n "$dl_aud_id" ]]; then
+    dl_aud_code=$(curl -s -o "$RUNTIME_DIR/dl-aud.bin" -D "$RUNTIME_DIR/dl-aud.hdr" -w "%{http_code}" "$BASE_URL/api/attachments/$dl_aud_id/download")
+    dl_aud_ct=$(grep -i '^content-type:' "$RUNTIME_DIR/dl-aud.hdr" | tr -d '\r' | awk '{print $2}')
+    dl_aud_size=$(stat -c %s "$RUNTIME_DIR/dl-aud.bin" 2>/dev/null || echo 0)
+    dl_aud_magic=$(head -c 4 "$RUNTIME_DIR/dl-aud.bin" 2>/dev/null || true)
+    # repeat download → byte-identical (the download IS the stored RAM bytes)
+    curl -s -o "$RUNTIME_DIR/dl-aud2.bin" "$BASE_URL/api/attachments/$dl_aud_id/download"
+    dl_aud_hash1=$(sha256sum "$RUNTIME_DIR/dl-aud.bin" 2>/dev/null | awk '{print $1}')
+    dl_aud_hash2=$(sha256sum "$RUNTIME_DIR/dl-aud2.bin" 2>/dev/null | awk '{print $1}')
+fi
+dl_unk_code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/api/attachments/no-such-id/download")
+dl_evil_code=$(curl -s -o /dev/null -w "%{http_code}" -H "Origin: http://evil.example" "$BASE_URL/api/attachments/$dl_txt_id/download")
+dl_leak="no"
+LC_ALL=C grep -rqsaF -e "download leg payload" -e "RIFF" "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && dl_leak="yes"
+dl_res=$(python3 - "$dl_txt" "$dl_txt_id" "$dl_txt_code" "$dl_txt_ct" "$dl_txt_cd" "$RUNTIME_DIR/dl-text.bin" \
+    "$dl_aud_id" "$dl_aud_code" "$dl_aud_ct" "$dl_aud_size" "$dl_aud_magic" "$dl_aud_hash1" "$dl_aud_hash2" \
+    "$RUNTIME_DIR/dl-rec.json" "$dl_unk_code" "$dl_evil_code" "$dl_leak" <<'PY'
+import json, sys
+(txt_post, txt_id, txt_code, txt_ct, txt_cd, txt_path,
+ aud_id, aud_code, aud_ct, aud_size, aud_magic, h1, h2,
+ rec_path, unk_code, evil_code, leak) = sys.argv[1:18]
+probs = []
+if txt_post != "201": probs.append(f"text-post={txt_post}")
+if txt_code != "200": probs.append(f"text-download={txt_code}")
+if txt_ct != "text/plain": probs.append(f"text-content-type={txt_ct!r}")
+if "attachment" not in txt_cd or f"eva-text-{txt_id}.txt" not in txt_cd:
+    probs.append(f"text-disposition={txt_cd!r}")
+try:
+    body = open(txt_path, encoding="utf-8").read()
+    if body != "download leg payload 4711": probs.append(f"text-body={body!r}")
+except Exception as e:
+    probs.append(f"text-body-unreadable ({e})")
+if not aud_id: probs.append("no audio attachment id from record/stop")
+if aud_code != "200": probs.append(f"audio-download={aud_code}")
+if aud_ct != "audio/wav": probs.append(f"audio-content-type={aud_ct!r}")
+if aud_magic != "RIFF": probs.append(f"audio-magic={aud_magic!r}")
+try:
+    rec = json.load(open(rec_path, encoding="utf-8"))
+    if str(rec.get("sizeBytes")) != str(aud_size):
+        probs.append(f"audio-size={aud_size} vs listed {rec.get('sizeBytes')}")
+except Exception as e:
+    probs.append(f"record-unreadable ({e})")
+if not h1 or h1 != h2: probs.append(f"audio-repeat-hash {h1} != {h2}")
+if unk_code != "404": probs.append(f"unknown={unk_code}")
+if evil_code != "403": probs.append(f"evil-origin={evil_code}")
+if leak != "no": probs.append("download bytes under vault/data/config (§6.1 violation)")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$dl_res" == "ok" ]]; then
+    add_check "attachment-download" "true" "⬇ GET /api/attachments/{id}/download: text → 200 text/plain + Content-Disposition + byte-exact body; audio (● record) → 200 audio/wav, RIFF magic, size == listed sizeBytes, repeat download hash-identical (the download IS the RAM bytes); unknown → 404; foreign Origin → 403; nothing persisted under vault/data/config (§6.1 explicit-user-action exception)"
+else
+    add_check "attachment-download" "false" "$dl_res"
+fi
+
 # -- screenshot-attachment: synthetic capture → image attachment (§5.2 📷) -------------------
 shot_code=$(curl -s -o "$RUNTIME_DIR/shot.json" -w "%{http_code}" -X POST "$BASE_URL/api/capture/screenshot")
 curl -s "$BASE_URL/api/attachments" > "$RUNTIME_DIR/shot-list.json" 2>/dev/null || true

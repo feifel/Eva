@@ -281,6 +281,20 @@ public sealed class RequestProposerService
             if (!TaskTypeNames.IsValid(taskType))
                 continue;
 
+            // Ownership boundary — todo proposals are generated INLINE at
+            // todo-creation time (TodoProposalService.EnsureProposalsAsync: due
+            // date → reminder, else text.copy). The generic proposer has no todo
+            // context: for a ToDo request it would propose `todo.create` —
+            // duplicating an EXISTING todo — and could win the commit race
+            // against the inline pass (observed 2026-12-25 run 4: the scan's
+            // propose committed first, the inline ProposeAsync hit
+            // RequestConflictException 'cannot be proposed from status proposed'
+            // and aborted, the todo kept the generic suggestion instead of the
+            // due-date reminder). The inline path owns ToDo proposals; the scan
+            // never touches that task type.
+            if (string.Equals(taskType, TaskTypeNames.TodoTaskType, StringComparison.Ordinal))
+                continue;
+
             var pointerDir = Path.Combine(taskTypeDir, "Workflow", RequestVaultStore.RequestedFolder);
             if (!Directory.Exists(pointerDir))
                 continue;

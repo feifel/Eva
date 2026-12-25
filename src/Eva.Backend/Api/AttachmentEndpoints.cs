@@ -14,6 +14,8 @@ namespace Eva.Backend.Api;
 /// Wave 4 widget redesign and Waves 3-5 actions build on:
 ///
 ///   GET    /api/attachments            metadata list (NEVER bytes)
+///   GET    /api/attachments/{id}/download  user-initiated file download (200 +
+///          Content-Disposition; §6.1 explicit-user-action exception to RAM-only)
 ///   DELETE /api/attachments/{id}       204 / 404
 ///   POST   /api/attachments/{id}/transcribe  on-demand STT of an audio attachment (Wave 10)
 ///   POST   /api/attachments/text       {text} → text attachment (cap → honest 400)
@@ -45,6 +47,46 @@ public static class AttachmentEndpoints
 
         app.MapDelete("/api/attachments/{id}", (string id, AttachmentStore store) =>
             store.Remove(id) ? Results.NoContent() : Results.NotFound(new { error = $"attachment '{id}' not found" }));
+
+        // ⬇ download (user request 2026-12-25): serve the RAM bytes of ONE attachment
+        // as a file download. §6.1 note: the attachment list is RAM-only by default
+        // (nothing persisted, consumed in-process) — a DOWNLOAD is an explicit,
+        // user-initiated action on their OWN capture: the bytes leave the backend only
+        // because the user asked, into a location THEY choose (the browser's save
+        // dialog). This is the same discipline as "the user explicitly attaches a
+        // screenshot" (§6.1) — explicit user intent, never background persistence.
+        // The interaction log carries a TEXT-FREE label (no id/name/bytes).
+        app.MapGet("/api/attachments/{id}/download", async (
+            string id,
+            AttachmentStore store,
+            WorklogInteractionLogger? interaction,
+            CancellationToken ct) =>
+        {
+            if (!store.TryGetMeta(id, out var item) || item is null)
+                return Results.NotFound(new { error = $"attachment '{id}' not found" });
+
+            if (!store.TryGetData(id, out var data) || data is null)
+                return Results.NotFound(new { error = $"attachment '{id}' not found" });
+
+            var (contentType, extension) = item.Kind switch
+            {
+                AttachmentKind.Audio => ("audio/wav", "wav"),
+                AttachmentKind.Image => ("image/png", "png"),
+                _ => ("text/plain", "txt"),
+            };
+
+            // Safe filename: the id is a GUID-"N" hex string by construction; the
+            // sanitizer is defense-in-depth (same character class the attachment
+            // naming rules allow — no separators, no control characters, capped).
+            var safeId = SanitizeForFileName(item.Id);
+            var fileName = $"eva-{item.Kind.ToString().ToLowerInvariant()}-{safeId}.{extension}";
+
+            if (interaction is not null)
+                await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                    "attachment downloaded", ct).ConfigureAwait(false);
+
+            return Results.File(data, contentType, fileName);
+        });
 
         // + menu "text from clipboard" (§5.2): source is clipboard — the only producer of
         // this endpoint today; Wave 3+ may add other text sources.
@@ -288,6 +330,22 @@ public static class AttachmentEndpoints
                     statusCode: StatusCodes.Status500InternalServerError);
             }
         });
+    }
+
+    /// <summary>
+    /// Defense-in-depth filename sanitizer for the download endpoint: attachment ids
+    /// are GUID-"N" hex by construction, but the download name must never carry path
+    /// separators, control characters or quote tricks even if that invariant ever
+    /// breaks. Allowed class: letters, digits, dot, dash, underscore; capped at 64
+    /// characters (the id itself is 32).
+    /// </summary>
+    private static string SanitizeForFileName(string value)
+    {
+        var chars = value
+            .Where(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_')
+            .ToArray();
+        var sanitized = new string(chars);
+        return sanitized.Length <= 64 ? sanitized : sanitized[..64];
     }
 
     private static RecordingsStateDto StateOf(RecordingService recordings, MicOwnerArbiter? arbiter = null) =>

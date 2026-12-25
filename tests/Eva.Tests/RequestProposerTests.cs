@@ -611,6 +611,34 @@ public sealed class RequestProposerTests : IDisposable
     }
 
     [Fact]
+    public async Task ScanAndPropose_NeverTouchesTodoRequests_TheInlinePassOwnsThem()
+    {
+        // Ownership boundary (race observed 2026-12-25, qa run 4): a ToDo request's
+        // proposals are generated INLINE at todo-creation time
+        // (TodoProposalService.EnsureProposalsAsync — due date → reminder, else
+        // text.copy). The generic proposer has no todo context: for a ToDo request
+        // it would propose `todo.create` — duplicating an EXISTING todo — and it
+        // could win the commit race against the inline pass (the scan's propose
+        // committed first → the inline ProposeAsync hit RequestConflictException
+        // 'cannot be proposed from status proposed' and aborted, leaving the todo
+        // with the generic suggestion instead of the due-date reminder). The scan
+        // must therefore skip the todo-owned task type entirely.
+        await _rig.Seeder.SeedDefaultsAsync();
+        var todo = await _rig.Service.CreateAsync(
+            new CreateRequestInput("ToDo", "Buy oat milk", null, null, null, null,
+                TodoDue: "2027-06-01"));
+
+        var outcomes = await Proposer.ScanAndProposeAsync();
+
+        // still in 01-Requests — the scan never touched it …
+        var found = await _rig.Store.FindPointerAsync("ToDo", todo.Id);
+        Assert.Equal(RequestStage.Requested, found!.Value.Stage);
+        // … and produced no outcome for the task type at all.
+        Assert.DoesNotContain(outcomes, o =>
+            o.TaskType == TaskTypeNames.TodoTaskType);
+    }
+
+    [Fact]
     public async Task LoopService_DisabledFlag_NeverScans()
     {
         // The kill-switch (requests:proposeLoop:enabled=false — the test factory uses

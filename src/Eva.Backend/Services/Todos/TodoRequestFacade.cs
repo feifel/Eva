@@ -44,8 +44,10 @@ namespace Eva.Backend.Services.Todos;
 /// </summary>
 public sealed class TodoRequestFacade : ITodoService
 {
-    /// <summary>The task type every todo lives under (§6.10 — one folder per type).</summary>
-    public const string TaskType = "ToDo";
+    /// <summary>The task type every todo lives under (§6.10 — one folder per type).
+    /// Derived from <see cref="TaskTypeNames.TodoTaskType"/> — the proposer scan
+    /// skips this type because the inline proposal pass owns it.</summary>
+    public const string TaskType = TaskTypeNames.TodoTaskType;
 
     /// <summary>Upper bound of the todo list query (the legacy store was unbounded;
     /// the cache query is paginated — 1000 is far beyond any realistic todo list).</summary>

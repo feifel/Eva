@@ -951,13 +951,28 @@ public partial class WidgetViewModel : ObservableObject
         NotifyAttachmentsChanged();
     }
 
-    /// <summary>Row VM with its OWN remove command wired (the popup template binds the
-    /// row, never the widget VM — keeps the DataTemplate clean).</summary>
+    /// <summary>Row VM with its OWN remove + download commands wired (the popup template
+    /// binds the row, never the widget VM — keeps the DataTemplate clean).</summary>
     private AttachmentItemViewModel Wrap(AttachmentDto item) => new()
     {
         Item = item,
         RemoveCommand = new RelayCommand(() => _ = RemoveAttachmentAsync(item.Id)),
+        DownloadCommand = new RelayCommand(() => DownloadAttachment(item.Id)),
     };
+
+    /// <summary>
+    /// ⬇ popup row → open the backend download URL in the DEFAULT browser (the same
+    /// IBrowserLauncher seam the □ maximized-view button uses — xdg-open/ShellExecute,
+    /// cross-platform). The browser's save dialog is the user's choice of location;
+    /// §6.1: an explicit user download of their OWN capture, text-free interaction log
+    /// on the backend. No Avalonia file-save dialog — one less platform surface.
+    /// </summary>
+    private void DownloadAttachment(string attachmentId) =>
+        // new Uri(base, relative) — NOT string concatenation: Uri.ToString()
+        // normalizes the base to a trailing slash, which would yield a double
+        // slash (caught by Attachment_Download_OpensTheBackendDownloadUrlInBrowser).
+        _browser.Open(new Uri(_config.BaseUrl,
+            $"api/attachments/{Uri.EscapeDataString(attachmentId)}/download").ToString());
 
     [RelayCommand]
     private async Task RemoveAttachment(AttachmentItemViewModel? item)

@@ -29,6 +29,12 @@ public sealed record AttachmentItem(
 /// evicts FIFO (oldest first) until BOTH caps hold. Every mutation is announced on the
 /// SSE stream as <c>attachments-updated</c> (added/removed/cleared).
 ///
+/// §6.1 exception (user request 2026-12-25): the ⬇ download endpoint
+/// (GET /api/attachments/{id}/download) serves the RAM bytes on the user's EXPLICIT
+/// request — the same "user explicitly attaches/persists" discipline as screenshots:
+/// the egress is user-initiated, into a location the user chooses, with a text-free
+/// interaction-log label. The download itself never persists anything backend-side.
+///
 /// <see cref="TryGetData"/> is the IN-PROCESS consumption seam for Wave 3+ (chat turns,
 /// actions) — it is never serialized onto any REST response.
 /// </summary>

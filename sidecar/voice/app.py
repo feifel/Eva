@@ -228,9 +228,16 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
         if len(samples) == 0:
             raise _error("audio file contains no samples")
         duration = wavutil.duration_s(samples, sample_rate)
+        # Diagnostics (2026-12-25 live-report round): one line per request with
+        # the DECODED audio parameters — never any audio bytes. The engine adds
+        # the VAD-pass outcome lines (stt.WhisperSttEngine.transcribe).
+        logger.info(
+            "transcription request: %d samples @ %d Hz (%.2fs), language=%s",
+            len(samples), sample_rate, duration, language)
         stt_audio, stt_rate = wavutil.to_stt_input(samples, sample_rate)
         _ensure_loaded("stt")
         text = engines["stt"].transcribe(stt_audio, stt_rate, language)
+        logger.info("transcription result: %d chars, language=%s", len(text), language)
         return {"text": text, "language": language, "duration_s": duration}
 
     # --- POST /v1/audio/speech -------------------------------------------------

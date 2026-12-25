@@ -7,10 +7,21 @@ namespace Eva.Backend.Services.Audio;
 
 /// <summary>
 /// Selects the capture implementation from <c>audio:provider</c>: <c>wasapi</c> (Windows
-/// default), <c>external</c> (Linux pw-record/arecord) or <c>fake</c> (synthetic, default
-/// elsewhere; tests and QA always set it, §13). <c>audio:device</c> pins a device.
+/// default), <c>external</c> (Linux pw-record/arecord — the default there too) or <c>fake</c>
+/// (synthetic — tests and QA always set it EXPLICITLY, §13: EvaApiFactory registers the
+/// fake directly for xUnit, qa/run.sh exports <c>Audio__Provider=fake</c> so the harness
+/// never opens the real mic). <c>audio:device</c> pins a device.
 /// Nothing is opened until the user starts Talk or Audio→TODO.
 /// </summary>
+/// <remarks>
+/// <b>Default decision (2026-12-25 live-report root cause):</b> the Linux default was
+/// silently <c>fake</c> until now — a real user pressing Talk got a synthetic 2.0 s 440 Hz
+/// tone instead of their microphone (passes the −50 dBFS silence gate, contains no speech,
+/// STT honestly returns 0 chars: the "audible audio → empty transcript" report). The real
+/// capture path is now the default on every platform; machines without pw-record/arecord
+/// get an honest <see cref="InvalidOperationException"/> from
+/// <c>ExternalMicrophoneCapture.BuildCaptureCommand</c> instead of silently wrong audio.
+/// </remarks>
 public static class AudioProviderFactory
 {
     public const string FakeProviderName = "fake";
@@ -23,7 +34,7 @@ public static class AudioProviderFactory
     {
         var log = logger ?? NullLogger.Instance;
         var providerName = configuration["audio:provider"]
-            ?? (OperatingSystem.IsWindows() ? WasapiProviderName : FakeProviderName);
+            ?? (OperatingSystem.IsWindows() ? WasapiProviderName : ExternalProviderName);
         var device = configuration["audio:device"];
 
         if (providerName.Equals(WasapiProviderName, StringComparison.OrdinalIgnoreCase)

@@ -412,6 +412,9 @@ public sealed class AudioDeviceCaptureTests
             .AddInMemoryCollection(new Dictionary<string, string?> { ["audio:provider"] = provider }).Build()).Capture;
 
         Assert.IsType<FakeAudioCaptureProvider>(Create("fake"));
-        Assert.IsType(OperatingSystem.IsWindows() ? typeof(DeviceAudioCapture) : typeof(FakeAudioCaptureProvider), Create(null));
+        // 2026-12-25 live-report fix: the non-Windows default was silently `fake`
+        // (synthetic tone → "audible audio → empty transcript"); it is the REAL capture
+        // path now. Fake stays selectable for tests/QA, which set it explicitly.
+        Assert.IsType(OperatingSystem.IsWindows() ? typeof(DeviceAudioCapture) : typeof(ExternalMicrophoneCapture), Create(null));
     }
 }
