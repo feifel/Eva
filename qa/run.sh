@@ -1852,6 +1852,16 @@ for _ in $(seq 1 30); do
 done
 bull_pick_audio_code=$(curl -s -o "$RUNTIME_DIR/bull-pick-audio.json" -w "%{http_code}" -X POST \
     -H 'Content-Type: application/json' -d "{\"id\":\"$bull_audio_id\"}" "$BASE_URL/api/bullseye/pick")
+# 2026-12-25 format-fix proof (live-test symptom 2): the picked cache audio must
+# transcribe exactly like a ● recording. Pre-fix the ring filed HEADERLESS raw PCM and
+# the sidecar answered 400 "could not decode audio" — the fake-engine sidecar still
+# runs decode_wav BEFORE the fake engine, so this leg fails on the old bytes.
+bull_pick_audio_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("id",""))' "$RUNTIME_DIR/bull-pick-audio.json" 2>/dev/null || echo "")
+bull_transcribe_code="000"
+if [[ -n "$bull_pick_audio_id" ]]; then
+    bull_transcribe_code=$(curl -s -o "$RUNTIME_DIR/bull-transcribe.json" -w "%{http_code}" -X POST \
+        "$BASE_URL/api/attachments/$bull_pick_audio_id/transcribe")
+fi
 bull_pick_img_code=$(curl -s -o "$RUNTIME_DIR/bull-pick-image.json" -w "%{http_code}" -X POST \
     -H 'Content-Type: application/json' -d "{\"id\":\"$bull_image_id\"}" "$BASE_URL/api/bullseye/pick")
 curl -s "$BASE_URL/api/attachments" > "$RUNTIME_DIR/bull-list.json" 2>/dev/null || true
@@ -1867,14 +1877,18 @@ bull_leak="no"
 LC_ALL=C grep -rqsaF --exclude-dir=worklog-captures -e "RIFF" -e "UklGR" -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && bull_leak="yes"
 bull_res=$(python3 - "$RUNTIME_DIR/bull-start.json" "$RUNTIME_DIR/bull-pick-audio.json" "$RUNTIME_DIR/bull-pick-image.json" \
     "$RUNTIME_DIR/bull-list.json" "$RUNTIME_DIR/bull-cache-after.json" "$RUNTIME_DIR/sse-wave2a.txt" \
+    "$RUNTIME_DIR/bull-transcribe.json" \
     "$bull_start_code" "$bull_rec_conflict" "$bull_pick_audio_code" "$bull_pick_img_code" \
     "$bull_unknown_code" "$bull_noid_code" "$bull_stop_code" "$bull_leak" \
+    "$bull_transcribe_code" \
     "$bull_audio_id" "$bull_image_id" <<'PY'
 import json, sys
 (start_path, pick_a_path, pick_i_path, list_path, cache_after_path, sse_path,
+ transcribe_path,
  start_code, rec_conflict, pick_a_code, pick_i_code,
  unknown_code, noid_code, stop_code, leak,
- audio_id, image_id) = sys.argv[1:17]
+ transcribe_code,
+ audio_id, image_id) = sys.argv[1:19]
 probs = []
 if start_code != "200": probs.append(f"start={start_code}")
 if rec_conflict != "409": probs.append(f"record-during-bullseye={rec_conflict}")
@@ -1884,6 +1898,19 @@ if unknown_code != "404": probs.append(f"pick-unknown={unknown_code}")
 if noid_code != "400": probs.append(f"pick-no-id={noid_code}")
 if stop_code != "200": probs.append(f"stop={stop_code}")
 if leak != "no": probs.append("capture bytes under vault/data/config (§6.1 violation)")
+# 2026-12-25 format-fix proof: the picked cache audio transcribes like a ● recording
+# (pre-fix: headerless raw PCM → sidecar 400 "could not decode audio").
+if transcribe_code != "200":
+    probs.append(f"pick-audio-transcribe={transcribe_code}")
+else:
+    try:
+        t = json.load(open(transcribe_path, encoding="utf-8"))
+        if t.get("text") != "This is a deterministic test transcript.":
+            probs.append(f"pick-audio-transcribe text={t.get('text')!r}")
+        if t.get("silent") is not False:
+            probs.append(f"pick-audio-transcribe silent={t.get('silent')!r} (the fixture tone is audible)")
+    except Exception as e:
+        probs.append(f"pick-audio-transcribe unreadable ({e})")
 try:
     started = json.load(open(start_path, encoding="utf-8"))
     if started.get("active") is not True: probs.append(f"start-active={started.get('active')!r}")
@@ -1928,7 +1955,7 @@ print("ok" if not probs else ";".join(probs))
 PY
 )
 if [[ "$bull_res" == "ok" ]]; then
-    add_check "bullseye-cache" "true" "start → 200 active; record-during-bullseye → 409 (one mic owner); cache grows/lists (audio ring + screenshots, id/kind/createdAt/ageSeconds/sizeBytes); pick audio+image → 201 cache-pick attachments listed; unknown id → 404, no id → 400; stop → 200, rings kept for pick; SSE bullseye-state both ways; no capture bytes under vault/data/config (§5.4 ◎, §6.1)"
+    add_check "bullseye-cache" "true" "start → 200 active; record-during-bullseye → 409 (one mic owner); cache grows/lists (audio ring + screenshots, id/kind/createdAt/ageSeconds/sizeBytes); pick audio+image → 201 cache-pick attachments listed; picked audio transcribes 200 {fake transcript, silent=false} — the 2026-12-25 WAV re-header fix (pre-fix: headerless PCM → 400); unknown id → 404, no id → 400; stop → 200, rings kept for pick; SSE bullseye-state both ways; no capture bytes under vault/data/config (§5.4 ◎, §6.1)"
 else
     add_check "bullseye-cache" "false" "$bull_res"
 fi

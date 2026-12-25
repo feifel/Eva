@@ -118,6 +118,46 @@ def test_transcription_stereo_wav_is_accepted(client):
     assert r.status_code == 200
 
 
+def test_transcription_raw_pcm_is_400(client):
+    # Live-test regression (2026-12-25, symptom 2): headerless raw PCM — the shape the
+    # ◎ bullseye ring accidentally filed before its Pick re-headers — must be rejected
+    # with a clean 4xx naming the decode problem (never a 5xx). The sidecar stays the
+    # FORMAT AUTHORITY: the producer must send WAVs.
+    pcm = (np.zeros(16000, dtype="<i2")).tobytes()  # 1 s of s16, NO RIFF header
+    r = client.post("/v1/audio/transcriptions",
+                    files={"file": ("raw.pcm", pcm, "application/octet-stream")})
+    assert r.status_code == 400
+    assert "decode" in r.json()["error"]["message"]
+
+
+def test_transcription_48khz_stereo_s32_is_accepted(client):
+    # Format-chain coverage: the capture devices' native shape (48 kHz, 2ch, 32-bit
+    # integer) must decode + downmix + resample, not just 16-bit/16-kHz WAVs.
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(4)
+        wf.setframerate(48000)
+        t = np.arange(48000) / 48000.0
+        mono = (0.3 * np.sin(2.0 * np.pi * 440.0 * t) * 2.0 ** 30).astype("<i4")
+        wf.writeframes(np.repeat(mono.reshape(-1, 1), 2, axis=1).tobytes())
+    r = client.post("/v1/audio/transcriptions",
+                    files={"file": ("f48.wav", buf.getvalue(), "audio/wav")})
+    assert r.status_code == 200
+    assert 0.8 <= r.json()["duration_s"] <= 1.2  # 1 s of audio, resampled honestly
+
+
+def test_transcription_truncated_wav_degrades_never_5xx(client):
+    # A valid header with a data payload cut mid-stream: python's wave module returns
+    # the AVAILABLE frames without raising, so the decode chain degrades gracefully to
+    # the shorter audio instead of crashing (never a 5xx — live-test robustness check).
+    full = make_wav(seconds=1.0)
+    r = client.post("/v1/audio/transcriptions",
+                    files={"file": ("trunc.wav", full[: len(full) // 2], "audio/wav")})
+    assert r.status_code == 200
+    assert 0.3 <= r.json()["duration_s"] <= 0.7  # ~half a second survived the cut
+
+
 # --- POST /v1/audio/speech --------------------------------------------------------
 
 def test_speech_roundtrip_returns_24khz_mono_wav(client):

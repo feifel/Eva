@@ -20,11 +20,16 @@ public sealed record VoiceStateDto(
     string DefaultVoice,
     string DefaultLanguage);
 
-/// <summary>STT transcript (§6.5 contract): <c>{text, language, duration_s}</c>.</summary>
+/// <summary>STT transcript (§6.5 contract): <c>{text, language, duration_s}</c> plus the
+/// backend-level <c>silent</c> honesty flag (2026-12-25): true when the BACKEND measured
+/// the capture as silence before calling the sidecar — an empty <see cref="Text"/> then
+/// means "nothing was captured" (check the microphone), NOT "STT heard nothing". Absent
+/// in responses from older backends → defaults to false (old "no speech" semantics).</summary>
 public sealed record VoiceTranscriptDto(
     string Text,
     string Language,
-    [property: JsonPropertyName("duration_s")] double DurationSeconds);
+    [property: JsonPropertyName("duration_s")] double DurationSeconds,
+    bool Silent = false);
 
 /// <summary>
 /// §5.2 Wave-10 voice surface: 🎤 Talk (record → STT → transcript into the prompt) and

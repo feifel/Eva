@@ -159,6 +159,25 @@ public sealed class VoiceService
         // orphaning anything: the process host owns it (idle auto-stop / kill-by-PID).
         try
         {
+            // Honesty upgrade (2026-12-25 live-test report): a SILENT capture (muted or
+            // unplugged mic, wrong default device) must not surface as the misleading
+            // "No speech detected" — measure the energy FIRST. Silence skips the STT call
+            // entirely (the model would only confirm what the measurement already shows)
+            // and answers with <see cref="TranscriptionResult.Silent"/> so the UI can say
+            // "captured silence — check your microphone". §6.1: the analysis runs on the
+            // RAM buffer; nothing is written anywhere.
+            var analysis = WavSilence.Analyze(result.Wav);
+            if (analysis.IsSilent)
+            {
+                _log.LogWarning(
+                    "captured silence ({Duration:n1}s, RMS {Rms:n1} dBFS, peak {Peak:n1} dBFS, threshold {Threshold:n0}) — " +
+                    "check the microphone (muted/unplugged/wrong default device?); skipping STT (§6.5 honesty)",
+                    result.Duration.TotalSeconds, analysis.RmsDbfs, analysis.PeakDbfs,
+                    WavSilence.SilenceRmsDbfsThreshold);
+                return new TranscriptionResult(
+                    string.Empty, language, result.Duration.TotalSeconds, Silent: true);
+            }
+
             var transcript = await _client
                 .TranscribeAsync(result.Wav, language, ct)
                 .ConfigureAwait(false);
@@ -177,11 +196,41 @@ public sealed class VoiceService
 
     /// <summary>
     /// Transcribes an uploaded WAV (RAM-only). Lazy-starts the sidecar on first use
-    /// through the client's base-URL resolver (§6.5).
+    /// through the client's base-URL resolver (§6.5). NOTE: no silence gate here — the
+    /// upload surface is an API/test seam where the CALLER chose the file (a silent
+    /// upload is the caller's data, and the QA harness drives it with fixtures); the
+    /// widget-facing paths (<see cref="StopRecordingAsync"/> and
+    /// <see cref="TranscribeAudioAsync"/>) carry the honesty gate.
     /// </summary>
     public Task<TranscriptionResult> TranscribeAsync(
         ReadOnlyMemory<byte> wav, string language, CancellationToken ct = default) =>
         _client.TranscribeAsync(wav.ToArray(), language, ct);
+
+    /// <summary>
+    /// On-demand STT of RAM-only audio (the ▾ "Speech to text" attachment seam): the same
+    /// honesty gate as the Talk stop path — a silent attachment surfaces as
+    /// <see cref="TranscriptionResult.Silent"/> (no sidecar call) instead of a misleading
+    /// empty transcript. <paramref name="language"/> null/blank → <see cref="DefaultLanguage"/>.
+    /// </summary>
+    public async Task<TranscriptionResult> TranscribeAudioAsync(
+        byte[] wav, string? language, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(wav);
+        var resolvedLanguage = string.IsNullOrWhiteSpace(language) ? DefaultLanguage : language.Trim();
+
+        var analysis = WavSilence.Analyze(wav);
+        if (analysis.IsSilent)
+        {
+            _log.LogWarning(
+                "attachment audio is silence (RMS {Rms:n1} dBFS, peak {Peak:n1} dBFS, threshold {Threshold:n0}) — " +
+                "the capture that produced it was silent; skipping STT (§6.5 honesty)",
+                analysis.RmsDbfs, analysis.PeakDbfs, WavSilence.SilenceRmsDbfsThreshold);
+            return new TranscriptionResult(
+                string.Empty, resolvedLanguage, EstimateWavDurationSeconds(wav), Silent: true);
+        }
+
+        return await _client.TranscribeAsync(wav, resolvedLanguage, ct).ConfigureAwait(false);
+    }
 
     // -- Read-aloud flow (§5.3 template 1): TTS → playback --------------------------
 

@@ -752,6 +752,15 @@ public partial class WidgetViewModel : ObservableObject
         try
         {
             var transcript = await _voice.StopRecordingAsync();
+            // Honesty split (2026-12-25 live-test report): a SILENT capture (muted /
+            // unplugged mic, wrong default device) is NOT "no speech detected" — the
+            // backend measured it before STT and flags it; tell the user to check the
+            // microphone instead of implying the model heard nothing.
+            if (transcript.Silent)
+            {
+                HintText = Strings.Get("mic.silence");
+                return;
+            }
             AppendTranscriptToPrompt(transcript.Text);
         }
         catch (ApiException ex) when (ex.StatusCode == 409)
@@ -1434,11 +1443,21 @@ public partial class WidgetViewModel : ObservableObject
         HintText = Strings.Get("action.speechToText.working");
 
         var paragraphs = new List<string>();
+        var silentAttachments = 0;
         try
         {
             foreach (var attachment in audio)
             {
                 var transcript = await _voice.TranscribeAttachmentAsync(attachment.Item.Id);
+                // Honesty split (2026-12-25): a silent attachment (muted mic / wrong
+                // default device) is counted separately — it must not masquerade as
+                // "no speech detected" when NOTHING was captured. Audible attachments
+                // still contribute their paragraphs in a mixed batch.
+                if (transcript.Silent)
+                {
+                    silentAttachments++;
+                    continue;
+                }
                 if (!string.IsNullOrWhiteSpace(transcript.Text))
                     paragraphs.Add(transcript.Text.Trim());
             }
@@ -1457,7 +1476,9 @@ public partial class WidgetViewModel : ObservableObject
 
         if (paragraphs.Count == 0)
         {
-            HintText = Strings.Get("action.speechToText.empty");
+            HintText = Strings.Get(silentAttachments > 0
+                ? "action.speechToText.silence"
+                : "action.speechToText.empty");
             return;
         }
 

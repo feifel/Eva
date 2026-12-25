@@ -5,10 +5,21 @@ using System.Text.Json.Serialization;
 namespace Eva.Backend.Services.Voice;
 
 /// <summary>STT result of the sidecar contract (§6.5): <c>{text, language, duration_s}</c>.</summary>
+/// <remarks>
+/// <para>
+/// The sidecar's own response never carries <c>silent</c> — the flag is a BACKEND-level
+/// honesty signal (2026-12-25 live-test report): <see cref="WavSilence"/> measured the
+/// capture as silence BEFORE the sidecar was called, so an empty <see cref="Text"/> means
+/// "nothing was captured" (check the microphone), not "STT heard nothing in real audio".
+/// Clients render the two cases differently. Default false keeps every existing
+/// construction/deserialization site unchanged (additive field).
+/// </para>
+/// </remarks>
 public sealed record TranscriptionResult(
     string Text,
     string Language,
-    [property: JsonPropertyName("duration_s")] double DurationSeconds);
+    [property: JsonPropertyName("duration_s")] double DurationSeconds,
+    [property: JsonPropertyName("silent")] bool Silent = false);
 
 /// <summary>TTS result: the synthesized 24 kHz mono WAV plus the sidecar's response headers.</summary>
 public sealed record SpeechResult(

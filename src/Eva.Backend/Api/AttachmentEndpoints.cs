@@ -245,8 +245,10 @@ public static class AttachmentEndpoints
             try
             {
                 // RAM-only (§6.1): the store bytes feed the sidecar directly; nothing here
-                // writes the audio (or the transcript) to disk.
-                var transcript = await voice.TranscribeAsync(data, voice.DefaultLanguage, ct)
+                // writes the audio (or the transcript) to disk. The gated path measures the
+                // energy FIRST — a silent capture (muted mic / wrong default device) answers
+                // {silent:true} instead of a misleading empty transcript (2026-12-25 fix).
+                var transcript = await voice.TranscribeAudioAsync(data, voice.DefaultLanguage, ct)
                     .ConfigureAwait(false);
 
                 // §6.1 Wave 3a: transcribing an attachment is a user interaction —
@@ -276,6 +278,14 @@ public static class AttachmentEndpoints
             {
                 return Results.Json(new { error = $"voice sidecar unavailable: {ex.Message}" },
                     statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Defense-in-depth (review 2026-12-25, optional item): the never-throw
+                // discipline of MapCaptureError — an unanticipated failure must answer
+                // the honest 500 shape, never a raw ASP.NET 500 page.
+                return Results.Json(new { error = $"transcription failed: {ex.Message}" },
+                    statusCode: StatusCodes.Status500InternalServerError);
             }
         });
     }

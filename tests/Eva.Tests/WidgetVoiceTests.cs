@@ -201,6 +201,29 @@ public sealed class WidgetVoiceTests
         Assert.Equal(Strings.Get("mic.recordingEnded"), vm.HintText);
     }
 
+    /// <summary>
+    /// §6.5 honesty split (2026-12-25 live-report symptom 1): the backend flags a SILENT
+    /// capture (muted/unplugged mic, wrong default device) — the widget must say "check
+    /// your microphone", NOT the misleading "No speech detected" (which implies the STT
+    /// heard audio but no speech).
+    /// </summary>
+    [Fact]
+    public async Task Mic_Stop_SilentCapture_ShowsCheckMicrophoneHint_NotNoSpeech()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi();
+        voice.StopTranscripts.Enqueue(new VoiceTranscriptDto("", "en", 5.0, Silent: true));
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+
+        Assert.Equal("", vm.PromptText); // nothing appended for a silent capture
+        Assert.Equal(Strings.Get("mic.silence"), vm.HintText);
+        Assert.NotEqual(Strings.Get("mic.transcribedEmpty"), vm.HintText);
+        Assert.False(vm.IsTranscribing);
+    }
+
     [Fact]
     public async Task Mic_Stop_GenericFailure_ReArmsTheRecordingStateForRetry()
     {
@@ -341,6 +364,57 @@ public sealed class WidgetVoiceTests
 
         Assert.Equal("", vm.PromptText);
         Assert.Equal(Strings.Get("action.speechToText.empty"), vm.HintText);
+    }
+
+    /// <summary>
+    /// §6.5 honesty split (2026-12-25 live-report symptom 3): every attached audio came
+    /// from a SILENT capture — the hint must say "captured silence — check your
+    /// microphone", never the misleading "No speech detected in the attachment(s)".
+    /// </summary>
+    [Fact]
+    public async Task SpeechToText_AllSilentAttachments_ShowsTheSilenceHint()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        attachments.Items.Add(new AttachmentDto("a2", "audio", DateTimeOffset.UnixEpoch.AddMinutes(1), 10, "cache-pick"));
+        var voice = new FakeVoiceApi();
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("", "en", 2.0, Silent: true));
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("", "en", 3.0, Silent: true));
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Equal(["a1", "a2"], voice.TranscribedAttachmentIds);
+        Assert.Equal("", vm.PromptText);
+        Assert.Equal(Strings.Get("action.speechToText.silence"), vm.HintText);
+        Assert.NotEqual(Strings.Get("action.speechToText.empty"), vm.HintText);
+    }
+
+    /// <summary>
+    /// Mixed batch: a silent attachment must not sink the audible ones — its transcript
+    /// is skipped, the audible paragraph still lands, and the hint stays the success
+    /// one (the common single-silent-attachment case can never produce paragraphs).
+    /// </summary>
+    [Fact]
+    public async Task SpeechToText_MixedBatch_SilentSkipped_AudibleAppended()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        attachments.Items.Add(new AttachmentDto("a1", "audio", DateTimeOffset.UnixEpoch, 10, "record"));
+        attachments.Items.Add(new AttachmentDto("a2", "audio", DateTimeOffset.UnixEpoch.AddMinutes(1), 10, "record"));
+        var voice = new FakeVoiceApi();
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("", "en", 2.0, Silent: true)); // a1 silent
+        voice.AttachmentTranscripts.Enqueue(new VoiceTranscriptDto("audible words", "en", 3.0));    // a2 fine
+        var vm = Build(new FakeFlyout(), attachments: attachments, voice: voice);
+        await vm.RefreshAttachmentsAsync();
+
+        await vm.SpeechToTextCommand.ExecuteAsync(null);
+
+        Assert.Equal(["a1", "a2"], voice.TranscribedAttachmentIds);
+        Assert.Equal("audible words", vm.PromptText);
+        Assert.Equal(Strings.Get("action.speechToText.done"), vm.HintText);
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Audio;
 using Eva.Backend.Services.Capture;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Voice;
@@ -224,7 +225,18 @@ public sealed class BullseyeService : IDisposable
             var snapshot = _audioRing.Snapshot();
             if (!snapshot.HasData)
                 throw new MicOwnerConflictException("the audio ring is empty — nothing cached yet");
-            return _store.Add(AttachmentKind.Audio, snapshot.Data, AttachmentSource.CachePick);
+
+            // The ring retains RAW 16 kHz mono s16 PCM (RAM efficiency); the pick now
+            // makes TWO full copies (~38 MB at the default 10-min ring — ring snapshot
+            // + the WAV payload; fine for a user-initiated pick, span-based building is
+            // a deferred optimisation). The attachment is a COMPLETE WAV, exactly what
+            // ● record files (PcmRing's contract: "consumers re-header it as WAV").
+            // Without this wrap the cached bytes were headerless PCM and every
+            // downstream consumer (▾ speech-to-text, chat, todo) rejected them —
+            // live-tested 2026-12-25: the sidecar answered 400 "could not decode
+            // audio (not a supported WAV/PCM file)".
+            var wav = WavWriter.BuildWav(snapshot.Data, SampleRateHz, Channels);
+            return _store.Add(AttachmentKind.Audio, wav, AttachmentSource.CachePick);
         }
 
         if (_screenshots.TryFind(id, out var shot))

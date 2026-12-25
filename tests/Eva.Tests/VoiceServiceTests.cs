@@ -101,11 +101,65 @@ public sealed class VoiceServiceTests
         Assert.Equal("fake sidecar transcript", result.Text);
         Assert.Equal("en", result.Language); // default language from options
         Assert.Equal(1.23, result.DurationSeconds);
+        Assert.False(result.Silent); // an audible capture is never flagged
         Assert.False(service.IsRecording);
 
         // The captured WAV actually reached the sidecar (multipart body contains it).
         var body = Assert.Single(stub.RequestBodies);
         Assert.Contains(capture.LastWav!, body);
+    }
+
+    // -- §6.5 honesty upgrade (2026-12-25 live-test report): silent captures --------------
+
+    /// <summary>
+    /// The live-report failure: the mic was fine, the DEFAULT SOURCE was a dead device —
+    /// every capture was silence and the widget said the misleading "No speech detected".
+    /// The energy gate must flag the silence and skip the STT call entirely.
+    /// </summary>
+    [Fact]
+    public async Task Stop_SilentCapture_ReportsSilence_NeverCallsTheSidecar()
+    {
+        var capture = new SpyMicrophoneCapture(silent: true);
+        var stub = new FakeSidecarStub();
+        var service = MakeService(capture, stub);
+
+        await service.StartRecordingAsync();
+        var result = await service.StopRecordingAsync();
+
+        Assert.True(result.Silent);
+        Assert.Equal(string.Empty, result.Text);
+        Assert.Equal(0, stub.RequestCount); // STT skipped — the measurement WAS the answer
+        Assert.False(service.IsRecording);
+    }
+
+    [Fact]
+    public async Task TranscribeAudio_SilentWav_ReportsSilence_NeverCallsTheSidecar()
+    {
+        var stub = new FakeSidecarStub();
+        var service = MakeService(new SpyMicrophoneCapture(), stub);
+        var silentWav = FakeSidecarStub.BuildToneWav(16000, 0.5, amplitude: 0.0);
+
+        var result = await service.TranscribeAudioAsync(silentWav, "de");
+
+        Assert.True(result.Silent);
+        Assert.Equal(string.Empty, result.Text);
+        Assert.Equal("de", result.Language); // the requested language still echoes
+        Assert.Equal(0, stub.RequestCount);
+    }
+
+    [Fact]
+    public async Task TranscribeAudio_AudibleWav_UsesTheSidecar()
+    {
+        var stub = new FakeSidecarStub();
+        var service = MakeService(new SpyMicrophoneCapture(), stub);
+        var audibleWav = FakeSidecarStub.BuildToneWav(16000, 0.5); // 0.3-amplitude tone
+
+        var result = await service.TranscribeAudioAsync(audibleWav, null);
+
+        Assert.False(result.Silent);
+        Assert.Equal("fake sidecar transcript", result.Text);
+        Assert.Equal("en", result.Language); // null → the configured default
+        Assert.Equal(1, stub.RequestCount);
     }
 
     [Fact]
@@ -319,6 +373,10 @@ public sealed class VoiceServiceTests
     /// <summary>IMicrophoneCapture spy: records options, returns a canned WAV.</summary>
     private sealed class SpyMicrophoneCapture : IMicrophoneCapture
     {
+        private readonly bool _silent;
+
+        public SpyMicrophoneCapture(bool silent = false) => _silent = silent;
+
         public MicrophoneCaptureOptions? LastOptions { get; private set; }
 
         /// <summary>Snapshot taken at stop time — VoiceService clears the live buffer
@@ -345,7 +403,9 @@ public sealed class VoiceServiceTests
         {
             if (!_recording) throw new InvalidOperationException("not recording");
             _recording = false;
-            var wav = FakeSidecarStub.BuildToneWav(16000, 0.5);
+            // silent → a digital-silence WAV (the muted-mic live-report shape);
+            // audible → the 0.3-amplitude tone (non-silent by the §6.5 gate).
+            var wav = FakeSidecarStub.BuildToneWav(16000, 0.5, _silent ? 0.0 : 0.3);
             LastWav = (byte[])wav.Clone(); // keep the original — the caller clears its buffer
             return Task.FromResult(new MicrophoneCaptureResult(wav, 16000, 1, TimeSpan.FromSeconds(0.5)));
         }

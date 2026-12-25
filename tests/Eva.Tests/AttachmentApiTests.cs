@@ -278,6 +278,56 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         Assert.Equal(HttpStatusCode.OK, stopAgain.StatusCode);
     }
 
+    /// <summary>
+    /// Live-test regression (2026-12-25, symptom 2): the ◎ ring retains RAW PCM, but Pick
+    /// filed it HEADERLESS — ▾ "Speech to text" on a cached item answered 400 "could not
+    /// decode audio (not a supported WAV/PCM file)" from the sidecar. The pick must
+    /// re-header the snapshot (PcmRing's contract), so a cached item transcribes exactly
+    /// like a ● recording. The fake mic streams an audible tone → not silent either.
+    /// </summary>
+    [Fact]
+    public async Task Bullseye_PickAudio_IsAWav_TranscribesLikeARecording()
+    {
+        using var client = factory.CreateClient();
+
+        using var start = await client.PostAsync("/api/bullseye/start", null);
+        Assert.Equal(HttpStatusCode.OK, start.StatusCode);
+
+        // the fake mic streams a 2 s tone session immediately — wait for the audio row
+        string? audioId = null;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(20);
+        while (DateTime.UtcNow < deadline && audioId is null)
+        {
+            var cache = await client.GetFromJsonAsync<JsonElement>("/api/bullseye/cache");
+            foreach (var item in cache.EnumerateArray())
+                if (item.GetProperty("kind").GetString() == "audio")
+                    audioId = item.GetProperty("id").GetString();
+            if (audioId is null)
+                await Task.Delay(250);
+        }
+        Assert.True(audioId is not null, "the audio ring shows up in the cache");
+
+        using var pick = await client.PostAsJsonAsync("/api/bullseye/pick", new { id = audioId });
+        Assert.Equal(HttpStatusCode.Created, pick.StatusCode);
+        var picked = await pick.Content.ReadFromJsonAsync<JsonElement>();
+        var attachmentId = picked.GetProperty("id").GetString()!;
+        Assert.Equal("audio", picked.GetProperty("kind").GetString());
+        Assert.Equal("cache-pick", picked.GetProperty("source").GetString());
+
+        // THE FIX'S PROOF: the picked attachment transcribes (pre-fix: 400 undecodable)
+        using var transcribe = await client.PostAsync($"/api/attachments/{attachmentId}/transcribe", null);
+        Assert.Equal(HttpStatusCode.OK, transcribe.StatusCode);
+        var body = await transcribe.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("fake sidecar transcript", body.GetProperty("text").GetString());
+        Assert.False(body.GetProperty("silent").GetBoolean()); // the fixture tone is audible
+
+        // clean up the mic owner + the attachment (never assert on global list state)
+        using var stop = await client.PostAsync("/api/bullseye/stop", null);
+        Assert.Equal(HttpStatusCode.OK, stop.StatusCode);
+        using var delete = await client.DeleteAsync($"/api/attachments/{attachmentId}");
+        Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
+    }
+
     // -- ▾ "Speech to text" seam (Wave 10, §5.2): on-demand STT of an audio attachment ----------
 
     [Fact]
@@ -299,6 +349,9 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         Assert.Equal("fake sidecar transcript", body.GetProperty("text").GetString()); // FakeSidecarStub default
         Assert.Equal("en", body.GetProperty("language").GetString());
         Assert.Equal(1.23, body.GetProperty("duration_s").GetDouble());
+        // Additive honesty field (2026-12-25): the ● recording of an AUDIBLE fake capture
+        // is never flagged silent — the flag exists so a SILENT capture can say so.
+        Assert.False(body.GetProperty("silent").GetBoolean());
 
         // the attachment list is untouched — transcription is non-destructive (§5.2)
         var list = await client.GetFromJsonAsync<JsonElement>("/api/attachments");
