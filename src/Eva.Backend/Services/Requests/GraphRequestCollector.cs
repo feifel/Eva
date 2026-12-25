@@ -15,10 +15,12 @@ namespace Eva.Backend.Services.Requests;
 /// throttle its logging accordingly (state-based: once per transition + at most once
 /// per hour per task type) — an adapter that is merely unavailable must not crash the
 /// scan pass and must not spam the log at poll cadence (§6.10: "invalid configs are
-/// logged and skipped — the rest of the system keeps running").
+/// logged and skipped — the rest of the system keeps running"). Wave 7a: the class
+/// gained the shared <see cref="CollectorUnavailableException"/> base so the service's
+/// throttle covers the JIRA/GitLab adapters' unavailable states with ONE catch.
 /// </summary>
 public sealed class GraphCollectorUnavailableException(string message, Exception? inner = null)
-    : Exception(message, inner);
+    : CollectorUnavailableException(message, inner);
 
 /// <summary>The graph adapter's collection kind — <c>settings.kind</c> (REQUIRED, §6.10).</summary>
 public enum GraphCollectorKind

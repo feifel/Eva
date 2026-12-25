@@ -18,9 +18,14 @@
    semantics unchanged: subset approve (unselected proposed actions flip to rejected
    in the SAME transition — hinted), reject the whole request (two-step), retry failed.
 
-   Jira / GitLab / ToBeDocumented / WorkLogSubmissions render an honest "not
-   configured" state until their adapters land (Waves 6/7 — no fake data); the saved
-   JQL / MR+branch view labels render as disabled placeholders inside it.
+   Jira / GitLab landed in Wave 7a — their subtabs render the collector's filed
+   items and the §5.5 SAVED VIEWS as interactive filter chips (Wave 7b): click a
+   chip to filter the list to the items whose View marker carries that view key,
+   click the active chip (or again) to deselect. The View identity rides the list
+   DTO (RequestDto.View — the backend's first-line Views: marker projection), so
+   the filter is client-side — no API change, no business logic here.
+   ToBeDocumented / WorkLogSubmissions still render the honest "not configured"
+   state until their adapters land (no fake data, no saved-view chips there).
 
    THIN CLIENT: every rendered value comes from the backend API; live updates ride
    the shared SSE stream (request-updated) — no polling here. *@
@@ -58,32 +63,18 @@
     {
         if (IsAdapterPending(_activeTaskType) && !HasRequestsOf(_activeTaskType))
         {
-            @* Honest "not configured" state — the adapter lands with Waves 6/7 (§14.1);
-               no fake data, ever. The saved JQL / MR+branch views render as disabled
-               placeholders inside the state. *@
+            @* Honest "not configured" state — the adapter lands with a later wave
+               (§14.1); no fake data, ever. The remaining pending types (ToBeDocumented
+               / WorkLogSubmissions) have no saved views — their chip blocks are gone
+               (Jira/GitLab landed in Wave 7a and render the interactive §5.5 chips
+               over the collected items in the list pane below). *@
             <div class="request-notconfigured">
                 <span class="request-notconfigured-icon" aria-hidden="true">🔌</span>
                 <p class="request-notconfigured-text">@Strings.Get("request.notConfigured")</p>
-                @if (_activeTaskType == "JiraTickets")
-                {
-                    <div class="request-view-chips">
-                        @foreach (var view in new[]
-                        {
-                            "request.jiraViewOpenVeracode", "request.jiraViewUnassignedMp",
-                            "request.jiraViewSprintWithoutEpic", "request.jiraViewUnresolvedBlocker",
-                        })
-                        {
-                            <span class="request-view-chip" title="@Strings.Get("request.viewHint")">▸ @Strings.Get(view)</span>
-                        }
-                    </div>
-                }
-                @if (_activeTaskType == "GitLab")
-                {
-                    <div class="request-view-chips">
-                        <span class="request-view-chip" title="@Strings.Get("request.viewHint")">▸ @Strings.Get("request.gitlabViewOldMrs")</span>
-                        <span class="request-view-chip" title="@Strings.Get("request.viewHint")">▸ @Strings.Get("request.gitlabViewOldBranches")</span>
-                    </div>
-                }
+                @* The saved-view chips are NOT rendered here any more: Jira/GitLab
+                   landed in Wave 7a (their subtabs render the interactive §5.5 chips
+                   over the collected items), and the remaining pending types
+                   (ToBeDocumented / WorkLogSubmissions) have no saved views. *@
                 <p class="request-notconfigured-hint">@Strings.Get("request.viewHint")</p>
             </div>
         }
@@ -111,6 +102,33 @@
                         </span>
                     </div>
                 </div>
+
+                @* §5.5 saved-view chips (Wave 7b) — the Jira/GitLab subtabs carry their
+                   saved views as CLIENT-SIDE list filters: the chip keys ARE the
+                   collector's view identities (the four seeded JQL views of JiraTickets +
+                   the GitLab staleness views), the matched identity rides RequestDto.View
+                   (the backend's first-line Views: marker projection) — no API change.
+                   Honesty: the strip renders only once the subtab actually carries
+                   collected items (the client-evaluable half of "collected items OR the
+                   adapter is configured" — no config signal rides the API yet).
+                   Click = filter to the view's items; click the active chip again =
+                   deselect. *@
+                @if (ViewChipLabels is not null && HasRequestsOf(_activeTaskType))
+                {
+                    <div class="request-view-chips">
+                        @foreach (var (key, labelKey) in ViewChipLabels)
+                        {
+                            var active = IsViewFilterOn(key);
+                            <button type="button"
+                                    class="request-view-chip @(active ? "active" : "")"
+                                    aria-pressed="@(active ? "true" : "false")"
+                                    title="@Strings.Get("request.viewChipHint")"
+                                    @onclick="() => ToggleViewFilter(key)">
+                                ▸ @Strings.Get(labelKey)
+                            </button>
+                        }
+                    </div>
+                }
 
                 <div class="request-list-scroll">
                     @if (_loadFailed)
@@ -314,19 +332,21 @@
 @code
 {
     // -- subtab model (§5.5: one subtab per task type, "Name NN") ---------------------
-    //    The fixed set follows §5.5's list verbatim; Jira/GitLab/ToBeDocumented/
-    //    WorkLogSubmissions carry NotConfigured=true — their adapters land with Waves
-    //    6/7 (§14.1), so until a request of that type actually exists the subtab
-    //    renders the honest "not configured" state (no fake data). Task types outside
-    //    the set that really carry requests (Voice, TodoFollowUp, manual intakes)
-    //    append as dynamic subtabs — nothing hides.
+    //    The fixed set follows §5.5's list verbatim. Wave 7a: the JIRA and GitLab
+    //    adapters LANDED (§14.1 row 7) — their subtabs render the collector's filed
+    //    items; ToBeDocumented/WorkLogSubmissions keep the honest "not configured"
+    //    placeholder until a request of that type actually exists (the flag is read
+    //    together with HasRequestsOf — a populated type always shows its list).
+    //    Task types outside the set that really carry requests (Voice, TodoFollowUp,
+    //    MyJiraView-style extensions, manual intakes) append as dynamic subtabs —
+    //    nothing hides.
     private static readonly (string Id, string TaskType, string LabelKey, bool NotConfigured)[] _subtabDefs =
     [
         ("todo", "ToDo", "request.subtabTodo", false),
         ("mails", "Mails", "request.subtabMails", false),
         ("teams", "Teams", "request.subtabTeams", false),
-        ("jira", "JiraTickets", "request.subtabJira", true),
-        ("gitlab", "GitLab", "request.subtabGitlab", true),
+        ("jira", "JiraTickets", "request.subtabJira", false),      // Wave 7a: adapter landed
+        ("gitlab", "GitLab", "request.subtabGitlab", false),       // Wave 7a: adapter landed
         ("todoc", "ToBeDocumented", "request.subtabToBeDocumented", true),
         ("wlsub", "WorkLogSubmission", "request.subtabWorklogSubmissions", true),
         ("wikidraft", "WikiDraft", "request.subtabWikiDraft", false),
@@ -399,6 +419,74 @@
         _ => true,
     };
 
+    // -- §5.5 saved-view chips (Wave 7b) — client-side filters over RequestDto.View -----
+    //    The chip keys ARE the collector's view identities: the four seeded JQL views of
+    //    JiraTickets (RequestCollectorConfigSeeder.JiraTicketsViews) and the GitLab
+    //    adapter's staleness views (the Views: markers it files). Pure presentation —
+    //    the View identity is a backend projection, the shell computes nothing.
+
+    /// <summary>The chip strip of the active subtab (null = the task type has no saved
+    /// views — §5.5 lists them for Jira + GitLab only).</summary>
+    private (string Key, string LabelKey)[]? ViewChipLabels => _activeTaskType switch
+    {
+        "JiraTickets" => JiraViewChipLabels,
+        "GitLab" => GitLabViewChipLabels,
+        _ => null,
+    };
+
+    private static readonly (string Key, string LabelKey)[] JiraViewChipLabels =
+    [
+        ("veracode-open", "request.jiraViewOpenVeracode"),
+        ("mp-unassigned", "request.jiraViewUnassignedMp"),
+        ("sprint-no-epic", "request.jiraViewSprintWithoutEpic"),
+        ("unresolved-blocker", "request.jiraViewUnresolvedBlocker"),
+    ];
+
+    private static readonly (string Key, string LabelKey)[] GitLabViewChipLabels =
+    [
+        ("old-mrs", "request.gitlabViewOldMrs"),
+        ("old-branches", "request.gitlabViewOldBranches"),
+    ];
+
+    /// <summary>The armed view filter: its key + the task type it belongs to. The chip
+    /// strip exists on exactly one subtab, so the filter never leaks across task types —
+    /// it stays armed when the user switches away and returns.</summary>
+    private string? _viewFilterKey;
+    private string? _viewFilterTaskType;
+
+    private bool IsViewFilterActive =>
+        _viewFilterKey is not null && _viewFilterTaskType == _activeTaskType;
+
+    private bool IsViewFilterOn(string key) =>
+        IsViewFilterActive && string.Equals(_viewFilterKey, key, StringComparison.Ordinal);
+
+    /// <summary>Click a chip: arm it (filter the list to the items whose View marker
+    /// carries the key); click the ACTIVE chip again → deselect.</summary>
+    private void ToggleViewFilter(string key)
+    {
+        if (IsViewFilterOn(key))
+        {
+            _viewFilterKey = null;
+            _viewFilterTaskType = null;
+        }
+        else
+        {
+            _viewFilterKey = key;
+            _viewFilterTaskType = _activeTaskType;
+        }
+        StateHasChanged();
+    }
+
+    /// <summary>The View marker is a comma-joined key list ("veracode-open,
+    /// mp-unassigned" — the Jira collector MERGES the views an issue matched across its
+    /// JQL searches; GitLab files one key per item). A chip matches when ANY
+    /// comma-separated element equals the chip's key (Ordinal) — never a substring test
+    /// (one key contained in another would false-positive).</summary>
+    private static bool MatchesViewFilter(RequestDto request, string viewKey) =>
+        (request.View ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Any(v => string.Equals(v, viewKey, StringComparison.Ordinal));
+
     private const int EventReconnectMs = 2000;
 
     /// <summary>One page of the review surface — the pipeline volume of a personal
@@ -462,9 +550,10 @@
         [.. _requests
             .Where(r => r.TaskType == _activeTaskType)
             .Where(r => MatchesStateFilter(r, _stateFilter))
+            .Where(r => !IsViewFilterActive || MatchesViewFilter(r, _viewFilterKey ?? string.Empty))
             .OrderByDescending(r => ParseInstant(r.CreatedAt))];
 
-    private bool _hasAnyFilter => _stateFilter != "all";
+    private bool _hasAnyFilter => _stateFilter != "all" || IsViewFilterActive;
 
     protected override async Task OnInitializedAsync()
     {

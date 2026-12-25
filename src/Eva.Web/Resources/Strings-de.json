@@ -66,6 +66,7 @@
   "request.gitlabViewOldMrs": "Alte nicht zusammengeführte Merge Requests",
   "request.gitlabViewOldBranches": "Alte nicht zusammengeführte Branches",
   "request.viewHint": "Gespeicherte Ansichten werden aktiv, sobald der Adapter konfiguriert ist.",
+  "request.viewChipHint": "Liste auf die von dieser gespeicherten Ansicht erfassten Einträge filtern. Nochmal auf das aktive Chip klicken zeigt alle Einträge.",
   "request.stateFilter": "Statusfilter",
   "request.metadataEmpty": "metadata.json existiert noch nicht.",
   "request.proposalEmpty": "Noch keine proposal.md — die Anfrage wurde nicht vorgeschlagen.",

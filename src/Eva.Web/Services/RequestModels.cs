@@ -23,7 +23,11 @@ public sealed record RequestDto(
     string? CreatedAt,
     string? UpdatedAt,
     string? SourceRef,
-    IReadOnlyList<RequestActionSummaryDto> Actions);
+    IReadOnlyList<RequestActionSummaryDto> Actions,
+    // Wave 7a (the 7b saved-view-chips seam — additive): the matched saved-view
+    // identity of a jira/gitlab item (comma-joined view keys; null for every other
+    // task type). 7b renders the saved-view chips from this field.
+    string? View = null);
 
 /// <summary>Action summary embedded in the list view.</summary>
 public sealed record RequestActionSummaryDto(

@@ -2502,26 +2502,47 @@ pre.request-body {
     margin: 0;
 }
 
-/* D17 (ui-review): the chip FLOW is left-aligned — a 3+1 wrap with centered
-   justification left the orphan chip floating in the middle of the second row.
-   (The container itself stays centered inside the not-configured column.) */
+/* §5.5 saved-view chips (Wave 7b) — the Jira/GitLab subtab carries its saved views
+   as an interactive filter band under the list toolbar: click = filter the list to
+   the view's items, click the active chip = deselect. The strip renders only once
+   the subtab actually carries collected items (honesty clause, Wave 7b). */
 .request-view-chips {
     display: flex;
     flex-wrap: wrap;
-    justify-content: flex-start;
+    align-items: center;
     gap: 0.35rem;
-    max-width: 60ch;
+    padding: 0.5rem 1rem;
+    background: var(--eva-panel);
+    border-bottom: 1px solid var(--eva-border);
 }
 
-/* Disabled saved-view placeholders — they activate with the adapter. */
 .request-view-chip {
-    color: var(--eva-muted);
-    background: #21242c;
-    border: 1px dashed var(--eva-border);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
     border-radius: 999px;
+    color: var(--eva-muted);
+    font: inherit;
     font-size: 0.74rem;
-    padding: 0.2rem 0.7rem;
-    opacity: 0.75;
+    padding: 0.22rem 0.7rem;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.request-view-chip:hover {
+    color: var(--eva-text);
+    border-color: var(--eva-accent-soft);
+}
+
+/* Active treatment mirrors the stage-filter chips (All/Open/Done): accent fill,
+   white bold label. */
+.request-view-chip.active {
+    background: var(--eva-accent);
+    border-color: var(--eva-accent);
+    color: #ffffff;
+    font-weight: 600;
 }
 
 /* -- §5.5 horizontal split: top = filterable list, bottom = per-file detail --- */

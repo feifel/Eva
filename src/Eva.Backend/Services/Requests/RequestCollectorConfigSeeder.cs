@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Eva.Backend.Services.Storage.Vault;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -31,7 +34,9 @@ namespace Eva.Backend.Services.Requests;
 /// </summary>
 public sealed class RequestCollectorConfigSeeder
 {
-    /// <summary>The v1 default configs: (taskType, adapter, pollIntervalMinutes, graph kind).</summary>
+    /// <summary>The v1 default configs: (taskType, adapter, pollIntervalMinutes, graph kind).
+    /// The GRAPH seeds only — the jira/gitlab seeds carry adapter-specific settings and
+    /// are serialized by their own helpers (Wave 7a).</summary>
     public static readonly IReadOnlyList<(string TaskType, string Adapter, int PollMinutes, string Kind)> Defaults =
     [
         ("Mails", "graph", 60, "mail"),
@@ -39,6 +44,64 @@ public sealed class RequestCollectorConfigSeeder
     ];
 
     public const string ConfigFileName = "config.json";
+
+    // -- Wave 7a (§14.1 row 7): the JIRA + GitLab seeds ---------------------------------------------
+    //    The program's first real extensibility proof: a new Jira task type runs with only
+    //    config.json + skill files. The seeds carry the adapter's REQUIRED settings —
+    //    the jira views map (viewKey → JQL, the §5.5 saved views) and the gitlab project
+    //    list — so a fresh vault works out of the box (credentials still resolve through
+    //    ISecretStore, never the config: §6.10/§9).
+
+    /// <summary>The seeded JIRA task types (counter tiles jira_new/roadmap_ready count them).</summary>
+    public const string JiraTicketsTaskType = "JiraTickets";
+    public const string RoadmapReadyTaskType = "RoadmapReady";
+
+    /// <summary>The seeded GitLab task type (staleness watch; no counter tile in v1).</summary>
+    public const string GitLabTaskType = "GitLab";
+
+    /// <summary>Poll cadences (minutes) of the Wave-7a seeds.</summary>
+    public const int JiraTicketsPollMinutes = 60;
+    public const int RoadmapReadyPollMinutes = 120;
+    public const int GitLabPollMinutes = 120;
+
+    /// <summary>
+    /// The four §5.5 saved views for project MP (lead lock, Wave-7a): the JiraTickets
+    /// type watches all four; each view key is also the saved-view chip identity the
+    /// 7b UI wires (the adapter's body carries <c>Views: &lt;keys&gt;</c> per issue).
+    /// </summary>
+    public static readonly IReadOnlyList<KeyValuePair<string, string>> JiraTicketsViews =
+    [
+        new("veracode-open",
+            "project = MP AND labels = Veracode AND statusCategory != \"Done\""),
+        new("mp-unassigned",
+            "project = MP AND assignee is EMPTY AND statusCategory != \"Done\""),
+        new("sprint-no-epic",
+            "project = MP AND sprint in openSprints() AND \"Epic Link\" is EMPTY " +
+            "AND statusCategory != \"Done\""),
+        new("unresolved-blocker",
+            "project = MP AND issuetype = Blocker AND resolution = Unresolved"),
+    ];
+
+    /// <summary>
+    /// RoadmapReady's ONE example view (lead lock): a hand-editable starting point —
+    /// the user replaces the JQL with the real roadmap query (the config is user-owned
+    /// after seeding; the seeder never touches it again).
+    /// </summary>
+    public static readonly IReadOnlyList<KeyValuePair<string, string>> RoadmapReadyViews =
+    [
+        new("roadmap-ready",
+            "project = MP AND labels in (Roadmap, RoadmapReady) AND statusCategory != \"Done\""),
+    ];
+
+    /// <summary>
+    /// ALL seeded task types (graph + Wave-7a jira/gitlab) — the stable key set the
+    /// backlog counter (<see cref="Counters.RequestBacklogCounterService"/>'s
+    /// CountAllBacklog) reports on a fresh vault too, and the widget icon row keys off.
+    /// </summary>
+    public static readonly IReadOnlyList<string> SeededTaskTypes =
+    [
+        "Mails", "Teams", JiraTicketsTaskType, RoadmapReadyTaskType, GitLabTaskType,
+    ];
 
     // -- Wave 6 (§6.10 WorkLogSubmission, §16 row 1092) ------------------------------------------
     //    The built-in daily collector's config: adapter "worklog" (the registry marker —
@@ -102,11 +165,47 @@ public sealed class RequestCollectorConfigSeeder
             seeded++;
         }
 
+        // Wave 7a: the JIRA seeds (JiraTickets with the four §5.5 saved views +
+        // RoadmapReady with one example view) and the GitLab seed — same idempotent
+        // discipline (written ONLY when missing; user edits are never touched).
+        foreach (var (taskType, views, pollMinutes) in new[]
+                 {
+                     (JiraTicketsTaskType, JiraTicketsViews, JiraTicketsPollMinutes),
+                     (RoadmapReadyTaskType, RoadmapReadyViews, RoadmapReadyPollMinutes),
+                 })
+        {
+            var relative = $"{RequestVaultStore.RootDirectory}/{taskType}/{ConfigFileName}";
+            if (File.Exists(_vault.Resolve(relative)))
+                continue; // user-owned — never overwritten (§6.10 config promise)
+
+            await _vault.WriteRecordAsync(
+                relative,
+                SerializeJiraConfig(taskType, pollMinutes, views),
+                commitMessage: string.Empty, // deferred to the seed commit below
+                expectedHash: null,
+                commit: false,
+                ct: ct);
+            seeded++;
+        }
+
+        var gitlabRelative = $"{RequestVaultStore.RootDirectory}/{GitLabTaskType}/{ConfigFileName}";
+        if (!File.Exists(_vault.Resolve(gitlabRelative)))
+        {
+            await _vault.WriteRecordAsync(
+                gitlabRelative,
+                SerializeGitLabConfig(),
+                commitMessage: string.Empty,
+                expectedHash: null,
+                commit: false,
+                ct: ct);
+            seeded++;
+        }
+
         if (seeded > 0)
         {
             await _vault.CommitPendingAsync("requests: seed collector configs", ct);
             _logger.LogInformation("collector: seeded {Count} default config(s): {Types}",
-                seeded, string.Join(", ", Defaults.Select(d => d.TaskType).Append(WorkLogSubmissionTaskType)));
+                seeded, string.Join(", ", SeededTaskTypes.Append(WorkLogSubmissionTaskType)));
         }
 
         return seeded;
@@ -131,6 +230,62 @@ public sealed class RequestCollectorConfigSeeder
           }
         }
         """ + "\n";
+
+    /// <summary>
+    /// Renders a JIRA seed config (Wave 7a): the views map is a JSON-object STRING
+    /// (<c>settings.views</c> — the only structured shape <see cref="TaskTypeConfig"/>
+    /// keeps; the flat <c>view.&lt;key&gt;</c> keys are the user-editable alternative
+    /// the adapter also accepts). Built with <see cref="JsonNode"/> so the JQL quotes
+    /// escape correctly. No secrets (§6.10/§6.9): the PAT/e-mail resolve through
+    /// ISecretStore, never the config.
+    /// </summary>
+    public static string SerializeJiraConfig(
+        string taskType, int pollIntervalMinutes,
+        IReadOnlyList<KeyValuePair<string, string>> views)
+    {
+        var viewsObj = new JsonObject();
+        foreach (var (key, jql) in views)
+            viewsObj[key] = jql;
+
+        var doc = new JsonObject
+        {
+            ["taskType"] = taskType,
+            ["adapter"] = "jira",
+            ["pollIntervalMinutes"] = pollIntervalMinutes,
+            ["settings"] = new JsonObject
+            {
+                ["views"] = viewsObj.ToJsonString(),
+                ["maxAttachmentMb"] =
+                    RequestAttachments.DefaultMaxAttachmentMb.ToString(CultureInfo.InvariantCulture),
+            },
+        };
+        return doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
+    }
+
+    /// <summary>
+    /// Renders the GitLab seed config (Wave 7a): an EMPTY project list is the honest
+    /// starting point (the user fills <c>settings.projects</c> with their
+    /// group/project paths; the adapter logs the skipped poll until then — config-
+    /// warning-throttled). Age threshold defaults to 30 days. No secrets: the PAT
+    /// resolves through ISecretStore (<c>Eva/gitlab/pat</c>).
+    /// </summary>
+    public static string SerializeGitLabConfig(string projects = "")
+    {
+        var doc = new JsonObject
+        {
+            ["taskType"] = GitLabTaskType,
+            ["adapter"] = "gitlab",
+            ["pollIntervalMinutes"] = GitLabPollMinutes,
+            ["settings"] = new JsonObject
+            {
+                ["projects"] = projects,
+                ["ageDays"] = GitLabCollectorSettings.DefaultAgeDays.ToString(CultureInfo.InvariantCulture),
+                ["maxAttachmentMb"] =
+                    RequestAttachments.DefaultMaxAttachmentMb.ToString(CultureInfo.InvariantCulture),
+            },
+        };
+        return doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
+    }
 
     /// <summary>
     /// Renders the WorkLogSubmission seed config (Wave 6, §6.10): the adapter marker

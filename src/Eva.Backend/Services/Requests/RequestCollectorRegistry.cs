@@ -8,12 +8,13 @@ namespace Eva.Backend.Services.Requests;
 /// (DI: the registered <see cref="IEnumerable{T}"/> of collectors, ActionHandlerRegistry
 /// precedent — last registration wins on a duplicate id, logged).
 ///
-/// Not every config adapter is implemented yet: the v1 engine ships <c>manual</c>
-/// (no-op poller) in 10E-a; <c>graph</c> lands in 10E-b, <c>jira</c>/<c>gitlab</c>
-/// later. An unregistered adapter is a SKIP, never a crash: the collector service
-/// logs "adapter not registered yet" and keeps running (the rest of the task types
-/// keep collecting — §6.10 "invalid configs are logged and skipped, the rest of the
-/// system keeps running").
+/// N4 (Wave-7a fixes): the shipped adapters are <c>manual</c> (no-op poller, 10E-a),
+/// <c>graph</c> (M365 mail/teams, 10E-b), <c>jira</c> + <c>gitlab</c> (Wave 7a) and
+/// <c>worklog</c> (the built-in daily WorkLogSubmission collector). An UNREGISTERED
+/// adapter (a future one, or a misspelling) is a SKIP, never a crash: the collector
+/// service logs "adapter not registered yet" and keeps running (the rest of the task
+/// types keep collecting — §6.10 "invalid configs are logged and skipped, the rest of
+/// the system keeps running").
 /// </summary>
 public sealed class RequestCollectorRegistry
 {

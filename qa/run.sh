@@ -325,6 +325,36 @@ with wave.open(sys.argv[1], "wb") as w:
         for i in range(int(rate * dur))))
 PY
 
+# -- Wave 7a: vault pre-seed for the FAKE seams — MUST happen BEFORE the backend
+# starts (two reasons, both timing-critical):
+# 1. GitLab config with the FAKE project: the product seed ships an EMPTY project
+#    list (the user fills it in), and the collector's 120-min due gate only allows
+#    the STARTUP poll inside a harness run — the fake project must be in place
+#    before the first poll. gitlabFake serves the canned project (id 42, the stale
+#    MR !7 + stale branch; the fresh canned ones prove the client-side filter).
+# 2. A CLOSED manual worklog entry WITH a ticket (3600 s): the worklog-submission
+#    proof needs a TIMED entry for the Tempo submission — POST /api/worklog entries
+#    stay OPEN (ended_at null → honest zero duration → skipped by the handler), and
+#    the startup cache rebuild ingests worklog/*.jsonl into the collector's surface.
+echo "== pre-seeding the fake-seam vault fixtures (Wave 7a)"
+mkdir -p "$RUNTIME_DIR/vault/requests/GitLab" "$RUNTIME_DIR/vault/worklog"
+cat > "$RUNTIME_DIR/vault/requests/GitLab/config.json" <<'JSON'
+{
+  "taskType": "GitLab",
+  "adapter": "gitlab",
+  "pollIntervalMinutes": 120,
+  "settings": {
+    "projects": "fake/proj",
+    "ageDays": "30",
+    "maxAttachmentMb": "25"
+  }
+}
+JSON
+WL_DAY="$(date -u +%F)"
+cat > "$RUNTIME_DIR/vault/worklog/$WL_DAY.jsonl" <<JSON
+{"id":"wave7aprewrittentimedentry0000001","started_at":"${WL_DAY}T09:00:00.0000000+00:00","ended_at":"${WL_DAY}T10:00:00.0000000+00:00","project":"QAProbe","task":"wave7a prewritten timed entry (Tempo proof)","source":"manual","kind":"manual","jira_ticket":"EVA-4711","confidence":1.0}
+JSON
+
 echo "== starting backend (pid tracked)"
 (
     cd "$REPO_ROOT/src/Eva.Backend/bin/$CONFIG/net10.0" &&
@@ -351,6 +381,8 @@ echo "== starting backend (pid tracked)"
     requests__proposeScanSeconds=3 \
     requests__executeScanSeconds=2 \
     requests__collectors__graphFake__enabled=true \
+    requests__collectors__jiraFake__enabled=true \
+    requests__collectors__gitlabFake__enabled=true \
     requests__collectors__scanSeconds=3 \
     requests__e2e__enabled=true \
     requests__worklogSubmission__enabled=false \
@@ -426,19 +458,18 @@ except Exception as e:
     print(f"state-unreadable:{e}"); raise SystemExit
 values = {c["id"]: c["value"] for c in s.get("counters", [])}
 stale = {c["id"]: c.get("stale") for c in s.get("counters", [])}
-# mail/teams are PIPELINE BACKLOG tiles (§5.6, Phase 10E-c): any non-negative int,
-# never stale — the collector may or may not have filed yet, the proposer may have
-# moved the pointers on already; the dedicated counter-backlog check proves
-# consistency against the vault. jira_new/roadmap_ready stay mock values (Phase 11).
+# All four tiles are PIPELINE BACKLOG (§5.6, Phase 10E-c + Wave 7a): any non-negative
+# int, never stale — the collector may or may not have filed yet, the proposer may
+# have moved the pointers on already; the dedicated counter-backlog check proves
+# consistency against the vault. Wave 7a: jira_new/roadmap_ready JOINED the
+# backlog-owned tiles (JiraTickets/RoadmapReady — the JIRA mock providers retired).
 problems = []
-for k in ("mail", "teams"):
+for k in ("mail", "teams", "jira_new", "roadmap_ready"):
     v = values.get(k)
     if not isinstance(v, int) or v < 0:
         problems.append(f"{k}={v!r} (expected non-negative int backlog)")
     if stale.get(k):
         problems.append(f"{k}=stale")
-expected = {"jira_new": 2, "roadmap_ready": 4}
-problems += [f"{k}={values.get(k)}!={v}" for k, v in expected.items() if values.get(k) != v]
 # Wave 2b: the template system is REMOVED (§5.3 retired) — the snapshot slot stays
 # for client deserialization but must be EMPTY. The recording flags stay (client DTO
 # mirrors) and are HONESTLY always false: the worklog pipeline is interim always-on
@@ -462,7 +493,7 @@ for _attempt in 1 2 3 4 5 6 7 8; do
     sleep 1
 done
 if [[ "$state_result" == "ok" ]]; then
-    add_check "state" "true" "GET /api/state → mail/teams = pipeline backlog ints (not stale), jira_new=2/roadmap_ready=4, empty template slot, recording flags honestly false (Wave 2b)"
+    add_check "state" "true" "GET /api/state → mail/teams/jira_new/roadmap_ready = pipeline backlog ints (not stale), empty template slot, recording flags honestly false (Wave 2b + Wave 7a)"
 else
     add_check "state" "false" "GET /api/state → $state_result"
 fi

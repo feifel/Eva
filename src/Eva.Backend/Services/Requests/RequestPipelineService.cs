@@ -1509,9 +1509,24 @@ public sealed class RequestPipelineService
     {
         if (record.Status != expected)
             throw new RequestConflictException(
-                $"request '{record.Id}' cannot be {operation}ed from status " +
+                $"request '{record.Id}' cannot be {PastTense(operation)} from status " +
                 $"'{RequestVocabulary.ToWire(record.Status)}' (expected '{RequestVocabulary.ToWire(expected)}')");
     }
+
+    /// <summary>
+    /// B1 (Wave-7a fixes): proper past-tense verbs in the 409/400 messages — the old
+    /// <c>{operation}ed</c> suffix produced "proposeed"/"approoved"/"retryed".
+    /// </summary>
+    private static string PastTense(string operation) => operation switch
+    {
+        "propose" => "proposed",
+        "approve" => "approved",
+        "retry" => "retried",
+        "reject" => "rejected",
+        "refine" => "refined",
+        "execute" => "executed",
+        _ => operation + "ped",
+    };
 
     private static RequestConflictException RequestConflict(RequestRecord record, string operation) =>
         new($"request '{record.Id}' cannot be {operation}d from status " +

@@ -235,6 +235,29 @@ public sealed class RequestsWebContractTests
         Assert.Equal(HttpStatusCode.OK, retried.StatusCode);
     }
 
+    // -- m5 (Wave-7a review): the View projection pinned ON THE WEB MIRROR --------------------------
+
+    [Fact]
+    public async Task ListProjection_ViewsMarker_DeserializesIntoTheWebMirror()
+    {
+        // The backend projects request.md's first-line "Views:" marker into
+        // RequestDto.View (the 7b saved-view chips consume it) — the BROWSER rows
+        // deserialize the SAME JSON into the Eva.Web mirror, and a missing property
+        // would drop SILENTLY. Pin the mirror end of the contract.
+        var created = await CreateViaApiAsync(new
+        {
+            taskType = "WebProjectionProbe",
+            subject = "View projection check",
+            body = "Views: veracode-open, mp-unassigned\n\nThe scan flagged three findings.",
+        });
+
+        var list = await _client.GetFromJsonAsync<List<WebRequestDto>>(
+            "/api/requests?taskType=WebProjectionProbe&limit=50");
+        Assert.NotNull(list);
+        var row = Assert.Single(list!, r => r.Id == created.Id);
+        Assert.Equal("veracode-open, mp-unassigned", row.View); // the mirror carries it
+    }
+
     private async Task<Eva.Backend.Api.RequestDto> CreateViaApiAsync(object payload)
     {
         var response = await _client.PostAsJsonAsync("/api/requests", payload);

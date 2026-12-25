@@ -30,4 +30,25 @@ public static class SecretNames
     public const string OpenAiCompatApiKey = "Eva/llm/openaiCompat/apiKey";
 
     public const string GitHubCopilotTokens = "Eva/llm/githubCopilot/tokens";
+
+    // Wave 7a (JIRA + GitLab adapters, §6.10/§9): the adapter PATs. The user stores
+    // them with the OS tooling (Windows Credential Manager); Eva only READS them and
+    // never writes/logs them. Without the store (Linux dev box) TryRead returns null
+    // and the adapters report the honest "not configured" state.
+    /// <summary>The JIRA personal access token (PAT) — required for every JIRA call.</summary>
+    public const string JiraPat = "Eva/jira/pat";
+
+    /// <summary>The JIRA account e-mail (Cloud basic auth: base64(email:pat)).</summary>
+    public const string JiraEmail = "Eva/jira/email";
+
+    /// <summary>The GitLab personal access token (PRIVATE-TOKEN header).</summary>
+    public const string GitLabPat = "Eva/gitlab/pat";
+
+    /// <summary>
+    /// OPTIONAL separate Tempo API token (Bearer). When absent, the Tempo client falls
+    /// back to the Cloud basic-auth pair above (Eva/jira/email + pat) — the lead's
+    /// Wave-7a lock. A tenant that requires its own Tempo token stores it HERE
+    /// (Windows-time config concern; documented in the report).
+    /// </summary>
+    public const string TempoApiToken = "Eva/tempo/apiToken";
 }

@@ -52,17 +52,19 @@ public sealed class RequestBacklogCounterService : BackgroundService
 
     /// <summary>
     /// Tile id → pipeline task type — STATIC mapping (§5.6/§16, documented decision):
-    /// <c>Mails</c> → <c>mail</c>, <c>Teams</c> → <c>teams</c>. The tile ids are the
-    /// stable widget surface (§5.1 glyphs/i18n); the task types are the collector-config
-    /// seed names (RequestCollectorConfigSeeder.Defaults). Phase 11 adds the JIRA tiles
-    /// (<c>JiraTickets</c> → <c>jira_new</c>, <c>RoadmapReady</c> → <c>roadmap_ready</c>)
-    /// here — until then those tiles stay provider-driven.
+    /// <c>Mails</c> → <c>mail</c>, <c>Teams</c> → <c>teams</c>, and since Wave 7a
+    /// <c>JiraTickets</c> → <c>jira_new</c>, <c>RoadmapReady</c> → <c>roadmap_ready</c>
+    /// (the mock JIRA providers are retired — one number, one source). The tile ids are
+    /// the stable widget surface (§5.1 glyphs/i18n); the task types are the collector-
+    /// config seed names (RequestCollectorConfigSeeder.SeededTaskTypes).
     /// </summary>
     public static readonly IReadOnlyDictionary<string, string> TileToTaskType =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["mail"] = "Mails",
             ["teams"] = "Teams",
+            ["jira_new"] = "JiraTickets",
+            ["roadmap_ready"] = "RoadmapReady",
         };
 
     /// <summary>
@@ -187,7 +189,7 @@ public sealed class RequestBacklogCounterService : BackgroundService
     public IReadOnlyDictionary<string, int> CountAllBacklog()
     {
         var types = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var (taskType, _, _, _) in RequestCollectorConfigSeeder.Defaults)
+        foreach (var taskType in RequestCollectorConfigSeeder.SeededTaskTypes)
             types.Add(taskType);
 
         var root = Path.Combine(_store.RootPath, RequestVaultStore.RootDirectory);

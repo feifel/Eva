@@ -7,6 +7,7 @@ using Eva.Backend.Services.Capture;
 using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.Embeddings;
+using Eva.Backend.Services.Jira;
 using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.M365;
 using Eva.Backend.Services.Secrets;
@@ -356,14 +357,24 @@ try
     builder.Services.AddSingleton<IActionHandler, MailDraftActionHandler>();
     builder.Services.AddSingleton<IActionHandler, TeamsDraftActionHandler>();
     // Wave 6 (§16 WorkLogSubmission): the two daily-submission handlers — jira.tempo.submit
-    // is an HONEST STUB until the JIRA wave (§14.1 row 7); worklog.report creates a REAL
+    // is a REAL Tempo submission since Wave 7a (§14.1 row 7: per-ticket worklogs,
+    // idempotent via the action-id marker, honest outcomes); worklog.report creates a REAL
     // wiki entry for target "wiki" (the end-to-end proof path) and an honest stub for
     // target "easystep" until that adapter lands.
     builder.Services.AddSingleton<IActionHandler>(sp => new JiraTempoSubmitActionHandler(
+        sp.GetRequiredService<JiraClient>(),
+        sp.GetRequiredService<TempoClient>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<JiraTempoSubmitActionHandler>()));
     builder.Services.AddSingleton<IActionHandler>(sp => new WorkLogReportActionHandler(
         sp.GetRequiredService<WikiService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorkLogReportActionHandler>()));
+    // Wave 7a (§14.1 row 7): the REAL jira.create_issue handler — the program's first
+    // extensibility proof pair with the jira collector (a new Jira task type runs with
+    // only config.json + skill files).
+    builder.Services.AddSingleton<IActionHandler>(sp => new JiraCreateIssueActionHandler(
+        sp.GetRequiredService<JiraClient>(),
+        sp.GetRequiredService<JiraOptions>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<JiraCreateIssueActionHandler>()));
 
     builder.Services.AddSingleton(sp => new ActionHandlerRegistry(
         sp.GetRequiredService<IEnumerable<IActionHandler>>(),
@@ -554,6 +565,62 @@ try
                 sp.GetRequiredService<GraphClient>(),
                 logger);
     });
+    // -- JIRA + GitLab adapters (Wave 7a, §14.1 row 7) ------------------------------------------------
+    //    App-level options (jira:*/tempo:* config sections — base URLs, auth mode, default
+    //    project; SECRETS NEVER RIDE OPTIONS, §9). The clients resolve credentials from
+    //    ISecretStore per call. Config-gated FAKES (§13 E2E-gate discipline, DEFAULT OFF):
+    //    requests:collectors:jiraFake:enabled=true swaps in deterministic canned answers
+    //    (fake secret store + fake handler) for xUnit/EvaApiFactory/the QA harness — the
+    //    handler code path is IDENTICAL; real JIRA/Tempo/GitLab traffic verifies on
+    //    Windows (real traffic is never faked in production config).
+    builder.Services.AddSingleton(sp => JiraOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton(sp => TempoOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton(sp =>
+    {
+        var options = sp.GetRequiredService<JiraOptions>();
+        return sp.GetRequiredService<RequestOptions>().JiraFakeEnabled
+            ? new JiraClient(options, new JiraCollectorFake.FakeSecretStore(),
+                new JiraCollectorFake.Handler(),
+                sp.GetRequiredService<ILoggerFactory>().CreateLogger<JiraClient>())
+            : new JiraClient(options, sp.GetRequiredService<ISecretStore>(),
+                handler: null,
+                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<JiraClient>());
+    });
+    builder.Services.AddSingleton(sp =>
+    {
+        var options = sp.GetRequiredService<TempoOptions>();
+        return sp.GetRequiredService<RequestOptions>().JiraFakeEnabled
+            ? new TempoClient(options, new JiraCollectorFake.FakeSecretStore(),
+                new TempoClientFake.Handler(),
+                sp.GetRequiredService<ILoggerFactory>().CreateLogger<TempoClient>())
+            : new TempoClient(options, sp.GetRequiredService<ISecretStore>(),
+                handler: null,
+                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<TempoClient>());
+    });
+    //    JIRA adapter — config-driven saved views (settings.views map or view.<key>
+    //    entries; per-task-type baseUrl/authMode overrides). No credentials in the store
+    //    → JiraCollectorUnavailableException, whose log the service throttles.
+    builder.Services.AddSingleton<IRequestCollector>(sp =>
+        new JiraRequestCollector(
+            sp.GetRequiredService<JiraOptions>(),
+            sp.GetRequiredService<RequestOptions>().JiraFakeEnabled
+                ? new JiraCollectorFake.FakeSecretStore()
+                : sp.GetRequiredService<ISecretStore>(),
+            sp.GetRequiredService<RequestOptions>().JiraFakeEnabled
+                ? new JiraCollectorFake.Handler()
+                : null,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger<JiraRequestCollector>()));
+    //    GitLab adapter — staleness watch (old unmerged MRs + old branches per configured
+    //    project). No PAT in the store → GitLabCollectorUnavailableException (throttled).
+    builder.Services.AddSingleton<IRequestCollector>(sp =>
+        new GitLabRequestCollector(
+            sp.GetRequiredService<RequestOptions>().GitLabFakeEnabled
+                ? new GitLabCollectorFake.FakeSecretStore()
+                : sp.GetRequiredService<ISecretStore>(),
+            sp.GetRequiredService<RequestOptions>().GitLabFakeEnabled
+                ? new GitLabCollectorFake.Handler()
+                : null,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger<GitLabRequestCollector>()));
     builder.Services.AddSingleton(sp => new RequestCollectorRegistry(
         sp.GetRequiredService<IEnumerable<IRequestCollector>>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestCollectorRegistry>()));
@@ -671,10 +738,9 @@ try
     // 01-Requests pointers). The M365 unread counters (M365MailCounter/M365TeamsCounter)
     // and their mock stand-ins are therefore NO LONGER registered as ICounterProvider —
     // the classes stay (tests + the graph collector's query reference them; see the
-    // superseded notes there). jira_new/roadmap_ready stay provider-driven until
-    // Phase 11 (JIRA adapters).
-    builder.Services.AddSingleton<ICounterProvider, MockJiraNewCounterProvider>();
-    builder.Services.AddSingleton<ICounterProvider, MockRoadmapReadyCounterProvider>();
+    // superseded notes there). Wave 7a (§14.1 row 7): jira_new/roadmap_ready JOIN the
+    // backlog-owned tiles (JiraTickets/RoadmapReady task types — RequestBacklogCounterService
+    // is their single writer too); the mock JIRA providers are retired the same way.
 
     builder.Services.AddSingleton<EvaStateService>();
     builder.Services.AddSingleton<EvaEventHub>();

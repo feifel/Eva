@@ -96,9 +96,19 @@ public static class SkillDefaults
             WhenToUse: "The request is a daily worklog submission (WorkLogSubmission) whose entries carry Jira ticket numbers.",
             TaskTypes: ["WorkLogSubmission"],
             ImplementedBy: ActionHandlerIds.JiraTempoSubmit,
-            InputContract: "YAML payload with: day (required, yyyy-MM-dd), entries (required, the worklog markdown), tickets (optional, comma-joined), unticketed (optional count).",
-            ValidationRules: "day and entries must not be empty.",
-            Safety: "Honest stub until the JIRA wave (§14.1 row 7): the handler books a FAILED outcome, never a fake Tempo submission. Wave 7 wires the real adapter — Jira credentials resolve through ISecretStore, never the config (§6.9)."),
+            InputContract: "YAML payload with: day (required, yyyy-MM-dd), entries (required, the worklog markdown), groups (required, the per-ticket submission JSON: [{ticket, entries:[{startedAt, endedAt, seconds}]}] — the authoritative submission input), tickets (optional, comma-joined), unticketed (optional count).",
+            ValidationRules: "day and entries must not be empty; groups must parse as a JSON array of ticket groups; zero-duration tickets are skipped honestly (named in the outcome).",
+            Safety: "REAL Tempo submission since Wave 7a: one worklog per ticket with summed duration; idempotent via the action-id marker (a re-run detects it and skips). Jira credentials resolve through ISecretStore, never the config (§6.9); not-configured/auth-failed books a FAILED outcome naming what is missing — never a fake success."),
+
+        new(
+            Name: "jira.create_issue",
+            Purpose: "Create a JIRA issue (title, body, type, labels, project).",
+            WhenToUse: "The request implies a bug/task/epic that belongs in JIRA as a tracked issue.",
+            TaskTypes: [SkillRecord.AllTaskTypesMarker],
+            ImplementedBy: ActionHandlerIds.JiraCreateIssue,
+            InputContract: "YAML payload with: title (required), body (optional), issuetype (optional, default Task), labels (optional, comma-separated), project (optional override — the jira:defaultProject config default applies).",
+            ValidationRules: "title must not be empty (capped at 255 chars); a project must resolve (payload override or config default).",
+            Safety: "Creates a REAL JIRA issue — the user reviews the proposal in Tab 5 before execution; credentials resolve through ISecretStore, never the config (§6.9); not-configured/auth-failed books a FAILED outcome, never a fake success. The issue description carries the eva-action:<requestId>/<actionId> marker, so an executor-retry duplicate is findable and mergeable by hand (documented double-create window — a create whose response was lost can create twice on retry)."),
 
         new(
             Name: "worklog.report",

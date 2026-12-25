@@ -55,11 +55,12 @@ public sealed class RequestCollectorService
     private readonly Dictionary<string, DateTimeOffset> _lastAttempt = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// Per-task-type UNAVAILABLE throttle (10E-b): when an adapter throws
-    /// <see cref="GraphCollectorUnavailableException"/> (M365 off / no sign-in /
-    /// consent lost — a state, not a bug), the warning is logged once per transition
-    /// into the state + at most once per hour per type — never at poll cadence (the
-    /// Teams type polls every 10 minutes; an unavailability must not spam 6×/hour).
+    /// Per-task-type UNAVAILABLE throttle (10E-b): when an adapter throws a
+    /// <see cref="CollectorUnavailableException"/> (M365 off / no sign-in / consent
+    /// lost; JIRA/GitLab credentials missing or refused — a state, not a bug), the
+    /// warning is logged once per transition into the state + at most once per hour
+    /// per type — never at poll cadence (the Teams type polls every 10 minutes; an
+    /// unavailability must not spam 6×/hour).
     /// A successful collect REMOVES the entry, so the next unavailability logs at
     /// once. Testable via the injected clock + a logger spy (10E-b task).
     /// </summary>
@@ -178,8 +179,10 @@ public sealed class RequestCollectorService
 
             if (!_registry.TryResolve(config.Adapter, out var adapter))
             {
-                // jira/gitlab land later — an unregistered adapter is a logged skip,
-                // never a crash; the rest keeps running (§6.10).
+                // N4 (Wave-7a fixes): manual/graph/jira/gitlab/worklog are ALL
+                // registered now — an unregistered adapter means a FUTURE or
+                // misspelled one: a logged skip, never a crash; the rest keeps
+                // running (§6.10).
                 _lastAttempt[taskType] = now;
                 _logger.LogWarning(
                     "collector: adapter '{Adapter}' not registered yet — task type '{TaskType}' " +
@@ -199,11 +202,13 @@ public sealed class RequestCollectorService
             {
                 throw;
             }
-            catch (GraphCollectorUnavailableException ex)
+            catch (CollectorUnavailableException ex)
             {
-                // 10E-b: "unavailable" (M365 off / no sign-in / consent lost) is a
-                // STATE, not a broken adapter — logged once per transition + hourly,
-                // never at poll cadence (the class doc's throttle discipline).
+                // "unavailable" (M365 off / no sign-in / consent lost; JIRA/GitLab
+                // credentials missing or refused) is a STATE, not a broken adapter —
+                // logged once per transition + hourly, never at poll cadence (the
+                // class doc's throttle discipline). Wave 7a: the shared base covers
+                // graph + jira + gitlab with ONE catch.
                 if (ShouldLogUnavailable(taskType, now))
                     _logger.LogWarning(ex,
                         "collector: adapter '{Adapter}' of '{TaskType}' unavailable — {Reason} " +

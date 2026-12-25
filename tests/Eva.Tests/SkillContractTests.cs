@@ -200,7 +200,7 @@ public sealed class SkillContractTests
     {
         Assert.True(new SkillRecord("A", "", "", [], ActionHandlerIds.TodoCreate, "", "", "", "").HasResolvableImplementation);
         Assert.True(new SkillRecord("B", "", "", [], SkillRecord.NoActionImplementedBy, "", "", "", "").HasResolvableImplementation);
-        Assert.False(new SkillRecord("C", "", "", [], "jira.create_issue", "", "", "", "").HasResolvableImplementation); // not registered yet (Phase 11)
+        Assert.True(new SkillRecord("C", "", "", [], ActionHandlerIds.JiraCreateIssue, "", "", "", "").HasResolvableImplementation); // Wave 7a: registered
         Assert.False(new SkillRecord("D", "", "", [], "nonsense", "", "", "", "").HasResolvableImplementation);
     }
 
@@ -225,9 +225,9 @@ public sealed class SkillContractTests
     // -- the v1 defaults (§6.8 handler table = the v1 skill implementations) ---------------
 
     [Fact]
-    public void SkillDefaults_AreTheElevenContracts_WithRegisteredHandlerIds()
+    public void SkillDefaults_AreTheTwelveContracts_WithRegisteredHandlerIds()
     {
-        Assert.Equal(11, SkillDefaults.All.Count);
+        Assert.Equal(12, SkillDefaults.All.Count);
 
         var names = SkillDefaults.All.Select(s => s.Name).ToList();
         Assert.Contains("todo.create", names);
@@ -237,9 +237,10 @@ public sealed class SkillContractTests
         Assert.Contains("url.open", names);
         Assert.Contains("mail.draft", names);
         Assert.Contains("teams.draft", names);
-        Assert.Contains("jira.tempo.submit", names); // Wave 6 (§16 row 1092)
-        Assert.Contains("worklog.report", names);    // Wave 6 (§16 row 1092)
-        Assert.Contains("todo.document", names);     // Wave 6 (ToBeDocumented manual intake)
+        Assert.Contains("jira.tempo.submit", names);  // Wave 6 (§16 row 1092)
+        Assert.Contains("worklog.report", names);     // Wave 6 (§16 row 1092)
+        Assert.Contains("todo.document", names);      // Wave 6 (ToBeDocumented manual intake)
+        Assert.Contains("jira.create_issue", names);  // Wave 7a (§14.1 row 7)
         Assert.Contains(SkillRecord.NoActionName, names);
 
         // The Wave-6 contracts are task-type SCOPED (the proposal gate never matches

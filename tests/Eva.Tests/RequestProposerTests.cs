@@ -308,8 +308,10 @@ public sealed class RequestProposerTests : IDisposable
     [Fact]
     public async Task UnknownImplementedBy_IsARetryFailure_NeverPersisted()
     {
-        // A discovered skill whose implementedBy is NOT a registered handler (Phase 11
-        // territory) — the parser must reject the answer, the retry path accounts it.
+        // A discovered skill whose implementedBy is NOT a registered handler — the
+        // parser must reject the answer, the retry path accounts it. (Wave 7a note:
+        // jira.create_issue IS registered now — the unknown-handler example moved to
+        // a fictional id; the contract check itself is unchanged.)
         var rig2 = new RequestTestRig(llm: new RecordingLlmProvider
         {
             CompleteResponse = """{"actions":[{"skill":"RemoteJira","summary":"do it"}]}""",
@@ -324,7 +326,7 @@ public sealed class RequestProposerTests : IDisposable
                 purpose: create a JIRA issue remotely
                 whenToUse: never wired yet
                 taskTypes: [Mails]
-                implementedBy: jira.create_issue
+                implementedBy: fictional.create_issue
                 ---
                 """, "skills: RemoteJira");
             var proposer = new RequestProposerService(

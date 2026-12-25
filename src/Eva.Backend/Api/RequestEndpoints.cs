@@ -417,7 +417,27 @@ public static class RequestEndpoints
         new(row.Id, row.TaskType, row.ExternalId, row.Status, row.Priority, row.Subject,
             row.CreatedAt, row.UpdatedAt, row.SourceRef,
             (actions ?? []).Select(a => new RequestActionSummaryDto(
-                a.Id, a.Skill, a.Status, a.Summary, a.ApprovedAt, a.ExecutedAt)).ToList());
+                a.Id, a.Skill, a.Status, a.Summary, a.ApprovedAt, a.ExecutedAt)).ToList(),
+            ParseViewMarker(row.Body));
+
+    /// <summary>
+    /// Wave 7a (the 7b saved-view-chips seam): the matched saved-view identity of a
+    /// jira/gitlab item. The adapters put a first-line <c>Views: &lt;key1&gt;,
+    /// &lt;key2&gt;</c> marker in the item body (line 1 survives the body truncation
+    /// caps); this is a PURE projection of the cached body — no service rewrite.
+    /// Null for every other task type (their bodies carry no marker).
+    /// </summary>
+    private static string? ParseViewMarker(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+        var firstLine = body.Split('\n')[0].Trim();
+        const string marker = "Views:";
+        if (!firstLine.StartsWith(marker, StringComparison.Ordinal))
+            return null;
+        var views = firstLine[marker.Length..].Trim();
+        return views.Length > 0 ? views : null;
+    }
 
     private static object ToStateDto(RequestRecord record) => new
     {

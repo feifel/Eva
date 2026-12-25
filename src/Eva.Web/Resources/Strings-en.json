@@ -67,6 +67,7 @@
   "request.gitlabViewOldMrs": "Old unmerged merge requests",
   "request.gitlabViewOldBranches": "Old unmerged branches",
   "request.viewHint": "Saved views activate once the adapter is configured.",
+  "request.viewChipHint": "Filter the list to the items matched by this saved view. Click the active chip again to show all items.",
   "request.stateFilter": "State filter",
   "request.metadataEmpty": "metadata.json does not exist yet.",
   "request.proposalEmpty": "No proposal.md yet — the request has not been proposed.",

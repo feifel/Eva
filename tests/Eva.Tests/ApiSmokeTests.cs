@@ -33,6 +33,40 @@ public sealed class ApiSmokeTests
     }
 
     [Fact]
+    public async Task List_ProjectsTheSavedViewIdentity_ForJiraItems()
+    {
+        // Wave 7a (the 7b saved-view-chips seam — additive projection): the list
+        // item's `view` field carries the matched saved-view identity of a jira item
+        // (the adapter's body first line `Views: <keys>`), null without the marker.
+        // NEUTRAL task type on purpose: the shared "eva-api" vault must stay untouched
+        // for the backlog-owned tiles (mail/teams/jira_new/roadmap_ready) — a
+        // JiraTickets/Mails probe here would race State_ReturnsPipelineBacklogCounters.
+        var create = await _client.PostAsJsonAsync("/api/requests", new
+        {
+            taskType = "ViewProjectionProbe",
+            subject = "Veracode scan findings",
+            body = "Views: veracode-open, mp-unassigned\n\nThe scan flagged three findings.",
+        });
+        Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+
+        var list = await _client.GetFromJsonAsync<List<RequestDto>>("/api/requests?taskType=ViewProjectionProbe");
+        var item = Assert.Single(list!);
+        Assert.Equal("veracode-open, mp-unassigned", item.View);
+
+        // A body WITHOUT the Views marker projects null (the marker is task-type
+        // agnostic — any request carrying it is projected).
+        var plain = await _client.PostAsJsonAsync("/api/requests", new
+        {
+            taskType = "ViewProjectionProbe",
+            subject = "Quarterly review",
+            body = "Just a body without any marker.",
+        });
+        Assert.Equal(HttpStatusCode.Created, plain.StatusCode);
+        var all = await _client.GetFromJsonAsync<List<RequestDto>>("/api/requests?taskType=ViewProjectionProbe");
+        Assert.Null(Assert.Single(all!, r => r.Subject == "Quarterly review").View);
+    }
+
+    [Fact]
     public async Task State_ReturnsPipelineBacklogCountersAndEmptyTemplateSlot()
     {
         // Counters are refreshed by the scheduler on startup; give it a moment.
@@ -47,29 +81,45 @@ public sealed class ApiSmokeTests
 
         Assert.NotNull(state);
 
-        // Phase 10E-c (§5.6/§16): mail/teams are PIPELINE BACKLOG counts — the number
-        // of top-level *.ptr pointers in the factory vault's 01-Requests folders
-        // (RequestBacklogCounterService is their single writer; the M365 unread counters
-        // and their mocks are deregistered). No test in the collection creates
-        // Mails/Teams requests through the API, so the backlog is empty — the expected
-        // value is DERIVED from the vault so the assertion stays honest regardless.
-        var byId = state!.Counters.ToDictionary(c => c.Id);
-        Assert.Equal(CountBacklogPointers("Mails"), byId["mail"].Value);
-        Assert.Equal(CountBacklogPointers("Teams"), byId["teams"].Value);
+        // Phase 10E-c (§5.6/§16): mail/teams/jira_new/roadmap_ready are PIPELINE
+        // BACKLOG counts — the number of top-level *.ptr pointers in the factory
+        // vault's 01-Requests folders (RequestBacklogCounterService is their single
+        // writer; the M365 mock counters AND the Wave-7a JIRA mock providers are
+        // deregistered). The refresh is EVENT-DRIVEN, so the assertion is CONVERGENT:
+        // poll until each tile equals the vault-derived count (the harness's
+        // counter-backlog pattern) — order-independent against the rest of the
+        // collection, honest whatever the backlog happens to be.
+        var tiles = new (string Tile, string TaskType)[]
+        {
+            ("mail", "Mails"),
+            ("teams", "Teams"),
+            ("jira_new", "JiraTickets"),     // Wave 7a (§14.1 row 7)
+            ("roadmap_ready", "RoadmapReady"), // Wave 7a (§14.1 row 7)
+        };
+        StateSnapshotDto converged = state!;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            converged = state!;
+            var ids = converged.Counters.ToDictionary(c => c.Id);
+            if (tiles.All(t => ids.TryGetValue(t.Tile, out var c) && c.Value == CountBacklogPointers(t.TaskType)))
+                break;
+            await Task.Delay(100);
+            state = await _client.GetFromJsonAsync<StateSnapshotDto>("/api/state");
+        }
 
-        // jira_new/roadmap_ready stay provider-driven (mock-bar values, Phase 11).
-        Assert.Equal(2, byId["jira_new"].Value);
-        Assert.Equal(4, byId["roadmap_ready"].Value);
-        Assert.All(state.Counters, c => Assert.False(c.Stale));
+        var byId = converged.Counters.ToDictionary(c => c.Id);
+        foreach (var (tile, taskType) in tiles)
+            Assert.Equal(CountBacklogPointers(taskType), byId[tile]!.Value);
+        Assert.All(converged.Counters, c => Assert.False(c.Stale));
 
         // Wave 2b: the template system is REMOVED (§5.3 retired) — the snapshot slot
         // stays for client deserialization but is always empty.
-        Assert.Empty(state.Templates);
+        Assert.Empty(converged.Templates);
 
         // Wave 2b: the Phase-4/5 recording toggles are RETIRED — both flags are
         // honestly always false (the worklog pipeline is interim always-on, §5.4).
-        Assert.False(state.Recording.ScreenRecording);
-        Assert.False(state.Recording.AudioRecording);
+        Assert.False(converged.Recording.ScreenRecording);
+        Assert.False(converged.Recording.AudioRecording);
     }
 
     /// <summary>The backlog of a task type in the factory vault — the SAME shape the

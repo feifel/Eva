@@ -24,7 +24,7 @@
 //
 // Requires: playwright (repo node_modules) with a chromium browser installed.
 import { chromium } from 'playwright';
-import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { execSync } from 'node:child_process';
 import path from 'node:path';
 
@@ -485,18 +485,23 @@ try {
 //    requests/<Type>/config.json seeds — stable canned externalIds, attachment
 //    round-trip into the data folder (§6.10). Dedup/re-report is covered in xUnit
 //    (the 60-min due gate cannot re-fire inside a harness run). --------------------
+
+// Shared request-list pollers (collector-e2e / gitlab-collector-e2e / the Wave-7a
+// extensibility proof): poll the API list until non-empty (the collector's first
+// scan fires seconds after startup; a loaded machine gets the generous budget).
+const pollList = async (taskType, tries = 60) => {
+    for (let i = 0; i < tries; i++) {
+        const list = await getJson(`/api/requests?taskType=${taskType}&limit=50`);
+        if (Array.isArray(list) && list.length) return list;
+        await sleep(500);
+    }
+    return [];
+};
+const byExt = (list, ext) => (list || []).find((r) => r.externalId === ext);
+
 try {
     const problems = [];
-    const pollList = async (taskType, tries = 60) => {
-        for (let i = 0; i < tries; i++) {
-            const list = await getJson(`/api/requests?taskType=${taskType}&limit=50`);
-            if (Array.isArray(list) && list.length) return list;
-            await sleep(500);
-        }
-        return [];
-    };
     const mails = await pollList('Mails');
-    const byExt = (list, ext) => (list || []).find((r) => r.externalId === ext);
     const mailIds = [
         'graph:inbox:msg-1001', 'graph:inbox:msg-1002', 'graph:inbox:msg-1003',
     ];
@@ -537,6 +542,211 @@ try {
     record('collector-e2e', false, err.message);
 }
 
+// -- gitlab-collector-e2e (Wave 7a §14.1 row 7): the config-driven GitLab collector
+//    (fake adapter, REQUESTS__COLLECTORS__GITLABFAKE__ENABLED=true + the run.sh
+//    pre-seeded fake/proj project — the product seed ships an EMPTY project list,
+//    the due gate only allows the startup poll inside a harness run) files the stale
+//    MR + stale branch with STABLE externalIds; the fresh canned MR/branch are
+//    dropped by the adapter's client-side staleness filter. -------------------------
+try {
+    const problems = [];
+    // Convergent: the two items commit SEQUENTIALLY (one vault commit each) — a bare
+    // non-empty poll can catch the intermediate state (1 of 2). Wait until both
+    // externalIds are present (or the budget expires), then assert.
+    let gitlab = await pollList('GitLab', 90);
+    for (let i = 0; i < 30; i++) {
+        const hasMr = gitlab.some((r) => r.externalId === 'gitlab:mr:fake/proj:7');
+        const hasBranch = gitlab.some((r) => r.externalId === 'gitlab:branch:fake/proj:feature/old-thing');
+        if (hasMr && hasBranch) break;
+        await sleep(500);
+        gitlab = await getJson('/api/requests?taskType=GitLab&limit=50') ?? [];
+    }
+    const mr = byExt(gitlab, 'gitlab:mr:fake/proj:7');
+    const branch = byExt(gitlab, 'gitlab:branch:fake/proj:feature/old-thing');
+    if (!mr) problems.push('no GitLab request with the stale-MR externalId gitlab:mr:fake/proj:7 (collector did not file)');
+    if (!branch) problems.push('no GitLab request with the stale-branch externalId');
+    for (const hit of [mr, branch].filter(Boolean)) {
+        if (!['requested', 'proposed'].includes(hit.status)) {
+            problems.push(`${hit.externalId} status=${JSON.stringify(hit.status)} (expected requested|proposed)`);
+        }
+    }
+    // The fresh canned MR (iid 8, dated 2099) must NEVER file — the client-side
+    // staleness filter is the proof (the fake ignores created_before).
+    if (byExt(gitlab, 'gitlab:mr:fake/proj:8')) problems.push('the FRESH MR filed anyway (staleness filter broken)');
+    // request.md carries the Views marker (the 7b saved-view-chips seam) + the
+    // canned facts — read straight from the data folder.
+    const mdOf = async (hit) => {
+        const [y, m, d, seq] = hit.id.split('-');
+        return readFileSync(path.join(vaultDir, 'requests', 'GitLab', 'Data', y, m, d, seq, 'request.md'), 'utf8');
+    };
+    if (mr) {
+        try {
+            const md = await mdOf(mr);
+            if (!md.includes('Views: old-mrs')) problems.push('MR request.md lacks the "Views: old-mrs" marker');
+            if (!md.includes('Refactor the export pipeline')) problems.push('MR request.md lacks the canned title');
+        } catch (e) { problems.push(`GitLab MR data folder unreadable: ${e.message}`); }
+    }
+    if (branch) {
+        try {
+            const md = await mdOf(branch);
+            if (!md.includes('Views: old-branches')) problems.push('branch request.md lacks the "Views: old-branches" marker');
+        } catch (e) { problems.push(`GitLab branch data folder unreadable: ${e.message}`); }
+    }
+    record('gitlab-collector-e2e', problems.length === 0, problems.length === 0
+        ? `gitlab-fake collector filed the stale MR (!7) + stale branch (feature/old-thing) with stable externalIds; fresh MR/branch filtered; Views markers + canned facts in request.md`
+        : problems.join('; '));
+} catch (err) {
+    record('gitlab-collector-e2e', false, err.message);
+}
+
+// -- jira-extensibility (Wave 7a §14.1 row 7 DoD): a NEW task type built from ONLY
+//    a config.json + a Skill.md dropped into the vault — no code, no recompile —
+//    gets collected (jiraFake adapter) and PROPOSED by the running proposer loop.
+//    The write is mid-run on purpose: a NEW task type has no due-gate history, so
+//    the first collector scan after the write files it immediately. ----------------
+try {
+    const problems = [];
+    const cfgDir = path.join(vaultDir, 'requests', 'MyJiraView');
+    const skillDir = path.join(vaultDir, 'skills', 'QaProbeView');
+    mkdirSync(cfgDir, { recursive: true });
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({
+        taskType: 'MyJiraView',
+        adapter: 'jira',
+        pollIntervalMinutes: 1,
+        settings: { 'view.qa': 'project = MP AND labels = Veracode' },
+    }, null, 2) + '\n');
+    writeFileSync(path.join(skillDir, 'Skill.md'), [
+        '---',
+        'name: QaProbeView',
+        'purpose: "QA probe skill — the Wave-7a extensibility proof"',
+        'whenToUse: "never in production"',
+        'taskTypes: [MyJiraView]',
+        'implementedBy: "none"',
+        '---',
+        '',
+        '# Skill: QaProbeView',
+        '',
+        '## Input contract',
+        'none',
+        '',
+        '## Validation rules',
+        'none',
+        '',
+        '## Safety',
+        'no side effects (implementedBy none)',
+        '',
+    ].join('\n'));
+
+    // Convergent: the two items commit SEQUENTIALLY — wait until both landed.
+    let list = await pollList('MyJiraView', 90);
+    for (let i = 0; i < 30 && list.length !== 2; i++) {
+        await sleep(500);
+        list = await getJson('/api/requests?taskType=MyJiraView&limit=50') ?? [];
+    }
+    if (list.length !== 2) problems.push(`expected the 2 canned jira items (EVA-101/EVA-102), got ${list.length}`);
+    for (const ext of ['jira:EVA-101', 'jira:EVA-102']) {
+        if (!byExt(list, ext)) problems.push(`no MyJiraView request with ${ext}`);
+    }
+    // The proposer loop (3 s scan) moves the pointers 01 → 02: the MockProvider
+    // answers the proposal prompt with a contract-valid proposal — no model, §13.
+    let proposed = false;
+    for (let i = 0; i < 60 && !proposed; i++) {
+        const cur = await getJson('/api/requests?taskType=MyJiraView&limit=50');
+        if (Array.isArray(cur) && cur.length === 2 && cur.every((r) => r.status === 'proposed')) {
+            proposed = true;
+            break;
+        }
+        await sleep(500);
+    }
+    if (!proposed) problems.push('the proposer loop never moved MyJiraView 01 → 02 (proposal missing)');
+    // The 02 pointers are the durable proof.
+    try {
+        const ptrDir = path.join(vaultDir, 'requests', 'MyJiraView', 'Workflow', '02-AiActionProposals');
+        const ptrs = readdirSync(ptrDir).filter((f) => f.endsWith('.ptr'));
+        if (ptrs.length !== 2) problems.push(`02-AiActionProposals holds ${ptrs.length} pointer(s), expected 2`);
+    } catch (e) { problems.push(`MyJiraView 02 folder unreadable: ${e.message}`); }
+    record('jira-extensibility', problems.length === 0, problems.length === 0
+        ? `NEW task type from config.json + Skill.md ONLY → jiraFake collected 2 items → proposer loop proposed both (01 → 02 pointers durable) — the §14.1 row 7 extensibility DoD`
+        : problems.join('; '));
+} catch (err) {
+    record('jira-extensibility', false, err.message);
+}
+
+// -- jira-create-issue-e2e (Wave 7a §6.8/§14.1 row 7): the jira.create_issue handler
+//    end-to-end through the REAL pipeline — manual intake → proposal → approve →
+//    executor → fake JIRA → the created issue key in the action outcome.
+//    Real JIRA traffic verifies on Windows (§14.1 row 7); this proves the wiring.
+//    H1 (Wave-7a fixes, QA's FAIL): the product's proposer loop (3 s scan) races
+//    this check's explicit propose seam — when the loop wins, the seam correctly
+//    409s, but the loop's MockProvider proposal carries an EMPTY payload (by
+//    design). Deterministic resolution: TOLERATE the 409 and REFINE action-01
+//    with the QA payload (the refine seam — proven in wiki-draft-refine), so the
+//    payload is controlled in EITHER branch. (The reviewer's alternative — gating
+//    the proposer loop for the check's window — is NOT viable: the loop is
+//    process-global and requests-lifecycle + jira-extensibility depend on it.) --
+try {
+    const problems = [];
+    let proposedBy = 'seam'; // which proposal branch won the race (record() message)
+    const intake = await postJson('/api/requests', {
+        taskType: 'JiraTickets',
+        subject: `${unique} create_issue proof`,
+        body: 'Harness proof for the jira.create_issue handler.',
+    });
+    if (intake.code !== 201 || !intake.body?.id) {
+        problems.push(`intake → HTTP ${intake.code} ${JSON.stringify(intake.body)?.slice(0, 120)}`);
+    } else {
+        const reqId = intake.body.id;
+        const qaPayload = [
+            'title: "QA probe: jira.create_issue end-to-end"',
+            'body: "Filed by the Wave-7a harness proof."',
+            'issuetype: Task',
+            'labels: qa-probe, wave7a',
+        ].join('\n');
+        let proposed = false;
+        const propose = await sendJson('POST', `/api/requests/JiraTickets/${reqId}/propose`, {
+            actions: [{ skill: 'jira.create_issue', summary: 'Create the QA probe issue', payload: qaPayload }],
+        });
+        if (propose.code === 200) {
+            proposed = true; // the seam won the race — its proposal is in
+        } else if (propose.code === 409) {
+            // The proposer loop beat us to it — REFINE action-01 with the QA payload
+            // (the loop's mock payload is empty by design; refine makes it controlled).
+            const refine = await sendJson(
+                'PATCH', `/api/requests/JiraTickets/${reqId}/actions/action-01`,
+                { summary: 'Create the QA probe issue', payload: qaPayload });
+            if (refine.code !== 200) {
+                problems.push(`propose 409 (loop won) + refine fallback → HTTP ${refine.code} ${JSON.stringify(refine.json)?.slice(0, 120)}`);
+            } else {
+                proposed = true;
+                proposedBy = 'loop+refine';
+            }
+        } else {
+            problems.push(`propose → HTTP ${propose.code} ${JSON.stringify(propose.json)?.slice(0, 120)}`);
+        }
+
+        if (proposed) {
+            const approve = await sendJson('POST', `/api/requests/JiraTickets/${reqId}/approve`, { actions: ['action-01'] });
+            if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
+            const done = await pollRequestStatus('JiraTickets', reqId, ['completed', 'failed']);
+            if (!done) problems.push('request never reached a terminal state (executor loop)');
+            else {
+                if (done.status !== 'completed') problems.push(`final status '${done.status}' (expected completed)`);
+                const a1 = (done.actions || []).find((a) => a.id === 'action-01');
+                if (a1?.status !== 'executed') problems.push(`action-01 status '${a1?.status}' (expected executed)`);
+                else if (!(a1.result ?? '').includes('EVAFAKE-1')) {
+                    problems.push(`action-01 result '${(a1.result ?? '').slice(0, 120)}' lacks the created issue key (EVAFAKE-1)`);
+                }
+            }
+        }
+    }
+    record('jira-create-issue-e2e', problems.length === 0, problems.length === 0
+        ? `manual intake → proposal (${proposedBy} branch — the proposer-loop race is tolerated via the refine fallback) → approve → executor → fake JIRA created EVAFAKE-1; the action outcome carries the issue key`
+        : problems.join('; '));
+} catch (err) {
+    record('jira-create-issue-e2e', false, err.message);
+}
+
 // -- counter-backlog (Phase 10E-c, §5.6): the mail/teams tiles count the 01-Requests
 //    backlog — API value must equal the top-level .ptr count in the vault (event-driven
 //    refresh converges; the proposer may move pointers meanwhile, so the comparison
@@ -549,37 +759,51 @@ try {
     };
     let consistent = false;
     let detail = '';
+    // Wave 7a: jira_new/roadmap_ready JOINED the backlog-owned tiles (the JIRA mock
+    // providers retired) — all four tiles are compared against the vault.
+    const tiles2check = [
+        { tile: 'mail', taskType: 'Mails' },
+        { tile: 'teams', taskType: 'Teams' },
+        { tile: 'jira_new', taskType: 'JiraTickets' },
+        { tile: 'roadmap_ready', taskType: 'RoadmapReady' },
+    ];
     for (let i = 0; i < 40 && !consistent; i++) {
         const state = await getJson('/api/state');
         const tiles = Object.fromEntries((state?.counters || []).map((c) => [c.id, c]));
-        const mailVault = countPtrs('Mails');
-        const teamsVault = countPtrs('Teams');
-        const mailApi = tiles.mail?.value;
-        const teamsApi = tiles.teams?.value;
-        detail = `api mail=${JSON.stringify(mailApi)}/teams=${JSON.stringify(teamsApi)} vs vault ${mailVault}/${teamsVault}`;
-        if (mailApi === mailVault && teamsApi === teamsVault && !tiles.mail?.stale && !tiles.teams?.stale) {
+        const parts = [];
+        let allMatch = true;
+        for (const { tile, taskType } of tiles2check) {
+            const vaultCount = countPtrs(taskType);
+            const apiValue = tiles[tile]?.value;
+            parts.push(`${tile}=${JSON.stringify(apiValue)}/${vaultCount}`);
+            if (apiValue !== vaultCount || tiles[tile]?.stale) allMatch = false;
+        }
+        detail = parts.join(' ');
+        if (allMatch) {
             consistent = true;
             break;
         }
         await sleep(500);
     }
     record('counter-backlog', consistent, consistent
-        ? `mail/teams tiles = 01-Requests backlog (${detail}); event-driven cache refresh consistent with the vault`
+        ? `mail/teams/jira_new/roadmap_ready tiles = 01-Requests backlog (${detail}); event-driven cache refresh consistent with the vault`
         : `tiles never matched the vault backlog: ${detail}`);
 } catch (err) {
     record('counter-backlog', false, err.message);
 }
 
-// -- worklog-submission-e2e (Wave 6, §6.10/§16 row 1092): the built-in daily
-//    collector — a seeded manual worklog entry (+ Jira ticket) → the e2e-gated
-//    collect seam (force bypasses the hour gate, time-of-day independent) →
-//    born-proposed request (02 pointer, FIXED sequence 00000, request.md = the
+// -- worklog-submission-e2e (Wave 6, §6.10/§16 row 1092; Wave 7a flip): the
+//    built-in daily collector — seeded manual worklog entry (+ Jira ticket) → the
+//    e2e-gated collect seam (force bypasses the hour gate, time-of-day independent)
+//    → born-proposed request (02 pointer, FIXED sequence 00000, request.md = the
 //    day's worklog, proposal.md = the AI cleanup, the two deterministic actions)
-//    → approve BOTH → action-01 books the honest Wave-7 failure (5 attempts,
-//    ~15 s backoff — the poll budget covers it), action-02 creates a REAL wiki
-//    entry; ≥1 failed finalizes the request 'failed' (SPECS2 §7.3). The loop
-//    itself is disabled in the harness (requests__worklogSubmission__enabled=
-//    false) so the seam drives it deterministically; the loop is xUnit-covered.
+//    → approve BOTH → Wave 7a: action-01 books the REAL Tempo submission through
+//    the jiraFake seam (the run.sh pre-seeded CLOSED timed entry carries EVA-4711 —
+//    POST /api/worklog entries stay open with honest zero duration and are skipped;
+//    the no-fake honest failure path stays xUnit-covered), action-02 creates a REAL
+//    wiki entry; both succeed → the request finalizes 'completed'. The loop itself
+//    is disabled in the harness (requests__worklogSubmission__enabled=false) so the
+//    seam drives it deterministically; the loop is xUnit-covered.
 //    Same-day dedup re-proven with a second collect call. -----------------------
 try {
     const problems = [];
@@ -630,20 +854,25 @@ try {
         const again = await sendJson('POST', '/api/requests/worklog-submission/collect', { force: true });
         if (again.json?.reason !== 'already-collected') problems.push(`second collect → reason '${again.json?.reason}' (expected already-collected)`);
 
-        // 6. Approve BOTH actions in ONE subset approve — action-01 books the honest
-        //    Wave-7 failure, action-02 creates the REAL wiki entry.
+        // 6. Approve BOTH actions in ONE subset approve — Wave 7a: action-01 books
+        //    the REAL Tempo submission through the jiraFake seam (the pre-seeded
+        //    CLOSED timed entry carries EVA-4711; the open POSTed entry contributes
+        //    honest zero duration inside the same ticket group), action-02 creates
+        //    the REAL wiki entry → the request finalizes 'completed'.
         const approve = await sendJson('POST', `/api/requests/WorkLogSubmission/${submittedId}/approve`, { actions: ['action-01', 'action-02'] });
         if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
         const done = await pollRequestStatus('WorkLogSubmission', submittedId, ['completed', 'failed']);
         if (!done) problems.push('request never reached a terminal state (executor loop)');
         else {
-            if (done.status !== 'failed') problems.push(`final status '${done.status}' (expected failed — action-01 is the honest Wave-7 stub)`);
+            if (done.status !== 'completed') problems.push(`final status '${done.status}' (expected completed — action-01 books the real Tempo submission via the fake seam)`);
             const a1 = (done.actions || []).find((a) => a.id === 'action-01');
             const a2 = (done.actions || []).find((a) => a.id === 'action-02');
-            if (a1?.status !== 'failed') problems.push(`action-01 status '${a1?.status}' (expected failed)`);
-            else if (!/Wave 7/.test(a1.result ?? '')) problems.push(`action-01 result '${(a1.result ?? '').slice(0, 90)}' lacks the Wave-7 message`);
+            if (a1?.status !== 'executed') problems.push(`action-01 status '${a1?.status}' (expected executed)`);
+            else if (!/Submitted 1 worklog\(s\) to Tempo/.test(a1.result ?? '') || !(a1.result ?? '').includes('EVA-4711')) {
+                problems.push(`action-01 result '${(a1.result ?? '').slice(0, 120)}' lacks the Tempo submission outcome (Submitted 1 worklog(s) to Tempo … EVA-4711)`);
+            }
             if (a2?.status !== 'executed') problems.push(`action-02 status '${a2?.status}' (expected executed)`);
-            else if (!/Wiki report created/.test(a2.result ?? '')) problems.push(`action-02 result '${(a2.result ?? '').slice(0, 90)}' lacks the wiki outcome`);
+            else if (!/Wiki report created/.test(a2.result ?? '')) problems.push(`action-02 result '${(a2.result ?? '').slice(0, 120)}' lacks the wiki outcome`);
         }
 
         // 7. The wiki entry is REAL: listed via the API, titled for the day.
@@ -656,7 +885,7 @@ try {
         if (!wikiFound) problems.push(`no wiki entry titled "Worklog ${day}" (action-02 target wiki)`);
     }
     record('worklog-submission-e2e', problems.length === 0, problems.length === 0
-        ? `manual entry (+EVA-4711) → collect seam (force) → born-proposed WorkLogSubmission/${submittedId} (02 pointer, 00000, request.md entry+ticket, proposal.md, 2 actions); dedup re-proven; approve both → action-01 honest Wave-7 failure + action-02 REAL wiki entry "Worklog ${day}"; request finalized failed`
+        ? `manual entry (+EVA-4711) → collect seam (force) → born-proposed WorkLogSubmission/${submittedId} (02 pointer, 00000, request.md entry+ticket, proposal.md, 2 actions); dedup re-proven; approve both → action-01 REAL Tempo submission via jiraFake (Submitted 1 worklog(s) … EVA-4711) + action-02 REAL wiki entry "Worklog ${day}"; request finalized completed`
         : problems.join('; '));
 } catch (err) {
     record('worklog-submission-e2e', false, err.message);
@@ -1334,8 +1563,8 @@ try {
         }
 
         // -- Wave 5b requests-ui (§5.5 Tab 1 ReviewApp): the subtab bar with NN
-        // backlog counts, the honest "not configured" states (Jira/GitLab), the
-        // per-file detail tabs of the completed lifecycle request (taskType General —
+        // backlog counts, the Wave-7a collected Jira/GitLab items, the per-file
+        // detail tabs of the completed lifecycle request (taskType General —
         // a DYNAMIC subtab) and the SSE-driven live refresh.
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
@@ -1359,20 +1588,149 @@ try {
             const counts = await page.locator('.request-panel .request-subtab-count').allTextContents();
             if (counts.some((c) => !/^\d+$/.test(c.trim()))) problems.push(`non-numeric subtab counts: ${JSON.stringify(counts)}`);
 
-            // honest "not configured" states — Jira (4 saved JQL views) + GitLab (2).
-            // waitForFunction, NOT a fixed read: the notconfigured pane is already
-            // on screen from the PREVIOUS subtab, so the DOM only changes once the
-            // Blazor re-render lands (a bare count() raced the old state).
+            // Wave 7a: the Jira/GitLab adapters LANDED (§14.1 row 7) — the subtabs
+            // render the collector's filed items (the fake seam proves the wiring):
+            // the Jira subtab carries the canned JQL-view issues, the GitLab subtab
+            // the stale MR + stale branch. (The Wave-5b not-configured pane with its
+            // placeholder view chips is SUPERSEDED — 7b renders the per-item
+            // saved-view chips from the RequestDto.view projection.)
             await page.locator('.request-panel .request-subtab', { hasText: 'Jira' }).first().click();
-            await page.waitForFunction(() => document.querySelectorAll('.request-panel .request-view-chip').length === 4,
-                undefined, { timeout: 10000 });
-            const jiraChips = await page.locator('.request-panel .request-view-chip').count();
-            if (jiraChips !== 4) problems.push(`Jira not-configured state shows ${jiraChips} saved-view chips (expected 4)`);
+            try {
+                await page.waitForSelector('.request-panel .request-row:has-text("Veracode scan findings")', { timeout: 10000 });
+            } catch {
+                problems.push('Jira subtab shows no collected item (Veracode scan findings — the jiraFake did not land in the UI)');
+            }
+            // H2 (Wave-7a fixes, QA): the collected JIRA items get their OWN shot —
+            // reviewers see the real surface, not just a selector pass.
+            try {
+                await page.screenshot({ path: path.join(outDirArg, 'jira-subtab-screenshot.png'), fullPage: true });
+                console.log('jira-subtab-screenshot.png captured');
+            } catch { /* the shot is evidence, not the assertion — the row wait above is */ }
+
+            // -- Wave 7b (§5.5 saved-view chips): the Jira/GitLab subtabs carry their
+            //    saved views as INTERACTIVE filter chips — click = filter the list to
+            //    the view's items, click the active chip again = deselect. The chip
+            //    keys are the collector's view identities; the matched identity rides
+            //    the list DTO's view field (the backend's first-line Views: marker
+            //    projection — comma-joined, ELEMENT-wise match on the client). -----
+            const chipWait = async (label, wantActive) => {
+                for (let i = 0; i < 40; i++) {
+                    const chip = page.locator('.request-panel .request-view-chip', { hasText: label });
+                    if (await chip.count() > 0 &&
+                        await chip.first().evaluate((el) => el.classList.contains('active')) === wantActive) {
+                        return true;
+                    }
+                    await sleep(250);
+                }
+                return false;
+            };
+            const rowTitles = async () => {
+                const titles = await page.locator('.request-panel .request-row .request-row-title').allTextContents();
+                return titles.map((t) => t.trim()).sort();
+            };
+            const viewsOf = (r) => String(r.view ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+            // Mirror of the row's title fallback (Subject ?? Id) — expected sets and
+            // rendered rows must compare EXACTLY.
+            const titleOf = (r) => String(r.subject ?? '').trim() !== '' ? String(r.subject).trim() : String(r.id ?? '').trim();
+
+            // Jira: the jiraFake serves the SAME canned page for every JQL, so the
+            // collector's cross-view merge files each issue carrying ALL FOUR view
+            // keys — the element-wise filter must render exactly the view-matching
+            // items (an equality/substring mis-wiring would render zero rows here).
+            try {
+                const jiraList = (await getJson('/api/requests?taskType=JiraTickets&limit=200')) ?? [];
+                const expectedOpen = jiraList.filter((r) => viewsOf(r).includes('veracode-open')).map(titleOf).sort();
+                if (expectedOpen.length === 0) {
+                    problems.push('API carries no JiraTickets item with the veracode-open view — the chip filter has nothing to prove');
+                }
+                const chipCount = await page.locator('.request-panel .request-view-chip').count();
+                if (chipCount !== 4) {
+                    problems.push(`Jira subtab renders ${chipCount} saved-view chips (expected the §5.5 four)`);
+                } else if (expectedOpen.length > 0) {
+                    const jiraChip = page.locator('.request-panel .request-view-chip', { hasText: 'Open Veracode tickets' }).first();
+                    await jiraChip.click();
+                    if (!await chipWait('Open Veracode tickets', true)) {
+                        problems.push('"Open Veracode tickets" chip did not become active after the click');
+                    }
+                    const filtered = await rowTitles();
+                    if (JSON.stringify(filtered) !== JSON.stringify(expectedOpen)) {
+                        problems.push(`veracode-open filter shows ${JSON.stringify(filtered)} — expected the view-matching items ${JSON.stringify(expectedOpen)}`);
+                    }
+                    // Click the active chip again → deselect: every Jira item renders.
+                    await jiraChip.click();
+                    if (!await chipWait('Open Veracode tickets', false)) {
+                        problems.push('"Open Veracode tickets" chip stayed active after the second click (deselect)');
+                    }
+                    const allTitles = await rowTitles();
+                    const wantAll = jiraList.map(titleOf).sort();
+                    if (JSON.stringify(allTitles) !== JSON.stringify(wantAll)) {
+                        problems.push(`after deselect the Jira list shows ${JSON.stringify(allTitles)} — expected all items ${JSON.stringify(wantAll)}`);
+                    }
+                }
+            } catch (err) {
+                problems.push(`jira view-chip check failed: ${err.message}`);
+            }
+
             await page.locator('.request-panel .request-subtab', { hasText: 'GitLab' }).first().click();
-            await page.waitForFunction(() => document.querySelectorAll('.request-panel .request-view-chip').length === 2,
-                undefined, { timeout: 10000 });
-            const gitlabChips = await page.locator('.request-panel .request-view-chip').count();
-            if (gitlabChips !== 2) problems.push(`GitLab not-configured state shows ${gitlabChips} saved-view chips (expected 2)`);
+            try {
+                await page.waitForSelector('.request-panel .request-row:has-text("Refactor the export pipeline")', { timeout: 10000 });
+            } catch {
+                problems.push('GitLab subtab shows no collected stale MR (Refactor the export pipeline — the gitlabFake did not land in the UI)');
+            }
+            // H2: the collected GitLab items get their OWN shot too.
+            try {
+                await page.screenshot({ path: path.join(outDirArg, 'gitlab-subtab-screenshot.png'), fullPage: true });
+                console.log('gitlab-subtab-screenshot.png captured');
+            } catch { /* evidence, not the assertion */ }
+
+            // GitLab: the chips filter DISCRIMINATELY — the fake files one stale MR
+            // (Views: old-mrs) + one stale branch (Views: old-branches), so each chip
+            // must show EXACTLY its own item and hide the other (the Jira subtab's
+            // armed filter must NOT leak across subtabs — it is task-type-gated).
+            try {
+                const glList = (await getJson('/api/requests?taskType=GitLab&limit=50')) ?? [];
+                const expectedMrs = glList.filter((r) => viewsOf(r).includes('old-mrs')).map(titleOf).sort();
+                const expectedBranches = glList.filter((r) => viewsOf(r).includes('old-branches')).map(titleOf).sort();
+                if (expectedMrs.length === 0 || expectedBranches.length === 0) {
+                    problems.push(`GitLab API carries no old-mrs/old-branches items (mrs=${JSON.stringify(expectedMrs)} branches=${JSON.stringify(expectedBranches)}) — the chip filter has nothing to prove`);
+                }
+                // Before any chip click BOTH items render (no leak from the Jira subtab).
+                const wantBoth = [...expectedMrs, ...expectedBranches].sort();
+                const unfiltered = await rowTitles();
+                if (JSON.stringify(unfiltered) !== JSON.stringify(wantBoth)) {
+                    problems.push(`GitLab subtab before chip clicks shows ${JSON.stringify(unfiltered)} — expected ${JSON.stringify(wantBoth)}`);
+                }
+                // "Old unmerged merge requests" → ONLY the stale MR renders.
+                await page.locator('.request-panel .request-view-chip', { hasText: 'Old unmerged merge requests' }).first().click();
+                if (!await chipWait('Old unmerged merge requests', true)) problems.push('old-mrs chip did not become active');
+                let shown = await rowTitles();
+                if (JSON.stringify(shown) !== JSON.stringify(expectedMrs)) {
+                    problems.push(`old-mrs filter shows ${JSON.stringify(shown)} — expected only ${JSON.stringify(expectedMrs)}`);
+                }
+                // H2: the ACTIVE chip state gets its own shot (the reviewer sees the
+                // filter affordance, not just a selector pass).
+                try {
+                    await page.screenshot({ path: path.join(outDirArg, 'gitlab-view-chip-active-screenshot.png'), fullPage: true });
+                    console.log('gitlab-view-chip-active-screenshot.png captured');
+                } catch { /* evidence, not the assertion */ }
+                // Switch to "Old unmerged branches" → ONLY the stale branch renders
+                // (chip-to-chip switch: the old-mrs arm must drop).
+                await page.locator('.request-panel .request-view-chip', { hasText: 'Old unmerged branches' }).first().click();
+                if (!await chipWait('Old unmerged branches', true)) problems.push('old-branches chip did not become active');
+                shown = await rowTitles();
+                if (JSON.stringify(shown) !== JSON.stringify(expectedBranches)) {
+                    problems.push(`old-branches filter shows ${JSON.stringify(shown)} — expected only ${JSON.stringify(expectedBranches)}`);
+                }
+                // Click the active chip again → deselect: both items render again.
+                await page.locator('.request-panel .request-view-chip', { hasText: 'Old unmerged branches' }).first().click();
+                if (!await chipWait('Old unmerged branches', false)) problems.push('old-branches chip stayed active after deselect');
+                shown = await rowTitles();
+                if (JSON.stringify(shown) !== JSON.stringify(wantBoth)) {
+                    problems.push(`after deselect the GitLab list shows ${JSON.stringify(shown)} — expected ${JSON.stringify(wantBoth)}`);
+                }
+            } catch (err) {
+                problems.push(`gitlab view-chip check failed: ${err.message}`);
+            }
 
             // the completed lifecycle request lives in the DYNAMIC "General" subtab —
             // per-file detail tabs + the durable log trail + the executed action.
@@ -1420,7 +1778,7 @@ try {
             await page.screenshot({ path: path.join(outDirArg, 'requests-screenshot.png'), fullPage: true });
             shots.requests = true;
             record('requests-ui', problems.length === 0, problems.length === 0
-                ? `Requests tab: 8 fixed subtabs with NN counts, Jira/GitLab honest not-configured states (4+2 view chips), General subtab → lifecycle detail with per-file tabs (metadata.json/request.md/action-01/log.jsonl), executed action + ok result + ${logEvents} log events, live row via SSE → requests-screenshot.png`
+                ? `Requests tab: 8 fixed subtabs with NN counts, Wave-7a collected Jira/GitLab items rendered in their subtabs (→ jira-subtab-screenshot.png + gitlab-subtab-screenshot.png), Wave-7b saved-view chips filter (Jira veracode-open click→API-matched set→deselect; GitLab old-mrs/old-branches discriminating filter→active shot→deselect, no cross-subtab leak), General subtab → lifecycle detail with per-file tabs (metadata.json/request.md/action-01/log.jsonl), executed action + ok result + ${logEvents} log events, live row via SSE → requests-screenshot.png`
                 : problems.join('; '));
         } catch (err) {
             record('requests-ui', false, err.message);

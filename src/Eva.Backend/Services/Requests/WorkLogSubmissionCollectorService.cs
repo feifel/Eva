@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Storage;
@@ -401,6 +403,12 @@ public sealed class WorkLogSubmissionCollectorService
                 tickets.Count > 0 ? Cap(string.Join(", ", tickets), 1024) : null),
             new KeyValuePair<string, string?>("unticketed",
                 unticketed > 0 ? unticketed.ToString(CultureInfo.InvariantCulture) : null),
+            // Wave 7a: the AUTHORITATIVE submission input for jira.tempo.submit —
+            // per-ticket groups with the per-entry durations (one Tempo worklog per
+            // ticket with the summed seconds; zero-duration tickets are skipped
+            // honestly by the handler). Bounded: at most MaxGroupedEntries entry
+            // details ride (a day's worklog realistically stays far below).
+            new KeyValuePair<string, string?>("groups", BuildGroupsJson(entries)),
             new KeyValuePair<string, string?>("entries", markdown),
         ]);
 
@@ -423,6 +431,97 @@ public sealed class WorkLogSubmissionCollectorService
                 $"Create the worklog report (target: {target})",
                 reportPayload),
         ];
+    }
+
+    /// <summary>
+    /// Wave 7a: the <c>groups</c> payload — a JSON array of per-ticket groups
+    /// <c>[{"ticket":"MP-1","entries":[{"startedAt","endedAt","seconds"}]}]</c>
+    /// (ticket order = first appearance; entries keep their worklog order). Seconds
+    /// come from the entry's started/ended stamps (unparseable/missing end → 0 —
+    /// the handler skips zero-duration tickets honestly).
+    ///
+    /// <para>Review M1 (Wave-7a fixes): bounded BYTES, not just entries.
+    /// Frontmatter.Quote doubles every <c>"</c> — ~500 entry details with their
+    /// quote-dense JSON land at ~62-63 KB quoted, and the recap loop only shrinks
+    /// the entries MARKDOWN, so a quote-heavy day could drive the audit trail to
+    /// empty (the payload builder then skips the blank value and the OLD handler
+    /// validation failed the action EVERY day). The groups now carry at most
+    /// <see cref="GroupsQuotedBudgetChars"/> QUOTED characters (a fixed share of
+    /// <see cref="RequestLimits.MaxPayloadLength"/>): the LAST entries are dropped
+    /// (they ride the markdown only) until the quoted size fits. The entry-count
+    /// bound <see cref="MaxGroupedEntries"/> still applies as the first cap.</para>
+    /// </summary>
+    internal const int MaxGroupedEntries = 500;
+
+    /// <summary>Review M1: the QUOTED groups budget — a fixed share of the 64 KB
+    /// payload cap (48 KB leaves room for day/tickets/unticketed/entries inside
+    /// <see cref="RequestLimits.MaxPayloadLength"/>).</summary>
+    internal const int GroupsQuotedBudgetChars = 48 * 1024;
+
+    internal static string BuildGroupsJson(IReadOnlyList<WorklogEntryRow> entries)
+    {
+        var ticketed = entries
+            .Where(e => !string.IsNullOrWhiteSpace(e.JiraTicket?.Trim()))
+            .ToList();
+        if (ticketed.Count == 0)
+            return "[]";
+
+        // Start at the documented entry cap, halve until the QUOTED size fits the
+        // byte budget (measure the QUOTED length — Frontmatter.Quote doubles the
+        // JSON's quotes, which dominate the size). Dropped entries ride the
+        // markdown only; the handler's groups validation is the honest backstop.
+        var entryBudget = Math.Min(MaxGroupedEntries, ticketed.Count);
+        while (true)
+        {
+            var json = BuildGroupsJsonCore(ticketed, entryBudget);
+            if (entryBudget == 0 ||
+                Frontmatter.Quote(json).Length <= GroupsQuotedBudgetChars)
+                return json;
+            entryBudget = Math.Max(0, entryBudget / 2);
+        }
+    }
+
+    private static string BuildGroupsJsonCore(
+        IReadOnlyList<WorklogEntryRow> ticketed, int entryBudget)
+    {
+        var groups = new List<JsonObject>();
+        var seen = 0;
+        foreach (var group in ticketed
+                     .GroupBy(e => e.JiraTicket!.Trim(), StringComparer.Ordinal))
+        {
+            var detail = new JsonArray();
+            foreach (var entry in group)
+            {
+                if (seen >= entryBudget)
+                    break;
+                seen++;
+                detail.Add(new JsonObject
+                {
+                    ["startedAt"] = entry.StartedAt,
+                    ["endedAt"] = entry.EndedAt, // null when the entry is still open
+                    ["seconds"] = DurationSeconds(entry.StartedAt, entry.EndedAt),
+                });
+            }
+            groups.Add(new JsonObject { ["ticket"] = group.Key, ["entries"] = detail });
+            if (seen >= entryBudget)
+                break; // bounded — the remaining entries ride the markdown only
+        }
+        return JsonSerializer.Serialize(groups);
+    }
+
+    /// <summary>Whole seconds between the entry's started/ended stamps (0 when either
+    /// is missing/unparseable or the span is negative — the honest zero the handler
+    /// skips).</summary>
+    private static long DurationSeconds(string startedAt, string? endedAt)
+    {
+        if (string.IsNullOrWhiteSpace(endedAt) ||
+            !DateTimeOffset.TryParse(startedAt, CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out var start) ||
+            !DateTimeOffset.TryParse(endedAt, CultureInfo.InvariantCulture,
+                    DateTimeStyles.RoundtripKind, out var end))
+            return 0;
+        var seconds = (long)(end - start).TotalSeconds;
+        return seconds > 0 ? seconds : 0;
     }
 
     // -- seen index (the §6.10 pattern, single key per pass) ------------------------------------

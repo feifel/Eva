@@ -269,7 +269,7 @@ public sealed class RequestCollectorTests : IDisposable
     {
         var seeder = new RequestCollectorConfigSeeder(_rig.Vault);
 
-        Assert.Equal(3, await seeder.SeedDefaultsAsync()); // Mails + Teams + WorkLogSubmission (Wave 6)
+        Assert.Equal(6, await seeder.SeedDefaultsAsync()); // Mails + Teams + WorkLogSubmission (Wave 6) + JiraTickets + RoadmapReady + GitLab (Wave 7a)
 
         var mails = await File.ReadAllTextAsync(
             _rig.Vault.Resolve("requests/Mails/config.json"));
@@ -314,13 +314,62 @@ public sealed class RequestCollectorTests : IDisposable
         Assert.Equal("18:00", wlConfig.Settings["hour"]);
         Assert.Equal("wiki", wlConfig.Settings["reportTarget"]);
         Assert.Equal("25", wlConfig.Settings["maxAttachmentMb"]);
+
+        // Wave 7a (§14.1 row 7): the JIRA seeds carry the four §5.5 saved views as a
+        // JSON-object STRING (the only structured shape TaskTypeConfig keeps) + the
+        // RoadmapReady example view; the GitLab seed starts with an EMPTY project list
+        // (the user fills it in). No secrets in any seed (§6.10/§9).
+        var jiraTickets = await File.ReadAllTextAsync(
+            _rig.Vault.Resolve("requests/JiraTickets/config.json"));
+        var jtConfig = TaskTypeConfig.TryParse(jiraTickets);
+        Assert.NotNull(jtConfig);
+        Assert.Equal("JiraTickets", jtConfig!.TaskType);
+        Assert.Equal("jira", jtConfig.Adapter);
+        Assert.Equal(60, jtConfig.PollIntervalMinutes);
+        var jtViews = JiraCollectorSettings.ParseViews(jtConfig.Settings, out var jtErr);
+        Assert.Null(jtErr);
+        Assert.Equal(4, jtViews.Count);
+        Assert.Equal(
+            "project = MP AND labels = Veracode AND statusCategory != \"Done\"",
+            jtViews["veracode-open"]);
+        Assert.Equal(
+            "project = MP AND assignee is EMPTY AND statusCategory != \"Done\"",
+            jtViews["mp-unassigned"]);
+        Assert.Equal(
+            "project = MP AND sprint in openSprints() AND \"Epic Link\" is EMPTY AND statusCategory != \"Done\"",
+            jtViews["sprint-no-epic"]);
+        Assert.Equal(
+            "project = MP AND issuetype = Blocker AND resolution = Unresolved",
+            jtViews["unresolved-blocker"]);
+
+        var roadmap = await File.ReadAllTextAsync(
+            _rig.Vault.Resolve("requests/RoadmapReady/config.json"));
+        var rmConfig = TaskTypeConfig.TryParse(roadmap);
+        Assert.NotNull(rmConfig);
+        Assert.Equal("RoadmapReady", rmConfig!.TaskType);
+        Assert.Equal("jira", rmConfig.Adapter);
+        Assert.Equal(120, rmConfig.PollIntervalMinutes);
+        var rmViews = JiraCollectorSettings.ParseViews(rmConfig.Settings, out var rmErr);
+        Assert.Null(rmErr);
+        Assert.Single(rmViews);
+
+        var gitlab = await File.ReadAllTextAsync(
+            _rig.Vault.Resolve("requests/GitLab/config.json"));
+        var glConfig = TaskTypeConfig.TryParse(gitlab);
+        Assert.NotNull(glConfig);
+        Assert.Equal("GitLab", glConfig!.TaskType);
+        Assert.Equal("gitlab", glConfig.Adapter);
+        Assert.Equal(120, glConfig.PollIntervalMinutes);
+        Assert.Equal("", glConfig.Settings["projects"]); // empty until the user fills it in
+        Assert.Equal("30", glConfig.Settings["ageDays"]);
+        Assert.DoesNotContain("token", gitlab, StringComparison.OrdinalIgnoreCase); // no secrets (§9)
     }
 
     [Fact]
     public async Task Seeder_IsIdempotent_AndNeverOverwritesUserEdits()
     {
         var seeder = new RequestCollectorConfigSeeder(_rig.Vault);
-        Assert.Equal(3, await seeder.SeedDefaultsAsync()); // Mails + Teams + WorkLogSubmission (Wave 6)
+        Assert.Equal(6, await seeder.SeedDefaultsAsync()); // Mails + Teams + WorkLogSubmission (Wave 6) + JiraTickets + RoadmapReady + GitLab (Wave 7a)
 
         // The user edits the Mails config (different adapter + interval + settings).
         var edited = """{"taskType": "Mails", "adapter": "manual", "pollIntervalMinutes": 5, "settings": {"folder": "Archive"}}""";

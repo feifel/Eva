@@ -34,6 +34,12 @@ public sealed record RequestWorkLogSubmissionCollectDto(bool? Force);
 /// <param name="SourceRef">The <c>metadata.json source.reference</c> value (Phase
 /// 10D-2a — additive; the 10D-2b bands group list items by their source object).
 /// Null for manual intake without an externalId-derived reference.</param>
+/// <param name="View">Wave 7a (the 7b saved-view-chips seam — ADDITIVE, last
+/// position so existing positional constructors stay valid): the matched saved-view
+/// identity of a jira/gitlab item — comma-joined view keys (the adapter's body
+/// carries a first-line <c>Views: &lt;key1&gt;, &lt;key2&gt;</c> marker; the parse
+/// is a pure projection of the cached body). Null for every other task type —
+/// 7b renders the chips only when it is present.</param>
 public sealed record RequestDto(
     string Id,
     string TaskType,
@@ -44,7 +50,8 @@ public sealed record RequestDto(
     string? CreatedAt,
     string? UpdatedAt,
     string? SourceRef,
-    IReadOnlyList<RequestActionSummaryDto> Actions);
+    IReadOnlyList<RequestActionSummaryDto> Actions,
+    string? View = null);
 
 /// <summary>Action summary embedded in the list view.</summary>
 public sealed record RequestActionSummaryDto(

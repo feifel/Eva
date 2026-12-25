@@ -1231,6 +1231,29 @@ public sealed record RequestOptions
     public bool GraphFakeEnabled { get; init; }
 
     /// <summary>
+    /// Config-gated JIRA/Tempo fake for the collectors + action handlers (Wave-7a,
+    /// §13 E2E-gate discipline like <c>graphFake</c>): when true, the <c>jira</c>
+    /// collector, the <c>jira.create_issue</c> handler and the Tempo submission are
+    /// constructed with deterministic canned answers (fake secret store + fake
+    /// <see cref="System.Net.Http.HttpMessageHandler"/>) instead of the real
+    /// <see cref="Eva.Backend.Services.Jira.JiraClient"/>/<see cref="Eva.Backend.Services.Jira.TempoClient"/> —
+    /// the QA harness and API tests drive the whole path without JIRA credentials or
+    /// network. Config key: <c>requests:collectors:jiraFake:enabled</c>. DEFAULT
+    /// FALSE — production config never enables it; real JIRA/Tempo traffic verifies
+    /// on Windows (§14.1 row 7).
+    /// </summary>
+    public bool JiraFakeEnabled { get; init; }
+
+    /// <summary>
+    /// Config-gated GitLab fake for the collector (Wave-7a, same discipline as
+    /// <see cref="GraphFakeEnabled"/>/<see cref="JiraFakeEnabled"/>): when true, the
+    /// <c>gitlab</c> collector is constructed with a deterministic canned-data fake
+    /// instead of the real client + credential store. Config key:
+    /// <c>requests:collectors:gitlabFake:enabled</c>. DEFAULT FALSE.
+    /// </summary>
+    public bool GitLabFakeEnabled { get; init; }
+
+    /// <summary>
     /// Backlog counter safety-net tick (<c>requests:backlogScanSeconds</c>, default 60,
     /// clamped 1..3600 by the service) — §5.6/Phase 10E-c: the mail/teams tiles count
     /// the <c>01-Requests</c> pointers; the PRIMARY trigger is event-driven (every
@@ -1312,6 +1335,13 @@ public sealed record RequestOptions
         // enables it (default off; the production adapter never fakes).
         if (bool.TryParse(configuration["requests:collectors:graphFake:enabled"], out var graphFake) && graphFake)
             options = options with { GraphFakeEnabled = true };
+
+        // Wave-7a: the JIRA/Tempo + GitLab fakes — same explicit-"true" discipline.
+        if (bool.TryParse(configuration["requests:collectors:jiraFake:enabled"], out var jiraFake) && jiraFake)
+            options = options with { JiraFakeEnabled = true };
+
+        if (bool.TryParse(configuration["requests:collectors:gitlabFake:enabled"], out var gitlabFake) && gitlabFake)
+            options = options with { GitLabFakeEnabled = true };
 
         if (int.TryParse(configuration["requests:backlogScanSeconds"], out var backlogScan) &&
             backlogScan is > 0 and <= 3600)

@@ -144,14 +144,18 @@ public sealed class CounterRefreshServiceTests : IDisposable
         var before = (await _repository.GetAllAsync())["mail"];
 
         var mockMail = new CountingCounterProvider("mail", 99);
-        var jira = new CountingCounterProvider("jira_new", 2);
-        var service = new CounterRefreshService([mockMail, jira], _repository,
+        // Wave 7a: jira_new joined the pipeline-owned tiles (the JiraTickets backlog) —
+        // a registered provider for it must be skipped just like mail.
+        var mockJiraNew = new CountingCounterProvider("jira_new", 2);
+        var unowned = new CountingCounterProvider("custom", 5);
+        var service = new CounterRefreshService([mockMail, mockJiraNew, unowned], _repository,
             pipelineOwnedIds: RequestBacklogCounterService.OwnedTileIds);
 
         await service.RefreshDueAsync();
 
-        Assert.Equal(0, mockMail.Calls); // the owned provider is never invoked
-        Assert.Equal(1, jira.Calls);     // unowned providers refresh as usual
+        Assert.Equal(0, mockMail.Calls);    // the owned provider is never invoked
+        Assert.Equal(0, mockJiraNew.Calls); // …and neither is the Wave-7a owned jira_new
+        Assert.Equal(1, unowned.Calls);     // unowned providers refresh as usual
         var after = (await _repository.GetAllAsync())["mail"];
         Assert.Equal(before.Value, after.Value);
         Assert.Equal(before.FetchedAt, after.FetchedAt);

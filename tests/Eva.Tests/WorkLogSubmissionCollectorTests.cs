@@ -321,6 +321,7 @@ public sealed class WorkLogSubmissionCollectorTests : IDisposable
         var action01 = await File.ReadAllTextAsync(Path.Combine(data, "action-01.md"));
         Assert.Contains("jira.tempo.submit", action01, StringComparison.Ordinal);
         Assert.Contains("EVA-4711", action01, StringComparison.Ordinal); // tickets ride the payload
+        Assert.Contains("groups:", action01, StringComparison.Ordinal);  // Wave 7a: the Tempo submission input
         var action02 = await File.ReadAllTextAsync(Path.Combine(data, "action-02.md"));
         Assert.Contains("worklog.report", action02, StringComparison.Ordinal);
         Assert.Contains("wiki", action02, StringComparison.Ordinal); // config target
@@ -645,5 +646,71 @@ public sealed class WorkLogSubmissionCollectorTests : IDisposable
         Assert.Equal(TimeSpan.FromSeconds(1), new WorkLogSubmissionLoopService(collector, scanSeconds: 0).Tick);
         Assert.Equal(TimeSpan.FromSeconds(3600), new WorkLogSubmissionLoopService(collector, scanSeconds: 99_999).Tick);
         Assert.Equal(TimeSpan.FromSeconds(45), new WorkLogSubmissionLoopService(collector, scanSeconds: 45).Tick);
+    }
+
+    // -- Wave 7a: the groups payload (the authoritative Tempo submission input) ----------------------
+
+    [Fact]
+    public void BuildGroupsJson_GroupsPerTicket_KeepsEntryDurations_AndSkipsUnticketed()
+    {
+        WorklogEntryRow Entry(string id, string? started, string? ended, string? ticket) =>
+            new(id, started!, ended, null, "task-" + id, null, "activity", null, null, null,
+                null, null, null, "activity", ticket, null);
+
+        var rows = new[]
+        {
+            Entry("1", "2026-12-25T09:00:00Z", "2026-12-25T10:00:00Z", "MP-1"), // 3600 s
+            Entry("2", "2026-12-25T11:00:00Z", "2026-12-25T11:30:00Z", "MP-1"), // 1800 s
+            Entry("3", "2026-12-25T13:00:00Z", null, "MP-2"),                   // open → 0 s
+            Entry("4", "2026-12-25T14:00:00Z", "2026-12-25T14:10:00Z", null),   // unticketed → excluded
+        };
+
+        var json = WorkLogSubmissionCollectorService.BuildGroupsJson(rows);
+        var array = System.Text.Json.Nodes.JsonNode.Parse(json)!.AsArray();
+
+        Assert.Equal(2, array.Count); // MP-1 + MP-2 (unticketed never rides the payload)
+
+        var group1 = array[0]!.AsObject();
+        Assert.Equal("MP-1", (string)group1["ticket"]!);
+        var entries1 = group1["entries"]!.AsArray();
+        Assert.Equal(2, entries1.Count);
+        Assert.Equal(3600, entries1[0]!["seconds"]!.GetValue<long>());
+        Assert.Equal(1800, entries1[1]!["seconds"]!.GetValue<long>());
+
+        var group2 = array[1]!.AsObject();
+        Assert.Equal("MP-2", (string)group2["ticket"]!);
+        var openEntry = group2["entries"]![0]!.AsObject();
+        Assert.Equal(0, openEntry["seconds"]!.GetValue<long>()); // the honest zero
+        Assert.Null(openEntry["endedAt"]);                        // …and the missing end stamp
+    }
+
+    [Fact]
+    public void BuildGroupsJson_IsBounded_ByTheEntryCap_AndTheQuotedByteBudget()
+    {
+        // Review M1 (Wave-7a fixes): BOTH bounds apply — the documented entry cap AND
+        // the QUOTED byte budget. Quote-dense entries (full ISO stamps with offset —
+        // Frontmatter.Quote doubles every ") push 500 entries past the 48 KB quoted
+        // budget, so the LAST entries are dropped (they ride the markdown only) until
+        // the quoted size fits — the payload builder never has to shrink the entries
+        // markdown to empty to fit under the cap (the old daily-failure defect).
+        var rows = Enumerable.Range(0, WorkLogSubmissionCollectorService.MaxGroupedEntries + 50)
+            .Select(i => new WorklogEntryRow(
+                i.ToString(),
+                "2026-12-25T09:00:00.1234567+02:00",
+                "2026-12-25T09:00:01.1234567+02:00",
+                null,
+                "task", null, "activity", null, null, null, null, null, null,
+                "activity", "MP-BULK", null))
+            .ToArray();
+
+        var json = WorkLogSubmissionCollectorService.BuildGroupsJson(rows);
+        var entries = System.Text.Json.Nodes.JsonNode.Parse(json)![0]!["entries"]!.AsArray();
+
+        // The budget kicked in: strictly FEWER than the entry cap rode …
+        Assert.True(entries.Count < WorkLogSubmissionCollectorService.MaxGroupedEntries,
+            $"the byte budget did not drop any entries ({entries.Count} rode)");
+        // … and the quoted size is inside the budget.
+        Assert.True(Frontmatter.Quote(json).Length <=
+            WorkLogSubmissionCollectorService.GroupsQuotedBudgetChars);
     }
 }
