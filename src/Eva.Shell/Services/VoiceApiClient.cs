@@ -4,10 +4,11 @@ using System.Text.Json;
 namespace Eva.Shell.Services;
 
 /// <summary>
-/// Thin-client voice access (§5.2 Talk, §5.3 Read-aloud): the shell owns NO recording /
-/// STT / TTS logic — it triggers the backend and displays its state/results, exactly
-/// like the chat client. Non-success answers throw <see cref="VoiceApiException"/>
-/// carrying the status code (409/503/…) and the backend's message.
+/// Thin-client voice access (§5.2 Talk): the shell owns NO recording / STT logic — it
+/// triggers the backend and displays its state/results, exactly like the chat client.
+/// Non-success answers throw <see cref="VoiceApiException"/> carrying the status code
+/// (409/503/…) and the backend's message. (Wave 2b: the read-aloud path went with the
+/// retired template system — POST /api/voice/speak stays backend-side for Wave 4.)
 /// </summary>
 public interface IVoiceApiClient
 {
@@ -23,12 +24,6 @@ public interface IVoiceApiClient
 
     /// <summary>GET /api/voice/state — recording indicator + watchdog truth (elapsed, cap).</summary>
     Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default);
-
-    /// <summary>
-    /// POST /api/voice/speak {input, play: true} — Read-aloud (§5.3). Voice/language are
-    /// left null so the backend applies the sidecar defaults (data-driven, §10).
-    /// </summary>
-    Task<VoiceSpeakResultDto> SpeakAsync(string input, CancellationToken ct = default);
 }
 
 /// <inheritdoc />
@@ -65,13 +60,6 @@ public sealed class VoiceApiClient : IVoiceApiClient
     {
         using var response = await _http.GetAsync("/api/voice/state", ct);
         return await ReadAsync<VoiceStateDto>(response, ct);
-    }
-
-    public async Task<VoiceSpeakResultDto> SpeakAsync(string input, CancellationToken ct = default)
-    {
-        using var response = await _http.PostAsync("/api/voice/speak",
-            JsonContent.Create(new { input, play = true }, options: Json), ct);
-        return await ReadAsync<VoiceSpeakResultDto>(response, ct);
     }
 
     private static async Task<T> ReadAsync<T>(HttpResponseMessage response, CancellationToken ct)

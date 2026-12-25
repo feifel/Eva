@@ -514,7 +514,7 @@ public sealed class WorklogPlatformTests
     // -- pipeline gate driven by the REAL idle detector ------------------------------------------
 
     [Fact]
-    public async Task Pipeline_RealIdleDetector_GatesTicks_ToggleStaysAuthoritative()
+    public async Task Pipeline_RealIdleDetector_GatesTicks_AlwaysOn()
     {
         using var rig = new WorklogTestRig();
         var now = DateTimeOffset.UtcNow;
@@ -522,13 +522,14 @@ public sealed class WorklogPlatformTests
         var idle = new LinuxIdleDetector(source, idleAfterSeconds: 300, clock: () => now);
 
         var pipeline = new WorklogPipelineService(
-            rig.State, idle, rig.Foreground, rig.Capture,
+            idle, rig.Foreground, rig.Capture,
             new MockVisionProvider(available: false), new VisionOptions(),
             rig.Session, rig.VaultService,
             new WorklogOptions { Rules = [WorklogTestRig.Rule("Eva", ".*")] },
             clock: () => rig.Now);
 
-        rig.State.SetScreenRecording(true);
+        // Wave 2b: no recording-toggle gate anymore — the IDLE detector is the only
+        // gate left until Wave 3's real segment model.
 
         // Idle → the tick is suppressed (gate, §6.1).
         await pipeline.TickOnceAsync();

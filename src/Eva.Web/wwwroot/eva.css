@@ -5,7 +5,7 @@
     --eva-text: #e8eaf0;
     --eva-muted: #9aa3b2;
     /* Single brand accent across surfaces (lead decision): the same violet as the
-       widget / flyout / template-manager primaries, white on-primary text. */
+       widget / flyout primaries, white on-primary text. */
     --eva-accent: #6C5CE7;
     /* Lighter violet tint for small accent-coloured text on dark surfaces
        (pure #6C5CE7 as 0.72rem text on panel would fail WCAG AA). */
@@ -432,35 +432,33 @@ body {
     background: var(--eva-panel);
 }
 
-.tpl-picker {
-    display: flex;
+/* Wiki-draft mode toggle (Wave 2b): compact composer control that arms the NEXT
+   turn with draftWiki: true. The active treatment (accent border + tint) keeps
+   the armed mode unmistakable; idle reads as a neutral chip. */
+.chat-wiki-draft {
+    display: inline-flex;
     align-items: center;
-    gap: 0.3rem;
-}
-
-.tpl-select {
-    background: var(--eva-bg);
-    border: 1px solid var(--eva-border);
-    border-radius: 8px;
-    color: var(--eva-text);
-    font: inherit;
-    font-size: 0.82rem;
-    padding: 0.4rem 0.5rem;
-    max-width: 170px;
-}
-
-.tpl-manage {
+    gap: 0.35rem;
     background: var(--eva-bg);
     border: 1px solid var(--eva-border);
     border-radius: 8px;
     color: var(--eva-muted);
     font: inherit;
+    font-size: 0.82rem;
     line-height: 1;
-    padding: 0.4rem 0.55rem;
+    padding: 0.5rem 0.7rem;
     cursor: pointer;
+    white-space: nowrap;
 }
 
-.tpl-manage:hover {
+.chat-wiki-draft:hover {
+    color: var(--eva-text);
+    border-color: var(--eva-muted);
+}
+
+.chat-wiki-draft.active {
+    background: #262140;
+    border-color: var(--eva-accent);
     color: var(--eva-text);
 }
 
@@ -481,8 +479,7 @@ body {
     box-sizing: border-box;
 }
 
-.chat-draft:focus,
-.tpl-select:focus {
+.chat-draft:focus {
     outline: 1px solid var(--eva-accent);
 }
 
@@ -508,248 +505,6 @@ body {
 .chat-stop {
     background: #b3454e;
     color: #ffffff;
-}
-
-/* -- template manager overlay -------------------------------------------------- */
-
-.tpl-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(10, 12, 16, 0.6);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 50;
-}
-
-.tpl-manager {
-    width: min(680px, 92vw);
-    max-height: 82vh;
-    display: flex;
-    flex-direction: column;
-    background: var(--eva-panel);
-    border: 1px solid var(--eva-border);
-    border-radius: 12px;
-    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
-}
-
-.tpl-manager-head,
-.tpl-manager-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0.7rem 0.9rem;
-    border-bottom: 1px solid var(--eva-border);
-}
-
-.tpl-manager-foot {
-    border-bottom: none;
-    border-top: 1px solid var(--eva-border);
-}
-
-.tpl-close {
-    background: transparent;
-    border: none;
-    color: var(--eva-muted);
-    font: inherit;
-    cursor: pointer;
-}
-
-.tpl-close:hover {
-    color: var(--eva-text);
-}
-
-.tpl-manager-body {
-    display: flex;
-    gap: 0.9rem;
-    padding: 0.8rem 0.9rem;
-    overflow-y: auto;
-    min-height: 0;
-}
-
-.tpl-list {
-    width: 45%;
-    min-width: 200px;
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-}
-
-.tpl-row {
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    padding: 0.15rem 0.3rem;
-}
-
-.tpl-row.editing {
-    background: #2a3140;
-    border-color: var(--eva-border);
-}
-
-.tpl-row-name {
-    flex: 1;
-    background: transparent;
-    border: none;
-    color: var(--eva-text);
-    font: inherit;
-    font-size: 0.85rem;
-    text-align: left;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    cursor: pointer;
-    padding: 0.3rem 0.2rem;
-}
-
-.tpl-row-actions {
-    display: flex;
-    gap: 0.15rem;
-}
-
-.tpl-row-actions button {
-    background: transparent;
-    border: none;
-    color: var(--eva-muted);
-    font: inherit;
-    font-size: 0.8rem;
-    cursor: pointer;
-    padding: 0.2rem 0.3rem;
-    border-radius: 5px;
-}
-
-.tpl-row-actions button:hover:not(:disabled) {
-    color: var(--eva-text);
-    background: #333a49;
-}
-
-.tpl-row-actions button:disabled {
-    opacity: 0.35;
-    cursor: default;
-}
-
-.tpl-editor {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 0.55rem;
-    min-width: 0;
-}
-
-.tpl-field {
-    display: flex;
-    flex-direction: column;
-    gap: 0.2rem;
-}
-
-.tpl-field span {
-    color: var(--eva-muted);
-    font-size: 0.74rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-}
-
-.tpl-field input,
-.tpl-field textarea {
-    background: var(--eva-bg);
-    border: 1px solid var(--eva-border);
-    border-radius: 8px;
-    color: var(--eva-text);
-    font: inherit;
-    font-size: 0.85rem;
-    padding: 0.4rem 0.55rem;
-    box-sizing: border-box;
-}
-
-.tpl-field textarea {
-    resize: vertical;
-    min-height: 5rem;
-    line-height: 1.4;
-}
-
-.tpl-preview {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-}
-
-.tpl-preview > span {
-    color: var(--eva-muted);
-    font-size: 0.74rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-}
-
-.tpl-preview pre {
-    margin: 0;
-    background: var(--eva-bg);
-    border: 1px dashed var(--eva-border);
-    border-radius: 8px;
-    padding: 0.5rem 0.6rem;
-    font-size: 0.8rem;
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 8rem;
-    overflow-y: auto;
-}
-
-.tpl-preview-hint {
-    margin: 0;
-    color: var(--eva-muted);
-    font-size: 0.74rem;
-}
-
-.tpl-error {
-    margin: 0;
-    color: #f0b8be;
-    font-size: 0.8rem;
-}
-
-.tpl-editor-actions {
-    display: flex;
-    gap: 0.4rem;
-}
-
-.tpl-primary {
-    background: var(--eva-accent);
-    border: none;
-    border-radius: 8px;
-    color: #ffffff;
-    font: inherit;
-    font-weight: 700;
-    padding: 0.45rem 1rem;
-    cursor: pointer;
-}
-
-.tpl-primary:disabled {
-    opacity: 0.5;
-    cursor: default;
-}
-
-.tpl-editor-actions button:not(.tpl-primary) {
-    background: transparent;
-    border: 1px solid var(--eva-border);
-    border-radius: 8px;
-    color: var(--eva-text);
-    font: inherit;
-    padding: 0.45rem 0.9rem;
-    cursor: pointer;
-}
-
-.tpl-new {
-    background: transparent;
-    border: 1px dashed var(--eva-border);
-    border-radius: 8px;
-    color: var(--eva-text);
-    font: inherit;
-    padding: 0.45rem 1rem;
-    cursor: pointer;
-}
-
-.tpl-new:hover {
-    border-color: var(--eva-accent);
 }
 
 /* ============ Work Log tab (§5.5 tab 2) ============ */
@@ -2146,7 +1901,7 @@ body {
 /* -- manual create card ------------------------------------------------------------------- */
 
 /* Inline form card below the toolbar (the app has no dialog framework — the same
-   approach the template manager and the suggestion editors use). Neutral panel,
+   approach the suggestion editors use). Neutral panel,
    NOT amber: this is compose, not review. */
 
 .wiki-create {

@@ -15,12 +15,11 @@ public partial class App : Application
 {
     private readonly IServiceProvider _services;
 
-    /// <summary>Tray icon variants (§5.4 indicator): base + the red-dot "Audio→TODO
-    /// listening" state. Loaded once at startup; the swap rides TrayIcon.Icon — the same
-    /// property path StatusNotifierItem updates on KDE/GNOME and the native tray on
-    /// Windows.</summary>
+    /// <summary>Tray icon (base variant). Loaded once at startup; the menu rides
+    /// TrayIcon.Menu — the same StatusNotifierItem updates on KDE/GNOME and the native
+    /// tray on Windows. (Wave 2b: the red-dot "Audio→TODO listening" variant went with
+    /// the retired toggle; Wave 4 owns the new capture indicators.)</summary>
     private WindowIcon? _trayBaseIcon;
-    private WindowIcon? _trayListeningIcon;
 
     public App(IServiceProvider services) => _services = services;
 
@@ -45,21 +44,6 @@ public partial class App : Application
             // -- Widget -------------------------------------------------------------------
             var viewModel = _services.GetRequiredService<WidgetViewModel>();
 
-            // -- §5.4 tray indicator: while Audio→TODO captures, the tray icon swaps to
-            // the red-dot variant + localized tooltip. The first state poll may have
-            // landed before this wiring — adopt the current value right away.
-            if (trayIcon is not null)
-            {
-                viewModel.PropertyChanged += (_, e) =>
-                {
-                    if (e.PropertyName == nameof(WidgetViewModel.AudioTodoCapturing))
-                    {
-                        Dispatcher.UIThread.Post(() =>
-                            UpdateTrayListeningIndicator(trayIcon, viewModel.AudioTodoCapturing));
-                    }
-                };
-                UpdateTrayListeningIndicator(trayIcon, viewModel.AudioTodoCapturing);
-            }
             var window = new WidgetView { DataContext = viewModel };
             // State classes (recording / transcribed cues) are assigned explicitly —
             // see WidgetView.BindStateClasses for why the dotted class binding is not
@@ -105,9 +89,7 @@ public partial class App : Application
     /// <summary>
     /// Builds the Avalonia TrayIcon (Windows: native tray, Linux: StatusNotifierItem —
     /// KDE honors it) with the Phase 1 menu: Show Widget / Open Maximized View / Quit.
-    /// Any failure (no tray host on this DE) is logged, never fatal. Returns the icon
-    /// (or null when the tray is unavailable) so the §5.4 Audio→TODO indicator can swap
-    /// its Icon/ToolTipText later.
+    /// Any failure (no tray host on this DE) is logged, never fatal.
     /// </summary>
     private TrayIcon? CreateTrayIcon(TrayController tray)
     {
@@ -116,7 +98,6 @@ public partial class App : Application
             // Static AssetLoader helper (Avalonia.Platform) — avoids the AvaloniaLocator
             // name-resolution pitfall when 'using Avalonia.Platform' is in scope.
             _trayBaseIcon = LoadTrayIcon("Assets/eva-tray.png");
-            _trayListeningIcon = LoadTrayIcon("Assets/eva-tray-rec.png") ?? _trayBaseIcon;
 
             var trayIcon = new TrayIcon
             {
@@ -163,22 +144,6 @@ public partial class App : Application
         {
             System.Diagnostics.Debug.WriteLine($"[Eva.Shell] tray icon asset missing: {assetEx.Message}");
             return null;
-        }
-    }
-
-    /// <summary>§5.4: swaps the tray icon/tooltip between idle and the red-dot
-    /// "Audio→TODO listening" state (called on the UI thread).</summary>
-    private void UpdateTrayListeningIndicator(TrayIcon trayIcon, bool listening)
-    {
-        try
-        {
-            trayIcon.Icon = listening ? _trayListeningIcon : _trayBaseIcon;
-            trayIcon.ToolTipText = Strings.Get(
-                listening ? "tray.tooltip.listening" : "tray.tooltip");
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"[Eva.Shell] tray indicator update failed: {ex.Message}");
         }
     }
 }

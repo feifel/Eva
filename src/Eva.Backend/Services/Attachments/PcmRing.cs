@@ -52,6 +52,26 @@ internal sealed class PcmRing
 
         lock (_gate)
         {
+            // N4 (Wave 2b review): a single chunk at least as large as the WHOLE ring
+            // would otherwise be retained forever — the open segment is never evicted
+            // and the eviction loop below only drops SEALED segments. Keep only the
+            // newest capacity bytes instead (one sealed segment, backdated to when the
+            // dropped prefix would have started).
+            if (pcm.Length >= _capacityBytes)
+            {
+                var keep = (int)Math.Min(pcm.Length, _capacityBytes);
+                var dropped = pcm.Length - keep;
+                _sealed.Clear();
+                _open.SetLength(0);
+                var retained = pcm.Slice(pcm.Length - keep).ToArray();
+                _sealed.Enqueue(new PcmSegment(
+                    retained,
+                    at - TimeSpan.FromSeconds((double)dropped / _bytesPerSecond)));
+                _totalBytes = _capacityBytes;
+                _openStartedAt = at;
+                return;
+            }
+
             if (_open.Length == 0 && _openStartedAt == DateTimeOffset.MinValue)
                 _openStartedAt = at;
 

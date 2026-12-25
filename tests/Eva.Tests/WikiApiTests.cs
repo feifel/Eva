@@ -376,28 +376,8 @@ public sealed class WikiApiTests : IDisposable
         throw new TimeoutException($"no '{kind}' wiki-updated frame for '{id}' within {timeout.TotalSeconds:0.#} s");
     }
 
-    // -- render endpoint: server-side {wiki_context} fill ----------------------------------------------
-
-    [Fact]
-    public async Task RenderEndpoint_FillsWikiContext_FromToggledEntries_WhenClientOmitsIt()
-    {
-        var marker = "wikrender" + Guid.NewGuid().ToString("N")[..8];
-        var dto = await CreateViaApiAsync("Render context entry", $"Grounding about {marker}.");
-        (await _client.PostAsJsonAsync($"/api/wiki/{dto.Id}/context", new { context = true }))
-            .EnsureSuccessStatusCode();
-
-        // The seeded "wiki-entry" template body contains {wiki_context}.
-        var response = await _client.PostAsJsonAsync("/api/templates/wiki-entry/render",
-            new { prompt = "render test" });
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var result = await response.Content.ReadFromJsonAsync<TemplateRenderResultDto>();
-        Assert.Contains(marker, result!.Body, StringComparison.Ordinal);
-
-        // An explicit client value wins over the server fill.
-        var explicitCtx = await _client.PostAsJsonAsync("/api/templates/wiki-entry/render",
-            new { prompt = "render test", wikiContext = "CLIENT-SUPPLIED CONTEXT" });
-        var explicitResult = await explicitCtx.Content.ReadFromJsonAsync<TemplateRenderResultDto>();
-        Assert.Contains("CLIENT-SUPPLIED CONTEXT", explicitResult!.Body, StringComparison.Ordinal);
-        Assert.DoesNotContain(marker, explicitResult.Body, StringComparison.Ordinal);
-    }
+    // (Wave 2b: the RenderEndpoint_FillsWikiContext test is REMOVED with the template
+    // system — {wiki_context} now reaches the LLM only through chat turns: plain turns
+    // as the leading system message, draft turns via their draft context. The chat-side
+    // producers are covered by WikiContextTests.)
 }

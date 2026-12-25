@@ -20,12 +20,10 @@ public sealed class ChatConfirmationTests : IDisposable
 {
     private readonly TodoTestRig _rig = new();
     private readonly ConversationStore _store;
-    private readonly TemplateStore _templates;
 
     public ChatConfirmationTests()
     {
         _store = new ConversationStore(new ConversationRepository(_rig.Cache), _rig.Vault);
-        _templates = new TemplateStore(new TemplateRepository(_rig.Cache), _rig.Vault);
     }
 
     public void Dispose() => _rig.Dispose();
@@ -58,7 +56,7 @@ public sealed class ChatConfirmationTests : IDisposable
     }
 
     private ChatService CreateService(CountingProvider provider, TodosOptions? options = null) =>
-        new(provider, _store, _templates, _rig.Hub, new MockVisionProvider(available: false),
+        new(provider, _store, _rig.Hub, new MockVisionProvider(available: false),
             options ?? new TodosOptions(), _rig.Repository, _rig.Execution);
 
     private static async Task<List<ChatStreamEvent>> CollectAsync(ChatService service, ChatTurn turn)
@@ -245,10 +243,10 @@ public sealed class ChatConfirmationTests : IDisposable
         Assert.Equal(1, provider.Calls);
     }
 
-    // -- gating: templates and attachments never confirm ----------------------------------------------
+    // -- gating: wiki-draft intent and attachments never confirm ----------------------------------
 
     [Fact]
-    public async Task Confirmation_TemplateTurn_NeverConfirms()
+    public async Task Confirmation_DraftWikiTurn_NeverConfirms()
     {
         var provider = new CountingProvider();
         var service = CreateService(provider);
@@ -258,15 +256,15 @@ public sealed class ChatConfirmationTests : IDisposable
             ActionHandlerIds.TextCopy, Title: "Copy", Context: null, ConversationId: null));
         var actionId = Assert.Single(updated!.Actions).Id;
 
-        // A template turn carrying the confirmation text: templates are explicit
-        // intents — the phrase must NOT hijack them. (The API layer pre-checks the
-        // template and 404s; at the service level an unknown template surfaces as
-        // KeyNotFoundException from the NORMAL template path — proof the
-        // confirmation intercept never ran.)
-        await Assert.ThrowsAsync<KeyNotFoundException>(() => CollectAsync(
-            service, new ChatTurn("ok, please do this", TemplateId: "nonexistent-template")));
+        // A wiki-draft turn carrying the confirmation text: DraftWiki is an explicit
+        // intent — IsPlainTurn excludes it, so the phrase must NOT hijack it. (This
+        // rig wires no WikiDraftService, so the turn falls through to the normal LLM
+        // path — proof the confirmation intercept never ran: no clarification, no
+        // execution, the bound action stays pending.)
+        var events = await CollectAsync(service, new ChatTurn("ok, please do this", DraftWiki: true));
 
-        Assert.Equal(0, provider.Calls);
+        Assert.Equal(1, provider.Calls);
+        Assert.DoesNotContain(events, e => e.Text is not null && e.Text.Contains("No pending action proposals", StringComparison.Ordinal));
 
         var after = await _rig.Service.GetAsync(todo.Id);
         Assert.Equal(TodoActionStatus.Pending, after!.Actions.Single(a => a.Id == actionId).Status);

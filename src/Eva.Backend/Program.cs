@@ -95,7 +95,6 @@ try
         options.ShutdownTimeout = TimeSpan.FromSeconds(5));
 
     builder.Services.AddSingleton<SettingsRepository>();
-    builder.Services.AddSingleton<TemplateRepository>();
     builder.Services.AddSingleton<TodoRepository>();
     builder.Services.AddSingleton<ConversationRepository>();
     builder.Services.AddSingleton<WorklogRepository>();
@@ -111,7 +110,6 @@ try
     // vault and would otherwise repair such state mid-assertion.
     var startupRebuildSignal = new StartupRebuildSignal();
     builder.Services.AddSingleton(startupRebuildSignal);
-    builder.Services.AddSingleton<TemplateStore>();
     builder.Services.AddSingleton<ConversationStore>();
 
     // LLM provider — selected by config (`llm:provider`; default mock, §13). Dev/E2E on
@@ -163,7 +161,7 @@ try
         paths.DataDir,
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Copilot")));
 
-    // -- Vision pipeline (§6.3/§5.3 templates 6+8, §6.6 local VLM) ----------------------
+    // -- Vision pipeline (§6.3 image turns, §6.6 local VLM) -----------------------------
     //    MockProvider discipline (§13): `vision:enabled` defaults to false →
     //    MockVisionProvider (IsAvailable=false) — the app runs with zero models and
     //    nothing spawns. When enabled, LocalVisionProvider talks to the ModelManager's
@@ -207,13 +205,14 @@ try
     builder.Services.AddSingleton<WorklogSessionService>(sp => new WorklogSessionService(
         sp.GetRequiredService<WorklogVaultService>(),
         sp.GetRequiredService<EvaEventHub>(),
-        sp.GetRequiredService<EvaStateService>(),
         sp.GetRequiredService<WorklogRepository>(),
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogSessionService>()));
     builder.Services.AddSingleton<WorklogQueryService>(sp => new WorklogQueryService(
         sp.GetRequiredService<WorklogRepository>()));
+    // Wave 2b (CR 2026-12-25): the pipeline is interim ALWAYS-ON — no recording-toggle
+    // gate, no EvaStateService dependency (the §5.4 toggle is retired; Wave 3 replaces
+    // the interim behavior with the interaction/inactivity/idle-capture segment model).
     builder.Services.AddHostedService(sp => new WorklogPipelineService(
-        sp.GetRequiredService<EvaStateService>(),
         sp.GetRequiredService<IIdleDetector>(),
         sp.GetRequiredService<IForegroundWindowProvider>(),
         sp.GetRequiredService<IWorklogCaptureProbe>(),
@@ -311,8 +310,9 @@ try
     //    rebuildable SQLite cache (wiki_entries + FTS). The inbox review gate (approve =
     //    ONE-commit move inbox → accepted, discard = committed delete) keeps AI-generated
     //    drafts out of search/context until a user approves them (§6.7/§16). The
-    //    template-3 draft flow (WikiDraftService) bounds its LLM leg at 15 s and ALWAYS
-    //    ends with a durable inbox proposal (strict parse → deterministic fallback).
+    //    wiki-draft flow (WikiDraftService, armed by the chat turn's explicit DraftWiki
+    //    flag — Wave 2b) bounds its LLM leg at 15 s and ALWAYS ends with a durable
+    //    born-proposed WikiDraft request (strict parse → deterministic fallback).
     //    Embeddings (Unit 2): BLOB + manual cosine (sqlite-vec spike verdict, see
     //    EvaCache.WikiSchemaStatements); the lifecycle is gated by wiki:embeddings:enabled
     //    below — DEFAULT OFF (§13: search stays searchMode:"fts", nothing spawns).
@@ -337,7 +337,7 @@ try
         freezeFactory: () => sp.GetService<ILegacyProposalFreeze>()));
     builder.Services.AddSingleton<WikiDraftService>(sp => new WikiDraftService(
         sp.GetRequiredService<ILlmProvider>(),
-        // Phase 10D-2a: the template-3 draft turn now lands as a born-proposed WikiDraft
+        // Phase 10D-2a: the wiki draft turn lands as a born-proposed WikiDraft
         // request (02-AiActionProposals) instead of a legacy wiki/inbox proposal.
         sp.GetRequiredService<RequestPipelineService>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiDraftService>()));
@@ -369,8 +369,7 @@ try
     // -- Skills + Proposer (§6.10, Phase 10C) -----------------------------------------------------------
     //    Skill contracts live in the vault (skills/<Name>/Skill.md + Agents.md policy —
     //    user-extensible, versioned, portable, §16). Discovery scans at proposal time
-    //    (content-hash-cached); the seeder fills an empty skills/ with the v1 contracts
-    //    (TemplateStore seeding precedent). The proposer reads the pointers in 01,
+    //    (content-hash-cached); the seeder fills an empty skills/ with the v1 contracts. The proposer reads the pointers in 01,
     //    builds the prompt from Agents.md + the task-type-filtered skills + the request,
     //    calls the configured ILlmProvider (MockProvider default per §13) and validates
     //    the answer against the skill contracts before it rides the pipeline transition.
@@ -608,12 +607,13 @@ try
 
     // -- Wave 2a: RAM-only attachment list + record/screenshot/bullseye (§5.2/§5.4,
     //    CR 2026-12-25) --------------------------------------------------------------------
-    //    ADDITIVE ONLY: the Phase-4/5 recording toggles, the template system and the
-    //    /api/capture/screen chat-attachment flow stay untouched until Wave 2b/3 re-point
-    //    them. The attachment list never persists (§6.1 — no vault/disk/SQLite/cache);
-    //    record/bullseye drive the SAME shared mic provider instances registered above
-    //    (one mic owner — MicOwnerArbiter serializes the two new owners against each
-    //    other; Talk contention surfaces through the providers). The E2E seam
+    //    Wave 2b (CR 2026-12-25): the Phase-4/5 recording toggles are RETIRED (worklog
+    //    interim always-on) and the template system is REMOVED; the /api/capture/screen
+    //    chat-attachment flow stays. The attachment list never persists (§6.1 — no
+    //    vault/disk/SQLite/cache); record/bullseye drive the SAME shared mic provider
+    //    instances registered above (one mic owner — MicOwnerArbiter serializes the two
+    //    new owners against each other; Talk contention surfaces through the providers).
+    //    The E2E seam
     //    (attachments:e2e, DEFAULT OFF, §13) swaps a fixture audio source + synthetic
     //    screenshots into the NEW endpoints only — the DI providers above keep serving
     //    Talk/Audio→TODO/worklog unchanged.
@@ -768,9 +768,9 @@ try
     // §6.1: nothing an earlier Copilot run left behind survives a start.
     (app.Services.GetRequiredService<ICopilotRuntime>() as SdkCopilotRuntime)?.SweepLeftovers();
 
-    // -- Startup (synchronous, fast): cache schema → vault repo → template seed.
+    // -- Startup (synchronous, fast): cache schema → vault repo → vault seeds.
     //    Deterministic for API consumers and tests; the vault must exist before the
-    //    seed can write durable template files (§5.3: defaults live in the vault).
+    //    seeds can write durable files.
     try
     {
         var cache = app.Services.GetRequiredService<EvaCache>();
@@ -779,14 +779,10 @@ try
         var vault = app.Services.GetRequiredService<VaultStore>();
         await vault.EnsureRepositoryAsync();
 
-        var templateStore = app.Services.GetRequiredService<TemplateStore>();
-        await templateStore.SeedDefaultsAsync();
-
         // §6.10 (Phase 10C): seed the v1 skill contracts + Agents.md when the vault
         // has none — BEFORE the rebuild below (the cache rebuild imports the skills
-        // table from disk; the seeding must be durable first, same ordering as the
-        // template seed). Idempotent: a user's edited/extended skills are never
-        // touched.
+        // table from disk; the seeding must be durable first). Idempotent: a user's
+        // edited/extended skills are never touched.
         var skillSeeder = app.Services.GetRequiredService<Eva.Backend.Services.Skills.SkillVaultSeeder>();
         await skillSeeder.SeedDefaultsAsync();
 
@@ -800,7 +796,7 @@ try
     }
     catch (Exception ex)
     {
-        Log.Warning(ex, "Cache/vault/template initialization failed — continuing with empty cache");
+        Log.Warning(ex, "Cache/vault initialization failed — continuing with empty cache");
     }
 
     // -- Startup reconciliation (§6.7), async + non-fatal.

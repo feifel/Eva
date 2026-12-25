@@ -198,7 +198,9 @@ public static class AttachmentEndpoints
     /// <summary>
     /// Maps the capture-flow errors onto the §9 shapes: mic-owner conflicts → 409,
     /// provider/device failures → 503, provider "already in progress" races → 409.
-    /// Anything unanticipated becomes a logged 500 (never-throw endpoints).
+    /// N5 (Wave 2b review): the provider-conflict case matches the TYPED
+    /// <see cref="MicrophoneConflictException"/> — no message sniffing. Anything
+    /// unanticipated becomes a logged 500 (never-throw endpoints).
     /// </summary>
     private static IResult MapCaptureError(Exception ex, string flow)
     {
@@ -208,9 +210,9 @@ public static class AttachmentEndpoints
                 return Results.Json(new { error = conflict.Message }, statusCode: StatusCodes.Status409Conflict);
             case AudioCaptureException audio:
                 return Results.Json(new { error = audio.Message }, statusCode: StatusCodes.Status503ServiceUnavailable);
-            case InvalidOperationException invalid when invalid.Message.Contains("already", StringComparison.OrdinalIgnoreCase):
+            case MicrophoneConflictException conflict:
                 // a Talk/rolling session grabbed the provider between our check and the start
-                return Results.Json(new { error = invalid.Message }, statusCode: StatusCodes.Status409Conflict);
+                return Results.Json(new { error = conflict.Message }, statusCode: StatusCodes.Status409Conflict);
             case TimeoutException:
                 return Results.Json(new { error = $"the {flow} did not finalize in time" },
                     statusCode: StatusCodes.Status503ServiceUnavailable);

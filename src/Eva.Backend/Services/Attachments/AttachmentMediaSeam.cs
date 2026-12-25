@@ -89,7 +89,7 @@ public sealed class E2eAudioCaptureProvider : IMicrophoneCapture, IAudioCaptureP
         lock (_gate)
         {
             if (_recording)
-                throw new InvalidOperationException("A fixture recording is already in progress");
+                throw new MicrophoneConflictException("A fixture recording is already in progress");
             _sampleRateHz = options?.SampleRateHz is > 0 and <= 96_000 ? options.SampleRateHz : 16_000;
             _channels = options?.Channels is > 0 and <= 2 ? options.Channels : 1;
             _recording = true;
@@ -148,6 +148,11 @@ public sealed class E2eAudioCaptureProvider : IMicrophoneCapture, IAudioCaptureP
     /// <summary>
     /// The fixture PCM (cached after the first read): the fixture WAV minus its canonical
     /// 44-byte RIFF header when present; synthetic 440 Hz tone when unset/unreadable.
+    /// N7 (Wave 2b review): double-checked locking — the fast path takes the lock only
+    /// to read the cached value; the file read + synthesis run OUTSIDE the lock so a
+    /// slow/unreadable fixture can never block StartAsync/StopAsync or the ring loop
+    /// behind this gate. A racing second reader may synthesize redundantly (harmless —
+    /// the first store wins).
     /// </summary>
     private byte[] FixturePcm()
     {
@@ -155,36 +160,48 @@ public sealed class E2eAudioCaptureProvider : IMicrophoneCapture, IAudioCaptureP
         {
             if (_fixtureAttempted)
                 return _fixturePcm!;
-            _fixtureAttempted = true;
-
-            if (_fixturePath is not null)
-            {
-                try
-                {
-                    var wav = File.ReadAllBytes(_fixturePath);
-                    var pcm = IsCanonicalWav(wav) ? wav[44..] : wav;
-                    if (pcm.Length > 0)
-                    {
-                        _logger.LogInformation("E2E fixture WAV loaded: '{Path}' ({Bytes} PCM bytes)", _fixturePath, pcm.Length);
-                        _fixturePcm = pcm;
-                        return _fixturePcm;
-                    }
-
-                    _logger.LogWarning("E2E fixture '{Path}' carries no PCM data — falling back to a synthetic tone", _fixturePath);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-                {
-                    _logger.LogWarning(ex, "E2E fixture WAV unreadable: '{Path}' — falling back to a synthetic tone", _fixturePath);
-                }
-            }
-            else
-            {
-                _logger.LogInformation("attachments:e2e without a fixture path — using a synthetic 440 Hz tone (§13)");
-            }
-
-            _fixturePcm = FakeAudioCaptureProvider.SynthesizePcm(16_000, 1, SyntheticDuration);
-            return _fixturePcm;
         }
+
+        var pcm = BuildFixturePcm();
+
+        lock (_gate)
+        {
+            if (!_fixtureAttempted)
+            {
+                _fixtureAttempted = true;
+                _fixturePcm = pcm;
+            }
+            return _fixturePcm!;
+        }
+    }
+
+    private byte[] BuildFixturePcm()
+    {
+        if (_fixturePath is not null)
+        {
+            try
+            {
+                var wav = File.ReadAllBytes(_fixturePath);
+                var raw = IsCanonicalWav(wav) ? wav[44..] : wav;
+                if (raw.Length > 0)
+                {
+                    _logger.LogInformation("E2E fixture WAV loaded: '{Path}' ({Bytes} PCM bytes)", _fixturePath, raw.Length);
+                    return raw;
+                }
+
+                _logger.LogWarning("E2E fixture '{Path}' carries no PCM data — falling back to a synthetic tone", _fixturePath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                _logger.LogWarning(ex, "E2E fixture WAV unreadable: '{Path}' — falling back to a synthetic tone", _fixturePath);
+            }
+        }
+        else
+        {
+            _logger.LogInformation("attachments:e2e without a fixture path — using a synthetic 440 Hz tone (§13)");
+        }
+
+        return FakeAudioCaptureProvider.SynthesizePcm(16_000, 1, SyntheticDuration);
     }
 
     private static bool IsCanonicalWav(byte[] wav) =>

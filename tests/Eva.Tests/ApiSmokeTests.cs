@@ -33,7 +33,7 @@ public sealed class ApiSmokeTests
     }
 
     [Fact]
-    public async Task State_ReturnsPipelineBacklogCountersAndEightTemplates()
+    public async Task State_ReturnsPipelineBacklogCountersAndEmptyTemplateSlot()
     {
         // Counters are refreshed by the scheduler on startup; give it a moment.
         StateSnapshotDto? state = null;
@@ -62,11 +62,12 @@ public sealed class ApiSmokeTests
         Assert.Equal(4, byId["roadmap_ready"].Value);
         Assert.All(state.Counters, c => Assert.False(c.Stale));
 
-        // §5.3 defaults are seeded synchronously at startup.
-        Assert.Equal(8, state.Templates.Count);
-        Assert.Contains(state.Templates, t => t.Name == "Read aloud");
+        // Wave 2b: the template system is REMOVED (§5.3 retired) — the snapshot slot
+        // stays for client deserialization but is always empty.
+        Assert.Empty(state.Templates);
 
-        // Phase 1: both recording toggles off.
+        // Wave 2b: the Phase-4/5 recording toggles are RETIRED — both flags are
+        // honestly always false (the worklog pipeline is interim always-on, §5.4).
         Assert.False(state.Recording.ScreenRecording);
         Assert.False(state.Recording.AudioRecording);
     }
@@ -140,41 +141,25 @@ public sealed class ApiSmokeTests
     }
 
     [Fact]
-    public async Task Templates_CrudRoundTrip()
+    public async Task TemplateRoutes_AreRetired()
     {
-        // Create
-        var create = await _client.PostAsJsonAsync("/api/templates", new TemplateUpsertDto(
-            Name: "QA temp template", Body: "Do the thing: {text}", Target: "chat"));
-        Assert.Equal(HttpStatusCode.Created, create.StatusCode);
-        var created = await create.Content.ReadFromJsonAsync<TemplateDto>();
-        Assert.NotNull(created);
-        Assert.NotEmpty(created!.Id);
+        // Wave 2b (CR 2026-12-25): the template system is REMOVED (§5.3 retired) —
+        // every /api/templates* route is gone.
+        var list = await _client.GetAsync("/api/templates");
+        Assert.Equal(HttpStatusCode.NotFound, list.StatusCode);
 
-        // Read (appears in the list)
-        var all = await _client.GetFromJsonAsync<List<TemplateDto>>("/api/templates");
-        Assert.Contains(all!, t => t.Id == created.Id);
+        var get = await _client.GetAsync("/api/templates/any-id");
+        Assert.Equal(HttpStatusCode.NotFound, get.StatusCode);
 
-        // Update
-        var update = await _client.PutAsJsonAsync($"/api/templates/{created.Id}", new TemplateUpsertDto(
-            Name: "QA temp template v2", Body: "Updated body"));
-        Assert.Equal(HttpStatusCode.OK, update.StatusCode);
-        var updated = await update.Content.ReadFromJsonAsync<TemplateDto>();
-        Assert.Equal("QA temp template v2", updated!.Name);
+        // POSTs to unknown paths answer 405 (not 404) on this host: the Blazor
+        // component fallback matches the path but rejects the method — pre-existing
+        // host-wide behaviour. Either status proves the old handler is gone.
+        var create = await _client.PostAsJsonAsync("/api/templates", new { name = "x", body = "y" });
+        Assert.Contains(create.StatusCode, new[] { HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
 
-        // Delete
-        var delete = await _client.DeleteAsync($"/api/templates/{created.Id}");
-        Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
-
-        var missing = await _client.GetAsync($"/api/templates/{created.Id}");
-        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
-    }
-
-    [Fact]
-    public async Task Templates_InvalidPayload_IsBadRequest()
-    {
-        var response = await _client.PostAsJsonAsync("/api/templates", new TemplateUpsertDto(
-            Name: "", Body: ""));
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var render = await _client.PostAsJsonAsync("/api/templates/read-aloud/render",
+            new { text = "hallo" });
+        Assert.Contains(render.StatusCode, new[] { HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
     }
 
     [Fact]

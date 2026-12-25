@@ -4,8 +4,8 @@ namespace Eva.Shell.Services;
 
 // Contract mirrors of the voice REST API (Phase 3 Unit B1/B2) — the shell consumes
 // exactly the same surface a future Blazor Talk UI would: POST /api/voice/record/start,
-// POST /api/voice/record/stop, GET /api/voice/state, POST /api/voice/speak. Kept as
-// local records on purpose: Eva.Shell must not reference Eva.Backend (thin client).
+// POST /api/voice/record/stop, GET /api/voice/state. Kept as local records on purpose:
+// Eva.Shell must not reference Eva.Backend (thin client).
 
 /// <summary>POST /api/voice/record/start — recording armed (cap is backend-owned, §5.2).</summary>
 public sealed record VoiceRecordStartDto(bool Recording, int MaxDurationSeconds, bool SidecarRunning);
@@ -29,14 +29,6 @@ public sealed record VoiceTranscriptDto(
     string Text,
     string Language,
     [property: JsonPropertyName("duration_s")] double DurationSeconds);
-
-/// <summary>POST /api/voice/speak with play=true — spoken via the sidecar's player.</summary>
-public sealed record VoiceSpeakResultDto(
-    bool Spoken,
-    string Voice,
-    string Language,
-    int SampleRateHz,
-    double? DurationSeconds);
 
 /// <summary>
 /// Non-success answer from a voice endpoint. The backend's uniform error body is

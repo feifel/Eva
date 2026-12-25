@@ -37,36 +37,6 @@ public sealed record MessageSearchDto(
     string? CreatedAt,
     string? ConversationTitle);
 
-/// <summary>Template row (picker + manager, §5.3).</summary>
-public sealed record TemplateDto(
-    string Id,
-    string Name,
-    string Body,
-    string? ContextRequirements,
-    string? Target,
-    int SortOrder,
-    bool Enabled);
-
-/// <summary>POST/PUT /api/templates payload.</summary>
-public sealed record TemplateUpsertDto(
-    string Name,
-    string Body,
-    string? ContextRequirements = null,
-    string? Target = null,
-    int? SortOrder = null,
-    bool? Enabled = null);
-
-/// <summary>POST /api/templates/{id}/render — placeholder preview request.</summary>
-public sealed record TemplateRenderRequestDto(
-    string? Text = null,
-    string? Prompt = null,
-    string? Screenshot = null,
-    string? Worklog = null,
-    string? WikiContext = null);
-
-/// <summary>Rendered template body + the known placeholder names.</summary>
-public sealed record TemplateRenderResultDto(string Body, IReadOnlyList<string> KnownPlaceholders);
-
 /// <summary>A chat attachment (mirrors ChatAttachmentDto — Phase 2 UI sends text attachments only).</summary>
 public sealed record ChatAttachmentDto(
     string Kind,
@@ -74,11 +44,15 @@ public sealed record ChatAttachmentDto(
     string? ImageBase64 = null,
     string? MimeType = null);
 
-/// <summary>POST /api/chat/stream — one chat turn.</summary>
+/// <summary>POST /api/chat/stream — one chat turn. Without conversationId a new
+/// conversation is created. `DraftWiki` (Wave 2b, CR 2026-12-25): explicit wiki-draft
+/// intent — the turn is answered by the backend's WikiDraftService (strict-JSON draft →
+/// born-proposed WikiDraft request → one readable preview). Replaces the retired
+/// template system.</summary>
 public sealed record ChatRequestDto(
     string Text,
     string? ConversationId = null,
-    string? TemplateId = null,
+    bool DraftWiki = false,
     IReadOnlyList<ChatAttachmentDto>? Attachments = null,
     string? Title = null);
 

@@ -12,7 +12,8 @@ namespace Eva.Tests;
 /// sidecar HTTP is stubbed in-memory, microphone capture is the fake provider,
 /// playback reports "no player": §13 MockProvider discipline, no processes).
 /// Covers the Talk flow endpoints (§5.2), the upload path, state for UI indicators
-/// and the Read-aloud endpoint (§5.3 template 1) incl. play=false WAV passthrough.
+/// and the Read-aloud endpoint (`/api/voice/speak`; the §5.3 template that
+/// drove it is retired) incl. play=false WAV passthrough.
 /// </summary>
 [Collection("eva-api")]
 public sealed class VoiceApiTests
@@ -233,7 +234,7 @@ public sealed class VoiceApiTests
         Assert.Contains("fr", message);
     }
 
-    // -- Read-aloud (§5.3 template 1) ----------------------------------------------------
+    // -- Read-aloud (/api/voice/speak) ----------------------------------------------------
 
     [Fact]
     public async Task Speak_PlayFalse_ReturnsWavPassthrough()

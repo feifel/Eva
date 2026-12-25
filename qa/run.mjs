@@ -656,10 +656,10 @@ try {
 }
 
 // -- 6. Phase-6 wiki API contract (§5.5 tab 4, §6.8 inbox review) ----------------------
-// The full wiki surface against the MockProvider backend: manual create → template-3
-// draft turn (readable preview, raw JSON never leaks) → inbox review (approve / edit &
-// approve / discard — each a durable vault commit) → FTS search (pending proposals are
-// NEVER searchable) → chat-context toggle ({wiki_context} render fill) → optimistic
+// The full wiki surface against the MockProvider backend: manual create → wiki-draft
+// turn (explicit draftWiki flag — Wave 2b removed the template system; readable preview,
+// raw JSON never leaks) → request review (approve → executor → completed) → FTS search
+// (pending proposals are NEVER searchable) → chat-context toggle → optimistic
 // concurrency (expectedHash → 409).
 const vaultWikiDir = path.join(vaultDir, 'wiki');
 const vaultInboxDir = path.join(vaultWikiDir, 'inbox');
@@ -671,9 +671,10 @@ const commitCount = () => {
     try { return parseInt(execSync(`git -C "${vaultDir}" rev-list --count HEAD`, { encoding: 'utf8' }).trim(), 10); }
     catch { return -1; }
 };
-// A template-3 wiki draft turn: streams the chat, returns the preview + frame facts.
+// A wiki-draft turn (Wave 2b: the explicit draftWiki flag replaces the retired
+// template-3 intent): streams the chat, returns the preview + frame facts.
 const wikiDraftTurn = async (text) => {
-    const { frames } = await streamChat({ text, templateId: 'wiki-entry' });
+    const { frames } = await streamChat({ text, draftWiki: true });
     const preview = frames.filter((f) => f.type === 'chat-token' && f.payload?.text)
         .map((f) => f.payload.text).join('');
     const err = frames.find((f) => f.type === 'chat-error');
@@ -716,7 +717,7 @@ try {
 }
 
 try {
-    // 6b. wiki-draft-request — template-3 draft turn: readable preview + a born-proposed
+    // 6b. wiki-draft-request — draftWiki turn: readable preview + a born-proposed
     //     WikiDraft REQUEST (Phase 10D-2a: the request pipeline is the ONLY wiki producer;
     //     the legacy inbox is frozen and must stay empty).
     const inboxBefore = dirCount(vaultInboxDir);
@@ -747,7 +748,7 @@ try {
         if ((search.hits?.length ?? 0) > 0) problems.push('pending request IS searchable (§6.8 exclusion violated)');
     }
     record('wiki-draft-request', problems.length === 0, problems.length === 0
-        ? `template-3 turn → readable preview (no raw JSON) + WikiDraft request ${String(draftRequest?.id).slice(0, 8)}… (source=chat, born-proposed); legacy inbox stays empty; pending not searchable`
+        ? `draftWiki turn → readable preview (no raw JSON) + WikiDraft request ${String(draftRequest?.id).slice(0, 8)}… (source=chat, born-proposed); legacy inbox stays empty; pending not searchable`
         : problems.join('; '));
 } catch (err) {
     record('wiki-draft-request', false, err.message);
@@ -757,7 +758,7 @@ try {
     // 6c. wiki-draft-approve — approve moves the pointer 02→03 (ONE commit); the executor
     //     scan loop runs wiki.create_entry → the FINAL accepted entry appears in
     //     vault/wiki/ (request approval IS the review gate — no inbox, no second gate).
-    if (!draftRequest) throw new Error('no WikiDraft request from the template-3 check');
+    if (!draftRequest) throw new Error('no WikiDraft request from the draftWiki check');
     const commitsBefore = commitCount();
     const acceptedBefore = dirCount(vaultWikiDir);
     const approve = await sendJson('POST', `/api/requests/WikiDraft/${draftRequest.id}/approve`, {});
@@ -863,20 +864,18 @@ try {
 }
 
 try {
-    // 6g. wiki-context-toggle — the §5.5 chat toggle feeds {wiki_context} renders.
+    // 6g. wiki-context-toggle — the §5.5 chat-grounding toggle. Wave 2b: the template
+    // render route that used to PROVE the fill end-to-end is retired; the toggle API
+    // itself stays covered here, and grounding-to-LLM (plain turns: leading system
+    // message; draft turns: draft context) is unit-proven in WikiContextTests.
     if (!manualId) throw new Error('no manual entry from the create check');
     const on = await sendJson('POST', `/api/wiki/${manualId}/context`, undefined); // no body = toggle
     const problems = [];
     if (on.code !== 200 || on.json?.context !== true) problems.push(`toggle on → HTTP ${on.code} context=${JSON.stringify(on.json?.context)}`);
-    const render = await sendJson('POST', '/api/templates/wiki-entry/render', { text: 'probe' });
-    if (render.code !== 200) problems.push(`render → HTTP ${render.code}`);
-    else if (!(render.json?.body ?? '').includes(manualToken)) problems.push('{wiki_context} render misses the toggled entry');
     const off = await sendJson('POST', `/api/wiki/${manualId}/context`, { context: false });
     if (off.code !== 200 || off.json?.context !== false) problems.push(`toggle off → HTTP ${off.code} context=${JSON.stringify(off.json?.context)}`);
-    const render2 = await sendJson('POST', '/api/templates/wiki-entry/render', { text: 'probe' });
-    if (render2.code === 200 && (render2.json?.body ?? '').includes(manualToken)) problems.push('toggled-off entry still in {wiki_context}');
     record('wiki-context-toggle', problems.length === 0, problems.length === 0
-        ? `toggle on → context feeds {wiki_context} render; toggle off → entry gone from the context`
+        ? 'toggle on → context=true (feeds chat grounding); toggle off → context=false (entry leaves the context)'
         : problems.join('; '));
 } catch (err) {
     record('wiki-context-toggle', false, err.message);
@@ -1040,10 +1039,14 @@ try {
             const problems = [];
             if (!degradedVisible) problems.push('degraded banner (.worklog-degraded) not visible (captureAvailable=false expected on this box)');
             if (entryCount === 0 && !emptyVisible) problems.push('neither entries (.worklog-entry) nor empty-state microcopy (.worklog-empty) rendered');
-            if (bandCount === 0) problems.push('no segment bands (.worklog-band) rendered');
+            // Wave 2b (CR 2026-12-25): the interim always-on pipeline writes ENTRIES only —
+            // no segments are ever produced anymore (the retired toggle was their only
+            // source; Wave 3 owns the segment model). Bands render from HISTORICAL data
+            // exclusively, so zero bands on a fresh vault is the CORRECT count — the old
+            // hard assertion predates the retirement.
             record('worklog-ui', problems.length === 0,
                 (problems.length === 0
-                    ? `Work Log tab active: ${entryCount} entry row(s), ${bandCount} band(s), degraded banner visible → worklog-screenshot.png`
+                    ? `Work Log tab active: ${entryCount} entry row(s), ${bandCount} historical band(s) (entries-only interim model), degraded banner visible → worklog-screenshot.png`
                     : problems.join('; ')) + rangeProbe);
         } catch (err) {
             record('worklog-ui', false, err.message);

@@ -16,19 +16,21 @@
         FontSize="12">
 
   <!-- §5.1 layout: counter strip + window controls / attachment buttons /
-       template dropdown / one-line prompt + Send / recording toggles + ⛶ Maximized.
-       Frameless, always-on-top, dark; drag anywhere that is not an interactive control. -->
+       one-line prompt + Send / ⛶ Maximized + hint strip.
+       Frameless, always-on-top, dark; drag anywhere that is not an interactive control.
+       (Wave 2b: the template dropdown + manager and the ⏺ Rec / 🎙 Audio→TODO toggles
+       are retired — their routes are gone; Wave 4 owns the replacement capture controls.) -->
   <!-- Version lives in the root tooltip (spec has no version display) -->
   <Border Classes="widget-root" CornerRadius="10"
           ToolTip.Tip="{Binding VersionText}"
           Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
-    <!-- Rows 0–3 are equal star rows, content vertically centered in each: the spare
+    <!-- Rows 0–2 are equal star rows, content vertically centered in each: the spare
          height of the fixed 380×260 default spreads evenly between the sections instead
          of inflating the one-line prompt (§5.1). Resize reflows the same way; MinHeight
-         keeps the rhythm tight. Row 4 (footer) is Auto: it sizes to its content —
+         keeps the rhythm tight. Row 3 (footer) is Auto: it sizes to its content —
          separator + single-line toggles + the reserved hint strip — so it can NEVER
          clip, at the 260 px default or after a resize (QA-Major-1). -->
-    <Grid RowDefinitions="*,*,*,*,Auto" Margin="12,10,12,10">
+    <Grid RowDefinitions="*,*,*,Auto" Margin="12,10,12,10">
 
       <!-- Row 0 — counter strip (§5.6) + minimize/close. Tiles are inert in Phase 1. -->
       <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8"
@@ -127,136 +129,9 @@
         </WrapPanel>
       </StackPanel>
 
-      <!-- Row 2 — template dropdown (§5.3); selecting fills the prompt with the
-           BACKEND-rendered body (placeholders from the current context). The ⋯ button
-           opens the manager popup: add/edit/delete/reorder + placeholder preview.
-           Avalonia 11.3 has no ComboBox watermark → placeholder is an overlay TextBlock
-           shown while nothing is selected (IsHitTestVisible=False keeps clicks on the combo). -->
-      <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="6"
-            VerticalAlignment="Center">
-        <ComboBox Grid.Column="0"
-                  Classes="widget-combo"
-                  ItemsSource="{Binding Templates}"
-                  SelectedItem="{Binding SelectedTemplate, Mode=TwoWay}"
-                  HorizontalAlignment="Stretch">
-          <ComboBox.ItemTemplate>
-            <DataTemplate DataType="vm:TemplateOption">
-              <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/>
-            </DataTemplate>
-          </ComboBox.ItemTemplate>
-        </ComboBox>
-        <TextBlock Grid.Column="0" Classes="combo-placeholder"
-                   Text="{Binding TemplatePlaceholder}"
-                   Margin="11,0,0,0" VerticalAlignment="Center"
-                   IsHitTestVisible="False"
-                   IsVisible="{Binding !HasTemplate}"/>
-        <Button Grid.Column="1" x:Name="TemplateManageButton" Classes="combo-btn"
-                Command="{Binding ToggleTemplateManagerCommand}"
-                ToolTip.Tip="{Binding TooltipTemplateManager}"
-                Content="⋯"/>
-
-        <!-- §5.3 template manager — PlacementTarget wired in code-behind (named element,
-             no # binding needed). OverlayDismissEnabled=False keeps the popup stable;
-             ✕ and the ⋯ toggle close it. -->
-        <Popup x:Name="TemplateManagerPopup" Grid.Column="1"
-               Placement="BottomEdgeAlignedRight"
-               IsOpen="{Binding TemplateManagerOpen, Mode=TwoWay}"
-               IsLightDismissEnabled="False">
-          <Border Classes="mgr-root" DataContext="{Binding Manager}" Width="352">
-            <Grid RowDefinitions="Auto,*,Auto" Margin="10,8,10,10">
-
-              <!-- header -->
-              <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                <TextBlock Text="{Binding TitleText}" FontWeight="SemiBold" FontSize="13"
-                           Foreground="#E8EAF2" VerticalAlignment="Center"/>
-                <Button Grid.Column="1" Classes="window-btn"
-                        Command="{Binding CloseCommand}"
-                        ToolTip.Tip="{Binding CloseTooltip}"
-                        Content="✕"/>
-              </Grid>
-
-              <!-- body: list (top) + editor (bottom, visible while editing) -->
-              <Grid Grid.Row="1" RowDefinitions="*,Auto" Margin="0,8,0,0">
-                <ScrollViewer Grid.Row="0" MaxHeight="148" Margin="0,0,4,0">
-                  <ItemsControl ItemsSource="{Binding Items}">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate DataType="vm:TemplateRowViewModel">
-                        <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="3" Margin="0,1">
-                          <Button Grid.Column="0" Classes="mgr-row"
-                                  Command="{Binding PickCommand}"
-                                  ToolTip.Tip="{Binding Body}">
-                            <StackPanel Orientation="Vertical" Spacing="1">
-                              <TextBlock Text="{Binding Name}" FontSize="12"
-                                         Foreground="#E8EAF2" TextTrimming="CharacterEllipsis"/>
-                              <TextBlock Text="{Binding Excerpt}" FontSize="10"
-                                         Foreground="#8A8FA3" TextTrimming="CharacterEllipsis"/>
-                            </StackPanel>
-                          </Button>
-                          <Button Grid.Column="1" Classes="mgr-mini"
-                                  Command="{Binding UpCommand}"
-                                  ToolTip.Tip="{Binding UpTooltip}" Content="↑"/>
-                          <Button Grid.Column="2" Classes="mgr-mini"
-                                  Command="{Binding DownCommand}"
-                                  ToolTip.Tip="{Binding DownTooltip}" Content="↓"/>
-                          <Button Grid.Column="3" Classes="mgr-mini"
-                                  Classes.danger="{Binding IsConfirmingDelete}"
-                                  Command="{Binding DelCommand}"
-                                  ToolTip.Tip="{Binding DeleteTooltip}">
-                            <TextBlock Text="{Binding DeleteGlyph}"/>
-                          </Button>
-                        </Grid>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </ScrollViewer>
-
-                <StackPanel Grid.Row="1" IsVisible="{Binding IsEditorOpen}"
-                            Spacing="5" Margin="0,8,0,0">
-                  <TextBox Text="{Binding DraftName, Mode=TwoWay}" Classes="mgr-input"
-                           Watermark="{Binding NameLabel}"/>
-                  <TextBox Text="{Binding DraftBody, Mode=TwoWay}" Classes="mgr-input"
-                           Watermark="{Binding BodyLabel}"
-                           AcceptsReturn="True" TextWrapping="Wrap"
-                           MinHeight="52" MaxHeight="88"/>
-                  <TextBlock Text="{Binding PreviewLabel}" Classes="mgr-caption"/>
-                  <Border Classes="mgr-preview">
-                    <TextBlock Text="{Binding PreviewText}" TextWrapping="Wrap"
-                               FontSize="11" Foreground="#D6D9E4"
-                               MaxHeight="56" TextTrimming="CharacterEllipsis"/>
-                  </Border>
-                  <TextBlock Text="{Binding PreviewHint}" Classes="mgr-hint"
-                             TextWrapping="Wrap"/>
-                  <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,2,0,0">
-                    <Button Classes="mgr-primary" Command="{Binding SaveCommand}"
-                            IsVisible="{Binding IsNew}" IsEnabled="{Binding !IsBusy}"
-                            Content="{Binding CreateLabel}"/>
-                    <Button Classes="mgr-primary" Command="{Binding SaveCommand}"
-                            IsVisible="{Binding !IsNew}" IsEnabled="{Binding !IsBusy}"
-                            Content="{Binding SaveLabel}"/>
-                    <Button Classes="mgr-plain" Command="{Binding CancelEditCommand}"
-                            Content="{Binding CancelLabel}"/>
-                  </StackPanel>
-                </StackPanel>
-              </Grid>
-
-              <!-- footer: new template + errors -->
-              <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="0,8,0,0">
-                <Button Grid.Column="0" Classes="mgr-new" HorizontalAlignment="Stretch"
-                        Command="{Binding BeginNewCommand}"
-                        Content="{Binding NewLabel}"/>
-                <TextBlock Grid.Column="1" Text="{Binding ErrorText}" Classes="mgr-error"
-                           VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                           MaxWidth="200"/>
-              </Grid>
-
-            </Grid>
-          </Border>
-        </Popup>
-      </Grid>
-
-      <!-- Row 3 — one-line prompt + Send (§5.1): fixed 32 px control height so the
+      <!-- Row 2 — one-line prompt + Send (§5.1): fixed 32 px control height so the
            input reads as ONE line; the row no longer stretches into a 3-line box. -->
-      <Grid Grid.Row="3" ColumnDefinitions="*,Auto" ColumnSpacing="8"
+      <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8"
             VerticalAlignment="Center">
         <!-- ui-review fix 4: while a transcript waits in the prompt the input gets an
              amber "transcribed" border (matching the hint colour) so the editable
@@ -276,8 +151,9 @@
                 Height="32"/>
       </Grid>
 
-      <!-- Row 4 — recording toggles (§5.4: ⏺ Rec active since Phase 4, audio inert)
-           + Maximized (active) + hint strip.
+      <!-- Row 3 — footer: ⛶ Maximized (active) + hint strip. (Wave 2b: the ⏺ Rec and
+           🎙 Audio→TODO toggles are retired — their routes are gone; Wave 4 owns the
+           replacement capture controls.)
            Rec dot and maximize corners are VECTOR icons (PathGeometry/Ellipse): U+23FA
            rendered as an orange square and U+26F6 had no glyph coverage (tofu box) on
            this box. Chip glyphs stay split glyph+label (see row 1); emoji 🖥🎤 remain.
@@ -290,44 +166,9 @@
            single-line at every allowed size (≥306 px of content vs ~281 px of chips,
            and the Auto root row makes any wrap non-fatal anyway), and the strip's
            FIXED height keeps the footer from jumping between states. -->
-      <StackPanel Grid.Row="4" Spacing="6">
+      <StackPanel Grid.Row="3" Spacing="6">
         <Separator Classes="hsep"/>
         <WrapPanel Orientation="Horizontal">
-          <Button Classes="chip" Command="{Binding ToggleScreenRecordingCommand}"
-                  ToolTip.Tip="{Binding TooltipRec}">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <!-- ui-review fix 2: red ● must mean "LIVE" and nothing else — while the
-                   toggle is OFF the dot is a grey OUTLINE, so the only red ● in the
-                   widget is the live Talk recording.
-                   Both ellipses are 9×9 → the swap never reflows the footer row. -->
-              <Ellipse Width="9" Height="9" VerticalAlignment="Center"
-                       Fill="Transparent" Stroke="#8A8FA3" StrokeThickness="1.5"
-                       IsVisible="{Binding !ScreenRecording}"/>
-              <Ellipse Width="9" Height="9" VerticalAlignment="Center"
-                       Fill="#FF7A7D" IsVisible="{Binding ScreenRecording}"/>
-              <TextBlock Text="{Binding ToggleRecLabel}" VerticalAlignment="Center"/>
-            </StackPanel>
-          </Button>
-          <!-- 🎙 Audio→TODO (§5.4, Phase 5) — rolling mic capture turns speech into todo
-               proposals. LIVE state reuses the Rec-chip visual language: red ● glyph +
-               the "recording" class (assigned from code-behind — WidgetView.BindStateClasses;
-               dotted class bindings did not render on 11.3.24). The glyph swaps inside a
-               fixed 15 px slot → no reflow (the Talk-chip pattern). While Audio→TODO is ON
-               the Talk chip is disabled (IsTalkAvailable — both mic surfaces share the
-               microphone, a colliding Talk record 409s backend-side). -->
-          <Button x:Name="AudioTodoButton" Classes="chip"
-                  Command="{Binding ToggleAudioRecordingCommand}"
-                  ToolTip.Tip="{Binding TooltipAudioTodo}">
-            <StackPanel Orientation="Horizontal" Spacing="6">
-              <Grid Width="15" VerticalAlignment="Center">
-                <TextBlock Text="🎙" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"
-                           IsVisible="{Binding !AudioTodoCapturing}"/>
-                <Ellipse Width="9" Height="9" Fill="#FF7A7D" HorizontalAlignment="Center" VerticalAlignment="Center"
-                         IsVisible="{Binding AudioTodoCapturing}"/>
-              </Grid>
-              <TextBlock Text="{Binding ToggleAudioLabel}" VerticalAlignment="Center"/>
-            </StackPanel>
-          </Button>
           <Button Classes="chip chip-accent" Command="{Binding OpenMaximizedCommand}">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <Path Width="11" Height="11" Stretch="Uniform"
@@ -455,18 +296,6 @@
     <Style Selector="Button.chip.recording:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#4A2C36"/>
     </Style>
-    <!-- §5.4 Audio→TODO while ON but the capture loop is not (yet) running: violet
-         "armed" border (the attached-chip language). The red ● stays reserved for
-         LIVE capture (ui-review fix 2: red means live and nothing else). Class is
-         assigned from code-behind like the recording class. -->
-    <Style Selector="Button.chip.audio-on">
-      <Setter Property="BorderBrush" Value="#6C5CE7"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-    <Style Selector="Button.chip.audio-on:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#303549"/>
-    </Style>
     <Style Selector="Button.chip-accent">
       <Setter Property="Background" Value="#6C5CE7"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
@@ -493,26 +322,7 @@
       <Setter Property="Background" Value="#7D6EF0"/>
     </Style>
 
-    <!-- Template combo (A2): dark palette instead of the Fluent light default -->
-    <Style Selector="ComboBox.widget-combo">
-      <Setter Property="Background" Value="#1E2029"/>
-      <Setter Property="BorderBrush" Value="#343A4F"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Foreground" Value="#D6D9E4"/>
-      <Setter Property="Padding" Value="10,4"/>
-      <Setter Property="MinHeight" Value="30"/>
-    </Style>
-    <Style Selector="ComboBox.widget-combo /template/ Path">
-      <Setter Property="Fill" Value="#9AA0B4"/>
-      <Setter Property="Stroke" Value="#9AA0B4"/>
-    </Style>
-    <Style Selector="TextBlock.combo-placeholder">
-      <Setter Property="Foreground" Value="#8A8FA3"/>
-      <Setter Property="FontSize" Value="12"/>
-    </Style>
-
-    <!-- One-line prompt (A4): same dark treatment as the combo -->
+    <!-- One-line prompt (A4): dark palette (§5.1) -->
     <Style Selector="TextBox.widget-prompt">
       <Setter Property="Background" Value="#121319"/>
       <Setter Property="BorderBrush" Value="#343A4F"/>
@@ -572,146 +382,5 @@
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
 
-    <!-- ⋯ button beside the template combo (opens the §5.3 manager popup). -->
-    <Style Selector="Button.combo-btn">
-      <Setter Property="Background" Value="#1E2029"/>
-      <Setter Property="BorderBrush" Value="#343A4F"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#9AA0B4"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="8,0"/>
-      <Setter Property="MinWidth" Value="30"/>
-      <Setter Property="MinHeight" Value="30"/>
-      <Setter Property="FontSize" Value="14"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.combo-btn:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#2E3347"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-
-    <!-- §5.3 template manager popup — same dark palette as the widget. -->
-    <Style Selector="Border.mgr-root">
-      <Setter Property="Background" Value="#1E2029"/>
-      <Setter Property="BorderBrush" Value="#343A4F"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="10"/>
-      <Setter Property="BoxShadow" Value="0 8 24 #66000000"/>
-    </Style>
-
-    <Style Selector="Button.mgr-row">
-      <Setter Property="Background" Value="#262A3A"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="8,4"/>
-      <Setter Property="HorizontalAlignment" Value="Stretch"/>
-      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.mgr-row:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#303549"/>
-    </Style>
-
-    <Style Selector="Button.mgr-mini">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#9AA0B4"/>
-      <Setter Property="CornerRadius" Value="4"/>
-      <Setter Property="Padding" Value="4,2"/>
-      <Setter Property="MinWidth" Value="22"/>
-      <Setter Property="MinHeight" Value="24"/>
-      <Setter Property="FontSize" Value="11"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.mgr-mini:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#2E3347"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-    <!-- two-step delete: armed state turns red (second click deletes) -->
-    <Style Selector="Button.mgr-mini.danger">
-      <Setter Property="Background" Value="#5C3038"/>
-      <Setter Property="Foreground" Value="#F0B8BE"/>
-    </Style>
-
-    <Style Selector="TextBox.mgr-input">
-      <Setter Property="Background" Value="#121319"/>
-      <Setter Property="BorderBrush" Value="#343A4F"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Foreground" Value="#D6D9E4"/>
-      <Setter Property="CaretBrush" Value="#8A8FA3"/>
-      <Setter Property="Padding" Value="8,4"/>
-      <Setter Property="FontSize" Value="12"/>
-    </Style>
-
-    <Style Selector="Border.mgr-preview">
-      <Setter Property="Background" Value="#121319"/>
-      <Setter Property="BorderBrush" Value="#343A4F"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="8,5"/>
-    </Style>
-
-    <Style Selector="TextBlock.mgr-caption">
-      <Setter Property="Foreground" Value="#8A8FA3"/>
-      <Setter Property="FontSize" Value="10"/>
-      <Setter Property="Margin" Value="1,2,0,0"/>
-    </Style>
-
-    <Style Selector="TextBlock.mgr-hint">
-      <Setter Property="Foreground" Value="#8A8FA3"/>
-      <Setter Property="FontSize" Value="10"/>
-    </Style>
-
-    <Style Selector="TextBlock.mgr-error">
-      <Setter Property="Foreground" Value="#F0B8BE"/>
-      <Setter Property="FontSize" Value="10"/>
-    </Style>
-
-    <Style Selector="Button.mgr-primary">
-      <Setter Property="Background" Value="#6C5CE7"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="12,4"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.mgr-primary:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#7D6EF0"/>
-    </Style>
-    <Style Selector="Button.mgr-primary:disabled">
-      <Setter Property="Opacity" Value="0.5"/>
-    </Style>
-
-    <Style Selector="Button.mgr-plain">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderBrush" Value="#343A4F"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#D6D9E4"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="12,4"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.mgr-plain:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#2E3347"/>
-    </Style>
-
-    <Style Selector="Button.mgr-new">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderBrush" Value="#343A4F"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#D6D9E4"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="10,4"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.mgr-new:pointerover /template/ ContentPresenter">
-      <Setter Property="BorderBrush" Value="#6C5CE7"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
   </Window.Styles>
 </Window>

@@ -6,10 +6,20 @@ public sealed record HealthDto(string Status, string Version, int Port);
 /// <summary>One counter tile (widget strip, §5.1/§5.6).</summary>
 public sealed record CounterDto(string Id, string Label, int? Value, bool Stale, DateTimeOffset FetchedAt);
 
-/// <summary>Recording toggles (§5.4) — Phase 1: both off.</summary>
+/// <summary>
+/// Recording indicators — RETIRED (Wave 2b, CR 2026-12-25): the Phase-4/5 toggles are
+/// gone (the worklog pipeline is interim always-on, §5.4), so both flags are ALWAYS
+/// <c>false</c>. The block stays in the snapshot so retired widget/Blazor builds keep
+/// binding without NREs until the UI follow-up round removes them.
+/// </summary>
 public sealed record RecordingStatusDto(bool ScreenRecording, bool AudioRecording);
 
-/// <summary>Template row for widget dropdown / CRUD (§5.3).</summary>
+/// <summary>
+/// RESIDUAL wire shape of a template row — the template system is REMOVED (Wave 2b,
+/// CR 2026-12-25, §5.3 retired) and <see cref="StateSnapshotDto.Templates"/> is always
+/// an EMPTY list. The record stays only so the snapshot shape (and thus every client
+/// deserializing it) is unchanged; no template route or producer exists anymore.
+/// </summary>
 public sealed record TemplateDto(
     string Id,
     string Name,
@@ -24,26 +34,21 @@ public sealed record StateSnapshotDto(
     string Version,
     DateTimeOffset UtcNow,
     IReadOnlyList<CounterDto> Counters,
+    /// <summary>ALWAYS EMPTY since Wave 2b (template system removed, §5.3 retired) —
+    /// residual shape for client deserialization until the UI follow-up round.</summary>
     IReadOnlyList<TemplateDto> Templates,
     RecordingStatusDto Recording,
     WorklogEnvironmentDto Worklog,
-    /// <summary>Audio→TODO block (§5.4, Phase 5 Unit 2) — toggle/indicator state.</summary>
+    /// <summary>Audio→TODO block (§5.4) — the feature is DORMANT since Wave 2b
+    /// (toggle retired): Enabled always false, nothing captures, SttAvailable null.</summary>
     AudioTodoDto AudioTodo,
     Eva.Backend.Services.M365.M365TokenStatus? M365Token = null,
     /// <summary>
-    /// Wave 2a (CR 2026-12-25, §5.4): ● record + ◎ bullseye indicator block — additive,
-    /// the Phase-4/5 recording flags above stay untouched until Wave 2b retires them.
+    /// Wave 2a (CR 2026-12-25, §5.4): ● record + ◎ bullseye indicator block — additive.
+    /// The retired Phase-4/5 recording flags above stay (always false) until the UI
+    /// follow-up round removes them.
     /// </summary>
     RecordingsStateDto? Recordings = null);
-
-/// <summary>POST/PUT template payloads.</summary>
-public sealed record TemplateUpsertDto(
-    string Name,
-    string Body,
-    string? ContextRequirements = null,
-    string? Target = null,
-    int? SortOrder = null,
-    bool? Enabled = null);
 
 // -- Chat (§5.5 tab 3) ---------------------------------------------------------------
 
@@ -58,11 +63,15 @@ public sealed record ChatAttachmentDto(
     string? AttachmentId = null);
 
 /// <summary>POST /api/chat/stream — one chat turn. Without `conversationId` a new
-/// conversation is created (title: `title` or a truncation of `text`).</summary>
+/// conversation is created (title: `title` or a truncation of `text`).
+/// `draftWiki` (Wave 2b, CR 2026-12-25): explicit wiki-draft intent — the turn is
+/// answered by <see cref="Services.Wiki.WikiDraftService"/> (strict-JSON draft →
+/// born-proposed WikiDraft request → one readable preview). Replaces the retired
+/// template system's `templateId="wiki-entry"` detection.</summary>
 public sealed record ChatRequestDto(
     string Text,
     string? ConversationId = null,
-    string? TemplateId = null,
+    bool DraftWiki = false,
     IReadOnlyList<ChatAttachmentDto>? Attachments = null,
     string? Title = null);
 
@@ -95,17 +104,6 @@ public sealed record MessageSearchDto(
     string? CreatedAt,
     string? ConversationTitle);
 
-/// <summary>POST /api/templates/{id}/render — placeholder preview (§5.3).</summary>
-public sealed record TemplateRenderRequestDto(
-    string? Text = null,
-    string? Prompt = null,
-    string? Screenshot = null,
-    string? Worklog = null,
-    string? WikiContext = null);
-
-/// <summary>Rendered template body.</summary>
-public sealed record TemplateRenderResultDto(string Body, IReadOnlyList<string> KnownPlaceholders);
-
 // -- Voice (§5.2 Talk, §5.3 Read-aloud, §6.5 sidecar contract) -------------------------
 
 /// <summary>POST /api/voice/record/start — Talk button armed (§5.2).</summary>
@@ -128,7 +126,9 @@ public sealed record VoiceStateDto(
     string DefaultLanguage);
 
 /// <summary>
-/// POST /api/voice/speak — Read-aloud (§5.3 template 1). `play` defaults to true;
+/// POST /api/voice/speak — Read-aloud (§5.3; Wave 2b: standalone endpoint — the
+/// retired template system's read-aloud template was just a client convenience, the
+/// endpoint itself is unchanged). `play` defaults to true;
 /// `play=false` returns the WAV bytes instead (tests / later browser path). `speed`
 /// is validated (0.5–2.0) and forwarded but NOT applied — Libra-TTS has no rate
 /// parameter (sidecar report, open question 2). `stream` (default false) opts into

@@ -6,10 +6,12 @@ using Microsoft.Extensions.Configuration;
 namespace Eva.Tests;
 
 /// <summary>
-/// The 60 s pipeline tick (§6.1) end-to-end at the service layer: gating (recording
-/// OFF / idle → nothing), stage-0 rule writes, stage-1 VLM path (only with capture AND
-/// vision available), dedupe through real ticks, per-tick crash safety and the daily
-/// batched-commit boundary (§6.7).
+/// The 60 s pipeline tick (§6.1) end-to-end at the service layer: always-on gating
+/// (Wave 2b: the §5.4 recording toggle is RETIRED — only the idle gate remains),
+/// stage-0 rule writes, stage-1 VLM path (only with capture AND vision available),
+/// dedupe through real ticks, per-tick crash safety and the daily batched-commit
+/// boundary (§6.7). No segment is ever written anymore (entries only — Wave 3 owns
+/// the segment model).
 /// </summary>
 public sealed class WorklogPipelineTests : IDisposable
 {
@@ -21,22 +23,25 @@ public sealed class WorklogPipelineTests : IDisposable
         new() { Rules = rules };
 
     [Fact]
-    public async Task Tick_RecordingOff_NoEntryWritten()
+    public async Task Tick_NoRecordingToggleGate_AlwaysOn_WritesEntry()
     {
+        // Wave 2b (CR 2026-12-25): the §5.4 screen-recording toggle is RETIRED —
+        // there is no toggle state to set and no gate to pass. The pipeline is
+        // interim always-on: a plain tick with a matching rule writes an entry.
+        // (This test pins the gate's REMOVAL: re-introducing a recording-state gate
+        // would make it fail.)
         var pipeline = _rig.Pipeline(RulesOptions(WorklogTestRig.Rule("Eva", "rider")));
-        _rig.State.SetScreenRecording(false); // default — but assert the gate explicitly
 
         await pipeline.TickOnceAsync();
 
-        Assert.Empty(_rig.Entries());
-        Assert.Empty(_rig.Segments());
+        Assert.Single(_rig.Entries());
+        Assert.Empty(_rig.Segments()); // entries only — no segment model until Wave 3
     }
 
     [Fact]
     public async Task Tick_Idle_NoEntryWritten()
     {
         var pipeline = _rig.Pipeline(RulesOptions(WorklogTestRig.Rule("Eva", "rider")));
-        _rig.State.SetScreenRecording(true);
         _rig.Idle.IsIdle = true;
 
         await pipeline.TickOnceAsync();
@@ -49,7 +54,6 @@ public sealed class WorklogPipelineTests : IDisposable
     {
         var pipeline = _rig.Pipeline(RulesOptions(
             WorklogTestRig.Rule("Eva", "rider", task: "Phase 4", activity: "coding")));
-        _rig.State.SetScreenRecording(true);
         _rig.Foreground.Context = ("Eva — Rider", "rider");
 
         await pipeline.TickOnceAsync();
@@ -69,7 +73,6 @@ public sealed class WorklogPipelineTests : IDisposable
     public async Task Tick_Dedupe_SameContextTwice_OneEntry_ExtendedSpan()
     {
         var pipeline = _rig.Pipeline(RulesOptions(WorklogTestRig.Rule("Eva", "rider")));
-        _rig.State.SetScreenRecording(true);
 
         await pipeline.TickOnceAsync();
         var id = _rig.Session.OpenEntry!.Id;
@@ -94,7 +97,6 @@ public sealed class WorklogPipelineTests : IDisposable
         var pipeline = _rig.Pipeline(RulesOptions(
             WorklogTestRig.Rule("Eva", "rider"),
             WorklogTestRig.Rule("Web", "firefox")));
-        _rig.State.SetScreenRecording(true);
 
         _rig.Foreground.Context = ("Eva — Rider", "rider");
         await pipeline.TickOnceAsync();
@@ -119,7 +121,6 @@ public sealed class WorklogPipelineTests : IDisposable
         // No rules configured + capture probe unavailable (the default Linux dev-box
         // state) → the tick records NOTHING (honest §6.2 degradation, no guessing).
         var pipeline = _rig.Pipeline();
-        _rig.State.SetScreenRecording(true);
         _rig.Capture.CaptureAvailable = false;
 
         await pipeline.TickOnceAsync();
@@ -133,7 +134,6 @@ public sealed class WorklogPipelineTests : IDisposable
         var pipeline = _rig.Pipeline(
             vision: new MockVisionProvider(available: true),
             options: null);
-        _rig.State.SetScreenRecording(true);
         _rig.Capture.CaptureAvailable = true;
         _rig.Capture.SnapshotFactory = _ => Task.FromResult<ImageInput?>(
             new ImageInput(MinimalPng(), "image/png"));
@@ -156,7 +156,6 @@ public sealed class WorklogPipelineTests : IDisposable
         // Capture works but the vision pipeline is off (vision:enabled=false default,
         // §13): stage 1 must not run — no MockVisionProvider answers on a live path.
         var pipeline = _rig.Pipeline(vision: new MockVisionProvider(available: false));
-        _rig.State.SetScreenRecording(true);
         _rig.Capture.CaptureAvailable = true;
         var captured = false;
         _rig.Capture.SnapshotFactory = _ =>
@@ -176,11 +175,10 @@ public sealed class WorklogPipelineTests : IDisposable
     {
         // Crash safety (binding): a provider that throws must not kill the loop —
         // the tick is logged and the next tick still runs.
-        _rig.State.SetScreenRecording(true);
 
         var throwing = new ThrowingForegroundProvider();
         var resilient = new WorklogPipelineService(
-            _rig.State, _rig.Idle, throwing, _rig.Capture,
+            _rig.Idle, throwing, _rig.Capture,
             new MockVisionProvider(available: false), new VisionOptions(),
             _rig.Session, _rig.VaultService, new WorklogOptions(),
             clock: () => _rig.Now,
@@ -199,7 +197,6 @@ public sealed class WorklogPipelineTests : IDisposable
     public async Task Tick_DailyRollover_CommitsOncePerDay_NotPerTick()
     {
         var pipeline = _rig.Pipeline(RulesOptions(WorklogTestRig.Rule("Eva", "rider")));
-        _rig.State.SetScreenRecording(true);
 
         var baselineCommits = await _rig.Vault.Git.CommitCountAsync();
 

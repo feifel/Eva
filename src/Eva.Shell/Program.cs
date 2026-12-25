@@ -30,15 +30,9 @@ public static class Program
             client.BaseAddress = config.BaseUrl;
             client.Timeout = TimeSpan.FromMinutes(10);
         });
-        // Template CRUD + placeholder preview (§5.3) — quick REST calls.
-        services.AddHttpClient<ITemplateApiClient, TemplateApiClient>(client =>
-        {
-            client.BaseAddress = config.BaseUrl;
-            client.Timeout = TimeSpan.FromSeconds(15);
-        });
-        // Voice (§5.2 Talk, §5.3 Read-aloud): record/stop/speak/state. Stop runs STT and
-        // lazy-starts the sidecar (the first call can download model weights — minutes),
-        // so the timeout matches the backend's 600 s sidecar budget (m2, see
+        // Voice (§5.2 Talk): record/stop/state. Stop runs STT and lazy-starts the
+        // sidecar (the first call can download model weights — minutes), so the timeout
+        // matches the backend's 600 s sidecar budget (m2, see
         // VoiceApiClient.RecommendedClientTimeout); the UI shows a "transcribing…"
         // state meanwhile.
         services.AddHttpClient<IVoiceApiClient, VoiceApiClient>(client =>

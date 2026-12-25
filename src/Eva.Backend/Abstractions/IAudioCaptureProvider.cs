@@ -92,6 +92,16 @@ public sealed record MicrophoneCaptureResult(
     TimeSpan Duration);
 
 /// <summary>
+/// Raised when a capture provider already owns an active microphone session (Talk,
+/// Audio→TODO rolling capture, ● record or ◎ bullseye grabbed the provider between our
+/// check and the start). N5 (Wave 2b review): a TYPED conflict replaces the previous
+/// message sniffing ("...Contains("already")") at the API boundary — derives from
+/// <see cref="InvalidOperationException"/> so every existing `InvalidOperationException
+/// → 409` catch site (VoiceEndpoints etc.) keeps working unchanged.
+/// </summary>
+public sealed class MicrophoneConflictException(string message) : InvalidOperationException(message);
+
+/// <summary>
 /// Start/stop microphone recording yielding one RAM-only WAV (§5.2 Talk, §6.5):
 /// click → <see cref="StartAsync"/> → VAD/second click/expiry → <see cref="StopAsync"/>
 /// returns the assembled buffer. One recording at a time (the OS allows one capture
@@ -108,7 +118,10 @@ public interface IMicrophoneCapture : IAsyncDisposable
     /// <summary>Peak input level (0..1) of the most recent audio window — level indicator (§5.1).</summary>
     float PeakLevel { get; }
 
-    /// <summary>Starts capture. Throws <see cref="InvalidOperationException"/> if already recording.</summary>
+    /// <summary>
+    /// Starts capture. Throws <see cref="MicrophoneConflictException"/> if a recording
+    /// (or another capture session) is already in progress on this provider.
+    /// </summary>
     Task StartAsync(MicrophoneCaptureOptions? options = null, CancellationToken ct = default);
 
     /// <summary>

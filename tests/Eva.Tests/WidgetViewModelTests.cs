@@ -103,9 +103,7 @@ public sealed class WidgetViewModelTests
                 new CounterDto("mail", "Mail", 3, false, DateTimeOffset.UnixEpoch),
                 new CounterDto("teams", "Teams", 1, false, DateTimeOffset.UnixEpoch),
                 new CounterDto("jira_new", "JIRA new", 0, false, DateTimeOffset.UnixEpoch),
-            ],
-            [],
-            new RecordingStatusDto(false, false)));
+            ]));
 
         var root = $"http://127.0.0.1:{ShellConfig.DefaultPort}/";
         foreach (var tile in vm.Counters)
@@ -128,7 +126,6 @@ public sealed class WidgetViewModelTests
             new ShellConfig { ConfigDir = Path.GetTempPath(), Port = ShellConfig.DefaultPort },
             new UnreachableStateApi(),
             chat,
-            new UnreachableTemplateApi(),
             new NullClipboard(),
             flyout,
             new UnreachableVoiceApi(),
@@ -435,31 +432,6 @@ public sealed class WidgetViewModelTests
     {
         public Task<StateSnapshotDto> GetStateAsync(CancellationToken ct = default) =>
             throw new NotSupportedException("SendAsync must not poll state");
-
-        public Task<RecordingStatusDto> SetScreenRecordingAsync(bool on, CancellationToken ct = default) =>
-            throw new NotSupportedException("The chat tests never toggle screen recording");
-
-        public Task<AudioTodoDto> ToggleAudioTodoAsync(bool enabled, CancellationToken ct = default) =>
-            throw new NotSupportedException("The chat tests never toggle Audio→TODO");
-    }
-
-    private sealed class UnreachableTemplateApi : ITemplateApiClient
-    {
-        public Task<IReadOnlyList<TemplateDto>> GetAllAsync(CancellationToken ct = default) =>
-            throw new NotSupportedException();
-
-        public Task<TemplateDto?> CreateAsync(TemplateUpsertDto dto, CancellationToken ct = default) =>
-            throw new NotSupportedException();
-
-        public Task<TemplateDto?> UpdateAsync(string id, TemplateUpsertDto dto, CancellationToken ct = default) =>
-            throw new NotSupportedException();
-
-        public Task<bool> DeleteAsync(string id, CancellationToken ct = default) =>
-            throw new NotSupportedException();
-
-        public Task<TemplateRenderResultDto?> RenderAsync(
-            string id, TemplateRenderRequestDto request, CancellationToken ct = default) =>
-            throw new NotSupportedException();
     }
 
     private sealed class NullClipboard : IClipboardService
@@ -476,9 +448,6 @@ public sealed class WidgetViewModelTests
             throw new NotSupportedException();
 
         public Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default) =>
-            throw new NotSupportedException();
-
-        public Task<VoiceSpeakResultDto> SpeakAsync(string input, CancellationToken ct = default) =>
             throw new NotSupportedException();
     }
 }

@@ -18,20 +18,6 @@ public interface IChatApiClient
     IAsyncEnumerable<ChatFrame> StreamChatAsync(ChatStreamRequestDto request, CancellationToken ct = default);
 }
 
-/// <summary>Template CRUD + placeholder preview (§5.3) — all rendering stays backend-side.</summary>
-public interface ITemplateApiClient
-{
-    Task<IReadOnlyList<TemplateDto>> GetAllAsync(CancellationToken ct = default);
-
-    Task<TemplateDto?> CreateAsync(TemplateUpsertDto dto, CancellationToken ct = default);
-
-    Task<TemplateDto?> UpdateAsync(string id, TemplateUpsertDto dto, CancellationToken ct = default);
-
-    Task<bool> DeleteAsync(string id, CancellationToken ct = default);
-
-    Task<TemplateRenderResultDto?> RenderAsync(string id, TemplateRenderRequestDto request, CancellationToken ct = default);
-}
-
 /// <inheritdoc />
 public sealed class ChatApiClient : IChatApiClient
 {
@@ -72,7 +58,7 @@ public sealed class ChatApiClient : IChatApiClient
     /// <summary>
     /// Pre-stream error gate: the backend answers malformed requests with clean REST
     /// errors BEFORE the SSE stream starts (400 bad base64/empty text, 404 unknown
-    /// conversation/template, 413 image > 10 MB — Phase 2 contract), each carrying the
+    /// conversation, 413 image > 10 MB — Phase 2 contract), each carrying the
     /// reason as <c>{"error": "…"}</c>. Surface that text so the flyout error path shows
     /// something actionable instead of a bare status line.
     /// </summary>
@@ -104,61 +90,5 @@ public sealed class ChatApiClient : IChatApiClient
                 : detail,
             null,
             response.StatusCode);
-    }
-}
-
-/// <inheritdoc />
-public sealed class TemplateApiClient : ITemplateApiClient
-{
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-
-    private readonly HttpClient _http;
-
-    public TemplateApiClient(HttpClient http) => _http = http;
-
-    public async Task<IReadOnlyList<TemplateDto>> GetAllAsync(CancellationToken ct = default)
-    {
-        var result = await _http.GetFromJsonAsync<List<TemplateDto>>("/api/templates", Json, ct);
-        return result ?? [];
-    }
-
-    public async Task<TemplateDto?> CreateAsync(TemplateUpsertDto dto, CancellationToken ct = default)
-    {
-        using var response = await _http.PostAsync("/api/templates", JsonContent.Create(dto, options: Json), ct);
-        if (!response.IsSuccessStatusCode)
-            return null;
-
-        return await response.Content.ReadFromJsonAsync<TemplateDto>(Json, ct);
-    }
-
-    public async Task<TemplateDto?> UpdateAsync(string id, TemplateUpsertDto dto, CancellationToken ct = default)
-    {
-        using var response = await _http.PutAsync(
-            $"/api/templates/{Uri.EscapeDataString(id)}", JsonContent.Create(dto, options: Json), ct);
-        if (!response.IsSuccessStatusCode)
-            return null;
-
-        return await response.Content.ReadFromJsonAsync<TemplateDto>(Json, ct);
-    }
-
-    public async Task<bool> DeleteAsync(string id, CancellationToken ct = default)
-    {
-        using var response = await _http.DeleteAsync($"/api/templates/{Uri.EscapeDataString(id)}", ct);
-        return response.IsSuccessStatusCode;
-    }
-
-    public async Task<TemplateRenderResultDto?> RenderAsync(
-        string id,
-        TemplateRenderRequestDto request,
-        CancellationToken ct = default)
-    {
-        using var response = await _http.PostAsync(
-            $"/api/templates/{Uri.EscapeDataString(id)}/render",
-            JsonContent.Create(request, options: Json),
-            ct);
-        if (!response.IsSuccessStatusCode)
-            return null;
-
-        return await response.Content.ReadFromJsonAsync<TemplateRenderResultDto>(Json, ct);
     }
 }

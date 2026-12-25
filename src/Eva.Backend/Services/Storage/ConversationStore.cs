@@ -36,7 +36,8 @@ public sealed record ConversationMessageRecord(
 /// <see cref="Vault.VaultCacheBuilder"/> already imports on rebuild, so a wiped cache
 /// regains full conversation history + FTS from the vault.
 ///
-/// Write order (§6.7, same discipline as <see cref="TemplateStore"/>): the vault is the
+/// Write order (§6.7, the same vault-first discipline the whole storage layer uses):
+/// the vault is the
 /// durable source and is written FIRST; the cache is updated after a successful vault
 /// write and may always be rebuilt. Git commits are BATCHED (§6.7): the user message of
 /// a turn is written without committing; the completed assistant answer commits the turn

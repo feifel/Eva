@@ -11,15 +11,16 @@ namespace Eva.Tests;
 
 /// <summary>
 /// The worklog API surface through the real host (shared hermetic <see cref="EvaApiFactory"/>,
-/// collection "eva-api"): the §5.4 recording toggle + SSE, the Work Log tab reads
-/// (day-grouped entries + derived spans, segments timeline), user review/edit PATCH
-/// (§6.7 user-owned partition), Markdown/CSV export and the explicit batched sync
-/// (§6.7). Recording state is reset in Dispose — the host is shared with other
-/// collection members, so every assertion is id- or range-scoped (fixed 2025 dates
-/// for seeded entries; segment diffs for toggle tests).
+/// collection "eva-api"): the Work Log tab reads (day-grouped entries + derived spans,
+/// segments timeline), user review/edit PATCH (§6.7 user-owned partition), Markdown/CSV
+/// export and the explicit batched sync (§6.7). Wave 2b (CR 2026-12-25): the §5.4
+/// recording toggle + recording-state SSE are RETIRED — the toggle-route retirement and
+/// the (still-served, historical) segments endpoint are covered here. The host is shared
+/// with other collection members, so every assertion is id- or range-scoped (fixed 2025
+/// dates for seeded entries).
 /// </summary>
 [Collection("eva-api")]
-public sealed class WorklogApiTests : IDisposable
+public sealed class WorklogApiTests
 {
     /// <summary>Fixed past dates — never collide with UtcNow-seeded entries of other tests.</summary>
     private static readonly DateTimeOffset FixedDay = new(2025, 6, 15, 9, 0, 0, TimeSpan.Zero);
@@ -32,19 +33,6 @@ public sealed class WorklogApiTests : IDisposable
     {
         _factory = factory;
         _client = factory.CreateClient();
-    }
-
-    public void Dispose()
-    {
-        // Reset the shared host's recording flag …
-        _factory.Services.GetRequiredService<EvaStateService>().SetScreenRecording(false);
-
-        // …and converge the shared worklog SESSION (close any open entry/segment,
-        // leave a break open): every toggle test starts from a known state, so its
-        // before/after segment diffs are deterministic regardless of test order.
-        _factory.Services.GetRequiredService<WorklogSessionService>()
-            .OnRecordingToggledAsync(false)
-            .GetAwaiter().GetResult();
     }
 
     private WorklogVaultService VaultService => _factory.Services.GetRequiredService<WorklogVaultService>();
@@ -74,95 +62,24 @@ public sealed class WorklogApiTests : IDisposable
         return result!.Segments;
     }
 
-    /// <summary>Segments that appeared since <paramref name="before"/> (set diff by id).</summary>
-    private static IReadOnlyList<WorklogSegmentDto> NewSince(
-        IReadOnlyList<WorklogSegmentDto> before, IReadOnlyList<WorklogSegmentDto> after) =>
-        after.Where(s => before.All(b => b.Id != s.Id)).ToList();
-
-    // -- recording toggle (§5.4) --------------------------------------------------------------
+    // -- recording toggle: RETIRED (Wave 2b, CR 2026-12-25) --------------------------------------
 
     [Fact]
-    public async Task ToggleScreen_On_ReturnsNewState_AndOpensWorkSegment()
+    public async Task RecordingToggleRoutes_AreRetired_StateStaysHonest()
     {
-        var before = await SegmentsAsync();
+        // The §5.4 screen-recording toggle is retired: POST /api/state/recording/screen
+        // is gone (404), and the state snapshot keeps its fields (client DTO mirrors)
+        // with the HONEST always-false value — the worklog pipeline is interim
+        // always-on and no longer mirrors a user toggle.
+        var post = await _client.PostAsJsonAsync("/api/state/recording/screen", new { on = true });
+        // 404 = no route; 405 = the host's Blazor component fallback matches the path
+        // but rejects POST (pre-existing host-wide behaviour) — either proves retirement.
+        Assert.Contains(post.StatusCode, new[] { HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
 
-        var response = await _client.PostAsJsonAsync("/api/state/recording/screen", new { on = true });
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var status = await response.Content.ReadFromJsonAsync<RecordingStatusDto>();
-        Assert.NotNull(status);
-        Assert.True(status!.ScreenRecording);
-        Assert.False(status.AudioRecording);
-
-        // …and the state endpoint agrees.
         var state = await _client.GetFromJsonAsync<StateSnapshotDto>("/api/state");
-        Assert.True(state!.Recording.ScreenRecording);
-
-        // …exactly one new segment opened: kind=work, trigger=toggle, still open.
-        var after = await SegmentsAsync();
-        var opened = Assert.Single(NewSince(before, after));
-        Assert.Equal("work", opened.Kind);
-        Assert.Equal("toggle", opened.Trigger);
-        Assert.Null(opened.EndedAt);
-    }
-
-    [Fact]
-    public async Task ToggleSequence_OffClosesEntryAndWorkSegment_OnClosesBreak()
-    {
-        var before = await SegmentsAsync();
-
-        await _client.PostAsJsonAsync("/api/state/recording/screen", new { on = true });
-
-        // The open entry comes from the SESSION (a tick's ObserveAsync), not a direct
-        // seed — the toggle closes the session's open entry (§5.4).
-        var session = _factory.Services.GetRequiredService<WorklogSessionService>();
-        await session.ObserveAsync(new WorklogObservation(
-            "Rider", "rider", "stage0", "Eva", "pipeline", "coding", 1.0));
-        var openEntryId = session.OpenEntry!.Id;
-        var openEntry = (await Repository.QueryAsync(null, null, null, null))
-            .Single(e => e.Id == openEntryId);
-        Assert.Null(openEntry.EndedAt); // open before the toggle
-
-        // OFF → the open entry closes (ended_at set) …
-        await _client.PostAsJsonAsync("/api/state/recording/screen", new { on = false });
-        var closedEntry = (await Repository.QueryAsync(null, null, null, null))
-            .Single(e => e.Id == openEntryId);
-        Assert.NotNull(closedEntry.EndedAt);
-
-        // …the work segment closes and a break opens.
-        var afterOff = await SegmentsAsync();
-        var sinceOn = NewSince(before, afterOff);
-        Assert.Equal(2, sinceOn.Count); // work + break
-        Assert.Contains(sinceOn, s => s.Kind == "work" && s.EndedAt is not null);
-        var openBreak = Assert.Single(sinceOn, s => s.Kind == "break" && s.EndedAt is null);
-        Assert.Equal("toggle", openBreak.Trigger);
-
-        // ON again closes the break and reopens a work segment.
-        await _client.PostAsJsonAsync("/api/state/recording/screen", new { on = true });
-        var afterOn = await SegmentsAsync();
-        Assert.Contains(afterOn, s => s.Id == openBreak.Id && s.EndedAt is not null);
-        var reopened = Assert.Single(NewSince(afterOff, afterOn));
-        Assert.Equal("work", reopened.Kind);
-        Assert.Null(reopened.EndedAt);
-    }
-
-    [Fact]
-    public async Task ToggleScreen_PublishesRecordingStateSseEvent()
-    {
-        var hub = _factory.Services.GetRequiredService<EvaEventHub>();
-        var channel = hub.Subscribe();
-        try
-        {
-            var response = await _client.PostAsJsonAsync("/api/state/recording/screen", new { on = true });
-            response.EnsureSuccessStatusCode();
-
-            Assert.True(channel.Reader.TryRead(out var frame), "expected a recording-state frame");
-            Assert.Contains("\"type\":\"recording-state\"", frame);
-            Assert.Contains("\"screenRecording\":true", frame);
-        }
-        finally
-        {
-            hub.Unsubscribe(channel);
-        }
+        Assert.NotNull(state);
+        Assert.False(state!.Recording.ScreenRecording);
+        Assert.False(state.Recording.AudioRecording);
     }
 
     // -- Work Log tab reads (§5.5 tab 2) ----------------------------------------------------------
@@ -244,18 +161,32 @@ public sealed class WorklogApiTests : IDisposable
     }
 
     [Fact]
-    public async Task Worklog_Segments_TimelineOrdered()
+    public async Task Worklog_Segments_TimelineOrdered_HistoricalRowsOnly()
     {
-        var before = await SegmentsAsync();
+        // Wave 2b: no new segments are ever written (the toggle that produced them is
+        // retired) — but the endpoint still serves the HISTORICAL rows. Seed two via
+        // the repository (out-of-order inserts on purpose) and verify the API returns
+        // them in chronological order.
+        var before = (await SegmentsAsync()).Count;
 
-        await _client.PostAsJsonAsync("/api/state/recording/screen", new { on = true });
-        await _client.PostAsJsonAsync("/api/state/recording/screen", new { on = false });
+        await Repository.UpsertSegmentAsync(new SegmentRow(
+            "api-seg-break", "break",
+            new DateTimeOffset(2025, 6, 15, 10, 0, 0, TimeSpan.Zero).ToString("O"),
+            new DateTimeOffset(2025, 6, 15, 10, 20, 0, TimeSpan.Zero).ToString("O"),
+            "toggle"));
+        await Repository.UpsertSegmentAsync(new SegmentRow(
+            "api-seg-work", "work",
+            new DateTimeOffset(2025, 6, 15, 9, 0, 0, TimeSpan.Zero).ToString("O"),
+            new DateTimeOffset(2025, 6, 15, 10, 0, 0, TimeSpan.Zero).ToString("O"),
+            "toggle"));
 
-        var after = await SegmentsAsync();
-        var fresh = NewSince(before, after);
+        var day = await SegmentsAsync("/api/worklog/segments?from=2025-06-15T00:00:00Z&to=2025-06-16T00:00:00Z");
+        var fresh = day.Where(s => s.Id is "api-seg-work" or "api-seg-break").ToList();
         Assert.Equal(2, fresh.Count);
-        Assert.Equal("work", fresh[0].Kind);  // opened first…
-        Assert.Equal("break", fresh[1].Kind); // …then the break (chronological order)
+        Assert.Equal("work", fresh[0].Kind);  // started first …
+        Assert.Equal("break", fresh[1].Kind); // … then the break (chronological order)
+
+        Assert.Equal(before + 2, (await SegmentsAsync()).Count); // visible in the unscoped list too
     }
 
     // -- PATCH (user review/edit) ---------------------------------------------------------------------

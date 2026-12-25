@@ -1,12 +1,12 @@
-using Eva.Backend.Services.Templates;
 using Eva.Backend.Services.Wiki;
 
 namespace Eva.Tests;
 
 /// <summary>
 /// {wiki_context} producer tests (§5.5 "toggled as chat context"): assembly cap,
-/// ordering (updated_at desc), exclusion of inbox/untoggled entries, and the
-/// TemplateRenderer + chat-send render path consuming it.
+/// ordering (updated_at desc), exclusion of inbox/untoggled entries, and the two
+/// consumers — plain turns receive it as the leading SYSTEM message, wiki-draft turns
+/// through their draft context (Wave 2b: the template render path is REMOVED).
 /// </summary>
 public sealed class WikiContextTests : IDisposable
 {
@@ -91,35 +91,26 @@ public sealed class WikiContextTests : IDisposable
     }
 
     [Fact]
-    public void TemplateRenderer_ReplacesWikiContextPlaceholder()
+    public async Task ChatSend_DraftWikiTurn_ReceivesWikiContext_InDraftContext()
     {
-        var rendered = TemplateRenderer.Render(
-            "Ground yourself: {wiki_context} and answer {prompt}.",
-            new TemplateContext(Prompt: "what is the vault?", WikiContext: "## Vault\nGit is truth."));
-
-        Assert.Contains("## Vault", rendered, StringComparison.Ordinal);
-        Assert.Contains("what is the vault?", rendered, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task ChatSend_TemplateTurn_ReceivesWikiContext_InRenderedBody()
-    {
-        // The chat-send render path (ChatService.RenderPromptAsync) fills
-        // {wiki_context} from the wiki service — proven via the provider's request.
-        // A target-"chat" template with a {wiki_context} placeholder (the real
-        // "wiki-entry" template has target "wiki" and takes the draft path instead).
+        // Wave 2b: wiki-draft turns (explicit DraftWiki flag) receive the toggled
+        // entries through their draft context — the section the retired template-3
+        // body used to carry via {wiki_context}. Proven via the prompt the draft
+        // service actually sent to the LLM.
         using var rig = new WikiChatRig();
         await rig.SeedContextEntryAsync("Kubernetes", "pods run containers");
-        var templateId = await rig.CreateContextProbeTemplateAsync();
 
-        var provider = new RecordingLlmProvider();
-        var events = await rig.RunTemplateTurnAsync(provider, templateId, "draft something");
+        var provider = new RecordingLlmProvider
+        {
+            CompleteResponse = """{"title": "K8s", "tags": [], "body": "b"}""",
+        };
+        var draftService = new WikiDraftService(provider, rig.Requests);
 
-        Assert.Contains(events, e => e.Kind == "token");
+        var events = await rig.RunDraftTurnAsync(provider, "draft something", draftService);
+
         Assert.DoesNotContain(events, e => e.Kind == "error");
-        var request = provider.Requests.Last();
-        var userMessage = request.Messages.Last(m => m.Role == "user").Content;
-        Assert.Contains("pods run containers", userMessage, StringComparison.Ordinal);
+        var prompt = provider.Requests.Last().Messages.Last(m => m.Role == "user").Content;
+        Assert.Contains("pods run containers", prompt, StringComparison.Ordinal);
     }
 
     [Fact]

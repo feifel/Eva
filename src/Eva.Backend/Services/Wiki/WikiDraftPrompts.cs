@@ -4,32 +4,32 @@ using Eva.Backend.Services.Vision;
 namespace Eva.Backend.Services.Wiki;
 
 /// <summary>
-/// The template-3 wiki-draft prompt + strict JSON parser (§5.5 tab 4, template 3
-/// "Create a knowledge entry for LLM wiki"): the LLM must answer with
-/// <c>{"title": string, "tags": [string], "body": string Markdown}</c> — the same
+/// The wiki-draft prompt + strict JSON parser (§5.5 tab 4; Wave 2b: the draft turn's
+/// explicit <c>DraftWiki</c> flag replaces the retired template 3): the LLM must answer
+/// with <c>{"title": string, "tags": [string], "body": string Markdown}</c> — the same
 /// defensive-parser discipline as the todo-proposal parser
 /// (<see cref="Services.Actions.TodoProposalParser"/>) and the §6.1 vision parser:
 /// code fences are stripped, EVERY schema deviation raises <see cref="WikiDraftException"/>
 /// and the caller falls back to the deterministic draft — a wiki draft turn NEVER hangs
-/// and NEVER ends without an inbox proposal.
+/// and NEVER ends without a proposal.
 /// </summary>
 public static class WikiDraftPrompts
 {
     /// <summary>
     /// Machine-readable marker on the first prompt line. <see cref="Services.Llm.MockLlmProvider"/>
     /// dispatches on it to answer draft requests with a deterministic, parseable wiki
-    /// draft (tests + demos run the whole template-3 pipeline without a model, §13) —
+    /// draft (tests + demos run the whole draft pipeline without a model, §13) —
     /// ordinary chat turns never contain it, so chat behavior is untouched.
     /// </summary>
     public const string RequestMarker = "EVA-WIKI-DRAFT-REQUEST";
 
     /// <summary>
-    /// Builds the draft request. <paramref name="renderedTemplate"/> is the template
-    /// body ALREADY rendered by <see cref="Services.Templates.TemplateRenderer"/>
-    /// (placeholders — including {wiki_context} — substituted); <paramref name="userText"/>
-    /// is the raw turn text.
+    /// Builds the draft request. <paramref name="draftContext"/> is the material the
+    /// turn carries (attachment excerpts + wiki grounding — Wave 2b, replaces the
+    /// retired template-3 rendered body); <paramref name="userText"/> is the raw turn
+    /// text. An empty context is omitted entirely (the turn text alone is the request).
     /// </summary>
-    public static string Build(string renderedTemplate, string? userText)
+    public static string Build(string draftContext, string? userText)
     {
         var sb = new StringBuilder();
         sb.Append(RequestMarker).Append('\n');
@@ -43,9 +43,12 @@ public static class WikiDraftPrompts
         sb.Append($"- \"body\": the complete Markdown knowledge entry (no frontmatter), max {WikiLimits.MaxBodyLength} characters.\n");
         sb.Append("- never include secrets, credentials or personal data beyond what the request contains.\n");
         sb.Append("\n");
-        sb.Append("Draft request (rendered template):\n");
-        sb.Append("<<<\n").Append(renderedTemplate.Trim()).Append("\n>>>\n");
-        sb.Append("\n");
+        if (!string.IsNullOrWhiteSpace(draftContext))
+        {
+            sb.Append("Draft context:\n");
+            sb.Append("<<<\n").Append(draftContext.Trim()).Append("\n>>>\n");
+            sb.Append("\n");
+        }
         sb.Append("User request: ").Append((userText ?? string.Empty).Trim()).Append('\n');
         return sb.ToString();
     }

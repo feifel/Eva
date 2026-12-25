@@ -56,7 +56,7 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
         try
         {
             if (_session is { Finished: false })
-                throw new InvalidOperationException("A microphone recording is already in progress");
+                throw new MicrophoneConflictException("A microphone recording is already in progress");
 
             var capture = Normalize(options ?? new MicrophoneCaptureOptions());
             // Per-call device selector wins over the constructor-injected default —

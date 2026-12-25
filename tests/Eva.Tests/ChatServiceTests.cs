@@ -14,7 +14,8 @@ namespace Eva.Tests;
 /// Chat pipeline unit tests (ChatService) against the real ConversationStore/vault on
 /// temporary directories and a fake ILlmProvider — no models, no host (§13). Covers the
 /// event sequence, persist-once-completion semantics, cancellation, provider faults and
-/// template rendering.
+/// attachment handling (Wave 2b: the template system is removed — turns carry their
+/// attachments directly).
 /// </summary>
 public sealed class ChatServiceTests : IDisposable
 {
@@ -23,7 +24,6 @@ public sealed class ChatServiceTests : IDisposable
     private readonly VaultStore _vault;
     private readonly EvaCache _cache;
     private readonly ConversationStore _store;
-    private readonly TemplateStore _templates;
     private readonly EvaEventHub _hub;
 
     public ChatServiceTests()
@@ -37,7 +37,6 @@ public sealed class ChatServiceTests : IDisposable
         _cache.InitializeAsync().GetAwaiter().GetResult();
 
         _store = new ConversationStore(new ConversationRepository(_cache), _vault);
-        _templates = new TemplateStore(new TemplateRepository(_cache), _vault);
         _hub = new EvaEventHub();
     }
 
@@ -49,7 +48,7 @@ public sealed class ChatServiceTests : IDisposable
     }
 
     private ChatService CreateService(ILlmProvider provider, IVisionProvider? vision = null) =>
-        new(provider, _store, _templates, _hub, vision ?? new MockVisionProvider(available: false));
+        new(provider, _store, _hub, vision ?? new MockVisionProvider(available: false));
 
     // -- happy path --------------------------------------------------------------------
 
@@ -221,24 +220,22 @@ public sealed class ChatServiceTests : IDisposable
         throw new InvalidOperationException("upstream exploded");
     }
 
-    // -- template rendering + attachments -------------------------------------------------
+    // -- attachments ----------------------------------------------------------------------
 
     [Fact]
-    public async Task StreamTurn_AppliesTemplateRenderingToTheLlmRequest()
+    public async Task StreamTurn_TextAttachmentRidesAlongInPrompt()
     {
-        await _templates.CreateAsync(new Template(
-            "t-translate", "Translate", "Translate this: {text} (asked: {prompt})",
-            null, "chat", 1, true), CancellationToken.None);
-
+        // Wave 2b: no template rendering anymore — the turn text plus the attached text
+        // is the LLM prompt (RenderPromptAsync joins them).
         var provider = new FakeProvider();
         await CollectAsync(CreateService(provider), new ChatTurn(
             "guten Morgen",
-            TemplateId: "t-translate",
             Attachments: [new ChatAttachment("text", Text: "good morning")]));
 
         var request = provider.Requests.Single();
         var userMessage = request.Messages.Single(m => m.Role == "user");
-        Assert.Equal("Translate this: good morning (asked: guten Morgen)", userMessage.Content);
+        Assert.Contains("guten Morgen", userMessage.Content);
+        Assert.Contains("good morning", userMessage.Content);
     }
 
     [Fact]
@@ -278,7 +275,7 @@ public sealed class ChatServiceTests : IDisposable
         var record = await _store.GetRecordAsync(conversationId);
         Assert.Contains("the clipboard content", record!.Messages[0].AttachmentJson);
 
-        // Without a template, the attached text rides along in the LLM prompt.
+        // The attached text rides along in the LLM prompt.
         var request = provider.Requests.Single();
         Assert.Contains("the clipboard content", request.Messages.Single(m => m.Role == "user").Content);
     }
@@ -291,14 +288,6 @@ public sealed class ChatServiceTests : IDisposable
         var service = CreateService(new FakeProvider());
         await Assert.ThrowsAsync<KeyNotFoundException>(() =>
             CollectAsync(service, new ChatTurn("hi", ConversationId: "nope")));
-    }
-
-    [Fact]
-    public async Task StreamTurn_UnknownTemplate_Throws()
-    {
-        var service = CreateService(new FakeProvider());
-        await Assert.ThrowsAsync<KeyNotFoundException>(() =>
-            CollectAsync(service, new ChatTurn("hi", TemplateId: "nope")));
     }
 
     // -- helpers ---------------------------------------------------------------------------

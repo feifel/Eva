@@ -4,7 +4,6 @@ using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
-using Eva.Backend.Services.Templates;
 using Eva.Backend.Services.Vision;
 using Eva.Backend.Services.Wiki;
 
@@ -53,9 +52,11 @@ internal sealed class RecordingLlmProvider : ILlmProvider
 }
 
 /// <summary>
-/// Chat + wiki integration rig: real ConversationStore/TemplateStore/WikiService over
-/// a temp vault + cache, with a ChatService that has the wiki seams wired (production
-/// DI shape). Tests drive real turns through <see cref="ChatService.StreamTurnAsync"/>.
+/// Chat + wiki integration rig: real ConversationStore/WikiService over a temp vault +
+/// cache, with a ChatService that has the wiki seams wired (production DI shape). Tests
+/// drive real turns through <see cref="ChatService.StreamTurnAsync"/>. Wave 2b: the
+/// template system is REMOVED — wiki-draft intent is the explicit <c>DraftWiki</c>
+/// turn flag; wiki grounding for plain turns rides as the leading system message.
 /// </summary>
 internal sealed class WikiChatRig : IDisposable
 {
@@ -67,9 +68,8 @@ internal sealed class WikiChatRig : IDisposable
     public WikiService WikiService { get; }
     public EvaEventHub Hub { get; } = new();
     public ConversationStore Conversations { get; }
-    public TemplateStore Templates { get; }
 
-    // Request pipeline (Phase 10D-2a) — the template-3 draft flow lands as a
+    // Request pipeline (Phase 10D-2a) — the wiki draft flow lands as a
     // born-proposed WikiDraft request; the chat tests need the real pipeline.
     public RequestVaultStore RequestStore { get; }
     public RequestRepository RequestRepository { get; }
@@ -93,22 +93,11 @@ internal sealed class WikiChatRig : IDisposable
             new RequestOptions());
 
         Conversations = new ConversationStore(new ConversationRepository(Cache), Vault);
-        Templates = new TemplateStore(new TemplateRepository(Cache), Vault);
     }
 
     public ChatService CreateChatService(ILlmProvider provider, WikiDraftService? wikiDraft = null) =>
-        new(provider, Conversations, Templates, Hub, new MockVisionProvider(available: false),
+        new(provider, Conversations, Hub, new MockVisionProvider(available: false),
             wiki: WikiService, wikiDraft: wikiDraft);
-
-    /// <summary>A template with target "chat" whose body consumes {wiki_context} —
-    /// the render-path probe (the real "wiki-entry" template has target "wiki" and
-    /// takes the draft path instead).</summary>
-    public async Task<string> CreateContextProbeTemplateAsync(string body = "Context: {wiki_context}\nPrompt: {prompt}")
-    {
-        var template = new Template("ctx-probe", "Context probe", body, null, "chat", 90, true);
-        await Templates.CreateAsync(template);
-        return template.Id;
-    }
 
     public async Task<WikiEntry> SeedContextEntryAsync(string title, string body)
     {
@@ -117,23 +106,28 @@ internal sealed class WikiChatRig : IDisposable
         return updated!;
     }
 
-    public async Task<List<ChatStreamEvent>> RunTurnAsync(
-        ILlmProvider provider, string? templateId, string text,
+    public Task<List<ChatStreamEvent>> RunTurnAsync(
+        ILlmProvider provider, bool draftWiki, string text,
         IReadOnlyList<ChatAttachment>? attachments = null, WikiDraftService? wikiDraft = null)
     {
+        return RunAsync(provider, new ChatTurn(text, DraftWiki: draftWiki, Attachments: attachments), wikiDraft);
+    }
+
+    public Task<List<ChatStreamEvent>> RunDraftTurnAsync(
+        ILlmProvider provider, string text, WikiDraftService? wikiDraft = null) =>
+        RunAsync(provider, new ChatTurn(text, DraftWiki: true), wikiDraft);
+
+    public Task<List<ChatStreamEvent>> RunPlainTurnAsync(ILlmProvider provider, string text) =>
+        RunAsync(provider, new ChatTurn(text), null);
+
+    private async Task<List<ChatStreamEvent>> RunAsync(
+        ILlmProvider provider, ChatTurn turn, WikiDraftService? wikiDraft)
+    {
         var events = new List<ChatStreamEvent>();
-        await foreach (var evt in CreateChatService(provider, wikiDraft)
-                           .StreamTurnAsync(new ChatTurn(text, TemplateId: templateId, Attachments: attachments)))
+        await foreach (var evt in CreateChatService(provider, wikiDraft).StreamTurnAsync(turn))
             events.Add(evt);
         return events;
     }
-
-    public Task<List<ChatStreamEvent>> RunTemplateTurnAsync(
-        ILlmProvider provider, string templateId, string text, WikiDraftService? wikiDraft = null) =>
-        RunTurnAsync(provider, templateId, text, wikiDraft: wikiDraft);
-
-    public Task<List<ChatStreamEvent>> RunPlainTurnAsync(ILlmProvider provider, string text) =>
-        RunTurnAsync(provider, null, text);
 
     public void Dispose()
     {

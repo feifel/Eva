@@ -3,9 +3,12 @@
 @inject IJSRuntime JS
 
 @* §5.5 tab 3 — Chat: conversation sidebar (newest first) + FTS5 search, thread view
-   with live SSE streaming, template picker identical to the widget's.
+   with live SSE streaming and the wiki-draft mode toggle (Wave 2b — replaces the
+   retired template system: a draft turn is sent with `draftWiki: true` and answered
+   by the backend's WikiDraftService as one readable preview + a born-proposed
+   WikiDraft request reviewed in Tab 5).
    THIN CLIENT: every value rendered comes from the backend API; the only local state is
-   UI state (selection, draft, streaming buffer). *@
+   UI state (selection, draft, streaming buffer, draft mode). *@
 
 <div class="chat-panel">
 
@@ -126,7 +129,16 @@
         </div>
 
         <div class="chat-composer">
-            <TemplatePicker @ref="_templatePicker" Api="_api" OnTemplatePicked="OnTemplatePickedAsync" />
+            @* Wiki-draft mode toggle (Wave 2b — replaces the retired template picker):
+               while active the NEXT turn is sent with draftWiki: true — the backend
+               answers with one readable preview and files a born-proposed WikiDraft
+               request (reviewed in Tab 5). The mode stays until toggled off; the
+               active treatment (accent border + tint) makes the armed state visible. *@
+            <button type="button"
+                    class="chat-wiki-draft @(_draftWiki ? "active" : "")"
+                    aria-pressed="@(_draftWiki ? "true" : "false")"
+                    title="@Strings.Get("chat.wikiDraftTooltip")"
+                    @onclick="ToggleWikiDraft">📝 @Strings.Get("chat.wikiDraft")</button>
             <textarea class="chat-draft" rows="2"
                       placeholder="@Strings.Get("chat.placeholder")"
                       value="@_draftText"
@@ -157,7 +169,6 @@
     [Parameter] public string? InitialConversationId { get; set; }
 
     private EvaApiClient? _api;
-    private TemplatePicker? _templatePicker;
     private ElementReference _messagesRef;
     private ElementReference _scrollEndRef;
     private ElementReference _draftRef;
@@ -181,6 +192,12 @@
     private bool _isOffline;
     private bool _loadFailed;
     private bool _enterSendPending;
+
+    /// <summary>Wiki-draft mode (Wave 2b): when on, the next turn is sent with
+    /// <c>draftWiki: true</c> — the backend files a born-proposed WikiDraft request
+    /// and streams one readable preview. UI-only state (a composer mode, not business
+    /// state); it stays armed until the user toggles it off.</summary>
+    private bool _draftWiki;
     private static bool _stringsLoaded;
 
     protected override async Task OnInitializedAsync()
@@ -202,8 +219,8 @@
         if (firstRender)
         {
             // Shared SSE event stream (§5.5): conversation-updated refreshes the open
-            // conversation + list, state-changed refreshes the template picker. No
-            // polling anywhere. Reconnects transparently if the stream drops.
+            // conversation + list. No polling anywhere. Reconnects transparently if
+            // the stream drops.
             _ = Task.Run(EventLoopAsync);
         }
     }
@@ -346,30 +363,6 @@
         }
     }
 
-    // -- template picker (identical to the widget's: rendered fill, backend-side render) ----
-
-    private async Task OnTemplatePickedAsync(TemplateDto template)
-    {
-        // §5.1/§5.5: selecting a template fills the input with its body, placeholders
-        // resolved by the BACKEND render endpoint — the client never re-implements
-        // substitution. Send then submits the edited text as a plain prompt.
-        try
-        {
-            var rendered = await _api!.RenderTemplateAsync(
-                template.Id, new TemplateRenderRequestDto(Prompt: _draftText), _disposeCts.Token);
-            _draftText = rendered?.Body ?? template.Body;
-        }
-        catch (Exception)
-        {
-            _draftText = template.Body;
-        }
-
-        StateHasChanged();
-        // The composer may be dirty (user typed before picking) — write the rendered
-        // body into the control's value property so it actually shows on screen.
-        await SyncDraftToDomAsync();
-    }
-
     // -- send / stream (§5.5 tab 3: SSE chat-token frames render live) ----------------------
 
     private async Task OnDraftInput(ChangeEventArgs args)
@@ -412,6 +405,10 @@
 
     private void StopStreaming() => _sendCts?.Cancel();
 
+    /// <summary>Arms/disarms wiki-draft mode (composer UI state only — the turn itself
+    /// carries the intent as <c>draftWiki: true</c>).</summary>
+    private void ToggleWikiDraft() => _draftWiki = !_draftWiki;
+
     private async Task SendAsync()
     {
         var text = _draftText.Trim();
@@ -433,7 +430,8 @@
         {
             var request = new ChatRequestDto(
                 Text: text,
-                ConversationId: _selectedId.Length > 0 ? _selectedId : null);
+                ConversationId: _selectedId.Length > 0 ? _selectedId : null,
+                DraftWiki: _draftWiki);
 
             await foreach (var frame in _api.StreamChatAsync(request, ct))
             {
@@ -573,12 +571,6 @@
                 if (conversationId is not null && conversationId == _selectedId && !_isStreaming)
                     await LoadMessagesAsync(conversationId);
                 break;
-
-            case "state-changed":
-                // template CRUD happened somewhere — refresh the picker
-                if (_templatePicker is not null)
-                    await _templatePicker.ReloadAsync();
-                break;
         }
 
         StateHasChanged();
@@ -629,10 +621,9 @@
     /// <summary>
     /// Writes the current draft into the textarea's value PROPERTY via JS interop —
     /// deterministic, independent of the render diff — and re-focuses with the caret at
-    /// the end. Every programmatic draft change (send, new conversation, template pick,
-    /// Enter-artifact cleanup) goes through this so the control always matches the
-    /// model; the value binding alone cannot strip the newline the browser inserts
-    /// after an Enter keypress.
+    /// the end. Every programmatic draft change (send, new conversation, Enter-artifact
+    /// cleanup) goes through this so the control always matches the model; the value
+    /// binding alone cannot strip the newline the browser inserts after an Enter keypress.
     /// </summary>
     private async Task SyncDraftToDomAsync()
     {

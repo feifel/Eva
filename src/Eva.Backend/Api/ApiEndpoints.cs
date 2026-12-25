@@ -6,7 +6,6 @@ using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
-using Eva.Backend.Services.Templates;
 using Eva.Backend.Services.Voice;
 using Eva.Backend.Services.Wiki;
 using Microsoft.AspNetCore.Mvc;
@@ -44,9 +43,7 @@ public static class ApiEndpoints
             Results.Json(new HealthDto("ok", Version, paths.Port)));
 
         api.MapGet("/state", async (
-            TemplateStore templates,
             CountersRepository counterCache,
-            EvaStateService state,
             IWorklogEnvironment worklogEnvironment,
             AudioTodoService audioTodo,
             Eva.Backend.Services.M365.IM365Auth m365,
@@ -55,7 +52,7 @@ public static class ApiEndpoints
             CancellationToken ct) =>
         {
             var snapshot = await BuildStateAsync(
-                templates, counterCache, state, worklogEnvironment, audioTodo, ct);
+                counterCache, worklogEnvironment, audioTodo, ct);
             // Present only in the temporary M365 test-token mode.
             return Results.Json(snapshot with
             {
@@ -83,91 +80,12 @@ public static class ApiEndpoints
             return Results.Json(merged);
         });
 
-        api.MapGet("/templates", async (TemplateStore templates, CancellationToken ct) =>
-            Results.Json((await templates.GetAllAsync(ct: ct)).Select(ToDto).ToList()));
-
-        api.MapGet("/templates/{id}", async (
-            string id,
-            TemplateStore templates,
-            CancellationToken ct) =>
-        {
-            var template = await templates.GetAsync(id, ct);
-            return template is null
-                ? Results.NotFound(new { error = $"template '{id}' not found" })
-                : Results.Json(ToDto(template));
-        });
-
-        api.MapPost("/templates", async (
-            [FromBody] TemplateUpsertDto dto,
-            TemplateStore templates,
-            EvaEventHub events,
-            CancellationToken ct) =>
-        {
-            if (string.IsNullOrWhiteSpace(dto.Name) || string.IsNullOrWhiteSpace(dto.Body))
-                return Results.BadRequest(new { error = "name and body are required" });
-
-            var existing = await templates.GetAllAsync(ct: ct);
-            var template = new Template(
-                Id: Guid.NewGuid().ToString("N"),
-                Name: dto.Name.Trim(),
-                Body: dto.Body,
-                ContextRequirements: dto.ContextRequirements,
-                Target: dto.Target,
-                SortOrder: dto.SortOrder ?? existing.Count + 1,
-                Enabled: dto.Enabled ?? true);
-            await templates.CreateAsync(template, ct);
-            events.Publish(ServerEvent.StateChanged(new { templateCreated = template.Id }));
-            return Results.Created($"/api/templates/{template.Id}", ToDto(template));
-        });
-
-        api.MapPut("/templates/{id}", async (
-            string id,
-            [FromBody] TemplateUpsertDto dto,
-            TemplateStore templates,
-            EvaEventHub events,
-            CancellationToken ct) =>
-        {
-            var existing = await templates.GetAsync(id, ct);
-            if (existing is null)
-                return Results.NotFound(new { error = $"template '{id}' not found" });
-            if (string.IsNullOrWhiteSpace(dto.Name) || string.IsNullOrWhiteSpace(dto.Body))
-                return Results.BadRequest(new { error = "name and body are required" });
-
-            var template = existing with
-            {
-                Name = dto.Name.Trim(),
-                Body = dto.Body,
-                ContextRequirements = dto.ContextRequirements ?? existing.ContextRequirements,
-                Target = dto.Target ?? existing.Target,
-                SortOrder = dto.SortOrder ?? existing.SortOrder,
-                Enabled = dto.Enabled ?? existing.Enabled,
-            };
-            await templates.UpdateAsync(template, ct);
-            events.Publish(ServerEvent.StateChanged(new { templateUpdated = template.Id }));
-            return Results.Json(ToDto(template));
-        });
-
-        api.MapDelete("/templates/{id}", async (
-            string id,
-            TemplateStore templates,
-            EvaEventHub events,
-            CancellationToken ct) =>
-        {
-            var existing = await templates.GetAsync(id, ct);
-            if (existing is null)
-                return Results.NotFound(new { error = $"template '{id}' not found" });
-            await templates.DeleteAsync(id, ct);
-            events.Publish(ServerEvent.StateChanged(new { templateDeleted = id }));
-            return Results.NoContent();
-        });
-
         // -- chat: SSE streaming turn (§5.5 tab 3) ------------------------------------
         api.MapPost("/chat/stream", async (
             HttpContext context,
             [FromBody] ChatRequestDto dto,
             ChatService chat,
             ConversationStore conversations,
-            TemplateStore templates,
             RamAttachmentStore captures,
             CancellationToken ct) =>
         {
@@ -177,8 +95,6 @@ public static class ApiEndpoints
             // Preflight — clean REST errors BEFORE the SSE stream starts.
             if (dto.ConversationId is not null && await conversations.GetAsync(dto.ConversationId, ct) is null)
                 return Results.NotFound(new { error = $"conversation '{dto.ConversationId}' not found" });
-            if (dto.TemplateId is not null && await templates.GetAsync(dto.TemplateId, ct) is null)
-                return Results.NotFound(new { error = $"template '{dto.TemplateId}' not found" });
 
             var attachments = new List<ChatAttachment>();
             var screenshotIds = new HashSet<string>(StringComparer.Ordinal);
@@ -221,7 +137,7 @@ public static class ApiEndpoints
             }
 
             return await StreamChatAsync(context, new ChatTurn(
-                dto.Text, dto.ConversationId, dto.TemplateId, attachments, dto.Title), chat, ct);
+                dto.Text, dto.ConversationId, dto.DraftWiki, attachments, dto.Title), chat, ct);
         });
 
         api.MapGet("/conversations", async (ConversationStore conversations, CancellationToken ct) =>
@@ -263,35 +179,6 @@ public static class ApiEndpoints
                     row.Id, row.ConversationId, row.Role, row.Content, row.CreatedAt, row.ConversationTitle));
             }
             return Results.Json(results);
-        });
-
-        // Template placeholder preview (§5.3) — rendering lives in Eva.Backend so every
-        // client shares one implementation; clients only POST the context values.
-        // {wiki_context} (Phase 6 Unit 1): when the client does not supply one, the
-        // server fills it from the ACCEPTED entries toggled as chat context (§5.5) —
-        // the same producer the chat-send path uses, so live previews match real turns.
-        api.MapPost("/templates/{id}/render", async (
-            string id,
-            [FromBody] TemplateRenderRequestDto dto,
-            TemplateStore templates,
-            WikiService wiki,
-            CancellationToken ct) =>
-        {
-            var template = await templates.GetAsync(id, ct);
-            if (template is null)
-                return Results.NotFound(new { error = $"template '{id}' not found" });
-
-            var wikiContext = string.IsNullOrWhiteSpace(dto.WikiContext)
-                ? await wiki.BuildContextAsync(ct)
-                : dto.WikiContext;
-
-            var body = TemplateRenderer.Render(template.Body, new TemplateContext(
-                Text: dto.Text,
-                Screenshot: dto.Screenshot,
-                Prompt: dto.Prompt,
-                Worklog: dto.Worklog,
-                WikiContext: wikiContext));
-            return Results.Json(new TemplateRenderResultDto(body, TemplateRenderer.KnownPlaceholders));
         });
 
         // -- SSE stream: heartbeats + state-changed events (Phase 1 scope) ----------
@@ -361,7 +248,8 @@ public static class ApiEndpoints
         // Voice: Talk flow, Read-aloud, sidecar state (§5.2/§5.3/§6.5).
         api.MapVoiceEndpoints();
 
-        // Worklog: recording toggle, Work Log tab APIs, export, sync (§5.4/§5.5 tab 2/§6.1).
+        // Worklog: Work Log tab APIs, export, sync (§5.5 tab 2/§6.1). Wave 2b: the
+        // recording-toggle route is retired — the pipeline is interim always-on.
         api.MapWorklogEndpoints();
 
         // Todos: quick-add, filters, FTS search, edit, delete + todo-updated SSE (§5.5 tab 1/§6.7/§6.8).
@@ -371,7 +259,8 @@ public static class ApiEndpoints
         // chat-context toggle + wiki-updated SSE (§5.5 tab 4/§6.7/§6.8, Phase 6).
         api.MapWikiEndpoints();
 
-        // Audio→TODO: listen toggle, voice-proposal lifecycle, transcript search (§5.4).
+        // Audio→TODO: voice-proposal lifecycle, transcript search (§5.4). Wave 2b:
+        // DORMANT — the listen toggle route is retired, nothing arms the service.
         api.MapVoiceTodoEndpoints();
 
         // Actions: proposal attach + the single execution path ("Do it" / chat confirm) (§6.8).
@@ -391,9 +280,7 @@ public static class ApiEndpoints
     /// schedule; this endpoint never writes counter rows.
     /// </summary>
     public static async Task<StateSnapshotDto> BuildStateAsync(
-        TemplateStore templates,
         CountersRepository counterCache,
-        EvaStateService state,
         IWorklogEnvironment worklogEnvironment,
         AudioTodoService audioTodo,
         CancellationToken ct)
@@ -407,20 +294,23 @@ public static class ApiEndpoints
             return new CounterDto(label.Id, label.Label, null, true, DateTimeOffset.MinValue);
         }).ToList();
 
-        var templateDtos = (await templates.GetAllAsync(onlyEnabled: true, ct: ct)).Select(ToDto).ToList();
-
         return new StateSnapshotDto(
             Version,
             DateTimeOffset.UtcNow,
             counterDtos,
-            templateDtos,
-            new RecordingStatusDto(state.ScreenRecording, state.AudioRecording),
+            // Wave 2b: the template system is REMOVED (§5.3 retired) — always empty,
+            // residual shape for client deserialization until the UI follow-up round.
+            [],
+            // Wave 2b: the Phase-4/5 recording toggles are RETIRED (worklog pipeline
+            // interim always-on, §5.4) — both flags are honestly always false.
+            new RecordingStatusDto(false, false),
             // §6.2 degraded-state visibility: the UI renders WHY stage 1 is skipped.
             new WorklogEnvironmentDto(
                 worklogEnvironment.CaptureAvailable,
                 worklogEnvironment.Reason,
                 worklogEnvironment.SessionType),
-            // §5.4 Audio→TODO: toggle + capture indicator for widget/Blazor.
+            // §5.4 Audio→TODO: DORMANT since Wave 2b (toggle retired) — the service
+            // stays registered but nothing arms it, so Enabled is always false here.
             new AudioTodoDto(
                 audioTodo.Enabled,
                 audioTodo.Capturing,
@@ -432,9 +322,6 @@ public static class ApiEndpoints
                 audioTodo.Snapshot().CaptureError,
                 audioTodo.Snapshot().SystemAudioError));
     }
-
-    private static TemplateDto ToDto(Template t) =>
-        new(t.Id, t.Name, t.Body, t.ContextRequirements, t.Target, t.SortOrder, t.Enabled);
 
     private static ConversationDto ToDto(ConversationRecord c) =>
         new(c.Id, c.Provider, c.ExternalConversationId, c.Title, c.CreatedAt);

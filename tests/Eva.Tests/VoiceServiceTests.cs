@@ -8,7 +8,7 @@ namespace Eva.Tests;
 /// <summary>
 /// Talk-flow unit tests (§5.2): start/stop semantics, the 120 s cap wiring,
 /// double-start/conflict errors, RAM-only audio, and Read-aloud orchestration
-/// (§5.3 template 1) — fake sidecar + spy capture, no processes, no network.
+/// (`/api/voice/speak`) — fake sidecar + spy capture, no processes, no network.
 /// </summary>
 public sealed class VoiceServiceTests
 {
@@ -177,7 +177,7 @@ public sealed class VoiceServiceTests
         Assert.Equal(1, capture.StartCalls);
     }
 
-    // -- Read-aloud (§5.3 template 1) ----------------------------------------------
+    // -- Read-aloud (/api/voice/speak) ----------------------------------------------
 
     [Fact]
     public async Task Speak_PlayFalse_ReturnsWavBytesWithoutPlayback()

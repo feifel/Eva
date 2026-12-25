@@ -349,12 +349,36 @@ public sealed class AudioTodoService : BackgroundService
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // E2E seam (§13, QA only): AutoStart arms the feature at startup.
+        // E2E seam (§13, QA only): AutoStart arms the feature at startup. The delay
+        // knob (QA-only) lets the harness run its boot-sensitive assertions — the §6.5
+        // lazy-sidecar proof and the worklog sync's batched-commit boundary — against a
+        // DORMANT AudioTodo before capture arms. The stop knob (QA-only) releases the
+        // microphone again after N seconds (the widget disables the Talk chip while
+        // capture runs — shared mic). Production never reaches this path (the master
+        // gate E2E.Enabled is false in every production config).
         if (_options.E2E.Enabled && _options.E2E.AutoStart)
         {
             try
             {
+                if (_options.E2E.AutoStartDelaySeconds > 0)
+                    await Task.Delay(TimeSpan.FromSeconds(_options.E2E.AutoStartDelaySeconds), stoppingToken)
+                        .ConfigureAwait(false);
                 await SetEnabledAsync(true, stoppingToken).ConfigureAwait(false);
+
+                if (_options.E2E.AutoStopAfterSeconds > 0)
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(_options.E2E.AutoStopAfterSeconds), stoppingToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // shutting down — the drain below owns the teardown
+                    }
+                    if (!stoppingToken.IsCancellationRequested)
+                        await SetEnabledAsync(false, CancellationToken.None).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {

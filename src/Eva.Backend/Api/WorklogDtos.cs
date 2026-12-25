@@ -1,7 +1,7 @@
 namespace Eva.Backend.Api;
 
-/// <summary>POST /api/state/recording/screen — the §5.4 screen-recording toggle.</summary>
-public sealed record RecordingToggleDto(bool On);
+// (Wave 2b: RecordingToggleDto is REMOVED — the POST /api/state/recording/screen
+// toggle route is retired; the worklog pipeline is interim always-on, §5.4.)
 
 /// <summary>One worklog entry (cache row projection; consumed by the Work Log tab).</summary>
 public sealed record WorklogEntryDto(

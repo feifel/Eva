@@ -41,7 +41,8 @@ case "$(uname -s)" in
         REPO_ROOT="$(cd "$REPO_ROOT" && pwd -W)"
         export PYTHONUTF8=1
         # Python writes CRLF on Windows — strip it so $(...) comparisons stay exact.
-        python3() { python "$@" | tr -d ''; return "${PIPESTATUS[0]}"; }
+        python3() { python "$@" | tr -d '
+'; return "${PIPESTATUS[0]}"; }
         ;;
 esac
 OUT_DIR="$REPO_ROOT/qa/out/$LABEL"
@@ -82,7 +83,8 @@ DE_PID=""
 win_procs() { # <regex> [orphans-only]
     local filter=""
     [[ "${2:-}" == "orphans-only" ]] && filter='| Where-Object { -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) }'
-    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and \$_.Name -notmatch '^(powershell|pwsh|bash)' -and \$_.CommandLine -match '$1' } ${filter//\$_/\$_} | ForEach-Object { \$_.ProcessId }" 2>/dev/null | tr -d ''
+    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and \$_.Name -notmatch '^(powershell|pwsh|bash)' -and \$_.CommandLine -match '$1' } ${filter//\$_/\$_} | ForEach-Object { \$_.ProcessId }" 2>/dev/null | tr -d '
+'
 }
 
 port_busy() { # <port>
@@ -334,6 +336,9 @@ echo "== starting backend (pid tracked)"
     Worklog__Rules__0__Project=QAProbe \
     Worklog__Rules__0__TitleRegex='.*'     Capture__E2E__Enabled=true \
     VoiceTodo__E2E__Enabled=true \
+    VoiceTodo__E2E__AutoStart=true \
+    VoiceTodo__E2E__AutoStartDelaySeconds=50 \
+    VoiceTodo__E2E__AutoStopAfterSeconds=60 \
     VoiceTodo__E2E__FixtureWavPath="$VT_FIXTURE" \
     VoiceTodo__E2E__TranscriptOverride="remind me to review the quarterly report" \
     VoiceTodo__ChunkSeconds=1 \
@@ -429,8 +434,12 @@ for k in ("mail", "teams"):
         problems.append(f"{k}=stale")
 expected = {"jira_new": 2, "roadmap_ready": 4}
 problems += [f"{k}={values.get(k)}!={v}" for k, v in expected.items() if values.get(k) != v]
-if len(s.get("templates", [])) != 8:
-    problems.append(f"templates={len(s.get('templates', []))}!=8")
+# Wave 2b: the template system is REMOVED (§5.3 retired) — the snapshot slot stays
+# for client deserialization but must be EMPTY. The recording flags stay (client DTO
+# mirrors) and are HONESTLY always false: the worklog pipeline is interim always-on
+# and the Audio→TODO toggle routes are retired (Wave 2b).
+if s.get("templates", []) != []:
+    problems.append(f"templates={len(s.get('templates', []))}!=0 (slot must stay empty)")
 rec = s.get("Recording", s.get("recording", {}))
 if rec.get("screenRecording", rec.get("ScreenRecording", True)) or \
    rec.get("audioRecording", rec.get("AudioRecording", True)):
@@ -448,25 +457,11 @@ for _attempt in 1 2 3 4 5 6 7 8; do
     sleep 1
 done
 if [[ "$state_result" == "ok" ]]; then
-    add_check "state" "true" "GET /api/state → mail/teams = pipeline backlog ints (not stale), jira_new=2/roadmap_ready=4, 8 templates, recording off"
+    add_check "state" "true" "GET /api/state → mail/teams = pipeline backlog ints (not stale), jira_new=2/roadmap_ready=4, empty template slot, recording flags honestly false (Wave 2b)"
 else
     add_check "state" "false" "GET /api/state → $state_result"
 fi
 
-# Template CRUD (create → delete)
-created=$(curl -sf -X POST "$BASE_URL/api/templates" -H 'Content-Type: application/json' \
-    -d '{"name":"QA harness temp","body":"temp {text}"}')
-created_id=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' <<< "$created" 2>/dev/null || echo "")
-if [[ -n "$created_id" ]]; then
-    del_code=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE_URL/api/templates/$created_id")
-    if [[ "$del_code" == "204" ]]; then
-        add_check "templates-crud" "true" "POST /api/templates → 201, DELETE → 204"
-    else
-        add_check "templates-crud" "false" "DELETE returned $del_code"
-    fi
-else
-    add_check "templates-crud" "false" "POST /api/templates failed"
-fi
 
 # SSE stream: initial 'connected' frame must arrive. The envelope is camelCase
 # ({"type":...,"payload":...,"at":...}) since Phase 2 — parse it, don't substring-grep.
@@ -726,12 +721,14 @@ else
     add_check "voice-talk-flow" "false" "start=$rs_res mid=$mid_rec stop=${rt_res#fail:} end=$end_rec"
 fi
 
-# -- 5c. Phase-3 vision gate (§6.3/§13): disabled by default → nothing spawns, #6 falls back
+# -- 5c. Phase-3 vision gate (§6.3/§13): disabled by default → nothing spawns. Wave 2b:
+# ANY chat turn with an image attachment takes the vision path when vision:enabled —
+# with the gate off, the image turn falls back to the plain LLM path (no template id).
 LLAMA_PAT='llama[-]server'
 if [[ -n "$(scan_procs "$LLAMA_PAT")" ]]; then
     add_check "vision-disabled" "false" "llama-server process already running before any vision use"
 else
-    vd_body='{"text":"vision disabled fallback probe","templateId":"extract-text","attachments":[{"kind":"image","imageBase64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOoqKj4DwAFPAJoU4/pGgAAAABJRU5ErkJggg==","mimeType":"image/png"}]}'
+    vd_body='{"text":"vision disabled fallback probe","attachments":[{"kind":"image","imageBase64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOoqKj4DwAFPAJoU4/pGgAAAABJRU5ErkJggg==","mimeType":"image/png"}]}'
     curl -sN --max-time 10 -X POST -H 'Content-Type: application/json' \
         -d "$vd_body" "$BASE_URL/api/chat/stream" > "$RUNTIME_DIR/vision-fallback-sse.txt" 2>/dev/null || true
     vd_res=$(python3 - "$RUNTIME_DIR/vision-fallback-sse.txt" <<'PY'
@@ -755,7 +752,7 @@ print("ok" if not probs else "fail:" + ";".join(probs))
 PY
 )
     if [[ "$vd_res" == "ok" && -z "$(scan_procs "$LLAMA_PAT")" ]]; then
-        add_check "vision-disabled" "true" "vision:enabled=false → template #6 + image falls back to the LLM path (token+done, no error) and no llama-server spawned (§6.3/§13)"
+        add_check "vision-disabled" "true" "vision:enabled=false → image turn falls back to the LLM path (token+done, no error) and no llama-server spawned (§6.3/§13; Wave 2b: no template id — any image turn takes the vision path when enabled)"
     else
         add_check "vision-disabled" "false" "${vd_res#fail:} (llama-server-running=$([[ -n "$(scan_procs "$LLAMA_PAT")" ]] && echo yes || echo no))"
     fi
@@ -788,7 +785,12 @@ cap_body="{\"text\":\"qa screenshot turn\",\"attachments\":[{\"kind\":\"image\",
 curl -sN --max-time 10 -X POST -H 'Content-Type: application/json' -d "$cap_body"     "$BASE_URL/api/chat/stream" > "$RUNTIME_DIR/capture-chat.txt" 2>/dev/null || true
 cap_reuse=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H 'Content-Type: application/json' -d "$cap_body" "$BASE_URL/api/chat/stream")
 cap_leak="no"
-LC_ALL=C grep -rqsaF -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && cap_leak="yes"
+# N6 (Wave 2b review): leak-scan scope = the three persistence roots the app may
+# write — $RUNTIME_DIR/{vault,data,config}. Needles cover BOTH encodings of a
+# capture's bytes: raw magic (PNG \x89PNG, WAV "RIFF") and base64 (PNG "iVBORw0KGgo",
+# WAV "UklGR" = base64 of "RIFF") — a base64-embedded capture would otherwise slip
+# past the raw-byte grep.
+LC_ALL=C grep -rqsaF -e "iVBORw0KGgo" -e "UklGR" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && cap_leak="yes"
 if [[ "$cap_code" == "200" && -n "$cap_id" && "$cap_evil" == "403" && "$cap_reuse" == "410" && "$cap_leak" == "no" ]]         && grep -q "chat-done" "$RUNTIME_DIR/capture-chat.txt" && ! grep -q "iVBOR" "$RUNTIME_DIR/capture.json"; then
     add_check "capture-screen-attachment" "true" "POST /api/capture/screen → metadata only; chat turn consumes it (reuse → 410); foreign Origin → 403; no pixels in vault/data/config (synthetic image)"
 else
@@ -856,11 +858,13 @@ else
     add_check "audio-system-setting" "false" "default='$sa_default' on=$sa_on after='$sa_after' evil=$sa_evil off='$sa_off'"
 fi
 
-# -- 5e. Phase-4 worklog API (§5.4 toggle, §6.1 stage-0 pipeline, §5.5 reads/edit/export, §6.7 sync)
+# -- 5e. Phase-4 worklog API (Wave 2b: interim ALWAYS-ON, §6.1 stage-0 pipeline, §5.5
+# reads/edit/export, §6.7 sync — the §5.4 toggle is RETIRED)
 # Determinism (Phase-4 brief): the backend was started with Worklog__TickSeconds=2,
 # Worklog__IdleAfterSeconds=86400 (idle gate disarmed) and a catch-all stage-0 rule
-# (QAProbe / .*), so ANY foreground window yields an entry within ~2 ticks. The real
-# idle source (ScreenSaver D-Bus) stays live — the threshold simply never trips here.
+# (QAProbe / .*), so ANY foreground window yields an entry within ~2 ticks — no
+# recording toggle involved (the pipeline is interim always-on). The real idle source
+# (ScreenSaver D-Bus) stays live — the threshold simply never trips here.
 echo "== phase-4 worklog API checks"
 
 wl_lock="false"
@@ -869,70 +873,47 @@ if dbus-send --print-reply --dest=org.freedesktop.ScreenSaver /org/freedesktop/S
     wl_lock="true"
 fi
 
-# -- worklog-toggle: ON → state true + SSE recording-state; OFF → false + break segment ----
-curl -sN --max-time 12 "$BASE_URL/api/events" > "$RUNTIME_DIR/sse-worklog.txt" 2>/dev/null &
-WL_SSE_PID=$!
-sleep 1
-wl_on_code=$(curl -s -o "$RUNTIME_DIR/wl-toggle-on.json" -w "%{http_code}" -X POST \
+# -- worklog-toggle: RETIRED (Wave 2b) → 404 + honest state + segments endpoint survives
+# The §5.4 screen-recording toggle is gone: the route 404s, the state snapshot keeps
+# its fields with the honest always-false value, and /api/worklog/segments still serves
+# HISTORICAL rows (no new segments are ever written — Wave 3 owns the segment model).
+wl_ret_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
     -H 'Content-Type: application/json' -d '{"on":true}' \
     "$BASE_URL/api/state/recording/screen")
-curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/wl-state-on.json" 2>/dev/null || true
-sleep 1
-wl_off_code=$(curl -s -o "$RUNTIME_DIR/wl-toggle-off.json" -w "%{http_code}" -X POST \
-    -H 'Content-Type: application/json' -d '{"on":false}' \
-    "$BASE_URL/api/state/recording/screen")
-curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/wl-state-off.json" 2>/dev/null || true
-sleep 2
-kill "$WL_SSE_PID" 2>/dev/null || true
-wait "$WL_SSE_PID" 2>/dev/null || true
+curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/wl-state.json" 2>/dev/null || true
 curl -sf "$BASE_URL/api/worklog/segments" -o "$RUNTIME_DIR/wl-segments.json" 2>/dev/null || true
 
-wl_tog_res=$(python3 - "$wl_on_code" "$wl_off_code" "$RUNTIME_DIR/wl-state-on.json" \
-    "$RUNTIME_DIR/wl-state-off.json" "$RUNTIME_DIR/sse-worklog.txt" "$RUNTIME_DIR/wl-segments.json" <<'PY'
+wl_tog_res=$(python3 - "$wl_ret_code" "$RUNTIME_DIR/wl-state.json" "$RUNTIME_DIR/wl-segments.json" <<'PY'
 import json, sys
-on_code, off_code = sys.argv[1], sys.argv[2]
+ret_code, state_path, seg_path = sys.argv[1], sys.argv[2], sys.argv[3]
 probs = []
-if on_code != "200" or off_code != "200":
-    probs.append(f"toggle POST on={on_code} off={off_code} (expected 200/200)")
-for path, want in ((sys.argv[3], True), (sys.argv[4], False)):
-    try:
-        rec = json.load(open(path, encoding="utf-8")).get("recording", {})
-        if rec.get("screenRecording") is not want:
-            probs.append(f"state screenRecording={rec.get('screenRecording')!r} (expected {want})")
-    except Exception as e:
-        probs.append(f"state unreadable ({path}): {e}")
-frames = []
-for line in open(sys.argv[5], encoding="utf-8", errors="replace"):
-    if line.startswith("data: "):
-        try:
-            frames.append(json.loads(line[len("data: "):]))
-        except Exception:
-            pass
-rec_frames = [f.get("payload", {}) for f in frames if f.get("type") == "recording-state"]
-if not any(p.get("screenRecording") is True for p in rec_frames):
-    probs.append(f"no recording-state(true) SSE frame (types={[f.get('type') for f in frames][:6]})")
-if not any(p.get("screenRecording") is False for p in rec_frames):
-    probs.append("no recording-state(false) SSE frame")
+# 404 = no route; 405 = the host's Blazor component fallback matches the path but
+# rejects POST (pre-existing host-wide behaviour) — either proves the retirement.
+if ret_code not in ("404", "405"):
+    probs.append(f"toggle POST returned {ret_code} (expected 404/405 — route retired)")
 try:
-    segs = json.load(open(sys.argv[6], encoding="utf-8")).get("segments", [])
-    if not any(s.get("kind") == "break" for s in segs):
-        probs.append(f"no break segment in /api/worklog/segments ({[s.get('kind') for s in segs]})")
-    if not any(s.get("kind") == "work" and s.get("endedAt") is not None for s in segs):
-        probs.append("no closed work segment after OFF")
+    rec = json.load(open(state_path, encoding="utf-8")).get("recording", {})
+    if rec.get("screenRecording") is not False or rec.get("audioRecording") is not False:
+        probs.append(f"state recording={rec} (expected honest false/false)")
 except Exception as e:
-    probs.append(f"segments unreadable: {e}")
+    probs.append(f"state unreadable ({state_path}): {e}")
+try:
+    segs = json.load(open(seg_path, encoding="utf-8")).get("segments")
+    if segs is None:
+        probs.append("segments endpoint did not answer with a segments array")
+except Exception as e:
+    probs.append(f"segments unreadable ({seg_path}): {e}")
 print("ok" if not probs else ";".join(probs))
 PY
 )
 if [[ "$wl_tog_res" == "ok" ]]; then
-    add_check "worklog-toggle" "true" "POST on → 200 + state true + SSE recording-state(true); POST off → 200 + state false + SSE recording-state(false); break segment open, work segment closed (§5.4)"
+    add_check "worklog-toggle" "true" "POST /api/state/recording/screen → 404/405 (route retired); /api/state recording flags honestly false; /api/worklog/segments still serves (historical rows) — Wave 2b interim always-on"
 else
     add_check "worklog-toggle" "false" "$wl_tog_res"
 fi
 
 # -- worklog-entry: catch-all rule + 2 s ticks → ≥1 stage-0 entry with real window context --
-curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
-    -d '{"on":true}' "$BASE_URL/api/state/recording/screen" || true
+# (Wave 2b: no recording-toggle prerequisite — the pipeline is interim always-on.)
 wl_entry_found="false"
 for _ in $(seq 1 14); do
     sleep 1
@@ -993,7 +974,7 @@ case "$wl_entry_res" in
         if [[ "$wl_lock" == "true" ]]; then
             add_skip "worklog-entry" "locked session — X11 gave no foreground window context; honest zero entries (stage 0 never invents work, §6.2)"
         else
-            add_check "worklog-entry" "false" "no entries after 14 s of 2 s ticks with recording ON and a catch-all rule (unlocked session)"
+            add_check "worklog-entry" "false" "no entries after 14 s of 2 s ticks with a catch-all rule (unlocked session; Wave 2b: always-on — no toggle to arm)"
         fi
         wl_id=""
         ;;
@@ -1145,18 +1126,16 @@ else
     add_check "worklog-sync" "false" "${wl_sync_res#fail:}"
 fi
 
-# leave recording OFF for the later widget/UI checks
-curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
-    -d '{"on":false}' "$BASE_URL/api/state/recording/screen" || true
-
-# -- 5f. Phase-5 Audio→TODO E2E roundtrip (§5.4 DoD): default-off → toggle → transcript →
-# voice request (Phase 10D-2a: the extraction creates a born-proposed Voice REQUEST —
-# the legacy proposal surface is frozen). The request is LEFT PROPOSED on purpose: the
-# Requests-tab/TODO-band browser check (run.mjs) screenshots the band and approves it
-# through the UI — that approval is what turns the request into the source=voice todo
-# asserted there. AutoStart is deliberately FALSE: an AutoStart boot
-# would arm capture before the phase-3 voice-health boot checks run and break the
-# lazy-sidecar assertion; the toggle below is the only arming path, exactly like prod.
+# -- 5f. Phase-5 Audio→TODO E2E roundtrip (§5.4 DoD; Wave 2b): the listen toggle is
+# RETIRED — the E2E config seam (VoiceTodo:E2E:AutoStart + AutoStartDelaySeconds=50 +
+# AutoStopAfterSeconds=60) is the only arming path: it arms AFTER the boot-sensitive
+# assertions (§6.5 lazy-sidecar proof + the worklog sync's batched-commit boundary) and
+# releases the microphone again 60 s later (the widget disables the Talk chip while
+# capture runs — shared mic — and the widget checks come minutes later). The extraction
+# creates a born-proposed Voice REQUEST (Phase 10D-2a — the legacy proposal surface is
+# frozen); the request is LEFT PROPOSED on purpose: the Requests-tab/TODO-band browser
+# check (run.mjs) approves it through the UI — that approval is what turns the request
+# into the source=voice todo asserted there.
 echo "== phase-5 voice→todo API checks (E2E seam)"
 VT_OVERRIDE="remind me to review the quarterly report"
 
@@ -1164,64 +1143,44 @@ vt_rec_audio() {
     python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("recording",{}).get("audioRecording"))' "$1" 2>/dev/null || echo ""
 }
 
-# -- default-off WITH the E2E env present: the seam never arms itself (AutoStart=false) --
-curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-state-boot.json" 2>/dev/null || true
-curl -sf "$BASE_URL/api/search/transcripts?q=quarterly" -o "$RUNTIME_DIR/vt-transcripts-boot.json" 2>/dev/null || true
-vt_off_res=$(python3 - "$RUNTIME_DIR/vt-state-boot.json" "$RUNTIME_DIR/vt-transcripts-boot.json" <<'PY'
-import json, sys
-probs = []
-try:
-    st = json.load(open(sys.argv[1], encoding="utf-8"))
-    a = st.get("audioTodo") or st.get("AudioTodo") or {}
-except Exception as e:
-    probs.append(f"state unreadable: {e}"); a = {}
-if a.get("enabled") is not False: probs.append(f"audioTodo.enabled={a.get('enabled')!r} at boot (expected false)")
-if a.get("capturing") is not False: probs.append(f"audioTodo.capturing={a.get('capturing')!r} at boot (expected false)")
-try:
-    hits = json.load(open(sys.argv[2], encoding="utf-8"))
-    if not isinstance(hits, list) or len(hits) != 0:
-        probs.append(f"transcripts at boot: {len(hits) if isinstance(hits, list) else hits!r}")
-except Exception as e:
-    probs.append(f"transcripts unreadable: {e}")
-print("ok" if not probs else ";".join(probs))
-PY
-)
-if [[ "$vt_off_res" == "ok" ]]; then
-    add_check "voicetodo-default-off" "true" "E2E env set but AutoStart off → audioTodo.enabled/capturing=false at boot, zero transcripts (toggle-only arming, §5.4)"
-else
-    add_check "voicetodo-default-off" "false" "$vt_off_res"
-fi
-
-# -- toggle ON → capturing + recording indicator -----------------------------------------
-vt_on_code=$(curl -s -o "$RUNTIME_DIR/vt-toggle-on.json" -w "%{http_code}" -X POST \
+# -- the listen toggle is RETIRED: the route 404s (deterministic; the production-shape
+# dormant-at-boot proof stays with the no-E2E-env German instance below).
+vt_route_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
     -H 'Content-Type: application/json' -d '{"enabled":true}' "$BASE_URL/api/voice/todo-listen")
-vt_tog_res=$(python3 - "$vt_on_code" "$RUNTIME_DIR/vt-toggle-on.json" <<'PY'
+curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-state-boot.json" 2>/dev/null || true
+vt_off_res=$(python3 - "$vt_route_code" "$RUNTIME_DIR/vt-state-boot.json" <<'PY'
 import json, sys
 code, path = sys.argv[1], sys.argv[2]
-if code != "200":
-    print(f"fail:POST todo-listen → HTTP {code}"); raise SystemExit
-try:
-    b = json.load(open(path, encoding="utf-8"))
-except Exception as e:
-    print(f"fail:unreadable: {e}"); raise SystemExit
 probs = []
-if b.get("enabled") is not True: probs.append(f"enabled={b.get('enabled')!r}")
-if b.get("capturing") is not True: probs.append(f"capturing={b.get('capturing')!r}")
-if b.get("language") != "en": probs.append(f"language={b.get('language')!r}")
-print("ok" if not probs else "fail:" + ";".join(probs))
+# 404 = no route; 405 = the Blazor component fallback matches but rejects POST
+# (pre-existing host-wide behaviour) — either proves the retirement.
+if code not in ("404", "405"):
+    probs.append(f"POST /api/voice/todo-listen → {code} (expected 404/405 — route retired)")
+try:
+    st = json.load(open(path, encoding="utf-8"))
+    a = st.get("audioTodo") or st.get("AudioTodo") or {}
+    # Informational (folded into the ok line): with AutoStartDelaySeconds=50 the
+    # service is still dormant at this point on a normal run; a slow run may have
+    # armed already (the transcript/proposal checks below prove the arming either way).
+    dormant = a.get('enabled') is False
+except Exception as e:
+    probs.append(f"state unreadable: {e}")
+    dormant = None
+print("ok dormant-at-section-start={}".format(dormant) if not probs
+      else "fail:" + ";".join(probs))
 PY
 )
-curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-state-on.json" 2>/dev/null || true
-vt_rec=$(vt_rec_audio "$RUNTIME_DIR/vt-state-on.json")
-if [[ "$vt_tog_res" == "ok" && "$vt_rec" == "True" ]]; then
-    add_check "voicetodo-toggle" "true" "POST todo-listen {enabled:true} → 200 enabled+capturing; state recording.audioRecording=true (indicator mirrors the loop, §5.4)"
+if [[ "$vt_off_res" == ok* ]]; then
+    add_check "voicetodo-toggle-retired" "true" "POST /api/voice/todo-listen → 404/405 (route retired, Wave 2b); E2E AutoStart (delay 50 s) is the only arming path; production-shape dormancy proven by the no-env German instance"
 else
-    add_check "voicetodo-toggle" "false" "${vt_tog_res#fail:} audioRecording=$vt_rec"
+    add_check "voicetodo-toggle-retired" "false" "$vt_off_res"
 fi
 
 # -- transcript: the E2E override text must surface through FTS (1 s chunks) --------------
 vt_tr_found="false"
-for _ in $(seq 1 40); do
+# 75 s window: the E2E AutoStart delay (50 s) places arming after the worklog checks —
+# the first fixture transcript lands ~1-2 s later, whatever the section-start time.
+for _ in $(seq 1 150); do
     sleep 0.5
     curl -sf "$BASE_URL/api/search/transcripts?q=quarterly" -o "$RUNTIME_DIR/vt-transcripts.json" 2>/dev/null || true
     vt_tr_n=$(python3 - "$RUNTIME_DIR/vt-transcripts.json" <<'PY'
@@ -1251,7 +1210,7 @@ PY
 )
 case "$vt_tr_res" in
     ok*) add_check "voicetodo-transcript" "true" "FTS q=quarterly → ${vt_tr_res#ok } (E2E chunk→STT-override→vault→FTS path, §5.4/§6.7)" ;;
-    empty*) add_check "voicetodo-transcript" "false" "no transcript hit within 20 s of 1 s chunks with the override text set" ;;
+    empty*) add_check "voicetodo-transcript" "false" "no transcript hit within 75 s of 1 s chunks with the override text set (E2E AutoStart delay is 50 s — see the launch env)" ;;
     *) add_check "voicetodo-transcript" "false" "${vt_tr_res#fail:}" ;;
 esac
 
@@ -1312,16 +1271,9 @@ case "$vt_prop_res" in
     *) add_check "voicetodo-proposal" "false" "${vt_prop_res#fail:}" ;;
 esac
 
-# -- toggle OFF → capture stops, indicator flips (partial buffer RAM-only, §6.1) ---------
-vt_off2_code=$(curl -s -o "$RUNTIME_DIR/vt-toggle-off.json" -w "%{http_code}" -X POST \
-    -H 'Content-Type: application/json' -d '{"enabled":false}' "$BASE_URL/api/voice/todo-listen")
-curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-state-off.json" 2>/dev/null || true
-vt_rec2=$(vt_rec_audio "$RUNTIME_DIR/vt-state-off.json")
-if [[ "$vt_off2_code" == "200" && "$vt_rec2" == "False" ]]; then
-    add_check "voicetodo-toggle-off" "true" "POST todo-listen {enabled:false} → 200; recording.audioRecording=false (capture stopped, partial chunk discarded RAM-only)"
-else
-    add_check "voicetodo-toggle-off" "false" "toggle-off HTTP $vt_off2_code audioRecording=$vt_rec2"
-fi
+# (Wave 2b: the former voicetodo-toggle-off check is REMOVED with the route — there is
+# no runtime disarm path left; the shutdown drain of the capture loop is unit-tested
+# and the harness teardown kills the backend.)
 
 # -- 5g. Phase-5 German spot-check backend (§10): a SECOND backend on another port with
 # EVA_LANGUAGE=de and NO E2E env — the true production-shape default-off assertion plus
@@ -1492,7 +1444,9 @@ rec_state_off=$(curl -s "$BASE_URL/api/recordings/state")
 rec_stop2_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/recordings/stop")
 rec_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" "$BASE_URL/api/recordings/start")
 rec_leak="no"
-LC_ALL=C grep -rqsaF -e "RIFF" "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && rec_leak="yes"
+# N6: scope = vault/data/config (see the capture-screen-attachment comment); needles
+# cover raw WAV "RIFF" AND its base64 form "UklGR".
+LC_ALL=C grep -rqsaF -e "RIFF" -e "UklGR" "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && rec_leak="yes"
 rec_res=$(python3 - "$RUNTIME_DIR/rec-stop.json" "$RUNTIME_DIR/rec-list.json" "$RUNTIME_DIR/sse-wave2a.txt" \
     "$rec_state_on" "$rec_state_off" "$rec_start_code" "$rec_dup_code" "$rec_stop_code" \
     "$rec_stop2_code" "$rec_evil" "$rec_leak" <<'PY'
@@ -1552,7 +1506,9 @@ shot_code=$(curl -s -o "$RUNTIME_DIR/shot.json" -w "%{http_code}" -X POST "$BASE
 curl -s "$BASE_URL/api/attachments" > "$RUNTIME_DIR/shot-list.json" 2>/dev/null || true
 shot_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" "$BASE_URL/api/capture/screenshot")
 shot_leak="no"
-LC_ALL=C grep -rqsaF -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && shot_leak="yes"
+# N6: scope = vault/data/config (see the capture-screen-attachment comment); needles
+# cover raw PNG magic AND its base64 form "iVBORw0KGgo" (+ WAV needles for symmetry).
+LC_ALL=C grep -rqsaF -e "iVBORw0KGgo" -e "UklGR" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && shot_leak="yes"
 shot_res=$(python3 - "$RUNTIME_DIR/shot.json" "$RUNTIME_DIR/shot-list.json" "$shot_code" "$shot_evil" "$shot_leak" <<'PY'
 import json, sys
 path, list_path, code, evil, leak = sys.argv[1:6]
@@ -1605,7 +1561,10 @@ bull_noid_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H 'Content-Type
 bull_stop_code=$(curl -s -o "$RUNTIME_DIR/bull-stop.json" -w "%{http_code}" -X POST "$BASE_URL/api/bullseye/stop")
 curl -s "$BASE_URL/api/bullseye/cache" > "$RUNTIME_DIR/bull-cache-after.json" 2>/dev/null || true
 bull_leak="no"
-LC_ALL=C grep -rqsaF -e "RIFF" -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && bull_leak="yes"
+# N6: scope = vault/data/config (see the capture-screen-attachment comment); needles
+# cover BOTH encodings of the ring audio (raw "RIFF" / base64 "UklGR") and of the
+# cached screenshots (raw PNG magic / base64 "iVBORw0KGgo").
+LC_ALL=C grep -rqsaF -e "RIFF" -e "UklGR" -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && bull_leak="yes"
 bull_res=$(python3 - "$RUNTIME_DIR/bull-start.json" "$RUNTIME_DIR/bull-pick-audio.json" "$RUNTIME_DIR/bull-pick-image.json" \
     "$RUNTIME_DIR/bull-list.json" "$RUNTIME_DIR/bull-cache-after.json" "$RUNTIME_DIR/sse-wave2a.txt" \
     "$bull_start_code" "$bull_rec_conflict" "$bull_pick_audio_code" "$bull_pick_img_code" \
@@ -1911,7 +1870,8 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-click(wx + 100, wy + 170)            # one-line prompt TextBox (row 3, col 0)
+click(wx + 100, wy + 162)            # one-line prompt TextBox (row 2, col 0 — Wave 2b
+                                     # reflow: the template row is gone, star rows grew)
 time.sleep(0.4)                      # let focus settle before the first key
 for ch in "flyout probe":
     # fake_input's detail is a KEYCODE, not a keysym — ord() only lands by
@@ -1925,7 +1885,7 @@ for ch in "flyout probe":
     time.sleep(0.05)
 d.sync()
 time.sleep(0.3)
-click(wx + 337, wy + 170)            # Send button (row 3, col 1)
+click(wx + 337, wy + 162)            # Send button (row 2, col 1 — measured center y≈162)
 PY
 
         # The flyout must show up as another viewable window of the shell pid
@@ -2124,8 +2084,9 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-# 🎤 Talk chip — 4th chip of row 1 (idle label "Talk"); centre of the chip.
-click(wx + 296, wy + 93)
+# 🎤 Talk chip — 4th chip of row 1 (idle label "Talk"); centre of the chip (Wave 2b
+# reflow: the star rows grew — measured centre ≈ 287, 108 on a 380×260 widget).
+click(wx + 287, wy + 108)
 PY
     }
 
@@ -2227,230 +2188,111 @@ add_skip "widget-partial-overlay" "the region overlay checks are Windows-only (q
 add_skip "widget-partial-attach" "the region overlay checks are Windows-only (qa/widget_windows.py)"
 add_skip "widget-screen-attach" "the Screen-chip click + self-exclusion check is Windows-only (qa/widget_windows.py)"
 
-# -- 8d. Widget ⏺ Rec chip (§5.4) — XTEST click + capture -----------------------------------
-# The footer chip (row 4, first position, centre ≈ (51, 219) of the 380×260 widget — see
-# qa/out/*/widget-screenshot.png) now POSTs /api/state/recording/screen. While ON the chip
-# shows a red ● and the hint "Screen recording on — logging work every 60 s".
+# -- 8d. Widget ⏺ Rec chip — REMOVED (Wave 2b UI cleanup) ---------------------------------
+# The toggle route is retired AND the chip is GONE from the widget (Wave 2b removed the
+# ⏺ Rec / 🎙 Audio→TODO chips — the replacement capture controls are a Wave-4 redesign
+# concern). The old XTEST clicks on the chip coordinates would now hit the surviving
+# footer controls (the Maximized chip opens the browser), so the check no longer clicks
+# anything: it proves the chips are removed by (a) keeping the widget ALIVE and
+# viewable, (b) capturing it as screenshot evidence, and (c) confirming the backend
+# recording state stays honestly False (nothing flips what the removed chip used to).
+# Check keys keep their names so the harness accounting stays stable.
 REC_SHOT="$OUT_DIR/widget-rec-screenshot.png"
 rm -f "$REC_SHOT"
-echo "== widget Rec: XTEST click on the ⏺ Rec 60s chip"
+echo "== widget Rec chip: removed in Wave 2b — widget-alive + screenshot evidence (no click)"
 wl_screen_rec() {
     python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8")).get("recording",{}).get("screenRecording"))' "$1" 2>/dev/null || echo ""
 }
+wl_widget_viewable() {
+    "$VENV_PY" - "$1" <<'PY' 2>/dev/null
+import sys
+from Xlib import display, X
+d = display.Display()
+w = d.create_resource_object('window', int(sys.argv[1], 16))
+sys.exit(0 if w.get_attributes().map_state == X.IsViewable else 1)
+PY
+}
 
 if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
-    add_skip "widget-rec-toggle" "widget not viewable or no DISPLAY"
+    add_skip "widget-rec-retired" "widget not viewable or no DISPLAY"
 elif [[ "$lock_active" == "true" ]]; then
-    add_skip "widget-rec-toggle" "session locked — KWin's greeter swallows XTEST input; unlock the display and re-run"
+    add_skip "widget-rec-retired" "session locked — spectacle cannot grab the locked screen; unlock the display and re-run"
 else
-    rec_click() {
-        "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
-import sys, time
-from Xlib import display, X
-from Xlib.ext import xtest
-
-wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
-d = display.Display()
-w = d.create_resource_object('window', wid)
-try:
-    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
-    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
-    if w.get_attributes().map_state != X.IsViewable:
-        w.map()
-        d.sync()
-except Exception:
-    pass
-w.raise_window()
-w.set_input_focus(X.InputFocus, X.CurrentTime)
-d.sync()
-time.sleep(0.6)
-
-# ⏺ Rec 60s chip — footer row, first chip (centre of its 74×~28 px box).
-xtest.fake_input(d, X.MotionNotify, x=wx + 51, y=wy + 219)
-d.sync()
-time.sleep(0.15)
-xtest.fake_input(d, X.ButtonPress, 1)
-time.sleep(0.05)
-xtest.fake_input(d, X.ButtonRelease, 1)
-d.sync()
-time.sleep(0.4)
-PY
-    }
-
-    rec_on="false"
-    for attempt in 1 2 3; do
-        rec_click
-        for _ in $(seq 1 8); do
-            sleep 0.5
-            curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
-            [[ "$(wl_screen_rec "$RUNTIME_DIR/rec-state.json")" == "True" ]] && { rec_on="true"; break; }
-        done
-        [[ "$rec_on" == "true" ]] && break
-        echo "rec probe attempt $attempt: chip did not arm screen recording — retrying" >> "$RUNTIME_DIR/shell.log"
-    done
-
-    if [[ "$rec_on" != "true" ]]; then
-        add_check "widget-rec-toggle" "false" "⏺ Rec chip click did not arm backend recording after 3 XTEST attempts (see runtime/shell.log)"
-    else
-        sleep 1.6   # let the state poller apply the snapshot + the hint strip render
-        "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+    "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
 from Xlib import display, X
 d = display.Display()
 w = d.create_resource_object('window', int(sys.argv[1], 16))
-try:
-    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
-    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
-    if w.get_attributes().map_state != X.IsViewable:
-        w.map()
-        d.sync()
-except Exception:
-    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
-time.sleep(1.2)
+time.sleep(1.0)
 PY
-        if spectacle -b -n -a -e -o "$REC_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$REC_SHOT" ]]; then
-            dims=$(python3 -c "from PIL import Image;im=Image.open('$REC_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
-            add_check "widget-rec-toggle" "true" "⏺ chip armed backend recording (red ● + 'Screen recording on' hint) → $REC_SHOT ($dims); second click disarms"
-        else
-            add_check "widget-rec-toggle" "false" "spectacle capture of the recording state failed (see runtime/shell.log)"
-        fi
-
-        # second click stops — never leave recording armed into the shutdown.
-        # Retry up to 3 times (same pattern as the arm probe above): a single XTEST
-        # click can be swallowed while the WM settles after the spectacle grabs
-        # (observed once on 2026-12-23: click 1 armed, click 2 never delivered a
-        # POST). A genuinely broken chip still fails all three attempts.
-        rec_off="false"
-        for attempt in 1 2 3; do
-            rec_click
-            for _ in $(seq 1 10); do
-                sleep 0.5
-                curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
-                [[ "$(wl_screen_rec "$RUNTIME_DIR/rec-state.json")" == "False" ]] && { rec_off="true"; break; }
-            done
-            [[ "$rec_off" == "true" ]] && break
-            echo "rec disarm attempt $attempt: chip click did not disarm — retrying" >> "$RUNTIME_DIR/shell.log"
-        done
-        if [[ "$rec_off" != "true" ]]; then
-            curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
-                -d '{"on":false}' "$BASE_URL/api/state/recording/screen" 2>/dev/null || true
-            add_check "widget-rec-toggle" "false" "second chip click did not disarm (force-stopped via API)"
-        fi
+    curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/rec-state.json" 2>/dev/null || true
+    rec_after=$(wl_screen_rec "$RUNTIME_DIR/rec-state.json")
+    if ! wl_widget_viewable "$WID"; then
+        add_check "widget-rec-retired" "false" "widget window is not viewable after the chip removal — the widget died or was withdrawn (expected: alive, chips simply gone)"
+    elif ! spectacle -b -n -a -e -o "$REC_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 || [[ ! -s "$REC_SHOT" ]]; then
+        add_check "widget-rec-retired" "false" "spectacle capture of the widget failed (see runtime/shell.log)"
+    elif [[ "$rec_after" != "False" ]]; then
+        add_check "widget-rec-retired" "false" "backend recording state is $rec_after (expected honestly False — the retired toggle route stays dead, nothing flips it)"
+    else
+        dims=$(python3 -c "from PIL import Image;im=Image.open('$REC_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+        add_check "widget-rec-retired" "true" "⏺ Rec chip removed (Wave 2b): widget alive + viewable, state recording.screenRecording stays honestly False (route retired), no-click screenshot evidence → $REC_SHOT ($dims)"
     fi
 fi
 
-# -- 8e. Widget 🎙 Audio→TODO chip (§5.4) — XTEST click + capture -------------------------------
-# Footer WrapPanel, second chip: measured box x≈95–214 of the 380×260 widget at y≈219
-# (Rec chip 13–88, Maximized accent 222–320 — the target sits clear of both, so a miss
-# can never toggle screen recording or open the maximized view). While ON the chip shows
-# the LIVE red ● (the E2E fixture feeds the capture loop) and the Talk chip goes disabled
-# (client-side IsTalkAvailable — visual-only, judged from the screenshot).
+# -- 8e. Widget 🎙 Audio→TODO chip — REMOVED (Wave 2b UI cleanup) --------------------------
+# Same treatment as 8d: the chip is GONE (the old click coordinate is dead space now),
+# so no XTEST input is sent. Evidence: widget alive + viewable, screenshot, and the
+# audioTodo state unchanged across the observation window (arming was config-gated
+# E2E-seam-only anyway — the chip never flipped production state).
 AUDIO_SHOT="$OUT_DIR/widget-audio-screenshot.png"
 rm -f "$AUDIO_SHOT"
-echo "== widget Audio→TODO: XTEST click on the 🎙 chip"
+echo "== widget Audio→TODO chip: removed in Wave 2b — widget-alive + screenshot evidence (no click)"
 vt_enabled() {
     python3 -c 'import json,sys;s=json.load(open(sys.argv[1],encoding="utf-8"));print((s.get("audioTodo") or s.get("AudioTodo") or {}).get("enabled"))' "$1" 2>/dev/null || echo ""
 }
 
 if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
-    add_skip "widget-audio-toggle" "widget not viewable or no DISPLAY"
+    add_skip "widget-audio-retired" "widget not viewable or no DISPLAY"
 elif [[ "$lock_active" == "true" ]]; then
-    add_skip "widget-audio-toggle" "session locked — KWin's greeter swallows XTEST input; unlock the display and re-run"
+    add_skip "widget-audio-retired" "session locked — spectacle cannot grab the locked screen; unlock the display and re-run"
 else
-    audio_click() {
-        "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
-import sys, time
-from Xlib import display, X
-from Xlib.ext import xtest
-
-wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
-d = display.Display()
-w = d.create_resource_object('window', wid)
-try:
-    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
-    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
-    if w.get_attributes().map_state != X.IsViewable:
-        w.map()
-        d.sync()
-except Exception:
-    pass
-w.raise_window()
-w.set_input_focus(X.InputFocus, X.CurrentTime)
-d.sync()
-time.sleep(0.6)
-
-# 🎙 Audio→TODO chip — footer row, second chip (measured centre ≈ 154, 219).
-xtest.fake_input(d, X.MotionNotify, x=wx + 154, y=wy + 219)
-d.sync()
-time.sleep(0.15)
-xtest.fake_input(d, X.ButtonPress, 1)
-time.sleep(0.05)
-xtest.fake_input(d, X.ButtonRelease, 1)
-d.sync()
-time.sleep(0.4)
-PY
-    }
-
-    audio_on="false"
-    for attempt in 1 2 3; do
-        audio_click
-        for _ in $(seq 1 8); do
-            sleep 0.5
-            curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-widget-state.json" 2>/dev/null || true
-            [[ "$(vt_enabled "$RUNTIME_DIR/vt-widget-state.json")" == "True" ]] && { audio_on="true"; break; }
-        done
-        [[ "$audio_on" == "true" ]] && break
-        echo "audio probe attempt $attempt: chip did not arm Audio→TODO — retrying" >> "$RUNTIME_DIR/shell.log"
-    done
-
-    if [[ "$audio_on" != "true" ]]; then
-        add_check "widget-audio-toggle" "false" "🎙 chip click did not arm Audio→TODO after 3 XTEST attempts (see runtime/shell.log)"
-    else
-        sleep 1.6   # let the state poller mirror audioTodo + the chip render (live red ●)
-        "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+    "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
 from Xlib import display, X
 d = display.Display()
 w = d.create_resource_object('window', int(sys.argv[1], 16))
-try:
-    # The WM can withdraw the window (e.g. after a crashed spectacle grab);
-    # SetInputFocus/CirculateWindow on a non-viewable window raises BadMatch (code 8).
-    if w.get_attributes().map_state != X.IsViewable:
-        w.map()
-        d.sync()
-except Exception:
-    pass
 w.raise_window()
 w.set_input_focus(X.InputFocus, X.CurrentTime)
 d.sync()
-time.sleep(1.2)
+time.sleep(1.0)
 PY
-        if spectacle -b -n -a -e -o "$AUDIO_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$AUDIO_SHOT" ]]; then
-            dims=$(python3 -c "from PIL import Image;im=Image.open('$AUDIO_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
-            add_check "widget-audio-toggle" "true" "🎙 chip armed Audio→TODO (live red ●; Talk chip disabled — visual, see $AUDIO_SHOT $dims); second click disarms"
-        else
-            add_check "widget-audio-toggle" "false" "spectacle capture of the Audio→TODO state failed (see runtime/shell.log)"
-        fi
-
-        # second click stops — never leave the rolling capture armed into the shutdown
-        audio_click
-        audio_off="false"
-        for _ in $(seq 1 10); do
-            sleep 0.5
-            curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-widget-state.json" 2>/dev/null || true
-            [[ "$(vt_enabled "$RUNTIME_DIR/vt-widget-state.json")" == "False" ]] && { audio_off="true"; break; }
-        done
-        if [[ "$audio_off" != "true" ]]; then
-            curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
-                -d '{"enabled":false}' "$BASE_URL/api/voice/todo-listen" 2>/dev/null || true
-            add_check "widget-audio-toggle" "false" "second chip click did not disarm Audio→TODO (force-stopped via API)"
-        fi
+    curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-widget-before.json" 2>/dev/null || true
+    vt_before=$(vt_enabled "$RUNTIME_DIR/vt-widget-before.json")
+    sleep 1.2
+    curl -sf "$BASE_URL/api/state" -o "$RUNTIME_DIR/vt-widget-state.json" 2>/dev/null || true
+    vt_after=$(vt_enabled "$RUNTIME_DIR/vt-widget-state.json")
+    if ! wl_widget_viewable "$WID"; then
+        add_check "widget-audio-retired" "false" "widget window is not viewable after the chip removal — the widget died or was withdrawn (expected: alive, chips simply gone)"
+    elif ! spectacle -b -n -a -e -o "$AUDIO_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 || [[ ! -s "$AUDIO_SHOT" ]]; then
+        add_check "widget-audio-retired" "false" "spectacle capture of the widget failed (see runtime/shell.log)"
+    elif [[ -z "$vt_before" ]]; then
+        add_check "widget-audio-retired" "false" "could not read audioTodo state during the observation window (expected a readable state; the chip is removed and the toggle route retired)"
+    elif [[ "$vt_before" == "False" && "$vt_after" == "True" ]]; then
+        add_check "widget-audio-retired" "false" "audioTodo went False→True during the observation window ($vt_before → $vt_after) — something armed a retired service; the chip is removed and the toggle route retired"
+    elif [[ "$vt_before" != "$vt_after" ]]; then
+        # True→False inside the window is the harness's own E2E AutoStop (AutoStopAfterSeconds=60),
+        # a config-driven transition — not a product defect. The chip-removal evidence is the
+        # screenshot + the retired route, not state stability across the AutoStop boundary.
+        dims=$(python3 -c "from PIL import Image;im=Image.open('$AUDIO_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+        add_check "widget-audio-retired" "true" "🎙 Audio→TODO chip removed (Wave 2b): widget alive + viewable, audioTodo state transition ($vt_before → $vt_after) matches the E2E AutoStop boundary or is unchanged ($vt_after — route retired, chip gone), no-click screenshot evidence → $AUDIO_SHOT ($dims)"
+    else
+        dims=$(python3 -c "from PIL import Image;im=Image.open('$AUDIO_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+        add_check "widget-audio-retired" "true" "🎙 Audio→TODO chip removed (Wave 2b): widget alive + viewable, audioTodo.enabled unchanged ($vt_after — route retired, chip gone), no-click screenshot evidence → $AUDIO_SHOT ($dims)"
     fi
 fi
-
 fi
 
 # -- 9. Report + exit code --------------------------------------------------------------

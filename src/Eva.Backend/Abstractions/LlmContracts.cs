@@ -11,7 +11,6 @@ public sealed record LlmAttachment(string Kind, string? Text = null, byte[]? Ima
 public sealed record LlmRequest(
     IReadOnlyList<LlmMessage> Messages,
     IReadOnlyList<LlmAttachment>? Attachments = null,
-    string? TemplateId = null,
     int? MaxTokens = null,
     double? Temperature = null,
     bool Background = false);

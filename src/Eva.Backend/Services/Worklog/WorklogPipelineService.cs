@@ -1,5 +1,4 @@
 using Eva.Backend.Abstractions;
-using Eva.Backend.Services.State;
 using Eva.Backend.Services.Vision;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -9,7 +8,13 @@ namespace Eva.Backend.Services.Worklog;
 
 /// <summary>
 /// The worklog pipeline tick (§6.1): every <c>Worklog:TickSeconds</c> (default 60 s) —
-/// and ONLY while screen recording is ON and the user is not idle — it
+/// and ONLY while the user is not idle — it
+///
+/// <para><b>INTERIM ALWAYS-ON (Wave 2b, CR 2026-12-25):</b> the §5.4 screen-recording
+/// toggle is RETIRED — the pipeline no longer gates on a user toggle (the old gate
+/// <c>if (!_state.ScreenRecording) return;</c> is GONE on purpose). Ticks run whenever
+/// the user is active; Wave 3 replaces this interim behavior with the real segment
+/// model (interaction/inactivity/idle-capture kinds) — see WorklogSessionService.</para>
 ///
 /// <list type="number">
 ///   <item>runs the STAGE-0 rule engine on the foreground window context; an
@@ -35,7 +40,6 @@ public sealed class WorklogPipelineService : BackgroundService
     /// <summary>Graceful-shutdown drain cap for the final vault flush (matches the host's 5 s).</summary>
     private static readonly TimeSpan ShutdownFlushTimeout = TimeSpan.FromSeconds(5);
 
-    private readonly EvaStateService _state;
     private readonly IIdleDetector _idle;
     private readonly IForegroundWindowProvider _foreground;
     private readonly IWorklogCaptureProbe _capture;
@@ -51,7 +55,6 @@ public sealed class WorklogPipelineService : BackgroundService
     private DateTimeOffset _lastFlushDate;
 
     public WorklogPipelineService(
-        EvaStateService state,
         IIdleDetector idle,
         IForegroundWindowProvider foreground,
         IWorklogCaptureProbe capture,
@@ -64,7 +67,6 @@ public sealed class WorklogPipelineService : BackgroundService
         ILogger<WorklogPipelineService>? logger = null,
         TimeSpan? tickIntervalOverride = null)
     {
-        _state = state;
         _idle = idle;
         _foreground = foreground;
         _capture = capture;
@@ -127,12 +129,14 @@ public sealed class WorklogPipelineService : BackgroundService
 
     /// <summary>
     /// One pipeline tick, testable without a host (the CounterRefreshService pattern).
-    /// Gating per §6.1: recording OFF → nothing; idle → nothing.
+    /// Gating per §6.1: idle → nothing.
+    ///
+    /// Wave 2b (CR 2026-12-25): INTERIM ALWAYS-ON — there is NO recording-toggle gate
+    /// anymore (§5.4 toggle retired); the only user-state gate is the idle detector.
+    /// Wave 3 replaces this with the interaction/inactivity/idle-capture segment model.
     /// </summary>
     public async Task TickOnceAsync(CancellationToken ct = default)
     {
-        if (!_state.ScreenRecording)
-            return;
         if (_idle.IsIdle)
             return;
 
@@ -207,7 +211,7 @@ public sealed class WorklogPipelineService : BackgroundService
                 Project: classification.Project,
                 Task: classification.Task,
                 Activity: classification.Activity,
-                Confidence: classification.Confidence), ct, onlyWhileRecording: true);
+                Confidence: classification.Confidence), ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

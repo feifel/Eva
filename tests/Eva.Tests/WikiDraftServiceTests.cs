@@ -7,7 +7,8 @@ using Eva.Backend.Services.Wiki;
 namespace Eva.Tests;
 
 /// <summary>
-/// The template-3 wiki-draft pipeline (§5.5 tab 4): strict-JSON parser, the bounded
+/// The wiki-draft pipeline (§5.5 tab 4; Wave 2b: armed by the chat turn's explicit
+/// <c>DraftWiki</c> flag — the template system is REMOVED): strict-JSON parser, the bounded
 /// draft service (success / parse-failure / provider-fault / timeout all still end
 /// with a durable proposal), the MockProvider marker dispatch (§13 — the whole
 /// flow runs without a model) and the ChatService integration (ONE readable preview
@@ -101,7 +102,7 @@ public sealed class WikiDraftServiceTests : IDisposable
         };
 
         var outcome = await DraftService(provider).GenerateAsync(new WikiDraftRequest(
-            "Template body {wiki_context}", "draft the vault layout", "conversation conv-d1"));
+            "Draft context material", "draft the vault layout", "conversation conv-d1"));
 
         Assert.True(outcome.Parsed);
         Assert.Equal(1.0, outcome.Confidence);
@@ -148,7 +149,7 @@ public sealed class WikiDraftServiceTests : IDisposable
         var provider = new RecordingLlmProvider { CompleteResponse = "Sure! Here is some prose, not JSON." };
 
         var outcome = await DraftService(provider).GenerateAsync(
-            new WikiDraftRequest("template", "raw user text"));
+            new WikiDraftRequest("context", "raw user text"));
 
         Assert.False(outcome.Parsed);
         Assert.Null(outcome.Confidence); // null = the documented fallback marker
@@ -167,7 +168,7 @@ public sealed class WikiDraftServiceTests : IDisposable
     {
         var provider = new RecordingLlmProvider { CompleteFault = new InvalidOperationException("provider exploded") };
 
-        var outcome = await DraftService(provider).GenerateAsync(new WikiDraftRequest("template", "text"));
+        var outcome = await DraftService(provider).GenerateAsync(new WikiDraftRequest("context", "text"));
 
         Assert.False(outcome.Parsed);
         Assert.NotNull(await _rig.Requests.GetAsync("WikiDraft", outcome.RequestId));
@@ -184,7 +185,7 @@ public sealed class WikiDraftServiceTests : IDisposable
 
         var started = DateTimeOffset.UtcNow;
         var outcome = await DraftService(provider, timeout: TimeSpan.FromMilliseconds(60))
-            .GenerateAsync(new WikiDraftRequest("template", "text"));
+            .GenerateAsync(new WikiDraftRequest("context", "text"));
         var elapsed = DateTimeOffset.UtcNow - started;
 
         Assert.False(outcome.Parsed); // fallback fired — the turn never hung
@@ -216,7 +217,7 @@ public sealed class WikiDraftServiceTests : IDisposable
     [Fact]
     public async Task MockProvider_AnswersDraftRequests_WithParseableJson()
     {
-        var prompt = WikiDraftPrompts.Build("rendered template", "explain the vault layout");
+        var prompt = WikiDraftPrompts.Build("draft context material", "explain the vault layout");
         var provider = new MockLlmProvider();
 
         var response = await provider.CompleteAsync(new LlmRequest(
@@ -238,20 +239,19 @@ public sealed class WikiDraftServiceTests : IDisposable
         Assert.Equal("mock: hello there", response.Text);
     }
 
-    // -- ChatService integration (template target == "wiki") ----------------------------------------
+    // -- ChatService integration (explicit DraftWiki turn flag) -----------------------------------
 
     [Fact]
-    public async Task ChatTurn_WikiTemplate_PersistsProposal_AndStreamsOnePreview()
+    public async Task ChatTurn_DraftWiki_PersistsProposal_AndStreamsOnePreview()
     {
         using var rig = new WikiChatRig();
-        await rig.Templates.SeedDefaultsAsync(); // the real "wiki-entry" template (target "wiki")
         var provider = new RecordingLlmProvider
         {
             CompleteResponse = """{"title": "K8s notes", "tags": ["k8s"], "body": "Pods run containers."}""",
         };
         var draftService = new WikiDraftService(provider, rig.Requests);
 
-        var events = await rig.RunTurnAsync(provider, "wiki-entry", "draft k8s notes", wikiDraft: draftService);
+        var events = await rig.RunDraftTurnAsync(provider, "draft k8s notes", draftService);
 
         // Conversation frame → exactly ONE token frame (the readable preview) → done.
         Assert.Equal("conversation", events[0].Kind);
@@ -283,14 +283,13 @@ public sealed class WikiDraftServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task ChatTurn_WikiTemplate_MockProvider_EndToEnd_NoModels()
+    public async Task ChatTurn_DraftWiki_MockProvider_EndToEnd_NoModels()
     {
         using var rig = new WikiChatRig();
-        await rig.Templates.SeedDefaultsAsync();
         var provider = new MockLlmProvider(); // §13: no model, no cloud
         var draftService = new WikiDraftService(provider, rig.Requests);
 
-        var events = await rig.RunTurnAsync(provider, "wiki-entry", "draft a note", wikiDraft: draftService);
+        var events = await rig.RunDraftTurnAsync(provider, "draft a note", draftService);
 
         Assert.DoesNotContain(events, e => e.Kind == "error");
         var preview = Assert.Single(events, e => e.Kind == "token");

@@ -5,8 +5,10 @@ namespace Eva.Backend.Services.Voice;
 /// <summary>
 /// Audio→TODO configuration (§5.4), bound from the <c>voicetodo</c> section (user
 /// config.json &gt; appsettings.json defaults, §6.9). The feature is OFF by default —
-/// the toggle endpoint (<c>POST /api/voice/todo-listen</c>) is the only way to arm it
-/// (§13 MockProvider discipline: tests and demos never capture a mic unasked).
+/// Wave 2b (CR 2026-12-25): the §5.4 listen toggle (<c>POST /api/voice/todo-listen</c>)
+/// is RETIRED and the service stays DORMANT (nothing arms it in production; the only
+/// remaining arm path is the config-gated QA E2E seam below). §13 MockProvider
+/// discipline: tests and demos never capture a mic unasked.
 /// </summary>
 public sealed record VoiceTodoOptions
 {
@@ -57,6 +59,14 @@ public sealed record VoiceTodoOptions
             FixtureWavPath = NullIfEmpty(e2e["fixtureWavPath"]),
             TranscriptOverride = NullIfEmpty(e2e["transcriptOverride"]),
             AutoStart = bool.TryParse(e2e["autoStart"], out var autoStart) && autoStart,
+            AutoStartDelaySeconds =
+                int.TryParse(e2e["autoStartDelaySeconds"], out var delay) && delay is >= 0 and <= 600
+                    ? delay
+                    : 0,
+            AutoStopAfterSeconds =
+                int.TryParse(e2e["autoStopAfterSeconds"], out var stop) && stop is >= 0 and <= 600
+                    ? stop
+                    : 0,
         };
         if (e2eOptions.Enabled)
             options = options with { E2E = e2eOptions };
@@ -74,7 +84,8 @@ public sealed record VoiceTodoOptions
 /// of the microphone and — when set — answers STT with <see cref="TranscriptOverride"/>
 /// instead of calling the sidecar; <see cref="AutoStart"/> arms the feature at startup so
 /// the QA harness only has to wait for the pipeline. Config-gated on purpose: the
-/// production config never sets this section.
+/// production config never sets this section (and production cannot reach AutoStart at
+/// all — the master gate <see cref="Enabled"/> is false in every production config).
 /// </summary>
 public sealed record VoiceTodoE2EOptions
 {
@@ -87,6 +98,25 @@ public sealed record VoiceTodoE2EOptions
     /// <summary>When set, STT is answered with this text (deterministic QA assertions).</summary>
     public string? TranscriptOverride { get; init; }
 
-    /// <summary>Arm Audio→TODO at startup (QA convenience — the toggle still works).</summary>
+    /// <summary>Arm Audio→TODO at startup (QA convenience — Wave 2b: the listen toggle
+    /// is retired, this config seam is the ONLY arming path left).</summary>
     public bool AutoStart { get; init; }
+
+    /// <summary>
+    /// QA-only: wait this many seconds AFTER startup before <see cref="AutoStart"/> arms.
+    /// The harness needs the boot-sensitive assertions to run against a DORMANT AudioTodo:
+    /// the §6.5 lazy-sidecar boot proof (arming lazy-starts the sidecar) and the worklog
+    /// sync's batched-commit boundary (armed capture appends pending transcripts that the
+    /// sync would sweep into its commit). 0 (default) = arm immediately.
+    /// </summary>
+    public int AutoStartDelaySeconds { get; init; }
+
+    /// <summary>
+    /// QA-only: after <see cref="AutoStart"/> armed, disarm again after this many seconds
+    /// (capture stops, partial chunk dropped RAM-only). The widget disables the Talk chip
+    /// while Audio→TODO is capturing (shared mic, Phase 5) — the harness's widget-Talk
+    /// checks run minutes into the run, so the fixture capture must release the mic
+    /// before they start. 0 (default) = never disarm.
+    /// </summary>
+    public int AutoStopAfterSeconds { get; init; }
 }

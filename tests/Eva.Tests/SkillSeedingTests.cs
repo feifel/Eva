@@ -3,8 +3,8 @@ using Eva.Backend.Services.Skills;
 namespace Eva.Tests;
 
 /// <summary>
-/// Vault seeding of the v1 skill contracts + <c>Agents.md</c> (TemplateStore seeding
-/// precedent, §16 "Skills and Agents.md live in the vault"): an empty <c>skills/</c> is
+/// Vault seeding of the v1 skill contracts + <c>Agents.md</c> (§16 "Skills and Agents.md
+/// live in the vault"): an empty <c>skills/</c> is
 /// filled with the 8 defaults, the seeder is idempotent, a user's edited/extended
 /// skills are never overwritten, and <c>Agents.md</c> is seeded independently.
 /// </summary>

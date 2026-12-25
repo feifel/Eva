@@ -35,11 +35,10 @@ public sealed class VoiceTodoApiTests
     [Fact]
     public async Task State_CarriesAudioTodoBlock_DefaultsOff()
     {
-        // Ensure a known-disarmed host first: tests of this collection share ONE host,
-        // and the toggle tests may have run before us (xUnit offers no ordering).
-        var disarm = await _client.PostAsJsonAsync("/api/voice/todo-listen", new { enabled = false });
-        disarm.EnsureSuccessStatusCode();
-
+        // Wave 2b: nothing in this host can arm AudioTodo anymore — the listen-toggle
+        // route is retired and the E2E AutoStart seam is config-gated OFF here — so the
+        // state is always the default-off snapshot (no disarm call needed; the shared
+        // host was never armed by any test in this collection).
         var state = await _client.GetFromJsonAsync<StateSnapshotDto>("/api/state");
 
         Assert.NotNull(state);
@@ -51,46 +50,26 @@ public sealed class VoiceTodoApiTests
         Assert.True(state.AudioTodo.SttAvailable is null or true);
     }
 
-    // -- POST /api/voice/todo-listen: the §5.4 toggle ------------------------------------------------
+    // -- POST /api/voice/todo-listen: RETIRED (Wave 2b) ---------------------------------------
 
     [Fact]
-    public async Task TodoListen_AbsentBodyFlips_ExplicitValueSets()
+    public async Task TodoListen_RouteIsRetired_NothingArms()
     {
-        try
-        {
-            // Absent body → FLIP (off → on).
-            var on = await _client.PostAsync("/api/voice/todo-listen", content: null);
-            on.EnsureSuccessStatusCode();
-            var onJson = await on.Content.ReadFromJsonAsync<JsonElement>();
-            Assert.Equal(JsonValueKind.Object, onJson.ValueKind);
-            Assert.True(onJson.GetProperty("enabled").GetBoolean());
-            Assert.True(onJson.GetProperty("capturing").GetBoolean());
-            Assert.True(onJson.GetProperty("language").GetString() == "en");
-            Assert.True(onJson.GetProperty("sttAvailable").GetBoolean()); // stub /health is OK
+        // Wave 2b (CR 2026-12-25): the §5.4 listen toggle is RETIRED — AudioTodoService
+        // stays registered but DORMANT. The retired route must not serve the old contract
+        // any more: 404 (no route) or 405 (the host's Blazor component fallback matches
+        // the path but rejects POST — pre-existing host-wide behaviour, see the probe
+        // evidence in the Wave 2b report). Either way the old toggle is gone.
+        var noBody = await _client.PostAsync("/api/voice/todo-listen", content: null);
+        Assert.Contains(noBody.StatusCode, new[] { HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
 
-            // The state endpoint agrees.
-            var state = await _client.GetFromJsonAsync<StateSnapshotDto>("/api/state");
-            Assert.True(state!.AudioTodo.Enabled);
-            Assert.True(state.AudioTodo.Capturing);
+        var on = await _client.PostAsJsonAsync("/api/voice/todo-listen", new { enabled = true });
+        Assert.Contains(on.StatusCode, new[] { HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed });
 
-            // Explicit {enabled:false} → OFF; the capture loop drains within the boundary.
-            var off = await _client.PostAsJsonAsync("/api/voice/todo-listen", new { enabled = false });
-            off.EnsureSuccessStatusCode();
-            var offJson = await off.Content.ReadFromJsonAsync<JsonElement>();
-            Assert.False(offJson.GetProperty("enabled").GetBoolean());
-            Assert.False(offJson.GetProperty("capturing").GetBoolean());
-
-            // Toggling an already-off feature is a no-op (no probe churn).
-            var again = await _client.PostAsJsonAsync("/api/voice/todo-listen", new { enabled = false });
-            again.EnsureSuccessStatusCode();
-            Assert.False((await again.Content.ReadFromJsonAsync<JsonElement>())
-                .GetProperty("enabled").GetBoolean());
-        }
-        finally
-        {
-            // Leave the shared host disarmed no matter what the asserts did.
-            await _client.PostAsJsonAsync("/api/voice/todo-listen", new { enabled = false });
-        }
+        // …and the feature is still dormant: the state endpoint never shows it armed.
+        var state = await _client.GetFromJsonAsync<StateSnapshotDto>("/api/state");
+        Assert.False(state!.AudioTodo.Enabled);
+        Assert.False(state.AudioTodo.Capturing);
     }
 
     // -- GET /api/voice/proposals: list + status filter ------------------------------------------------

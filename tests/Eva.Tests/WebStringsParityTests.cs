@@ -171,6 +171,44 @@ public sealed class WebStringsParityTests
         }
     }
 
+    [Fact]
+    public void Strings_TemplateKeys_AreGone()
+    {
+        // Wave 2b (CR 2026-12-25): the template system is REMOVED (§5.3 retired) —
+        // the chat template picker/manager keys must not linger in either set.
+        // `todo.sourceTemplate` STAYS on purpose: it labels historical vault data
+        // whose `TodoSource.Template` value is kept (no producer, historical only).
+        var en = EmbeddedSet("en");
+        var de = EmbeddedSet("de");
+
+        foreach (var key in new[]
+        {
+            "chat.templatePlaceholder", "chat.manageTemplates", "chat.newTemplate",
+            "chat.templateManager", "chat.templateName", "chat.templateBody",
+            "chat.templatePreview", "chat.templatePreviewNew", "chat.templatePreviewHint",
+            "chat.templateSave", "chat.templateCreate", "chat.templateCancel",
+            "chat.templateDelete", "chat.templateEdit", "chat.templateUp",
+            "chat.templateDown", "chat.templateDeleteConfirm", "chat.templateSaved",
+            "chat.templateError",
+        })
+        {
+            Assert.False(en.ContainsKey(key), $"Strings-en.json still carries dead template key '{key}'");
+            Assert.False(de.ContainsKey(key), $"Strings-de.json still carries dead template key '{key}'");
+        }
+
+        // Belt-and-braces: no surviving key may still point at the template UI.
+        Assert.DoesNotContain(en.Keys, k => k.StartsWith("chat.template", StringComparison.Ordinal));
+        Assert.DoesNotContain(de.Keys, k => k.StartsWith("chat.template", StringComparison.Ordinal));
+
+        // …and the REPLACEMENT composer control must exist in both sets (Wave 2b:
+        // the wiki-draft mode toggle sends draftWiki: true).
+        foreach (var key in new[] { "chat.wikiDraft", "chat.wikiDraftTooltip" })
+        {
+            Assert.True(en.ContainsKey(key), $"Strings-en.json is missing the wiki-draft key '{key}'");
+            Assert.True(de.ContainsKey(key), $"Strings-de.json is missing the wiki-draft key '{key}'");
+        }
+    }
+
     private static Dictionary<string, string> EmbeddedSet(string language)
     {
         var assembly = typeof(WebStrings).Assembly;

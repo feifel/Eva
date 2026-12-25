@@ -8,7 +8,8 @@ namespace Eva.Tests;
 /// <summary>
 /// End-to-end chat API through the real host (shared <see cref="EvaApiFactory"/>,
 /// MockProvider default — no models, §13): SSE streaming lifecycle, conversation
-/// listing/history, FTS search and the template render endpoint.
+/// listing/history, FTS search and attachment handling (Wave 2b: the template render
+/// endpoint is REMOVED with the template system).
 /// </summary>
 [Collection("eva-api")]
 public sealed class ChatApiTests
@@ -114,22 +115,17 @@ public sealed class ChatApiTests
         var unknownConv = await _client.PostAsJsonAsync("/api/chat/stream",
             new ChatRequestDto("hi", ConversationId: "does-not-exist"));
         Assert.Equal(HttpStatusCode.NotFound, unknownConv.StatusCode);
-
-        // Unknown template → 404.
-        var unknownTpl = await _client.PostAsJsonAsync("/api/chat/stream",
-            new ChatRequestDto("hi", TemplateId: "does-not-exist"));
-        Assert.Equal(HttpStatusCode.NotFound, unknownTpl.StatusCode);
     }
 
     [Fact]
-    public async Task ChatStream_Template6WithImage_VisionDisabled_FallsBackToMockLlm()
+    public async Task ChatStream_ImageTurn_VisionDisabled_FallsBackToMockLlm()
     {
         // §13 MockProvider discipline through the real API: vision disabled (repo
-        // default) → template 6 with an image degrades to the plain LLM path; the
-        // done frame carries no source marker.
+        // default) → an image turn degrades to the plain LLM path; the done frame
+        // carries no source marker. (Wave 2b: no template id needed — ANY image
+        // turn takes the vision path when vision:enabled.)
         var frames = await PostChatStreamAsync(new ChatRequestDto(
             "extract please",
-            TemplateId: "extract-text",
             Attachments: [new ChatAttachmentDto("image", ImageBase64: TinyPngBase64, MimeType: "image/png")]));
 
         Assert.Equal("chat-conversation", frames[0].Type);
@@ -147,19 +143,19 @@ public sealed class ChatApiTests
     }
 
     [Fact]
-    public async Task ChatStream_WithTemplate_ReachesLlmAndCompletes()
+    public async Task ChatStream_WithTextAttachment_ReachesLlmAndCompletes()
     {
-        // The seeded §5.3 default "Translate this to German" renders {text}.
+        // Wave 2b: turns carry their attachments directly (no template rendering) —
+        // a text attachment rides along in the prompt and the turn completes normally.
         var frames = await PostChatStreamAsync(new ChatRequestDto(
             "good morning",
-            TemplateId: "translate-de",
             Attachments: [new ChatAttachmentDto("text", Text: "good morning")]));
 
         Assert.Equal("chat-conversation", frames[0].Type);
         Assert.Contains(frames, f => f.Type == "chat-done");
         Assert.DoesNotContain(frames, f => f.Type == "chat-error");
 
-        // The turn persisted (rendering itself is unit-tested in ChatServiceTests).
+        // The turn persisted (prompt assembly itself is unit-tested in ChatServiceTests).
         var conversationId = frames[0].Payload!.ConversationId;
         var detail = await _client.GetFromJsonAsync<ConversationDetailDto>($"/api/conversations/{conversationId}");
         Assert.Equal(2, detail!.Messages.Count);
@@ -189,26 +185,9 @@ public sealed class ChatApiTests
         });
     }
 
-    [Fact]
-    public async Task TemplateRender_RendersPlaceholdersAndListsKnownOnes()
-    {
-        var result = await _client.PostAsJsonAsync("/api/templates/read-aloud/render",
-            new TemplateRenderRequestDto(Text: "hallo welt"));
-        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
-
-        var rendered = await result.Content.ReadFromJsonAsync<TemplateRenderResultDto>();
-        Assert.NotNull(rendered);
-        Assert.Equal("Read the following text aloud: hallo welt", rendered!.Body);
-        Assert.Equal(["text", "screenshot", "prompt", "worklog", "wiki_context"], rendered.KnownPlaceholders);
-    }
-
-    [Fact]
-    public async Task TemplateRender_UnknownTemplate_Is404()
-    {
-        var result = await _client.PostAsJsonAsync("/api/templates/nope/render",
-            new TemplateRenderRequestDto(Text: "x"));
-        Assert.Equal(HttpStatusCode.NotFound, result.StatusCode);
-    }
+    // (Wave 2b: TemplateRender_RendersPlaceholdersAndListsKnownOnes +
+    // TemplateRender_UnknownTemplate_Is404 are REMOVED with the template system —
+    // ApiSmokeTests.TemplateRoutes_AreRetired locks the 404 surface.)
 
     // -- helpers ---------------------------------------------------------------------------
 

@@ -231,7 +231,10 @@ public sealed class AttachmentStoreTests
 
         await provider.StartAsync(new MicrophoneCaptureOptions { SampleRateHz = 16_000, Channels = 1 });
         Assert.True(provider.IsRecording);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.StartAsync());
+        // N5 (Wave 2b): the provider-boundary conflict is the SPECIFIC exception type
+        // (MicrophoneConflictException : InvalidOperationException) — the arbiter and the
+        // UI map on it; assert the exact contract, not just the base type.
+        await Assert.ThrowsAsync<MicrophoneConflictException>(() => provider.StartAsync());
 
         var result = await provider.StopAsync();
         Assert.False(provider.IsRecording);

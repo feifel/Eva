@@ -40,8 +40,12 @@ public sealed class EvaCache : IDisposable
     ///     producer dedupe/idempotence queries run over the cache mirror, not a vault
     ///     scan. Additive column — fresh databases get it from the CREATE TABLE, a
     ///     pre-existing v7 database via ALTER TABLE ADD COLUMN.
+    /// 9 = Wave 2b (CR 2026-12-25): the template system is REMOVED (§5.3 retired) —
+    ///     the `templates` cache table is DROPPED on pre-existing databases (fresh
+    ///     databases never get a CREATE for it anymore). The vault `templates/` folder
+    ///     is user data and stays untouched on disk.
     /// </summary>
-    public const int SchemaVersion = 8;
+    public const int SchemaVersion = 9;
 
     public string ConnectionString { get; }
 
@@ -134,6 +138,17 @@ public sealed class EvaCache : IDisposable
                 await using var addRef = conn.CreateCommand();
                 addRef.CommandText = "ALTER TABLE requests ADD COLUMN source_ref TEXT;";
                 await addRef.ExecuteNonQueryAsync(ct);
+            }
+
+            // v9 (Wave 2b): the template system is removed (§5.3 retired) — a
+            // pre-existing database still carries the `templates` table; drop it so
+            // the cache shape matches the code (no TemplateRepository exists anymore).
+            // Idempotent via IF EXISTS; fresh databases never create it.
+            if (current < 9)
+            {
+                await using var dropTemplates = conn.CreateCommand();
+                dropTemplates.CommandText = "DROP TABLE IF EXISTS templates;";
+                await dropTemplates.ExecuteNonQueryAsync(ct);
             }
 
             await using var set = conn.CreateCommand();
@@ -753,14 +768,9 @@ public sealed class EvaCache : IDisposable
         END;
         """,
         TodoActionsSchema,
-        // -- templates & settings -------------------------------------------------
-        """
-        CREATE TABLE IF NOT EXISTS templates (
-          id TEXT PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL,
-          context_requirements TEXT, target TEXT,
-          sort_order INTEGER, enabled INTEGER DEFAULT 1
-        );
-        """,
+        // -- settings ----------------------------------------------------------------
+        // (Wave 2b: the `templates` table is GONE — template system removed, §5.3
+        // retired; pre-existing databases drop it via the v9 migration.)
         // -- voice transcripts & proposals (v3, Phase 5 Unit 2) --------------------
         //    Shared with MigrateV2ToV3Async (VoiceSchemaStatements) — one definition,
         //    fresh DBs get them from this pass, pre-existing DBs from the migration.

@@ -11,15 +11,12 @@ namespace Eva.Shell.ViewModels;
 /// Widget view model (§5.1) — THIN CLIENT: every rendered value arrives via the backend
 /// REST/SSE API; no business logic lives here. Phase 2 brought the one-line prompt to
 /// life (Send streams POST /api/chat/stream into the response flyout, 📋 Text attaches
-/// the clipboard, the template dropdown is editable with backend-rendered previews).
-/// Phase 3 Unit D activates 🎤 Talk (§5.2: POST /api/voice/record/start → second click
-/// /api/voice/record/stop → transcript lands EDITABLE in the prompt; state polled from
-/// GET /api/voice/state) and Read-aloud (§5.3: templates with backend target "audio"
-/// route Send to POST /api/voice/speak). Phase 4 Unit B activates ⏺ Rec (§5.4:
-/// POST /api/state/recording/screen; the state poll stays the reconciliation path).
-/// Partial/Screen and the audio toggle stay inert until their phases — the widget never
-/// computes recording/STT/TTS state itself, it only triggers the API and displays
-/// backend results.
+/// the clipboard). Phase 3 Unit D activates 🎤 Talk (§5.2: POST /api/voice/record/start →
+/// second click /api/voice/record/stop → transcript lands EDITABLE in the prompt; state
+/// polled from GET /api/voice/state). Wave 2b (CR 2026-12-25) retired the template
+/// dropdown/manager (§5.3) and the ⏺ Rec / 🎙 Audio→TODO toggles — their routes are gone
+/// and the replacement capture controls are a Wave-4 redesign concern. The widget stays
+/// logic-free: it only triggers the API and displays backend results.
 /// </summary>
 public partial class WidgetViewModel : ObservableObject
 {
@@ -51,7 +48,6 @@ public partial class WidgetViewModel : ObservableObject
     private readonly ShellConfig _config;
     private readonly IStateApiClient _state;
     private readonly IChatApiClient _chat;
-    private readonly ITemplateApiClient _templates;
     private readonly IClipboardService _clipboard;
     private readonly IChatFlyout _flyout;
     private readonly IVoiceApiClient _voice;
@@ -66,50 +62,20 @@ public partial class WidgetViewModel : ObservableObject
     /// <summary>Cancellation of the recording-state poll (null when not recording).</summary>
     private CancellationTokenSource? _voicePollCts;
 
-    /// <summary>True while the template collection is being rebuilt (B1): Clear()+re-Add
-    /// fires OnSelectedTemplateChanged for the re-created option even though the user's
-    /// selection is unchanged — without the guard that would overwrite PromptText.</summary>
-    private bool _suppressPromptFill;
-
     /// <summary>Current turn's stream (Stop in the flyout cancels it).</summary>
     private CancellationTokenSource? _sendCts;
-
-    /// <summary>Guards FillPromptFromTemplateAsync: only the newest template render may
-    /// write the prompt (fast successive selections must not interleave).</summary>
-    private int _templateFillSeq;
 
     /// <summary>Conversation continued across sends within this widget session; the
     /// Chat tab offers explicit "new conversation" (§5.5).</summary>
     private string? _currentConversationId;
 
     public ObservableCollection<CounterTileViewModel> Counters { get; } = [];
-    public ObservableCollection<TemplateOption> Templates { get; } = [];
-
-    [ObservableProperty]
-    private TemplateOption? _selectedTemplate;
 
     [ObservableProperty]
     private string _promptText = "";
 
     [ObservableProperty]
     private bool _isConnected = true;
-
-    [ObservableProperty]
-    private bool _screenRecording;
-
-    [ObservableProperty]
-    private bool _audioRecording;
-
-    /// <summary>Audio→TODO (§5.4, Phase 5): user intent (the toggle) — the chip shows
-    /// the violet "on" treatment while this is true.</summary>
-    [ObservableProperty]
-    private bool _audioTodoEnabled;
-
-    /// <summary>Audio→TODO (§5.4): the rolling capture loop ACTUALLY runs — the chip
-    /// shows the red ● live-recording indicator (the §5.4 visible-indicator requirement,
-    /// the same visual language as the Rec/Talk chips).</summary>
-    [ObservableProperty]
-    private bool _audioTodoCapturing;
 
     [ObservableProperty]
     private string _statusText = "";
@@ -129,10 +95,6 @@ public partial class WidgetViewModel : ObservableObject
     /// <summary>Stop clicked — STT running (lazy sidecar start can take seconds).</summary>
     [ObservableProperty]
     private bool _isTranscribing;
-
-    /// <summary>Read-aloud in flight (§5.3: /api/voice/speak).</summary>
-    [ObservableProperty]
-    private bool _isSpeaking;
 
     /// <summary>Elapsed recording seconds AS REPORTED BY THE BACKEND (GET /api/voice/state).</summary>
     [ObservableProperty]
@@ -190,19 +152,9 @@ public partial class WidgetViewModel : ObservableObject
         OnPropertyChanged(nameof(TooltipAttachPartial));
     }
 
-    /// <summary>Drives the template manager Popup (bound TwoWay in WidgetView.axaml).</summary>
-    [ObservableProperty]
-    private bool _templateManagerOpen;
-
-    /// <summary>Lazy template manager (CRUD + preview) — created on first open.
-    /// Observable so the popup's DataContext binding picks it up.</summary>
-    [ObservableProperty]
-    private TemplateManagerViewModel? _manager;
-
     // -- Localized labels (§10) ---------------------------------------------------------
     public string AppTitle => Strings.Get("app.title");
     public string PromptPlaceholder => Strings.Get("prompt.placeholder");
-    public string TemplatePlaceholder => Strings.Get("template.placeholder");
     public string SendLabel => Strings.Get("button.send");
     public string AttachPartialLabel =>
         Strings.Get(HasPartialAttachment ? "attach.partial.attached" : "attach.partial");
@@ -223,47 +175,16 @@ public partial class WidgetViewModel : ObservableObject
 
     public string TalkTooltip => IsRecording
         ? Strings.Get("voice.stop.tooltip")
-        : AudioTodoActive
-            ? Strings.Get("voice.talk.audioBlocked")
-            : Strings.Get("voice.talk.tooltip");
+        : Strings.Get("voice.talk.tooltip");
 
-    /// <summary>🎙 Audio→TODO chip tooltip (§5.4) — explains the rolling capture while
-    /// it is live, otherwise the feature blurb.</summary>
-    /// <summary>System audio is part of the Audio→TODO capture — shown on the chip (§5.4).</summary>
-    [ObservableProperty]
-    private bool _audioIncludesSystem;
+    /// <summary>Talk chip gate: not transcribing (bound to IsEnabled in
+    /// WidgetView.axaml — the chip shows "…" while STT runs).</summary>
+    public bool IsTalkAvailable => !IsTranscribing;
 
-    partial void OnAudioIncludesSystemChanged(bool value)
-    {
-        OnPropertyChanged(nameof(ToggleAudioLabel));
-        OnPropertyChanged(nameof(TooltipAudioTodo));
-    }
-
-    public string TooltipAudioTodo => AudioTodoCapturing
-        ? Strings.Get(AudioIncludesSystem ? "tooltip.audioTodo.capturingSystem" : "tooltip.audioTodo.capturing")
-        : Strings.Get("tooltip.audioTodo");
-
-    /// <summary>
-    /// Audio→TODO owns the microphone while ON (intent) or capturing: a colliding Talk
-    /// record would 409 backend-side, so the Talk chip is disabled for the whole window
-    /// — both mic surfaces are never ambiguously "on" at once (§5.4).
-    /// </summary>
-    public bool AudioTodoActive => AudioTodoEnabled || AudioTodoCapturing;
-
-    /// <summary>Talk chip gate: not transcribing, and — unless a Talk recording is
-    /// already live (stopping stays always available) — the microphone is not owned by
-    /// Audio→TODO (bound to IsEnabled in WidgetView.axaml).</summary>
-    public bool IsTalkAvailable => !IsTranscribing && (IsRecording || !AudioTodoActive);
-
-    public string ToggleRecLabel => Strings.Get("toggle.rec");
-    public string ToggleAudioLabel =>
-        Strings.Get(AudioIncludesSystem ? "toggle.audio.system" : "toggle.audio");
     public string ToggleMaximizedLabel => Strings.Get("toggle.maximized");
     public string TooltipMinimize => Strings.Get("tooltip.minimize");
     public string TooltipClose => Strings.Get("tooltip.close");
     public string TooltipSend => Strings.Get("tooltip.send");
-    public string TooltipRec => Strings.Get("tooltip.rec");
-    public string TooltipTemplateManager => Strings.Get("tooltip.templateManager");
 
     public string TooltipAttachText => string.IsNullOrEmpty(PendingClipboardText)
         ? Strings.Get("attach.text.hint")
@@ -271,8 +192,8 @@ public partial class WidgetViewModel : ObservableObject
 
     public bool HasClipboardAttachment => !string.IsNullOrEmpty(PendingClipboardText);
 
-    /// <summary>Send gate: a chat turn, a transcription or a Read-aloud is in flight.</summary>
-    public bool IsBusy => IsSending || IsTranscribing || IsSpeaking || IsCapturing;
+    /// <summary>Send gate: a chat turn or a transcription is in flight.</summary>
+    public bool IsBusy => IsSending || IsTranscribing || IsCapturing;
 
     /// <summary>Footer hint visible (§5.4 spirit: the widget shows what voice is doing).</summary>
     public bool HasVoiceHint => !string.IsNullOrEmpty(VoiceHintText);
@@ -297,20 +218,6 @@ public partial class WidgetViewModel : ObservableObject
     partial void OnIsRecordingChanged(bool value) => NotifyVoiceDependents();
 
     partial void OnIsTranscribingChanged(bool value) => NotifyVoiceDependents();
-
-    partial void OnIsSpeakingChanged(bool value) => NotifyVoiceDependents();
-
-    partial void OnAudioTodoEnabledChanged(bool value) => NotifyAudioTodoDependents();
-
-    partial void OnAudioTodoCapturingChanged(bool value) => NotifyAudioTodoDependents();
-
-    private void NotifyAudioTodoDependents()
-    {
-        OnPropertyChanged(nameof(AudioTodoActive));
-        OnPropertyChanged(nameof(IsTalkAvailable));
-        OnPropertyChanged(nameof(TalkTooltip));
-        OnPropertyChanged(nameof(TooltipAudioTodo));
-    }
 
     partial void OnRecordingElapsedSecondsChanged(double value)
         => OnPropertyChanged(nameof(AttachTalkLabel));
@@ -361,7 +268,6 @@ public partial class WidgetViewModel : ObservableObject
         ShellConfig config,
         IStateApiClient state,
         IChatApiClient chat,
-        ITemplateApiClient templates,
         IClipboardService clipboard,
         IChatFlyout flyout,
         IVoiceApiClient voice,
@@ -375,50 +281,11 @@ public partial class WidgetViewModel : ObservableObject
         _config = config;
         _state = state;
         _chat = chat;
-        _templates = templates;
         _clipboard = clipboard;
         _flyout = flyout;
         _voice = voice;
 
         _flyout.StopRequested += () => _sendCts?.Cancel();
-    }
-
-    /// <summary>Selecting a template fills the one-line prompt with its body rendered by
-    /// the BACKEND (placeholders resolved from the current context — §5.1). Send then
-    /// submits the edited text as a plain prompt (no templateId → no double render).</summary>
-    partial void OnSelectedTemplateChanged(TemplateOption? value)
-    {
-        OnPropertyChanged(nameof(HasTemplate));
-        if (_suppressPromptFill)
-            return;
-        if (value is not null)
-            _ = FillPromptFromTemplateAsync(value);
-    }
-
-    /// <summary>Drives the combo placeholder overlay (A2) — true once a template is picked.</summary>
-    public bool HasTemplate => SelectedTemplate is not null;
-
-    private async Task FillPromptFromTemplateAsync(TemplateOption template)
-    {
-        var seq = ++_templateFillSeq;
-        PromptHasTranscript = false; // the prompt is about to be overwritten by the template body
-        try
-        {
-            var rendered = await _templates.RenderAsync(template.Id, new TemplateRenderRequestDto(
-                Text: PendingClipboardText,
-                Prompt: PromptText));
-
-            if (seq != _templateFillSeq)
-                return; // superseded by a newer selection
-
-            PromptText = rendered?.Body ?? template.Body;
-        }
-        catch (Exception)
-        {
-            // Backend unreachable — fall back to the raw body (placeholders verbatim).
-            if (seq == _templateFillSeq)
-                PromptText = template.Body;
-        }
     }
 
     /// <summary>
@@ -455,61 +322,13 @@ public partial class WidgetViewModel : ObservableObject
             tile.IsStale = counter.Stale;
         }
 
-        // Templates — rebuild only when the set actually changed (avoids combobox
-        // flicker/selection resets on every 5 s poll); keep the selection by id.
-        var incoming = snapshot.Templates
-            .Select(t => new TemplateOption(t.Id, t.Name, t.Body, t.Target))
-            .ToList();
-        if (!incoming.SequenceEqual(Templates))
-        {
-            var selectedId = SelectedTemplate?.Id;
-            _suppressPromptFill = true;
-            try
-            {
-                Templates.Clear();
-                foreach (var t in incoming)
-                    Templates.Add(t);
-
-                SelectedTemplate = selectedId is null
-                    ? null
-                    : Templates.FirstOrDefault(t => t.Id == selectedId);
-            }
-            finally
-            {
-                _suppressPromptFill = false;
-            }
-        }
-
-        ScreenRecording = snapshot.Recording.ScreenRecording;
-        AudioRecording = snapshot.Recording.AudioRecording;
-
-        // §5.4 Audio→TODO block — an older backend without the block keeps the chip off
-        // (the widget never computes capture state itself, it only displays backend truth).
-        var audioTodo = snapshot.AudioTodo;
-        AudioTodoEnabled = audioTodo?.Enabled ?? false;
-        AudioTodoCapturing = audioTodo?.Capturing ?? false;
-        AudioIncludesSystem = audioTodo is { IncludeSystemAudio: true, SystemAudioError: null };
-        ShowCaptureError(audioTodo is { Enabled: true } ? audioTodo.CaptureError : null);
+        // Wave 2b: the snapshot's recording flags / AudioTodo block / templates are no
+        // longer consumed by the widget (toggles + template system retired — Wave 4 owns
+        // the replacement capture controls); unknown JSON fields are ignored on the way in.
 
         IsConnected = true;
         StatusText = "";
         VersionText = snapshot.Version;
-    }
-
-    private string? _captureErrorHint;
-
-    /// <summary>Touches the hint strip only when the error changes, so polling does not
-    /// overwrite newer hints; a resolved error removes its own message.</summary>
-    private void ShowCaptureError(string? code)
-    {
-        var hint = code is null ? null : Strings.Get("audio.error." + code);
-        if (hint == _captureErrorHint)
-            return;
-        if (hint is not null)
-            VoiceHintText = hint;
-        else if (VoiceHintText == _captureErrorHint)
-            VoiceHintText = null;
-        _captureErrorHint = hint;
     }
 
     /// <summary>Backend unreachable — keep last known state, show the subtle hint.</summary>
@@ -538,8 +357,6 @@ public partial class WidgetViewModel : ObservableObject
     /// Sends the prompt as a chat turn: POST /api/chat/stream, frames land in the
     /// response flyout. The turn continues <see cref="_currentConversationId"/> when set
     /// (the widget is a chat window; the Chat tab owns explicit "new conversation").
-    /// No templateId is sent — template selection pre-fills the input with the
-    /// backend-rendered body (WYSIWYG), and re-rendering server-side would double it.
     /// </summary>
     [RelayCommand(AllowConcurrentExecutions = false)]
     private async Task SendAsync()
@@ -550,16 +367,6 @@ public partial class WidgetViewModel : ObservableObject
 
         PromptHasTranscript = false; // sending consumes the transcript cue (ui-review fix 4)
         VoiceHintText = null; // a new turn supersedes any stale voice hint
-
-        // Read-aloud (§5.3 template 1): a template whose backend target is "audio" is
-        // SPOKEN via POST /api/voice/speak instead of the chat stream. Routing is
-        // data-driven — the widget only reads the template's target field, no
-        // template-id special case; voice/language stay the sidecar defaults (§10).
-        if (string.Equals(SelectedTemplate?.Target, "audio", StringComparison.OrdinalIgnoreCase))
-        {
-            await SpeakPromptAsync(text);
-            return;
-        }
 
         IsSending = true;
         _flyout.StartTurn();
@@ -813,21 +620,10 @@ public partial class WidgetViewModel : ObservableObject
         if (IsTranscribing)
             return;
 
-        // STOP always wins: a live Talk recording must stay stoppable even when
-        // Audio→TODO switched on underneath it (the backend capture loop yields while
-        // Talk holds the microphone — §5.4 collision handling).
+        // STOP always wins: a live Talk recording must stay stoppable at any time.
         if (IsRecording)
         {
             await StopTalkAsync();
-            return;
-        }
-
-        if (AudioTodoActive)
-        {
-            // The microphone belongs to the rolling Audio→TODO capture (§5.4 collision —
-            // a colliding Talk record 409s backend-side). The chip is disabled in the UI;
-            // this guard keeps the command honest for programmatic invocations.
-            VoiceHintText = Strings.Get("voice.talk.audioBlocked");
             return;
         }
 
@@ -1001,152 +797,10 @@ public partial class WidgetViewModel : ObservableObject
         cts?.Cancel();
     }
 
-    // -- Read-aloud (§5.3 template 1: TTS via the backend) ----------------------------------
-
-    /// <summary>
-    /// Speaks the prompt through POST /api/voice/speak (play=true → the backend plays it
-    /// via the sidecar's player). 503 (no player) and sidecar errors surface as a clear
-    /// footer hint; the prompt stays editable for a retry.
-    /// </summary>
-    private async Task SpeakPromptAsync(string text)
-    {
-        IsSpeaking = true;
-        VoiceHintText = Strings.Get("voice.speaking");
-        try
-        {
-            await _voice.SpeakAsync(text);
-            PromptText = ""; // what you sent is what the backend spoke
-            _ = ShowTransientHintAsync(Strings.Get("voice.spoken"), 3000);
-        }
-        catch (Exception ex)
-        {
-            VoiceHintText = ex.Message;
-        }
-        finally
-        {
-            IsSpeaking = false;
-        }
-    }
-
-    /// <summary>Shows a hint for <paramref name="milliseconds"/> then clears it — unless a
-    /// newer hint (or state) took over the slot in the meantime.</summary>
-    private async Task ShowTransientHintAsync(string text, int milliseconds)
-    {
-        VoiceHintText = text;
-        try
-        {
-            await Task.Delay(milliseconds);
-        }
-        catch (Exception)
-        {
-            // delay interrupted — leave whatever hint is current
-        }
-
-        if (VoiceHintText == text)
-            VoiceHintText = null;
-    }
-
     private static string FormatElapsed(double seconds)
     {
         var span = TimeSpan.FromSeconds(Math.Max(0, seconds));
         return span.ToString(@"m\:ss", CultureInfo.InvariantCulture);
-    }
-
-    /// <summary>
-    /// ⏺ Rec (§5.4): POST /api/state/recording/screen with the inverse of the current
-    /// state. On success the RETURNED snapshot is applied immediately — the red ● chip
-    /// is the visible recording indicator. On failure nothing was flipped locally (the
-    /// toggle is not optimistic), so the last known state stands and the hint explains;
-    /// the /api/state poll stays the reconciliation path (the backend may have flipped
-    /// the flag before a persistence error — the next poll corrects the widget).
-    /// AllowConcurrentExecutions=false gives the double-click safety the chip binding
-    /// needs (Avalonia disables the button while the command runs).
-    /// </summary>
-    [RelayCommand(AllowConcurrentExecutions = false)]
-    private async Task ToggleScreenRecordingAsync()
-    {
-        try
-        {
-            var status = await _state.SetScreenRecordingAsync(!ScreenRecording);
-            ScreenRecording = status.ScreenRecording;
-            AudioRecording = status.AudioRecording;
-            VoiceHintText = status.ScreenRecording
-                ? Strings.Get("recording.screen.on")
-                : Strings.Get("recording.screen.off");
-        }
-        catch (Exception)
-        {
-            VoiceHintText = Strings.Get("recording.screen.failed");
-        }
-    }
-
-    /// <summary>
-    /// 🎙 Audio→TODO (§5.4): POST /api/voice/todo-listen with the inverse of the current
-    /// state; the RETURNED snapshot is applied immediately — while capturing, the chip
-    /// carries the red ● live-recording indicator (the §5.4 visible-indicator requirement,
-    /// the same visual language as the Rec/Talk chips). Not optimistic: on failure nothing
-    /// was flipped locally and the hint explains; the /api/state poll stays the
-    /// reconciliation path. While it is ON the Talk chip is disabled — both surfaces share
-    /// the microphone and a colliding Talk record would 409 backend-side.
-    /// </summary>
-    [RelayCommand(AllowConcurrentExecutions = false)]
-    private async Task ToggleAudioRecordingAsync()
-    {
-        try
-        {
-            var state = await _state.ToggleAudioTodoAsync(!AudioTodoEnabled);
-            AudioTodoEnabled = state.Enabled;
-            AudioTodoCapturing = state.Capturing;
-            VoiceHintText = state.Enabled
-                ? Strings.Get("recording.audioTodo.on")
-                : Strings.Get("recording.audioTodo.off");
-        }
-        catch (Exception)
-        {
-            VoiceHintText = Strings.Get("recording.audioTodo.failed");
-        }
-    }
-
-    // -- Template manager (§5.3 editable dropdown) ---------------------------------------------
-
-    [RelayCommand]
-    private async Task ToggleTemplateManagerAsync()
-    {
-        if (TemplateManagerOpen)
-        {
-            TemplateManagerOpen = false;
-            return;
-        }
-
-        if (Manager is null)
-        {
-            var manager = new TemplateManagerViewModel(_templates, OnTemplatesChanged);
-            manager.CloseRequested += () => TemplateManagerOpen = false;
-            Manager = manager;
-        }
-
-        await Manager.LoadAsync();
-        TemplateManagerOpen = true;
-    }
-
-    /// <summary>CRUD in the manager changed something — refresh the snapshot immediately
-    /// (combo + counters stay in sync without waiting for the next 5 s poll).</summary>
-    private void OnTemplatesChanged()
-    {
-        _ = RefreshStateAsync();
-    }
-
-    private async Task RefreshStateAsync()
-    {
-        try
-        {
-            var snapshot = await _state.GetStateAsync();
-            await Dispatcher.UIThread.InvokeAsync(() => Apply(snapshot));
-        }
-        catch (Exception)
-        {
-            // offline — the polling service already flags it
-        }
     }
 
     private static string Snippet(string text, int max = 80)

@@ -124,8 +124,9 @@ public sealed class WikiCacheSchemaTests : IDisposable
         version.CommandText = "PRAGMA user_version;";
         Assert.Equal(EvaCache.SchemaVersion, (long)(await version.ExecuteScalarAsync() ?? 0L));
         // 8 = Phase 10D-2a: requests.source_ref column (the sourceRef list filter).
+        // 9 = Wave 2b: the templates table is dropped (template system removed, §5.3).
         // (7 was the Phase 10B request pipeline; the v8 ALTER adds the column + index.)
-        Assert.Equal(8, EvaCache.SchemaVersion);
+        Assert.Equal(9, EvaCache.SchemaVersion);
 
         // The migrated table works end-to-end: a fresh write is FTS-searchable immediately.
         var repo = new WikiRepository(cache);
@@ -223,6 +224,54 @@ public sealed class WikiCacheSchemaTests : IDisposable
         // Idempotent re-run.
         await cache.InitializeAsync();
         Assert.True(await ColumnExistsAsync(conn, "wiki_entries", "embedding_hash"));
+    }
+
+    // -- v8 → v9 migration on a pre-existing database (Wave 2b templates drop) -------------------
+
+    [Fact]
+    public async Task Initialize_LegacyV8Db_DropsTemplatesTable()
+    {
+        // An EXISTING v8 cache DB that still carries the templates table (created by
+        // the retired TemplateStore schema) — the v9 migration drops it. Own db path
+        // (the class-level one belongs to the tests above).
+        var dbPath = Path.Combine(Path.GetTempPath(), $"eva-wiki-v9-test-{Guid.NewGuid():N}.db");
+        try
+        {
+            await using (var legacy = new SqliteConnection($"Data Source={dbPath}"))
+            {
+                await legacy.OpenAsync();
+                await using var cmd = legacy.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE templates (
+                      id TEXT PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL,
+                      context_requirements TEXT, target TEXT,
+                      sort_order INTEGER, enabled INTEGER DEFAULT 1
+                    );
+                    INSERT INTO templates(id, name, body) VALUES ('t-legacy', 'Old', 'body');
+                    PRAGMA user_version = 8;
+                    """;
+                await cmd.ExecuteNonQueryAsync();
+            }
+
+            using var cache = new EvaCache(dbPath);
+            await cache.InitializeAsync();
+            await using var conn = cache.CreateConnection();
+
+            // The table (and its row) are gone …
+            Assert.False(await TableExistsAsync(conn, "templates"));
+
+            // … and the version bumped to 9. Idempotent re-run.
+            await using var version = conn.CreateCommand();
+            version.CommandText = "PRAGMA user_version;";
+            Assert.Equal(9L, (long)(await version.ExecuteScalarAsync() ?? 0L));
+
+            await cache.InitializeAsync();
+            Assert.False(await TableExistsAsync(conn, "templates"));
+        }
+        finally
+        {
+            EvaCache.GcTryDelete(dbPath);
+        }
     }
 
     // -- FTS trigger discipline (insert / update / delete) -------------------------------------------

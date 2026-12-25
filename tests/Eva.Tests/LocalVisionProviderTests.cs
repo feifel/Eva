@@ -12,7 +12,7 @@ namespace Eva.Tests;
 /// <see cref="LocalVisionProvider"/> against a fake model manager + fake HTTP layer —
 /// no live llama-server, no models (§13 MockProvider discipline). Covers the §6.1
 /// classification happy path (typed result incl. fenced JSON and case normalization),
-/// malformed-output error mapping, HTTP error mapping, template-6 extraction
+/// malformed-output error mapping, HTTP error mapping, extraction
 /// passthrough, and the exact request shape (data-URL image, response_format, Bearer
 /// key, /v1/chat/completions) — plus the downscale-before-encode guarantee.
 /// </summary>
@@ -176,7 +176,7 @@ public sealed class LocalVisionProviderTests
         Assert.Equal(1024, bitmap.Width);
     }
 
-    // -- extraction (template 6) ----------------------------------------------------------
+    // -- extraction ----------------------------------------------------------
 
     [Fact]
     public async Task ExtractText_MarkdownPassthrough()

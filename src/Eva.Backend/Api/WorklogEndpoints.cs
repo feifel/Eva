@@ -1,5 +1,4 @@
 using System.Globalization;
-using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Worklog;
 using Microsoft.AspNetCore.Mvc;
@@ -7,47 +6,21 @@ using Microsoft.AspNetCore.Mvc;
 namespace Eva.Backend.Api;
 
 /// <summary>
-/// Worklog API surface (§5.4 toggles, §5.5 tab 2 Work Log, §6.1 pipeline triggers,
+/// Worklog API surface (§5.5 tab 2 Work Log, §6.1 pipeline triggers,
 /// §6.7 batched sync). Mapped under /api by <see cref="ApiEndpoints.MapEvaApi"/> — it
 /// rides the existing loopback bind + <see cref="LocalOriginMiddleware"/> discipline
 /// (§9) like every other endpoint. All JSON is camelCase (ASP.NET defaults).
+///
+/// Wave 2b (CR 2026-12-25): the §5.4 recording-toggle route
+/// (<c>POST /api/state/recording/screen</c>) is RETIRED — the worklog pipeline is
+/// interim always-on and segments are derived from the activity stream, not a user
+/// toggle. Wave 3 replaces the interim behavior with the
+/// interaction/inactivity/idle-capture kinds.
 /// </summary>
 public static class WorklogEndpoints
 {
     public static IEndpointRouteBuilder MapWorklogEndpoints(this RouteGroupBuilder api)
     {
-        // -- recording toggle (§5.4) ---------------------------------------------------
-        //    ON → worklog pipeline runs every tick; a work segment opens (first time
-        //    after OFF). OFF → the open entry AND work segment close, a break opens.
-        //    The session transition is idempotent per transition kind, so a client
-        //    retry after a partial failure converges.
-        api.MapPost("/state/recording/screen", async (
-            [FromBody] RecordingToggleDto dto,
-            EvaStateService state,
-            WorklogSessionService session,
-            CancellationToken ct) =>
-        {
-            state.SetScreenRecording(dto.On);
-
-            try
-            {
-                await session.OnRecordingToggledAsync(dto.On, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                // The state flag already flipped (the user's toggle is authoritative);
-                // surface the persistence failure — a retry converges.
-                return Results.Json(new { error = $"recording toggle failed: {ex.Message}" },
-                    statusCode: StatusCodes.Status500InternalServerError);
-            }
-
-            return Results.Json(new RecordingStatusDto(state.ScreenRecording, state.AudioRecording));
-        });
-
         // -- Work Log tab reads (§5.5 tab 2) ----------------------------------------------
 
         api.MapGet("/worklog", async (

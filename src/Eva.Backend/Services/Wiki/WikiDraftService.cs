@@ -6,13 +6,14 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Eva.Backend.Services.Wiki;
 
 /// <summary>Everything the draft flow needs from the calling turn (ChatService).</summary>
-/// <param name="RenderedTemplate">The template body ALREADY rendered
-/// (TemplateRenderer — {wiki_context}/{text}/{screenshot}/{prompt} substituted).</param>
+/// <param name="DraftContext">The draft material the turn carries (attachment excerpts
+/// + wiki grounding — Wave 2b: replaces the retired template-3 rendered body). May be
+/// empty; the turn's text alone is then the draft request.</param>
 /// <param name="UserText">The raw turn text.</param>
 /// <param name="SourceContext">Provenance note for the draft request (conversation
 /// id + attachment summary) — capped by the writer at
 /// <see cref="WikiLimits.MaxSourceContextLength"/>.</param>
-public sealed record WikiDraftRequest(string RenderedTemplate, string? UserText, string? SourceContext = null);
+public sealed record WikiDraftRequest(string DraftContext, string? UserText, string? SourceContext = null);
 
 /// <summary>The result of one wiki draft turn.</summary>
 /// <param name="Parsed">True when the LLM answer passed the strict parse (confidence
@@ -28,11 +29,12 @@ public sealed record WikiDraftOutcome(
     string RequestId);
 
 /// <summary>
-/// The template-3 pipeline (§5.5 tab 4: "LLM drafts a Markdown knowledge entry →
-/// preview → save as a proposal"): calls the configured <see cref="ILlmProvider"/>
-/// with the strict-JSON draft prompt, parses the answer (or falls back
-/// deterministically) and persists the draft as a BORN-PROPOSED <c>WikiDraft</c>
-/// request (§6.10, Phase 10D-2a: <c>02-AiActionProposals</c>, action
+/// The wiki-draft pipeline (§5.5 tab 4: "LLM drafts a Markdown knowledge entry →
+/// preview → save as a proposal"; Wave 2b: armed by the chat turn's explicit
+/// <c>DraftWiki</c> flag — the template system is retired): calls the configured
+/// <see cref="ILlmProvider"/> with the strict-JSON draft prompt, parses the answer
+/// (or falls back deterministically) and persists the draft as a BORN-PROPOSED
+/// <c>WikiDraft</c> request (§6.10, Phase 10D-2a: <c>02-AiActionProposals</c>, action
 /// <c>wiki.create_entry</c>, source.reference = the draft id) — then returns the
 /// readable preview the chat client renders.
 ///
@@ -82,7 +84,7 @@ public sealed class WikiDraftService
         string? rawText = null;
         try
         {
-            var prompt = WikiDraftPrompts.Build(request.RenderedTemplate, request.UserText);
+            var prompt = WikiDraftPrompts.Build(request.DraftContext, request.UserText);
             var llmRequest = new LlmRequest(
                 Messages: [new LlmMessage("user", prompt)],
                 Temperature: 0, Background: true);

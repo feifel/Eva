@@ -125,7 +125,7 @@ public sealed class DeviceAudioCapture : IMicrophoneCapture, IAudioCaptureProvid
         lock (_gate)
         {
             if (_talk is { Finished: false } || _stream is { Finished: false })
-                throw new InvalidOperationException("A microphone recording is already in progress");
+                throw new MicrophoneConflictException("A microphone recording is already in progress");
 
             var session = new Session(stream);
             try

@@ -5,7 +5,7 @@ namespace Eva.Backend.Services.Skills;
 /// <summary>
 /// The v1 skill contracts (§6.8 handler table = the v1 skill implementations, §6.10:
 /// "existing handlers migrate 1:1 as v1 skills"). Seeded into the vault when
-/// <c>skills/</c> is empty (TemplateStore seeding precedent) — the seeded files are
+/// <c>skills/</c> is empty (idempotent vault seeding) — the seeded files are
 /// plain vault data the user may edit; Eva never overwrites an existing skill.
 ///
 /// <c>implementedBy</c> is EXACTLY the registered <see cref="ActionHandlerIds"/> value

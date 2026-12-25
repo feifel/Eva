@@ -46,7 +46,7 @@ public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCapture
     public Task StartAsync(MicrophoneCaptureOptions? options = null, CancellationToken ct = default)
     {
         if (IsRecording)
-            throw new InvalidOperationException("A fake recording is already in progress");
+            throw new MicrophoneConflictException("A fake recording is already in progress");
 
         _session = new FakeSession(
             options?.SampleRateHz ?? _sampleRateHz,

@@ -5,29 +5,27 @@ using Microsoft.AspNetCore.Mvc;
 namespace Eva.Backend.Api;
 
 /// <summary>
-/// Audio→TODO API surface (§5.4, Phase 5 Unit 2): the listen toggle, the voice-proposal
-/// lifecycle (list/accept/reject/edit) and transcript FTS search. Mapped under /api by
+/// Audio→TODO API surface (§5.4, Phase 5 Unit 2): the voice-proposal lifecycle
+/// (list/accept/reject/edit) and transcript FTS search. Mapped under /api by
 /// <see cref="ApiEndpoints.MapEvaApi"/> — it rides the existing loopback bind +
 /// <see cref="LocalOriginMiddleware"/> discipline (§9). Error shape: <c>{ "error": "..." }</c>,
 /// consistent with the todo/worklog endpoints.
+///
+/// Wave 2b (CR 2026-12-25): the §5.4 listen toggle (<c>POST /api/voice/todo-listen</c>)
+/// is RETIRED — AudioTodoService stays registered but DORMANT (nothing arms it, no
+/// capture runs). <c>POST /api/voice/system-audio</c> stays as a persisted SETTING
+/// (inert while the feature is dormant — it only configures capture that never starts).
 /// </summary>
 public static class VoiceTodoEndpoints
 {
     public static IEndpointRouteBuilder MapVoiceTodoEndpoints(this RouteGroupBuilder api)
     {
-        // -- the §5.4 toggle ------------------------------------------------------------------
-        api.MapPost("/voice/todo-listen", async (
-            [FromBody] VoiceTodoListenRequestDto? dto,
-            AudioTodoService audioTodo,
-            CancellationToken ct) =>
-        {
-            // Absent body (or absent field) FLIPS; an explicit value sets the state.
-            var enabled = dto?.Enabled ?? !audioTodo.Enabled;
-            var snapshot = await audioTodo.SetEnabledAsync(enabled, ct);
-            return Results.Json(ToDto(snapshot));
-        });
+        // (Wave 2b: the POST /voice/todo-listen toggle route is REMOVED — AudioTodo
+        // is dormant; nothing calls SetEnabledAsync anymore.)
 
         // -- §5.4 "Include system audio" opt-in (persisted, default off) -----------------------
+        //    Inert while AudioTodo is dormant (Wave 2b) — kept as the persisted-setting
+        //    surface so the setting survives the toggle retirement.
         api.MapPost("/voice/system-audio", async (
             [FromBody] VoiceTodoListenRequestDto? dto,
             AudioTodoService audioTodo,

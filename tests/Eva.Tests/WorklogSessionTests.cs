@@ -1,14 +1,14 @@
 using Eva.Backend.Api;
-using Eva.Backend.Services.State;
 using Eva.Backend.Services.Worklog;
 
 namespace Eva.Tests;
 
 /// <summary>
-/// Recording-toggle semantics (§5.4) and entry dedupe (§6.1) at the session layer:
-/// ON opens a work segment (first time after OFF), OFF closes the open worklog entry
-/// AND the open work segment and starts a break. Transitions are idempotent per kind
-/// (a retry after a partial failure converges).
+/// Entry dedupe (§6.1) at the session layer — Wave 2b (CR 2026-12-25): the §5.4
+/// recording toggle is RETIRED, so the toggle/segment transitions and the
+/// <c>recording-state</c> SSE event are GONE (their tests with them). The session is
+/// entries-only now: an observation extends the open entry on same context, closes it
+/// on context change; no segments are written anymore (Wave 3 owns the segment model).
 ///
 /// Also covers the user review/edit path (<see cref="WorklogSessionService.EditEntryAsync"/>
 /// — the PATCH surface, §6.7 user-owned partition): its whole read-validate-write
@@ -21,121 +21,6 @@ public sealed class WorklogSessionTests : IDisposable
     private readonly WorklogTestRig _rig = new();
 
     public void Dispose() => _rig.Dispose();
-
-    // -- toggle sequences ---------------------------------------------------------------
-
-    [Fact]
-    public async Task ToggleOn_OpensWorkSegment_TriggerToggle()
-    {
-        _rig.State.SetScreenRecording(true);
-        await _rig.Session.OnRecordingToggledAsync(true);
-
-        var segment = Assert.Single(_rig.Segments());
-        Assert.Equal("work", segment.Kind);
-        Assert.Equal("toggle", segment.Trigger);
-        Assert.Null(segment.EndedAt);
-        Assert.Equal(_rig.Now.ToString("O"), segment.StartedAt);
-        Assert.Equal(segment.Id, _rig.Session.OpenSegment!.Id);
-    }
-
-    [Fact]
-    public async Task ToggleOff_ClosesOpenEntry_AndOpensBreak()
-    {
-        // Seed: recording ON with one open entry (as a tick would have produced).
-        _rig.State.SetScreenRecording(true);
-        await _rig.Session.OnRecordingToggledAsync(true);
-        _rig.Now = _rig.Now.AddMinutes(5);
-        await _rig.Session.ObserveAsync(new WorklogObservation(
-            "Rider", "rider", "stage0", "Eva", "pipeline", "coding", 1.0));
-        var entryId = _rig.Session.OpenEntry!.Id;
-
-        // OFF at +10 min.
-        _rig.Now = _rig.Now.AddMinutes(10);
-        _rig.State.SetScreenRecording(false);
-        await _rig.Session.OnRecordingToggledAsync(false);
-
-        // The open entry is closed with ended_at = the OFF moment.
-        var entries = _rig.Entries();
-        var entry = Assert.Single(entries);
-        Assert.Equal(entryId, entry.Id);
-        Assert.Equal(_rig.Now.ToString("O"), entry.EndedAt);
-        Assert.Null(_rig.Session.OpenEntry);
-
-        // The work segment is closed; a break segment is open.
-        var segments = _rig.Segments();
-        Assert.Equal(2, segments.Count);
-        var work = segments.Single(s => s.Kind == "work");
-        var breakSegment = segments.Single(s => s.Kind == "break");
-        Assert.Equal(_rig.Now.ToString("O"), work.EndedAt);
-        Assert.Null(breakSegment.EndedAt);
-        Assert.Equal("toggle", breakSegment.Trigger);
-        Assert.Equal(breakSegment.Id, _rig.Session.OpenSegment!.Id);
-    }
-
-    [Fact]
-    public async Task ToggleOffThenOn_ClosesBreak_AndReopensWork()
-    {
-        _rig.State.SetScreenRecording(true);
-        await _rig.Session.OnRecordingToggledAsync(true);
-        _rig.Now = _rig.Now.AddMinutes(3);
-        await _rig.Session.OnRecordingToggledAsync(false);
-        var breakId = _rig.Session.OpenSegment!.Id;
-
-        _rig.Now = _rig.Now.AddMinutes(20); // a 20-minute break
-        await _rig.Session.OnRecordingToggledAsync(true);
-
-        var segments = _rig.Segments();
-        Assert.Equal(3, segments.Count);
-        var breakSegment = segments.Single(s => s.Id == breakId);
-        Assert.Equal(_rig.Now.ToString("O"), breakSegment.EndedAt); // break closed at ON
-        var work = segments.Where(s => s.Kind == "work" && s.EndedAt is null).ToArray();
-        Assert.Single(work); // exactly one open work segment
-        Assert.Equal(breakSegment.EndedAt, work[0].StartedAt); // contiguous timeline
-    }
-
-    [Fact]
-    public async Task ToggleOn_Twice_IsIdempotent_OneWorkSegment()
-    {
-        await _rig.Session.OnRecordingToggledAsync(true);
-        _rig.Now = _rig.Now.AddMinutes(5);
-        await _rig.Session.OnRecordingToggledAsync(true); // retry/duplicate
-
-        var segment = Assert.Single(_rig.Segments());
-        Assert.Equal("work", segment.Kind);
-        Assert.Null(segment.EndedAt); // still open, never closed by the duplicate ON
-    }
-
-    [Fact]
-    public async Task ToggleOff_Twice_IsIdempotent_OneBreakSegment()
-    {
-        await _rig.Session.OnRecordingToggledAsync(true);
-        await _rig.Session.OnRecordingToggledAsync(false);
-        _rig.Now = _rig.Now.AddMinutes(5);
-        await _rig.Session.OnRecordingToggledAsync(false); // retry/duplicate
-
-        var segments = _rig.Segments();
-        Assert.Equal(2, segments.Count);
-        Assert.Single(segments, s => s.Kind == "break");
-        Assert.Single(segments, s => s.Kind == "work" && s.EndedAt is not null);
-    }
-
-    [Fact]
-    public async Task Toggle_PublishesRecordingStateEvent()
-    {
-        var channel = _rig.Hub.Subscribe();
-        try
-        {
-            await _rig.Session.OnRecordingToggledAsync(true);
-
-            Assert.True(channel.Reader.TryRead(out var frame));
-            Assert.Contains("\"type\":\"recording-state\"", frame);
-            Assert.Contains("\"screenRecording\":true", frame);
-        }
-        finally
-        {
-            _rig.Hub.Unsubscribe(channel);
-        }
-    }
 
     // -- dedupe (§6.1) -------------------------------------------------------------------
 
@@ -367,34 +252,6 @@ public sealed class WorklogSessionTests : IDisposable
 
     // -- durable-write failure ordering (review m6) ------------------------------------------
 
-    [Fact]
-    public async Task DurableWriteFailure_ToggleKeepsOpenEntry_ConvergesOnRetry()
-    {
-        await _rig.Session.ObserveAsync(new WorklogObservation(
-            "Rider", "rider", "stage0", "Eva", "pipeline", "coding", 1.0));
-        var openId = _rig.Session.OpenEntry!.Id;
-        Assert.Null(Assert.Single(_rig.Entries()).EndedAt);
-
-        // Simulate a vault-write failure on the daily-file rewrite (rig seam).
-        _rig.BeforeDurableWrite = (_, _) => throw new IOException("simulated vault failure");
-
-        // OFF → closing the open entry must fail …
-        await Assert.ThrowsAsync<IOException>(() => _rig.Session.OnRecordingToggledAsync(false));
-
-        // …and the in-memory entry stays OPEN (the old code nulled it BEFORE the
-        // write — a throw left the vault record ended_at=null forever).
-        Assert.NotNull(_rig.Session.OpenEntry);
-        Assert.Equal(openId, _rig.Session.OpenEntry!.Id);
-        Assert.Null(Assert.Single(_rig.Entries()).EndedAt); // vault still open — consistent
-
-        // Clear the fault → the next toggle converges: the entry closes durably.
-        _rig.BeforeDurableWrite = null;
-        await _rig.Session.OnRecordingToggledAsync(false);
-
-        Assert.Null(_rig.Session.OpenEntry);
-        var closed = Assert.Single(_rig.Entries());
-        Assert.NotNull(closed.EndedAt);
-    }
 
     [Fact]
     public async Task DurableWriteFailure_ContextChange_KeepsOpenEntry_OpensAfterRetry()
@@ -422,30 +279,6 @@ public sealed class WorklogSessionTests : IDisposable
         Assert.NotEqual(openId, _rig.Session.OpenEntry!.Id);
     }
 
-    [Fact]
-    public async Task DurableWriteFailure_SegmentStateUnchanged_ConvergesOnRetry()
-    {
-        await _rig.Session.OnRecordingToggledAsync(true);
-        var workSegId = _rig.Session.OpenSegment!.Id;
-
-        _rig.BeforeDurableWrite = (_, _) => throw new IOException("simulated vault failure");
-        await Assert.ThrowsAsync<IOException>(() => _rig.Session.OnRecordingToggledAsync(false));
-
-        // The work segment stays open in memory; no break segment was created …
-        Assert.NotNull(_rig.Session.OpenSegment);
-        Assert.Equal(workSegId, _rig.Session.OpenSegment!.Id);
-        Assert.DoesNotContain(_rig.Segments(), s => s.Kind == "break");
-
-        _rig.BeforeDurableWrite = null;
-        await _rig.Session.OnRecordingToggledAsync(false);
-
-        // … and the retry converges: work closed, break open.
-        var segments = _rig.Segments();
-        Assert.Equal(2, segments.Count);
-        Assert.NotNull(segments.Single(s => s.Id == workSegId).EndedAt);
-        Assert.Null(segments.Single(s => s.Kind == "break").EndedAt);
-        Assert.Equal("break", _rig.Session.OpenSegment!.Kind);
-    }
 
     // -- review M1: PATCH vs tick race — barrier-interleaved, BOTH orderings ------------------
 

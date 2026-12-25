@@ -6,7 +6,7 @@ namespace Eva.Backend.Services.Skills;
 
 /// <summary>
 /// Seeds the v1 skill contracts + <c>Agents.md</c> into the vault at startup
-/// (TemplateStore.SeedDefaultsAsync precedent, §16: "Skills and Agents.md live in the
+/// (§16: "Skills and Agents.md live in the
 /// vault"). Binding rules:
 /// <list type="bullet">
 ///   <item><b>Skills:</b> every <c>SkillDefaults.All</c> contract whose folder does NOT

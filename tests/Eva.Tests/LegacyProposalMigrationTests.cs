@@ -30,7 +30,8 @@ public sealed class LegacyProposalMigrationTests
     public void TaskTypeRegistry_TheThreeProducers_AreKnown_AndItIsNotAGate()
     {
         // The code-registered producer types (§6.10): Voice (audio→TODO), WikiDraft
-        // (template-3), TodoFollowUp (≥1-proposal-per-todo).
+        // (chat draft intent — Wave 2b: the former template-3 producer), TodoFollowUp
+        // (≥1-proposal-per-todo).
         Assert.Equal(["Voice", "WikiDraft", "TodoFollowUp"], TaskTypeNames.Known);
         foreach (var known in TaskTypeNames.Known)
             Assert.True(TaskTypeNames.IsKnown(known), $"{known} must be known");

@@ -9,9 +9,11 @@ using Eva.Backend.Services.Worklog;
 namespace Eva.Tests;
 
 /// <summary>
-/// Hermetic worklog test rig: temp vault + SQLite cache + event hub + state + fakes +
+/// Hermetic worklog test rig: temp vault + SQLite cache + event hub + fakes +
 /// controllable clock. Mirrors the CacheRebuildTests fixture shape (temp dir, git-backed
 /// vault, real repository) so persistence tests exercise the production code paths.
+/// (Wave 2b: no <see cref="EvaStateService"/> — the §5.4 recording toggle is retired,
+/// the pipeline is interim always-on.)
 /// </summary>
 internal sealed class WorklogTestRig : IDisposable
 {
@@ -20,7 +22,6 @@ internal sealed class WorklogTestRig : IDisposable
     public VaultStore Vault { get; }
     public WorklogRepository Repository { get; }
     public EvaEventHub Hub { get; } = new();
-    public EvaStateService State { get; } = new();
     public FakeForegroundWindowProvider Foreground { get; } = new();
     public FakeIdleDetector Idle { get; } = new();
     public FakeWorklogCaptureProbe Capture { get; } = new();
@@ -50,7 +51,7 @@ internal sealed class WorklogTestRig : IDisposable
 
         VaultService = new WorklogVaultService(Vault, Repository,
             beforeDurableWrite: (path, ct) => BeforeDurableWrite?.Invoke(path, ct) ?? Task.CompletedTask);
-        Session = new WorklogSessionService(VaultService, Hub, State, Repository, clock: () => Now);
+        Session = new WorklogSessionService(VaultService, Hub, Repository, clock: () => Now);
         Query = new WorklogQueryService(Repository);
 
         Foreground.Context = ("Eva — Rider", "rider");
@@ -75,7 +76,7 @@ internal sealed class WorklogTestRig : IDisposable
         WorklogOptions? options = null,
         IVisionProvider? vision = null,
         TimeSpan? tickOverride = null) => new(
-            State, Idle, Foreground, Capture,
+            Idle, Foreground, Capture,
             vision ?? new MockVisionProvider(available: false),
             new VisionOptions(),
             Session, VaultService,

@@ -84,61 +84,6 @@ public sealed class EvaApiClient : IDisposable
         return result ?? [];
     }
 
-    // -- Templates (§5.3 CRUD + placeholder preview) ------------------------------------
-
-    /// <summary>GET /api/templates — all templates in sort order.</summary>
-    public async Task<IReadOnlyList<TemplateDto>> GetTemplatesAsync(CancellationToken ct = default)
-    {
-        var result = await _rest.GetFromJsonAsync<List<TemplateDto>>("/api/templates", Json, ct);
-        return result ?? [];
-    }
-
-    /// <summary>POST /api/templates — null when rejected (400).</summary>
-    public async Task<TemplateDto?> CreateTemplateAsync(TemplateUpsertDto dto, CancellationToken ct = default)
-    {
-        using var response = await _rest.PostAsync("/api/templates", JsonContent.Create(dto, options: Json), ct);
-        if (!response.IsSuccessStatusCode)
-            return null;
-
-        return await response.Content.ReadFromJsonAsync<TemplateDto>(Json, ct);
-    }
-
-    /// <summary>PUT /api/templates/{id} — null when rejected (400/404).</summary>
-    public async Task<TemplateDto?> UpdateTemplateAsync(string id, TemplateUpsertDto dto, CancellationToken ct = default)
-    {
-        using var response = await _rest.PutAsync($"/api/templates/{Uri.EscapeDataString(id)}", JsonContent.Create(dto, options: Json), ct);
-        if (!response.IsSuccessStatusCode)
-            return null;
-
-        return await response.Content.ReadFromJsonAsync<TemplateDto>(Json, ct);
-    }
-
-    /// <summary>DELETE /api/templates/{id} — false when rejected (404).</summary>
-    public async Task<bool> DeleteTemplateAsync(string id, CancellationToken ct = default)
-    {
-        using var response = await _rest.DeleteAsync($"/api/templates/{Uri.EscapeDataString(id)}", ct);
-        return response.IsSuccessStatusCode;
-    }
-
-    /// <summary>
-    /// POST /api/templates/{id}/render — placeholder preview. Rendering lives in the
-    /// BACKEND (§5.3 decision); this client never re-implements substitution.
-    /// </summary>
-    public async Task<TemplateRenderResultDto?> RenderTemplateAsync(
-        string id,
-        TemplateRenderRequestDto request,
-        CancellationToken ct = default)
-    {
-        using var response = await _rest.PostAsync(
-            $"/api/templates/{Uri.EscapeDataString(id)}/render",
-            JsonContent.Create(request, options: Json),
-            ct);
-        if (!response.IsSuccessStatusCode)
-            return null;
-
-        return await response.Content.ReadFromJsonAsync<TemplateRenderResultDto>(Json, ct);
-    }
-
     // -- Worklog (§5.5 tab 2, Phase 4) ------------------------------------------------------
 
     /// <summary>GET /api/worklog — day-grouped entries + derived task spans for a range.</summary>
@@ -581,7 +526,7 @@ public sealed class EvaApiClient : IDisposable
     /// <summary>
     /// Pre-stream error gate: the backend answers malformed requests with clean REST
     /// errors BEFORE the SSE stream starts (400 bad base64/empty text, 404 unknown
-    /// conversation/template, 413 image > 10 MB — Phase 2 contract), each carrying the
+    /// conversation, 413 image > 10 MB — Phase 2 contract), each carrying the
     /// reason as <c>{"error": "…"}</c>. Surface that text so the chat error banner shows
     /// something actionable instead of a bare status line.
     /// </summary>

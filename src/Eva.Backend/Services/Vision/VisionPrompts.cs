@@ -48,7 +48,13 @@ Rules:
     public static readonly IReadOnlyList<string> Activities =
         ["coding", "meeting", "writing", "email", "browsing", "design", "other"];
 
-    /// <summary>Template 6 "Extract the text from the Screenshot" → Markdown (§5.3).</summary>
+    /// <summary>
+    /// Screenshot text extraction → Markdown (§5.5/§6.3). Wave 2b (CR 2026-12-25):
+    /// every chat turn carrying an image attachment runs the vision path when
+    /// <c>vision:enabled</c> — the extraction IS the chat answer (source=screenshot).
+    /// (The former template-8 screenshot→todo pass is gone: screenshot→todo is now
+    /// the <c>todo.create</c> action-handler path, §6.8.)
+    /// </summary>
     public const string ExtractionPrompt = """"
 Extract all text visible in this screenshot as Markdown.
 
@@ -58,33 +64,4 @@ Rules:
 - Output ONLY the Markdown extraction. No commentary, no explanations, no wrapping in a code fence.
 - If there is no readable text, output exactly: (no text)
 """";
-
-    /// <summary>
-    /// Template 8 "Add this screenshot to my Todo List" (§5.3, Phase-3 chat-only form):
-    /// the VLM extraction feeds a second pass over the chat LLM that proposes a todo
-    /// entry (title + suggested next action). The Phase-5 TODO store is the hookup
-    /// point — until then the proposal surfaces in the chat response only.
-    /// </summary>
-    public static string BuildScreenshotTodoPrompt(string extractedText, string? userNote)
-    {
-        var note = string.IsNullOrWhiteSpace(userNote)
-            ? string.Empty
-            : $"\n\nUser's additional request: {userNote.Trim()}";
-
-        return
-            "A screenshot was captured and its text extracted. Propose ONE todo entry for this screenshot.\n" +
-            "\n" +
-            "Extracted text (Markdown):\n" +
-            "---\n" +
-            extractedText +
-            note +
-            "\n" +
-            "---\n" +
-            "\n" +
-            "Respond in Markdown with exactly these two lines:\n" +
-            "**Todo:** <a short actionable title derived from the screenshot>\n" +
-            "**Next action:** <one concrete suggested next step>\n" +
-            "\n" +
-            "Base the proposal only on the extracted text and the user's request. Never invent content.\n";
-    }
 }

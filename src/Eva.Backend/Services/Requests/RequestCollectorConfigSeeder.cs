@@ -5,8 +5,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Eva.Backend.Services.Requests;
 
 /// <summary>
-/// Seeds the v1 collector configs into the vault at startup (SkillVaultSeeder /
-/// TemplateStore.SeedDefaultsAsync precedent, §6.10: configs live in the vault —
+/// Seeds the v1 collector configs into the vault at startup (SkillVaultSeeder
+/// seeding precedent, §6.10: configs live in the vault —
 /// "a new task type works with only config.json + Skill.md, no code"). Binding
 /// rules:
 /// <list type="bullet">

@@ -6,18 +6,20 @@ using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
-using Eva.Backend.Services.Templates;
 using Eva.Backend.Services.Vision;
 
 namespace Eva.Tests;
 
 /// <summary>
-/// Chat routing matrix for the Phase-3 vision path (§5.3 templates 6/8, §6.3) —
-/// hermetic (fake vision provider + fake LLM provider, real ConversationStore/vault on
-/// temporary directories, no models, §13):
-/// template 6 answers directly with the VLM Markdown + `source=screenshot` provenance;
-/// template 8 feeds the extraction into the LLM proposal pass; vision disabled degrades
-/// to the plain LLM path; plain image turns keep riding as RAM-only content parts.
+/// Chat routing matrix for the vision path (§6.3; Wave 2b re-point — the template
+/// system is REMOVED) — hermetic (fake vision provider + fake LLM provider, real
+/// ConversationStore/vault on temporary directories, no models, §13):
+/// ANY chat turn carrying an image attachment runs the VLM path when
+/// <c>vision:enabled</c> — the extraction IS the chat answer (source=screenshot
+/// provenance, no chat-LLM call); vision disabled degrades to the plain LLM path
+/// (image bytes ride RAM-only as content parts). The former template-8
+/// screenshot→todo proposal pass is GONE — screenshot→todo is the todo.create
+/// action-handler path (§6.8, covered by ActionHandlerTests).
 /// </summary>
 public sealed class VisionChatRoutingTests : IDisposable
 {
@@ -26,7 +28,6 @@ public sealed class VisionChatRoutingTests : IDisposable
     private readonly VaultStore _vault;
     private readonly EvaCache _cache;
     private readonly ConversationStore _store;
-    private readonly TemplateStore _templates;
     private readonly EvaEventHub _hub;
 
     public VisionChatRoutingTests()
@@ -40,9 +41,6 @@ public sealed class VisionChatRoutingTests : IDisposable
         _cache.InitializeAsync().GetAwaiter().GetResult();
 
         _store = new ConversationStore(new ConversationRepository(_cache), _vault);
-        _templates = new TemplateStore(new TemplateRepository(_cache), _vault);
-        // Seed the §5.3 defaults so "extract-text"/"screenshot-todo" exist (as in the real host).
-        _templates.SeedDefaultsAsync().GetAwaiter().GetResult();
         _hub = new EvaEventHub();
     }
 
@@ -54,7 +52,7 @@ public sealed class VisionChatRoutingTests : IDisposable
     }
 
     private ChatService CreateService(ILlmProvider provider, IVisionProvider vision) =>
-        new(provider, _store, _templates, _hub, vision);
+        new(provider, _store, _hub, vision);
 
     /// <summary>1×1 transparent PNG — the routing tests never look at the pixels.</summary>
     private static readonly byte[] TinyPng = Convert.FromBase64String(
@@ -62,15 +60,15 @@ public sealed class VisionChatRoutingTests : IDisposable
 
     private const string ExtractedMarkdown = "# Release notes\n\n- Fixed the widget flyout\n- Added vision routing";
 
-    // -- template 6: Extract the text from the Screenshot ----------------------------------
+    // -- image turn + vision available: the VLM answer IS the chat answer ---------------------
 
     [Fact]
-    public async Task Template6_WithImage_VisionAvailable_VlmAnswerIsTheChatAnswer()
+    public async Task ImageTurn_VisionAvailable_VlmAnswerIsTheChatAnswer()
     {
         var provider = new FakeProvider();
         var vision = new FakeVisionProvider();
         var events = await CollectAsync(CreateService(provider, vision), new ChatTurn(
-            "please", TemplateId: TemplateIds.ExtractText,
+            "please",
             Attachments: [new ChatAttachment("image", ImageBytes: TinyPng, MimeType: "image/png")]));
 
         Assert.Equal(1, vision.ExtractCalls);
@@ -80,7 +78,7 @@ public sealed class VisionChatRoutingTests : IDisposable
         var token = Assert.Single(events, e => e.Kind == "token");
         Assert.Equal(ExtractedMarkdown, token.Text);
         var done = Assert.Single(events, e => e.Kind == "done");
-        Assert.Equal("screenshot", done.Source); // provenance marker (§5.3 template 6)
+        Assert.Equal("screenshot", done.Source); // provenance marker on the done frame
         Assert.DoesNotContain(events, e => e.Kind == "error");
 
         // Persisted once complete — and image bytes stay RAM-only (metadata in the vault).
@@ -96,14 +94,14 @@ public sealed class VisionChatRoutingTests : IDisposable
     }
 
     [Fact]
-    public async Task Template6_WithImage_VisionDisabled_FallsBackToLlmPath()
+    public async Task ImageTurn_VisionDisabled_FallsBackToLlmPath()
     {
         var provider = new FakeProvider();
         provider.StreamImpl = (_, _) => Chunks("fallback answer");
         var vision = new FakeVisionProvider { IsAvailable = false };
 
         var events = await CollectAsync(CreateService(provider, vision), new ChatTurn(
-            "please", TemplateId: TemplateIds.ExtractText,
+            "please",
             Attachments: [new ChatAttachment("image", ImageBytes: TinyPng, MimeType: "image/png")]));
 
         Assert.Equal(0, vision.ExtractCalls); // nothing spawned, no vision call (§13)
@@ -115,13 +113,13 @@ public sealed class VisionChatRoutingTests : IDisposable
     }
 
     [Fact]
-    public async Task Template6_WithImage_VisionFaults_ErrorFrameNothingPersistedAsAssistant()
+    public async Task ImageTurn_VisionFaults_ErrorFrameNothingPersistedAsAssistant()
     {
         var provider = new FakeProvider();
         var vision = new FakeVisionProvider { ExtractError = new VisionException("vision endpoint returned 500") };
 
         var events = await CollectAsync(CreateService(provider, vision), new ChatTurn(
-            "please", TemplateId: TemplateIds.ExtractText,
+            "please",
             Attachments: [new ChatAttachment("image", ImageBytes: TinyPng, MimeType: "image/png")]));
 
         var error = Assert.Single(events, e => e.Kind == "error");
@@ -137,74 +135,26 @@ public sealed class VisionChatRoutingTests : IDisposable
     }
 
     [Fact]
-    public async Task Template6_WithoutImage_NormalPathEvenWhenVisionAvailable()
+    public async Task Turn_WithoutImage_NormalPathEvenWhenVisionAvailable()
     {
         var provider = new FakeProvider();
         provider.StreamImpl = (_, _) => Chunks("no image here");
         var vision = new FakeVisionProvider();
 
-        var events = await CollectAsync(CreateService(provider, vision), new ChatTurn(
-            "extract please", TemplateId: TemplateIds.ExtractText));
+        var events = await CollectAsync(CreateService(provider, vision), new ChatTurn("extract please"));
 
         Assert.Equal(0, vision.ExtractCalls);
-        Assert.Single(provider.Requests); // rendered template → LLM
+        Assert.Single(provider.Requests); // plain turn → LLM
         Assert.Null(Assert.Single(events, e => e.Kind == "done").Source);
     }
 
-    // -- template 8: Add this screenshot to my Todo List ------------------------------------
+    // -- image transport when vision is unavailable ------------------------------------------
 
     [Fact]
-    public async Task Template8_WithImage_VisionAvailable_ExtractionFeedsLlmProposal()
+    public async Task ImageTurn_VisionDisabled_ImageRidesToLlmAsContentPart()
     {
         var provider = new FakeProvider();
-        provider.StreamImpl = (_, _) => Chunks("**Todo:** Fix the widget", " **Next action:** ship it");
-        var vision = new FakeVisionProvider();
-
-        var events = await CollectAsync(CreateService(provider, vision), new ChatTurn(
-            "add this", TemplateId: TemplateIds.ScreenshotTodo,
-            Attachments: [new ChatAttachment("image", ImageBytes: TinyPng, MimeType: "image/png")]));
-
-        Assert.Equal(1, vision.ExtractCalls);
-
-        // The LLM proposal pass received the extraction (and the user's note), NOT the raw image.
-        var request = provider.Requests.Single();
-        var userMessage = request.Messages.Single(m => m.Role == "user");
-        Assert.Contains(ExtractedMarkdown, userMessage.Content);
-        Assert.Contains("add this", userMessage.Content);
-        Assert.Contains("**Todo:**", userMessage.Content); // proposal instructions present
-        Assert.Empty(request.Attachments ?? []); // image already consumed by the VLM
-
-        var done = Assert.Single(events, e => e.Kind == "done");
-        Assert.Equal("screenshot", done.Source);
-        Assert.Contains(events, e => e.Kind == "token" && e.Text!.Contains("**Todo:** Fix the widget"));
-
-        // Phase-3 scope: chat-only — no todo was persisted anywhere (§14: TODO tab is Phase 5).
-        var conversationId = done.ConversationId!;
-        var record = await _store.GetRecordAsync(conversationId);
-        Assert.Equal(2, record!.Messages.Count);
-        Assert.Contains("**Next action:** ship it", record.Messages[1].Content);
-    }
-
-    [Fact]
-    public async Task Template8_WithoutImage_NormalPathEvenWhenVisionAvailable()
-    {
-        var provider = new FakeProvider();
-        var vision = new FakeVisionProvider();
-
-        await CollectAsync(CreateService(provider, vision), new ChatTurn(
-            "add todo", TemplateId: TemplateIds.ScreenshotTodo));
-
-        Assert.Equal(0, vision.ExtractCalls);
-        Assert.Single(provider.Requests);
-    }
-
-    // -- plain image turns (no vision template) ----------------------------------------------
-
-    [Fact]
-    public async Task PlainImageTurn_ImageRidesToLlmAsContentPart_VisionUntouched()
-    {
-        var provider = new FakeProvider();
-        var vision = new FakeVisionProvider(); // available, but not a vision template turn
+        var vision = new FakeVisionProvider { IsAvailable = false };
 
         await CollectAsync(CreateService(provider, vision), new ChatTurn(
             "what is this?",

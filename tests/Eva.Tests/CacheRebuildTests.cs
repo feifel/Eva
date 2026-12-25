@@ -189,10 +189,12 @@ public sealed class CacheRebuildTests : IDisposable
     }
 
     [Fact]
-    public async Task Rebuild_AfterCacheDeleted_RestoresSettingsAndUserTemplateFromVault()
+    public async Task Rebuild_AfterCacheDeleted_RestoresSettingsFromVault()
     {
         // MAJOR 2 required test: cache DB is disposable — the vault must bring
-        // settings AND user-defined templates back on rebuild.
+        // settings back on rebuild. Wave 2b (CR 2026-12-25): the template system is
+        // REMOVED (§5.3 retired) — a leftover vault templates/ folder stays user data
+        // on disk and is NEVER imported (no templates table in the schema anymore).
         var paths = new EvaPaths
         {
             ConfigDir = Path.Combine(_root, "config"),
@@ -202,10 +204,13 @@ public sealed class CacheRebuildTests : IDisposable
         };
         await _cache.InitializeAsync(); // schema must exist before the first write
         var settingsService = new SettingsService(new SettingsRepository(_cache), paths, _vault);
-        var templateStore = new TemplateStore(new TemplateRepository(_cache), _vault);
 
         await settingsService.UpdateAsync(new Dictionary<string, string> { ["language"] = "de" });
-        await templateStore.CreateAsync(new Template("t-user", "My template", "mine {text}", null, "todo", 3, true));
+
+        // A legacy user template file on disk — the rebuild must survive it.
+        await _vault.WriteRecordAsync("templates/t-user.json", """
+            {"id":"t-user","name":"My template","body":"mine {text}","sortOrder":3,"enabled":true}
+            """, "templates: legacy user file");
 
         // Wipe the cache entirely (the "cache DB löschen" scenario).
         EvaCache.GcTryDelete(_dbPath);
@@ -218,9 +223,15 @@ public sealed class CacheRebuildTests : IDisposable
         Assert.Equal(1, result.Settings);
         Assert.Equal("de", (await new SettingsRepository(freshCache).GetAllAsync())["language"]);
 
-        var restored = await new TemplateRepository(freshCache).GetAsync("t-user");
-        Assert.NotNull(restored);
-        Assert.Equal("My template", restored!.Name);
-        Assert.Equal("mine {text}", restored.Body);
+        // The templates file survived on disk (user data) and the fresh cache has no
+        // templates table at all (schema v9 drops it).
+        Assert.True(File.Exists(Path.Combine(_root, "templates", "t-user.json")));
+        await using (var conn = new Microsoft.Data.Sqlite.SqliteConnection(freshCache.ConnectionString))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='templates';";
+            Assert.Equal(0L, (long)(await cmd.ExecuteScalarAsync() ?? 0L));
+        }
     }
 }

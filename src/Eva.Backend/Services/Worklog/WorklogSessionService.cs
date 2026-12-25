@@ -1,7 +1,7 @@
 using System.Globalization;
 using Eva.Backend.Api;
-using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.State;
+using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
 using Eva.Backend.Services.Vision;
 using Microsoft.Extensions.Logging;
@@ -27,18 +27,15 @@ public sealed record WorklogObservation(
     double? Confidence);
 
 /// <summary>
-/// Runtime worklog session state (§5.4/§6.1): the currently-open worklog entry and the
-/// currently-open segment, plus the authoritative recording-toggle transitions.
+/// Runtime worklog session state (§6.1): the currently-open worklog entry.
 ///
-/// Toggle semantics (§5.4, binding):
-/// <list type="bullet">
-///   <item>ON (first time after OFF) → close an open break, open a <c>work</c> segment
-///     (trigger=toggle). The first tick then opens the first worklog entry.</item>
-///   <item>OFF → close the open worklog entry (ended_at = now) AND the open work
-///     segment, then open a <c>break</c> segment (trigger=toggle).</item>
-/// </list>
-/// Idle-suggested breaks are a later concern — the toggle is authoritative; the seam
-/// (<see cref="Abstractions.IIdleDetector"/>) only gates ticks.
+/// Wave 2b (CR 2026-12-25): the §5.4 recording toggle is RETIRED — the toggle-driven
+/// segment transitions (<c>OnRecordingToggledAsync</c>, break/work segments, the
+/// <c>recording-state</c> SSE event) are GONE. The pipeline is interim always-on:
+/// ticks write/extend/close ENTRIES only; no segments are written anymore (the
+/// segments endpoint keeps serving historical rows). Wave 3 introduces the real
+/// segment model — interaction/inactivity/idle-capture kinds derived from the
+/// activity stream, not a user toggle.
 ///
 /// Dedupe (§6.1): an observation whose window context (title+process) equals the open
 /// entry's context does NOT create a new entry — it extends the open entry's span
@@ -46,37 +43,32 @@ public sealed record WorklogObservation(
 /// The entry's opening classification stays authoritative for its whole span (an
 /// extension never re-classifies), keeping spans stable for review.
 ///
-/// All state transitions are serialized (one semaphore) because ticks (background),
-/// toggle calls (API) and user edits (PATCH) race by design — the edit path runs its
-/// whole read-validate-write cycle under the SAME gate, so a tick can never interleave
-/// a stale vault write between an edit's read and write. SSE: every entry
-/// create/extend/close/edit and every toggle publishes on the hub (<c>worklog-updated</c>
-/// / <c>recording-state</c>).
+/// All state transitions are serialized (one semaphore) because ticks (background)
+/// and user edits (PATCH) race by design — the edit path runs its whole
+/// read-validate-write cycle under the SAME gate, so a tick can never interleave a
+/// stale vault write between an edit's read and write. SSE: every entry
+/// create/extend/close/edit publishes on the hub (<c>worklog-updated</c>).
 /// </summary>
 public sealed class WorklogSessionService
 {
     private readonly WorklogVaultService _vault;
     private readonly EvaEventHub _events;
-    private readonly EvaStateService _state;
     private readonly WorklogRepository _repository;
     private readonly Func<DateTimeOffset> _clock;
     private readonly ILogger<WorklogSessionService> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private WorklogEntryRecord? _openEntry;
-    private WorklogSegmentRecord? _openSegment;
 
     public WorklogSessionService(
         WorklogVaultService vault,
         EvaEventHub events,
-        EvaStateService state,
         WorklogRepository repository,
         Func<DateTimeOffset>? clock = null,
         ILogger<WorklogSessionService>? logger = null)
     {
         _vault = vault;
         _events = events;
-        _state = state;
         _repository = repository;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _logger = logger ?? NullLogger<WorklogSessionService>.Instance;
@@ -85,9 +77,6 @@ public sealed class WorklogSessionService
     /// <summary>The currently-open entry (null when none is open). Tests/single-threaded reads.</summary>
     public WorklogEntryRecord? OpenEntry => _openEntry;
 
-    /// <summary>The currently-open segment (null when none is open). Tests/single-threaded reads.</summary>
-    public WorklogSegmentRecord? OpenSegment => _openSegment;
-
     // -- pipeline observations ---------------------------------------------------------
 
     /// <summary>
@@ -95,17 +84,11 @@ public sealed class WorklogSessionService
     /// unchanged context, otherwise close it and open a new one. Persists vault-first,
     /// mirrors the cache, publishes <c>worklog-updated</c>.
     /// </summary>
-    /// <param name="onlyWhileRecording">Drop the observation when the toggle went OFF meanwhile
-    /// (a slow stage-1 classification must not open an entry after the break started, §5.4).</param>
-    public async Task ObserveAsync(
-        WorklogObservation observation, CancellationToken ct = default, bool onlyWhileRecording = false)
+    public async Task ObserveAsync(WorklogObservation observation, CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct);
         try
         {
-            if (onlyWhileRecording && !_state.ScreenRecording)
-                return;
-
             var now = _clock();
 
             if (_openEntry is not null && SameContext(_openEntry, observation))
@@ -151,80 +134,9 @@ public sealed class WorklogSessionService
         }
     }
 
-    // -- recording toggle (§5.4) ---------------------------------------------------------
-
-    /// <summary>
-    /// Authoritative toggle transition. Called by the API AFTER the state flag flipped.
-    /// Idempotent per transition kind (ON with an open work segment = no-op; OFF with
-    /// an open break = no-op), so a retry after a partial failure converges.
-    /// </summary>
-    public async Task OnRecordingToggledAsync(bool screenRecording, CancellationToken ct = default)
-    {
-        await _gate.WaitAsync(ct);
-        try
-        {
-            var now = _clock();
-
-            if (screenRecording)
-            {
-                // ON: close an open break; ensure exactly one open work segment.
-                if (_openSegment is { Kind: WorklogSegmentRecord.KindBreak } breakSegment)
-                {
-                    breakSegment.EndedAt = now;
-                    await _vault.UpdateSegmentAsync(breakSegment, ct);
-                    _openSegment = null; // only after the durable write succeeded (m6)
-                }
-
-                if (_openSegment is null)
-                {
-                    var segment = NewSegment(WorklogSegmentRecord.KindWork, now);
-                    await _vault.AppendSegmentAsync(segment, ct);
-                    _openSegment = segment; // in-memory state follows the durable write (m6)
-                    _logger.LogInformation("work segment opened ({Id})", segment.Id);
-                }
-            }
-            else
-            {
-                // OFF: close the open worklog entry AND the open work segment, start a break.
-                if (_openEntry is not null)
-                {
-                    var closed = _openEntry with { EndedAt = now };
-                    await _vault.UpdateEntryAsync(closed, ct);
-                    _openEntry = null; // only after the durable write succeeded (m6)
-                    PublishWorklog("closed", closed.Id);
-                }
-
-                if (_openSegment is { Kind: WorklogSegmentRecord.KindWork } workSegment)
-                {
-                    workSegment.EndedAt = now;
-                    await _vault.UpdateSegmentAsync(workSegment, ct);
-                    _openSegment = null; // only after the durable write succeeded (m6)
-                }
-
-                if (_openSegment is null)
-                {
-                    var segment = NewSegment(WorklogSegmentRecord.KindBreak, now);
-                    await _vault.AppendSegmentAsync(segment, ct);
-                    _openSegment = segment; // in-memory state follows the durable write (m6)
-                    _logger.LogInformation("break segment opened ({Id})", segment.Id);
-                }
-            }
-        }
-        finally
-        {
-            _gate.Release();
-        }
-
-        // Outside the worklog gate — the recording state is global UI state (§5.4).
-        _events.Publish(new ServerEvent(
-            "recording-state",
-            new RecordingStatePayload(screenRecording, _state.AudioRecording),
-            DateTimeOffset.UtcNow));
-    }
-
     /// <summary>
     /// User review/edit (PATCH, §6.7 user-owned partition) — the WHOLE edit runs under
-    /// the same gate as ticks/toggles (review M1): cache-read → validate → vault-write
+    /// the same gate as ticks (review M1): cache-read → validate → vault-write
     /// → keep the open entry in sync → publish <c>worklog-updated</c>("edited"). The
     /// serialization is what makes the edit race-free: a concurrent tick can never
     /// interleave a stale vault write between the read and the write, and the
@@ -337,20 +249,9 @@ public sealed class WorklogSessionService
         string.Equals(entry.WindowTitle, observation.WindowTitle, StringComparison.Ordinal) &&
         string.Equals(entry.ProcessName, observation.ProcessName, StringComparison.Ordinal);
 
-    private static WorklogSegmentRecord NewSegment(string kind, DateTimeOffset startedAt) => new()
-    {
-        Id = Guid.NewGuid().ToString("N"),
-        Kind = kind,
-        StartedAt = startedAt,
-        Trigger = WorklogSegmentRecord.TriggerToggle,
-    };
-
     private void PublishWorklog(string action, string id) =>
         _events.Publish(new ServerEvent(
             "worklog-updated", new WorklogUpdatedPayload(action, id), DateTimeOffset.UtcNow));
-
-    /// <summary>Payload of the <c>recording-state</c> SSE event.</summary>
-    public sealed record RecordingStatePayload(bool ScreenRecording, bool AudioRecording);
 
     /// <summary>Payload of the <c>worklog-updated</c> SSE event.</summary>
     public sealed record WorklogUpdatedPayload(string Action, string Id);

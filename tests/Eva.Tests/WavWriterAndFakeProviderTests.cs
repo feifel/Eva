@@ -108,7 +108,10 @@ public sealed class WavWriterAndFakeProviderTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => capture.StopAsync());
 
         await capture.StartAsync();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => capture.StartAsync()); // double Start
+        // N5 (Wave 2b): double Start at the provider boundary → MicrophoneConflictException
+        // (a SPECIFIC InvalidOperationException — the (Stop-on-fresh) throw above stays
+        // the plain base type; only the conflict path was specialized).
+        await Assert.ThrowsAsync<MicrophoneConflictException>(() => capture.StartAsync()); // double Start
 
         var first = await capture.StopAsync();
         Assert.False(capture.IsRecording);

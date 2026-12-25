@@ -197,9 +197,8 @@ public sealed class ScreenCaptureTests
             },
         };
         var pipeline = new WorklogPipelineService(
-            rig.State, rig.Idle, foreground, capture, vision,
+            rig.Idle, foreground, capture, vision,
             new VisionOptions(), rig.Session, rig.VaultService, new WorklogOptions(), clock: () => rig.Now);
-        rig.State.SetScreenRecording(true);
 
         await pipeline.TickOnceAsync();
 
@@ -214,10 +213,9 @@ public sealed class ScreenCaptureTests
         var foreground = new SwitchingForeground { Current = new ForegroundWindow(1, "Eva", "Eva.Shell", IsOwn: true) };
         var vision = new ToggleVision(null);
         var pipeline = new WorklogPipelineService(
-            rig.State, rig.Idle, foreground, Probe(new SyntheticScreenCaptureProvider()), vision,
+            rig.Idle, foreground, Probe(new SyntheticScreenCaptureProvider()), vision,
             new VisionOptions(), rig.Session, rig.VaultService,
             new WorklogOptions { Rules = [WorklogTestRig.Rule("Eva", "Eva")] }, clock: () => rig.Now);
-        rig.State.SetScreenRecording(true);
 
         await pipeline.TickOnceAsync();
 
@@ -239,22 +237,22 @@ public sealed class ScreenCaptureTests
         }
     }
 
-    [Theory]
-    [InlineData(false, 1)]
-    [InlineData(true, 0)] // toggle switched off while the model was busy → nothing is written
-    public async Task Tick_Stage1_UsesSnapshot_AndRespectsTheToggle(bool toggleOffDuringClassify, int expected)
+    [Fact]
+    public async Task Tick_Stage1_UsesSnapshot_AndWritesTheEntry()
     {
+        // Wave 2b: the recording toggle is retired — there is no mid-tick gate to
+        // respect anymore (the old "toggle off during classify" theory row is gone
+        // with it). The snapshot is taken once and its classification is written.
         using var rig = new WorklogTestRig();
-        var vision = new ToggleVision(toggleOffDuringClassify ? () => rig.State.SetScreenRecording(false) : null);
+        var vision = new ToggleVision(null);
         var foreground = new SwitchingForeground { Current = new ForegroundWindow(7, "Doc", "editor") };
         var pipeline = new WorklogPipelineService(
-            rig.State, rig.Idle, foreground, Probe(new SyntheticScreenCaptureProvider()), vision,
+            rig.Idle, foreground, Probe(new SyntheticScreenCaptureProvider()), vision,
             new VisionOptions(), rig.Session, rig.VaultService, new WorklogOptions(), clock: () => rig.Now);
-        rig.State.SetScreenRecording(true);
 
         await pipeline.TickOnceAsync();
 
-        Assert.Equal(expected, rig.Entries().Count);
+        Assert.Single(rig.Entries());
         Assert.Equal(1, vision.Calls);
     }
 

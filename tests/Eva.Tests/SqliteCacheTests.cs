@@ -38,10 +38,14 @@ public sealed class SqliteCacheTests : IDisposable
         foreach (var table in new[]
                  {
                      "worklog_entries", "segments", "conversations", "messages", "todos",
-                     "todo_actions", "templates", "transcripts", "wiki_entries", "wiki_inbox",
+                     "todo_actions", "transcripts", "wiki_entries", "wiki_inbox",
                      "counters", "settings", "record_hashes",
                  })
             Assert.Contains(table, names);
+
+        // Wave 2b (CR 2026-12-25): the template system is REMOVED — a fresh database
+        // never gets a templates table (schema v9; pre-existing DBs drop it).
+        Assert.DoesNotContain("templates", names);
     }
 
     [Fact]

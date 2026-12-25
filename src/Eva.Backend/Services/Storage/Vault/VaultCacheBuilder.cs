@@ -75,7 +75,7 @@ public sealed class VaultCacheBuilder
                  {
                      "worklog_entries", "segments", "messages", "conversations",
                      "todo_actions", "todos", "voice_proposals", "transcripts",
-                     "wiki_entries", "wiki_inbox", "templates", "record_hashes",
+                     "wiki_entries", "wiki_inbox", "record_hashes",
                      // v7 request pipeline (§6.10): children first — request_actions has
                      // an FK onto requests, which FK enforcement rejects otherwise.
                      "request_actions", "requests", "skills",
@@ -680,47 +680,10 @@ public sealed class VaultCacheBuilder
             }
         }
 
-        // -- templates/*.json (durable source per TemplateStore layout) ----------------
-        var templateDir = Path.Combine(_vault.RootPath, "templates");
-        if (Directory.Exists(templateDir))
-        {
-            foreach (var file in Directory.EnumerateFiles(templateDir, "*.json", SearchOption.AllDirectories))
-            {
-                Template? template;
-                try
-                {
-                    template = JsonSerializer.Deserialize<Template>(
-                        await File.ReadAllTextAsync(file, ct),
-                        new JsonSerializerOptions(JsonSerializerDefaults.Web));
-                }
-                catch (JsonException)
-                {
-                    continue;
-                }
-                if (template is null)
-                    continue;
+        // (Wave 2b: templates/*.json import is REMOVED — the template system is gone,
+        // §5.3 retired. The vault `templates/` folder stays on disk as user data; the
+        // cache never mirrors it anymore.)
 
-                await using (var cmd = conn.CreateCommand())
-                {
-                    cmd.Transaction = tx;
-                    cmd.CommandText = """
-                        INSERT OR REPLACE INTO templates(id, name, body, context_requirements, target, sort_order, enabled)
-                        VALUES ($id, $name, $body, $ctx, $target, $sort, $enabled);
-                        """;
-                    cmd.Parameters.AddWithValue("$id", template.Id);
-                    cmd.Parameters.AddWithValue("$name", template.Name);
-                    cmd.Parameters.AddWithValue("$body", template.Body);
-                    AddParam(cmd, "$ctx", template.ContextRequirements);
-                    AddParam(cmd, "$target", template.Target);
-                    cmd.Parameters.AddWithValue("$sort", template.SortOrder);
-                    cmd.Parameters.AddWithValue("$enabled", template.Enabled ? 1 : 0);
-                    await cmd.ExecuteNonQueryAsync(ct);
-                }
-
-                await SetHashAsync(ToVaultRelative(file), await File.ReadAllTextAsync(file, ct));
-                recordsHashed++;
-            }
-        }
 
         // -- settings/settings.json -------------------------------------------------
         var settingsPath = Path.Combine(_vault.RootPath, "settings", "settings.json");
