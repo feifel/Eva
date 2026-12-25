@@ -96,8 +96,8 @@ public static class SkillDefaults
             WhenToUse: "The request is a daily worklog submission (WorkLogSubmission) whose entries carry Jira ticket numbers.",
             TaskTypes: ["WorkLogSubmission"],
             ImplementedBy: ActionHandlerIds.JiraTempoSubmit,
-            InputContract: "YAML payload with: day (required, yyyy-MM-dd), entries (required, the worklog markdown), groups (required, the per-ticket submission JSON: [{ticket, entries:[{startedAt, endedAt, seconds}]}] — the authoritative submission input), tickets (optional, comma-joined), unticketed (optional count).",
-            ValidationRules: "day and entries must not be empty; groups must parse as a JSON array of ticket groups; zero-duration tickets are skipped honestly (named in the outcome).",
+            InputContract: "YAML payload with: day (required, yyyy-MM-dd), groups (required — per-ticket submission JSON [{ticket, entries:[{startedAt, endedAt, seconds}]}], the authoritative submission input), entries (optional, human-readable audit trail), tickets (optional, comma-joined), unticketed (optional count).",
+            ValidationRules: "day and groups must not be empty; groups must parse as a JSON array of ticket groups; entries is optional (audit trail only); zero-duration tickets are skipped honestly (named in the outcome).",
             Safety: "REAL Tempo submission since Wave 7a: one worklog per ticket with summed duration; idempotent via the action-id marker (a re-run detects it and skips). Jira credentials resolve through ISecretStore, never the config (§6.9); not-configured/auth-failed books a FAILED outcome naming what is missing — never a fake success."),
 
         new(

@@ -83,7 +83,7 @@ public static class TodoEndpoints
 
             // Wave 4-prep (§5.2 "Add to Todo list"): RAM attachment-list ids resolve
             // BEFORE the todo exists — text rides into the body (user text, durable),
-            // images persist with the todo (the TodoFollowUp request's data folder —
+            // images persist with the todo (the todo's own ToDo request's data folder —
             // the explicit user-attached exception to §6.1), audio is rejected until a
             // transcription flow exists. Unknown/blank ids → honest 400 (never skipped).
             var body = dto.Body;

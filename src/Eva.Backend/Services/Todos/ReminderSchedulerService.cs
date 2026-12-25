@@ -91,14 +91,19 @@ public sealed class ReminderSchedulerService : BackgroundService
         var fired = 0;
         foreach (var group in due.GroupBy(d => d.Row.TodoId, StringComparer.Ordinal))
         {
-            var todo = await _todos.GetAsync(group.Key, ct);
+            // M1 (Wave-8 sweep): group.Key is a LEGACY GUID todo id — the facade gates
+            // on RequestIds.IsValid and returns null for it, so title and done-state
+            // must be resolved from the legacy cache row itself (the facade stays
+            // authoritative for the request leg below — request-only by design).
+            var legacy = await _repository.GetAsync(group.Key, ct);
 
             // m3 (code review phase 5): a todo marked done before its due time is
-            // finished business — don't toast "Reminder due" for it.
-            if (todo is { Status: TodoStatus.Done })
+            // finished business — don't toast "Reminder due" for it. (The facade never
+            // resolves legacy ids, so the suppression has to read the legacy row.)
+            if (string.Equals(legacy?.Status, TodoVocabulary.ToWire(TodoStatus.Done), StringComparison.Ordinal))
                 continue;
 
-            var title = todo?.Title ?? group.Key;
+            var title = legacy?.Title ?? group.First().Row.Title ?? group.Key;
 
             var updates = group
                 .Select(d => new ActionOutcomeUpdate(

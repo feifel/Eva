@@ -173,6 +173,69 @@ public sealed class ReminderSchedulerTests : IDisposable
         Assert.Equal(0, await _rig.Reminders.SweepOnceAsync()); // second sweep: no double-fire
     }
 
+    // -- M1 (Wave-8 sweep): the LEGACY todo_actions leg — the facade (the production
+    //    todo surface) gates on RequestIds.IsValid and returns null for legacy GUID ids,
+    //    so title + done-state must be resolved from the legacy cache row itself. This
+    //    file had ZERO legacy cases before this block — that is how the regression slipped.
+
+    [Fact]
+    public async Task Sweep_LegacyTodo_FiresWithRealTitle_NotRawGuid()
+    {
+        _rig.Now = DateTimeOffset.UtcNow;
+        var dueAt = _rig.Now.AddHours(-1);
+
+        // Seed a LEGACY record — the world the interim leg exists for (migration
+        // kill-switch off / a per-todo migration failed): a GUID-id todo plus its
+        // pending reminder action in the legacy store.
+        var legacy = await _rig.LegacyService.CreateAsync(new TodoCreateInput("Legacy invoice"));
+        var withAction = await _rig.LegacyService.AddActionAsync(legacy.Id, new NewTodoAction(
+            ActionHandlerIds.TodoScheduleReminder,
+            Title: "Remind: Legacy invoice",
+            Context: TodoActionContext.Serialize(
+                new Dictionary<string, string> { ["dueAt"] = dueAt.ToString("O") })), default);
+        var actionId = Assert.Single(withAction!.Actions).Id;
+
+        Assert.Equal(1, await _rig.Reminders.SweepOnceAsync());
+
+        // (a) the toast/outcome carries the REAL title — never the raw GUID.
+        var notification = Assert.Single(await DrainNotificationsAsync());
+        var payload = notification.GetProperty("payload");
+        Assert.Equal("Legacy invoice", payload.GetProperty("todoTitle").GetString());
+        Assert.Equal("Reminder due: Legacy invoice", payload.GetProperty("text").GetString());
+        Assert.DoesNotContain(legacy.Id, payload.GetProperty("text").GetString(), StringComparison.Ordinal);
+
+        // the outcome still books (the facade's legacy route writes the durable RMW).
+        var updated = await _rig.LegacyService.GetAsync(legacy.Id);
+        var action = updated!.Actions.Single(a => a.Id == actionId);
+        Assert.Equal(TodoActionStatus.Executed, action.Status);
+        Assert.Equal("Reminder due: Legacy invoice", action.OutcomeText);
+    }
+
+    [Fact]
+    public async Task Sweep_LegacyDoneTodo_ReminderDoesNotFire()
+    {
+        // M1 regression: the m3 done-suppression must also match on the legacy leg —
+        // reading it through the facade returned null for GUID ids and silently
+        // skipped the check (reminders for already-done todos fired).
+        _rig.Now = DateTimeOffset.UtcNow;
+        var dueAt = _rig.Now.AddHours(-1);
+        var legacy = await _rig.LegacyService.CreateAsync(new TodoCreateInput("Already finished"));
+        await _rig.LegacyService.AddActionAsync(legacy.Id, new NewTodoAction(
+            ActionHandlerIds.TodoScheduleReminder, Title: "due",
+            Context: TodoActionContext.Serialize(
+                new Dictionary<string, string> { ["dueAt"] = dueAt.ToString("O") })), default);
+        await _rig.LegacyService.PatchAsync(legacy.Id, new TodoPatchInput { Status = TodoStatus.Done }, default);
+
+        Assert.Equal(0, await _rig.Reminders.SweepOnceAsync());
+        Assert.Empty(await DrainNotificationsAsync());
+
+        // suppressed — not booked: the action stays pending with no outcome.
+        var updated = await _rig.LegacyService.GetAsync(legacy.Id);
+        var action = Assert.Single(updated!.Actions);
+        Assert.Equal(TodoActionStatus.Pending, action.Status);
+        Assert.Null(action.OutcomeText);
+    }
+
     [Fact]
     public async Task Sweep_TodoDeletedMidSweep_SkipsQuietly()
     {

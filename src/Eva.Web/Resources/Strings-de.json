@@ -100,7 +100,7 @@
   "todo.quickAdd": "Hinzufügen",
   "todo.quickAddPlaceholder": "Neuer Todo-Titel…",
   "todo.opFailed": "Vorgang fehlgeschlagen — erneut versuchen.",
-  "todo.detail": "Todo-Details",
+  "todo.detail": "Details zum Todo",
   "todo.detailHint": "Todo auswählen zum Ansehen und Bearbeiten",
   "todo.created": "Erstellt",
   "todo.updated": "Aktualisiert",
