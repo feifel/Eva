@@ -50,6 +50,8 @@ public static class ApiEndpoints
             IWorklogEnvironment worklogEnvironment,
             AudioTodoService audioTodo,
             Eva.Backend.Services.M365.IM365Auth m365,
+            Eva.Backend.Services.Attachments.RecordingService recordings,
+            Eva.Backend.Services.Attachments.MicOwnerArbiter arbiter,
             CancellationToken ct) =>
         {
             var snapshot = await BuildStateAsync(
@@ -58,6 +60,12 @@ public static class ApiEndpoints
             return Results.Json(snapshot with
             {
                 M365Token = (m365 as Eva.Backend.Services.M365.GraphExplorerTokenAuth)?.Status,
+                // Wave 2a (§5.4): the NEW ● record / ◎ bullseye indicators — additive block.
+                Recordings = new RecordingsStateDto(
+                    recordings.IsRecording,
+                    Math.Round(recordings.Elapsed.TotalSeconds, 1),
+                    recordings.MaxSeconds,
+                    arbiter.BullseyeActive),
             });
         });
 

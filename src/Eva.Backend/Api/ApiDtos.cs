@@ -29,7 +29,12 @@ public sealed record StateSnapshotDto(
     WorklogEnvironmentDto Worklog,
     /// <summary>Audio→TODO block (§5.4, Phase 5 Unit 2) — toggle/indicator state.</summary>
     AudioTodoDto AudioTodo,
-    Eva.Backend.Services.M365.M365TokenStatus? M365Token = null);
+    Eva.Backend.Services.M365.M365TokenStatus? M365Token = null,
+    /// <summary>
+    /// Wave 2a (CR 2026-12-25, §5.4): ● record + ◎ bullseye indicator block — additive,
+    /// the Phase-4/5 recording flags above stay untouched until Wave 2b retires them.
+    /// </summary>
+    RecordingsStateDto? Recordings = null);
 
 /// <summary>POST/PUT template payloads.</summary>
 public sealed record TemplateUpsertDto(

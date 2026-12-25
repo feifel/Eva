@@ -338,6 +338,8 @@ echo "== starting backend (pid tracked)"
     VoiceTodo__E2E__TranscriptOverride="remind me to review the quarterly report" \
     VoiceTodo__ChunkSeconds=1 \
     VoiceTodo__ExtractionTickSeconds=1 \
+    Attachments__E2E__Enabled=true \
+    Attachments__E2E__FixtureWavPath="$VT_FIXTURE" \
     requests__proposeScanSeconds=3 \
     requests__executeScanSeconds=2 \
     requests__collectors__graphFake__enabled=true \
@@ -1421,6 +1423,260 @@ PY
         fi
     fi
 fi
+
+# -- 5h. Wave 2a attachments + capture (CR 2026-12-25, §5.2/§5.4) ---------------------------
+# The backend runs with Attachments__E2E__Enabled=true — the fixture WAV (VT_FIXTURE)
+# replaces the microphone and a synthetic image replaces the screen for the NEW endpoints
+# ONLY (Talk/Audio→TODO keep their own sources). ADDITIVE: the checks above are untouched;
+# these four drive the attachment list, ● record → audio attachment, 📷 screenshot → image
+# attachment and the ◎ bullseye rings (cache → pick → attachment), incl. the §9 origin
+# guard, the §6.1 RAM-only proof (no capture bytes under vault/data/config) and the SSE
+# event wiring (attachments-updated / recordings-state / bullseye-state).
+echo "== wave-2a attachment + capture API checks (E2E seam)"
+
+# One SSE capture spanning the whole section — the event proofs below read this file.
+curl -sN --max-time 90 "$BASE_URL/api/events" > "$RUNTIME_DIR/sse-wave2a.txt" 2>/dev/null &
+W2A_SSE_PID=$!
+
+# -- attachments-api: text attach → list → delete (§5.2 📎) ----------------------------------
+att_add_code=$(curl -s -o "$RUNTIME_DIR/att-text.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' \
+    -d '{"text":"wave 2a qa text attachment"}' "$BASE_URL/api/attachments/text")
+curl -s "$BASE_URL/api/attachments" > "$RUNTIME_DIR/att-list.json" 2>/dev/null || true
+att_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" \
+    -H 'Content-Type: application/json' -d '{"text":"x"}' "$BASE_URL/api/attachments/text")
+att_id=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("id",""))' "$RUNTIME_DIR/att-text.json" 2>/dev/null || echo "")
+att_del=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE_URL/api/attachments/$att_id")
+att_del2=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE_URL/api/attachments/$att_id")
+att_res=$(python3 - "$RUNTIME_DIR/att-text.json" "$RUNTIME_DIR/att-list.json" \
+    "$att_add_code" "$att_evil" "$att_del" "$att_del2" <<'PY'
+import json, sys
+created_path, list_path, add_code, evil, dele, dele2 = sys.argv[1:7]
+probs = []
+if add_code != "201": probs.append(f"add={add_code}")
+if evil != "403": probs.append(f"evil-origin={evil}")
+if dele != "204": probs.append(f"delete={dele}")
+if dele2 != "404": probs.append(f"delete-again={dele2}")
+try:
+    created = json.load(open(created_path, encoding="utf-8"))
+    att_id = created.get("id")
+    if created.get("kind") != "text": probs.append(f"kind={created.get('kind')!r}")
+    if created.get("source") != "clipboard": probs.append(f"source={created.get('source')!r}")
+    if created.get("sizeBytes") != len("wave 2a qa text attachment".encode()): probs.append(f"size={created.get('sizeBytes')!r}")
+    # metadata-only contract: exactly the five documented keys — never a byte-bearing field
+    if set(created) != {"id", "kind", "createdAt", "sizeBytes", "source"}:
+        probs.append(f"created-keys={sorted(created)}")
+    listing = json.load(open(list_path, encoding="utf-8"))
+    hit = [a for a in listing if a.get("id") == att_id]
+    if not hit: probs.append("attachment not in /api/attachments list")
+    elif set(hit[0]) != {"id", "kind", "createdAt", "sizeBytes", "source"}:
+        probs.append(f"list-keys={sorted(hit[0])}")
+except Exception as e:
+    probs.append(f"unreadable ({e})")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$att_res" == "ok" ]]; then
+    add_check "attachments-api" "true" "POST /api/attachments/text → 201 metadata-only (id/kind/createdAt/sizeBytes/source) → listed → DELETE 204 → 404; foreign Origin → 403 (§5.2 📎)"
+else
+    add_check "attachments-api" "false" "$att_res"
+fi
+
+# -- record-attachment: E2E seam start/stop → audio attachment (§5.4 ●) ----------------------
+rec_start_code=$(curl -s -o "$RUNTIME_DIR/rec-start.json" -w "%{http_code}" -X POST "$BASE_URL/api/recordings/start")
+rec_state_on=$(curl -s "$BASE_URL/api/recordings/state")
+rec_dup_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/recordings/start")
+rec_stop_code=$(curl -s -o "$RUNTIME_DIR/rec-stop.json" -w "%{http_code}" -X POST "$BASE_URL/api/recordings/stop")
+curl -s "$BASE_URL/api/attachments" > "$RUNTIME_DIR/rec-list.json" 2>/dev/null || true
+rec_state_off=$(curl -s "$BASE_URL/api/recordings/state")
+rec_stop2_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/recordings/stop")
+rec_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" "$BASE_URL/api/recordings/start")
+rec_leak="no"
+LC_ALL=C grep -rqsaF -e "RIFF" "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && rec_leak="yes"
+rec_res=$(python3 - "$RUNTIME_DIR/rec-stop.json" "$RUNTIME_DIR/rec-list.json" "$RUNTIME_DIR/sse-wave2a.txt" \
+    "$rec_state_on" "$rec_state_off" "$rec_start_code" "$rec_dup_code" "$rec_stop_code" \
+    "$rec_stop2_code" "$rec_evil" "$rec_leak" <<'PY'
+import json, sys
+(stop_path, list_path, sse_path, state_on_json, state_off_json,
+ start_code, dup_code, stop_code, stop2_code, evil, leak) = sys.argv[1:12]
+probs = []
+if start_code != "200": probs.append(f"start={start_code}")
+if dup_code != "409": probs.append(f"double-start={dup_code}")
+if stop_code != "201": probs.append(f"stop={stop_code}")
+if stop2_code != "409": probs.append(f"stop-after-stop={stop2_code}")
+if evil != "403": probs.append(f"evil-origin={evil}")
+if leak != "no": probs.append("RIFF bytes under vault/data/config (§6.1 violation)")
+try:
+    state_on = json.loads(state_on_json)
+    if state_on.get("recording") is not True: probs.append(f"state-on={state_on.get('recording')!r}")
+    state_off = json.loads(state_off_json)
+    if state_off.get("recording") is not False: probs.append(f"state-off={state_off.get('recording')!r}")
+    if state_off.get("maxSeconds") != 900: probs.append(f"maxSeconds={state_off.get('maxSeconds')!r}")
+    filed = json.load(open(stop_path, encoding="utf-8"))
+    att_id = filed.get("id")
+    if filed.get("kind") != "audio": probs.append(f"kind={filed.get('kind')!r}")
+    if filed.get("source") != "record": probs.append(f"source={filed.get('source')!r}")
+    # the fixture is 1 s of 16 kHz mono s16 → 44-byte WAV header + 32 000 PCM bytes
+    if filed.get("sizeBytes") != 32044: probs.append(f"size={filed.get('sizeBytes')!r}")
+    listing = json.load(open(list_path, encoding="utf-8"))
+    if not [a for a in listing if a.get("id") == att_id]:
+        probs.append("audio attachment not in /api/attachments list")
+except Exception as e:
+    probs.append(f"unreadable ({e})")
+# SSE proof: the record lifecycle + the filing are announced live
+try:
+    frames = []
+    for line in open(sse_path, encoding="utf-8", errors="replace"):
+        if line.startswith("data: {"):
+            try:
+                frames.append(json.loads(line[len("data: "):]))
+            except Exception:
+                pass  # truncated trailing frame — ignore (worklog-check pattern)
+    rec_frames = [f.get("payload", {}) for f in frames if f.get("type") == "recordings-state"]
+    if not any(p.get("recording") is True for p in rec_frames): probs.append("no SSE recordings-state(true) frame")
+    if not any(f.get("type") == "attachments-updated" and f.get("payload", {}).get("action") == "added"
+               for f in frames): probs.append("no SSE attachments-updated(added) frame")
+except Exception as e:
+    probs.append(f"sse unreadable ({e})")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$rec_res" == "ok" ]]; then
+    add_check "record-attachment" "true" "E2E seam: start → 200 (state recording=true, cap 900) → double-start 409 → stop → 201 audio/record attachment (32 044 B = 1 s fixture WAV) listed; stop-again 409; foreign Origin 403; no RIFF under vault/data/config; SSE recordings-state + attachments-updated (§5.4 ●, §6.1)"
+else
+    add_check "record-attachment" "false" "$rec_res"
+fi
+
+# -- screenshot-attachment: synthetic capture → image attachment (§5.2 📷) -------------------
+shot_code=$(curl -s -o "$RUNTIME_DIR/shot.json" -w "%{http_code}" -X POST "$BASE_URL/api/capture/screenshot")
+curl -s "$BASE_URL/api/attachments" > "$RUNTIME_DIR/shot-list.json" 2>/dev/null || true
+shot_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://evil.example" "$BASE_URL/api/capture/screenshot")
+shot_leak="no"
+LC_ALL=C grep -rqsaF -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && shot_leak="yes"
+shot_res=$(python3 - "$RUNTIME_DIR/shot.json" "$RUNTIME_DIR/shot-list.json" "$shot_code" "$shot_evil" "$shot_leak" <<'PY'
+import json, sys
+path, list_path, code, evil, leak = sys.argv[1:6]
+probs = []
+if code != "201": probs.append(f"status={code}")
+if evil != "403": probs.append(f"evil-origin={evil}")
+if leak != "no": probs.append("PNG bytes under vault/data/config (§6.1 violation)")
+try:
+    filed = json.load(open(path, encoding="utf-8"))
+    att_id = filed.get("id")
+    if filed.get("kind") != "image": probs.append(f"kind={filed.get('kind')!r}")
+    if filed.get("source") != "screenshot": probs.append(f"source={filed.get('source')!r}")
+    if "width" not in filed or "height" not in filed: probs.append("missing width/height")
+    if "iVBOR" in json.dumps(filed): probs.append("base64 image in the response body")
+    listing = json.load(open(list_path, encoding="utf-8"))
+    if not [a for a in listing if a.get("id") == att_id]:
+        probs.append("image attachment not in /api/attachments list")
+except Exception as e:
+    probs.append(f"unreadable ({e})")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$shot_res" == "ok" ]]; then
+    add_check "screenshot-attachment" "true" "POST /api/capture/screenshot → 201 image/screenshot attachment (width/height, metadata only — no base64) listed; foreign Origin → 403; no PNG bytes under vault/data/config (§5.2 📷, §6.1)"
+else
+    add_check "screenshot-attachment" "false" "$shot_res"
+fi
+
+# -- bullseye-cache: start → cache grows/lists → pick → attachment → stop (§5.4 ◎) ----------
+bull_start_code=$(curl -s -o "$RUNTIME_DIR/bull-start.json" -w "%{http_code}" -X POST "$BASE_URL/api/bullseye/start")
+# one mic owner: a ● record start while the bullseye is active → 409
+bull_rec_conflict=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/recordings/start")
+# poll the cache until both ring kinds show up (the fixture streams immediately; the
+# synthetic screenshot lands on the first tick, t=0)
+bull_audio_id=""; bull_image_id=""
+for _ in $(seq 1 30); do
+    curl -s "$BASE_URL/api/bullseye/cache" > "$RUNTIME_DIR/bull-cache.json" 2>/dev/null || true
+    bull_audio_id=$(python3 -c 'import json,sys;items=json.load(open(sys.argv[1],encoding="utf-8"));print(next((i["id"] for i in items if i.get("kind")=="audio"),""))' "$RUNTIME_DIR/bull-cache.json" 2>/dev/null || echo "")
+    bull_image_id=$(python3 -c 'import json,sys;items=json.load(open(sys.argv[1],encoding="utf-8"));print(next((i["id"] for i in items if i.get("kind")=="image"),""))' "$RUNTIME_DIR/bull-cache.json" 2>/dev/null || echo "")
+    [[ -n "$bull_audio_id" && -n "$bull_image_id" ]] && break
+    sleep 0.5
+done
+bull_pick_audio_code=$(curl -s -o "$RUNTIME_DIR/bull-pick-audio.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' -d "{\"id\":\"$bull_audio_id\"}" "$BASE_URL/api/bullseye/pick")
+bull_pick_img_code=$(curl -s -o "$RUNTIME_DIR/bull-pick-image.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' -d "{\"id\":\"$bull_image_id\"}" "$BASE_URL/api/bullseye/pick")
+curl -s "$BASE_URL/api/attachments" > "$RUNTIME_DIR/bull-list.json" 2>/dev/null || true
+bull_unknown_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H 'Content-Type: application/json' -d '{"id":"nope"}' "$BASE_URL/api/bullseye/pick")
+bull_noid_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE_URL/api/bullseye/pick")
+bull_stop_code=$(curl -s -o "$RUNTIME_DIR/bull-stop.json" -w "%{http_code}" -X POST "$BASE_URL/api/bullseye/stop")
+curl -s "$BASE_URL/api/bullseye/cache" > "$RUNTIME_DIR/bull-cache-after.json" 2>/dev/null || true
+bull_leak="no"
+LC_ALL=C grep -rqsaF -e "RIFF" -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && bull_leak="yes"
+bull_res=$(python3 - "$RUNTIME_DIR/bull-start.json" "$RUNTIME_DIR/bull-pick-audio.json" "$RUNTIME_DIR/bull-pick-image.json" \
+    "$RUNTIME_DIR/bull-list.json" "$RUNTIME_DIR/bull-cache-after.json" "$RUNTIME_DIR/sse-wave2a.txt" \
+    "$bull_start_code" "$bull_rec_conflict" "$bull_pick_audio_code" "$bull_pick_img_code" \
+    "$bull_unknown_code" "$bull_noid_code" "$bull_stop_code" "$bull_leak" \
+    "$bull_audio_id" "$bull_image_id" <<'PY'
+import json, sys
+(start_path, pick_a_path, pick_i_path, list_path, cache_after_path, sse_path,
+ start_code, rec_conflict, pick_a_code, pick_i_code,
+ unknown_code, noid_code, stop_code, leak,
+ audio_id, image_id) = sys.argv[1:17]
+probs = []
+if start_code != "200": probs.append(f"start={start_code}")
+if rec_conflict != "409": probs.append(f"record-during-bullseye={rec_conflict}")
+if pick_a_code != "201": probs.append(f"pick-audio={pick_a_code}")
+if pick_i_code != "201": probs.append(f"pick-image={pick_i_code}")
+if unknown_code != "404": probs.append(f"pick-unknown={unknown_code}")
+if noid_code != "400": probs.append(f"pick-no-id={noid_code}")
+if stop_code != "200": probs.append(f"stop={stop_code}")
+if leak != "no": probs.append("capture bytes under vault/data/config (§6.1 violation)")
+try:
+    started = json.load(open(start_path, encoding="utf-8"))
+    if started.get("active") is not True: probs.append(f"start-active={started.get('active')!r}")
+    if not audio_id or not image_id: probs.append("cache never grew (audio+image items missing)")
+    pa = json.load(open(pick_a_path, encoding="utf-8"))
+    if pa.get("kind") != "audio" or pa.get("source") != "cache-pick": probs.append(f"pick-audio={pa.get('kind')!r}/{pa.get('source')!r}")
+    pi = json.load(open(pick_i_path, encoding="utf-8"))
+    if pi.get("kind") != "image" or pi.get("source") != "cache-pick": probs.append(f"pick-image={pi.get('kind')!r}/{pi.get('source')!r}")
+    listing = json.load(open(list_path, encoding="utf-8"))
+    if not [a for a in listing if a.get("id") == pa.get("id")]: probs.append("picked audio not listed")
+    if not [a for a in listing if a.get("id") == pi.get("id")]: probs.append("picked image not listed")
+    # stop keeps the rings for pick-from-cache (RAM-only either way, §6.1)
+    after = json.load(open(cache_after_path, encoding="utf-8"))
+    if not isinstance(after, list) or not after: probs.append("cache empty after stop")
+except Exception as e:
+    probs.append(f"unreadable ({e})")
+# cache row shape — the pre-stop cache snapshot (id/kind/createdAt/ageSeconds/sizeBytes,
+# plus durationSeconds on the audio row)
+try:
+    rows = json.load(open(sse_path.replace("sse-wave2a.txt", "bull-cache.json"), encoding="utf-8"))
+    for row in rows:
+        missing = {"id", "kind", "createdAt", "ageSeconds", "sizeBytes"} - set(row)
+        if missing: probs.append(f"cache-row missing {sorted(missing)}")
+        if row.get("kind") == "audio" and "durationSeconds" not in row: probs.append("audio row missing durationSeconds")
+except Exception as e:
+    probs.append(f"cache-shape unreadable ({e})")
+# SSE proof: the bullseye transitions are announced live
+try:
+    frames = []
+    for line in open(sse_path, encoding="utf-8", errors="replace"):
+        if line.startswith("data: {"):
+            try:
+                frames.append(json.loads(line[len("data: "):]))
+            except Exception:
+                pass  # truncated trailing frame — ignore (worklog-check pattern)
+    bull_frames = [f.get("payload", {}) for f in frames if f.get("type") == "bullseye-state"]
+    if not any(p.get("active") is True for p in bull_frames): probs.append("no SSE bullseye-state(active) frame")
+    if not any(p.get("active") is False for p in bull_frames): probs.append("no SSE bullseye-state(inactive) frame")
+except Exception as e:
+    probs.append(f"sse unreadable ({e})")
+print("ok" if not probs else ";".join(probs))
+PY
+)
+if [[ "$bull_res" == "ok" ]]; then
+    add_check "bullseye-cache" "true" "start → 200 active; record-during-bullseye → 409 (one mic owner); cache grows/lists (audio ring + screenshots, id/kind/createdAt/ageSeconds/sizeBytes); pick audio+image → 201 cache-pick attachments listed; unknown id → 404, no id → 400; stop → 200, rings kept for pick; SSE bullseye-state both ways; no capture bytes under vault/data/config (§5.4 ◎, §6.1)"
+else
+    add_check "bullseye-cache" "false" "$bull_res"
+fi
+
+# Stop the section SSE capture (PID-tracked, like the worklog one).
+kill "$W2A_SSE_PID" 2>/dev/null || true
+wait "$W2A_SSE_PID" 2>/dev/null || true
 
 # -- 6. Shell process up --------------------------------------------------------------
 echo "== checking shell process"

@@ -95,15 +95,29 @@ public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCapture
         var chunkCount = Math.Max(1, _channels * 2);
         var format = $"audio/x-pcm;rate={_sampleRateHz};channels={_channels};bits=16";
 
-        // Yield the synthetic recording in a few chunks, then finalize.
-        for (var offset = 0; offset < pcm.Length; offset += pcm.Length / chunkCount)
+        // Yield the synthetic recording in a few chunks, then finalize. The finally is
+        // load-bearing: a cancelled enumeration (ct.ThrowIfCancellationRequested below)
+        // must still finalize the session — otherwise the fake stays "recording" forever
+        // and the next mic owner gets a spurious 409 (AudioTodoService disarm races and
+        // the Wave-2a bullseye/record loop cancellations hit this path).
+        var finalized = false;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var length = Math.Min(pcm.Length / chunkCount, pcm.Length - offset);
-            yield return new AudioChunk(pcm.AsMemory(offset, length), format);
-        }
+            for (var offset = 0; offset < pcm.Length; offset += pcm.Length / chunkCount)
+            {
+                ct.ThrowIfCancellationRequested();
+                var length = Math.Min(pcm.Length / chunkCount, pcm.Length - offset);
+                yield return new AudioChunk(pcm.AsMemory(offset, length), format);
+            }
 
-        _ = await StopAsync(CancellationToken.None).ConfigureAwait(false);
+            _ = await StopAsync(CancellationToken.None).ConfigureAwait(false);
+            finalized = true;
+        }
+        finally
+        {
+            if (!finalized)
+                _ = await StopAsync(CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     // -- synthesis ---------------------------------------------------------------------

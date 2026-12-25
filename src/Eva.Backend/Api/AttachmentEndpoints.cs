@@ -1,0 +1,222 @@
+using System.Text;
+using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Attachments;
+using Eva.Backend.Services.Capture;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Eva.Backend.Api;
+
+/// <summary>
+/// Wave 2a capture &amp; attachment API (CR 2026-12-25, §5.2/§5.4) — the surfaces the
+/// Wave 4 widget redesign and Waves 3-5 actions build on:
+///
+///   GET    /api/attachments            metadata list (NEVER bytes)
+///   DELETE /api/attachments/{id}       204 / 404
+///   POST   /api/attachments/text       {text} → text attachment (cap → honest 400)
+///   POST   /api/recordings/start       ● record (409 while another mic owner is active)
+///   POST   /api/recordings/stop        finalize → audio attachment
+///   GET    /api/recordings/state       red ● + cap + bullseye flag
+///   POST   /api/capture/screenshot     📷 full-screen → image attachment
+///   POST   /api/bullseye/start|stop    ◎ ambient rings (409 vs record)
+///   GET    /api/bullseye/cache         cached ring items (id/kind/createdAt/age/size)
+///   POST   /api/bullseye/pick          {id} → attachment (cache item stays)
+///
+/// §9: every route is loopback-only (Kestrel binds 127.0.0.1) behind the global
+/// LocalOriginMiddleware — the SAME protection POST /api/capture/screen has (foreign
+/// Origin → 403, non-loopback Host → 403). No secrets, no telemetry, no new user-facing
+/// strings (API wave — i18n untouched).
+///
+/// ADDITIVE ONLY: the Phase-4/5 recording toggles, the template system and the
+/// /api/capture/screen + /api/capture/region chat-attachment flow are untouched until
+/// Wave 2b/3 re-point them.
+/// </summary>
+public static class AttachmentEndpoints
+{
+    public static void MapAttachmentApi(this IEndpointRouteBuilder app)
+    {
+        // -- attachment list (§5.2 📎) ------------------------------------------------------
+
+        app.MapGet("/api/attachments", (AttachmentStore store) =>
+            Results.Json(store.List().Select(i => i.ToDto()).ToList()));
+
+        app.MapDelete("/api/attachments/{id}", (string id, AttachmentStore store) =>
+            store.Remove(id) ? Results.NoContent() : Results.NotFound(new { error = $"attachment '{id}' not found" }));
+
+        // + menu "text from clipboard" (§5.2): source is clipboard — the only producer of
+        // this endpoint today; Wave 3+ may add other text sources.
+        app.MapPost("/api/attachments/text", (
+            [FromBody] AttachmentTextRequestDto dto,
+            AttachmentStore store,
+            AttachmentOptions options) =>
+        {
+            if (string.IsNullOrWhiteSpace(dto.Text))
+                return Results.BadRequest(new { error = "text is required" });
+
+            var bytes = Encoding.UTF8.GetBytes(dto.Text);
+            if (bytes.Length > options.MaxTextBytes)
+                return Results.BadRequest(new { error =
+                        $"text exceeds the {options.MaxTextKb} KB attachment limit" });
+
+            var item = store.Add(AttachmentKind.Text, bytes, AttachmentSource.Clipboard);
+            return Results.Json(item.ToDto(), statusCode: StatusCodes.Status201Created);
+        });
+
+        // -- ● record (§5.4: audio-only → attachment; one mic owner) --------------------------
+
+        app.MapPost("/api/recordings/start", async (
+            RecordingService recordings,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                await recordings.StartAsync(ct).ConfigureAwait(false);
+                return Results.Json(StateOf(recordings));
+            }
+            catch (Exception ex)
+            {
+                return MapCaptureError(ex, "record");
+            }
+        });
+
+        app.MapPost("/api/recordings/stop", async (
+            RecordingService recordings,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var item = await recordings.StopAsync(ct).ConfigureAwait(false);
+                return Results.Json(item.ToDto(), statusCode: StatusCodes.Status201Created);
+            }
+            catch (Exception ex)
+            {
+                return MapCaptureError(ex, "record");
+            }
+        });
+
+        app.MapGet("/api/recordings/state", (RecordingService recordings, MicOwnerArbiter arbiter) =>
+            Results.Json(StateOf(recordings, arbiter)));
+
+        // -- 📷 screenshot → attachment (§5.2) -------------------------------------------------
+        //
+        // DECISION (documented, Wave 2a): this endpoint is a THIN WRAPPER over the same
+        // capture call /api/capture/screen makes (IScreenCaptureProvider.CaptureScreenAsync
+        // with the configured AllMonitors + ≤1024 px downscale), and adds the resulting
+        // PNG to the NEW attachment list. It deliberately does NOT also register the shot
+        // in the Phase-8 RamAttachmentStore: that store backs the CURRENT chat-attachment
+        // flow (one-shot consumption by a chat turn) and stays byte-for-byte unchanged
+        // until Wave 3 re-points chat at the attachment list — one capture, one new home,
+        // no double bookkeeping.
+
+        app.MapPost("/api/capture/screenshot", async (
+            IScreenCaptureProvider screen,
+            CaptureOptions options,
+            AttachmentStore store,
+            ILoggerFactory loggers,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                var shot = await screen.CaptureScreenAsync(options.AllMonitors, ct: ct).ConfigureAwait(false);
+                loggers.CreateLogger("Eva.Capture").LogInformation(
+                    "Screenshot attachment filed ({Width}x{Height}, RAM only)", shot.Width, shot.Height);
+                var item = store.Add(AttachmentKind.Image, shot.PngBytes, AttachmentSource.Screenshot);
+                return Results.Json(new ScreenshotAttachmentDto(
+                        item.Id, "image", item.CreatedAt, item.SizeBytes, "screenshot",
+                        shot.Width, shot.Height),
+                    statusCode: StatusCodes.Status201Created);
+            }
+            catch (NotSupportedException ex)
+            {
+                // Honest degraded state (Linux without a capture implementation): 501, never fake.
+                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status501NotImplemented);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                loggers.CreateLogger("Eva.Capture").LogWarning("screenshot attachment failed: {Reason}", ex.Message);
+                return Results.Json(new { error = "screen capture failed" },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+        });
+
+        // -- ◎ bullseye (§5.4 ambient ring buffers) ---------------------------------------------
+
+        app.MapPost("/api/bullseye/start", async (
+            BullseyeService bullseye,
+            CancellationToken ct) =>
+        {
+            try
+            {
+                await bullseye.StartAsync(ct).ConfigureAwait(false);
+                return Results.Json(new { active = true });
+            }
+            catch (Exception ex)
+            {
+                return MapCaptureError(ex, "bullseye");
+            }
+        });
+
+        app.MapPost("/api/bullseye/stop", async (
+            BullseyeService bullseye,
+            CancellationToken ct) =>
+        {
+            await bullseye.StopAsync(ct).ConfigureAwait(false);
+            return Results.Json(new { active = false });
+        });
+
+        app.MapGet("/api/bullseye/cache", (BullseyeService bullseye) =>
+            Results.Json(bullseye.Cache()));
+
+        app.MapPost("/api/bullseye/pick", (
+            [FromBody] BullseyePickRequestDto dto,
+            BullseyeService bullseye) =>
+        {
+            if (string.IsNullOrWhiteSpace(dto.Id))
+                return Results.BadRequest(new { error = "id is required" });
+
+            try
+            {
+                var item = bullseye.Pick(dto.Id.Trim());
+                return Results.Json(item.ToDto(), statusCode: StatusCodes.Status201Created);
+            }
+            catch (KeyNotFoundException)
+            {
+                return Results.NotFound(new { error = $"cache item '{dto.Id}' not found" });
+            }
+            catch (MicOwnerConflictException ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status409Conflict);
+            }
+        });
+    }
+
+    private static RecordingsStateDto StateOf(RecordingService recordings, MicOwnerArbiter? arbiter = null) =>
+        new(recordings.IsRecording,
+            Math.Round(recordings.Elapsed.TotalSeconds, 1),
+            recordings.MaxSeconds,
+            arbiter?.BullseyeActive ?? false);
+
+    /// <summary>
+    /// Maps the capture-flow errors onto the §9 shapes: mic-owner conflicts → 409,
+    /// provider/device failures → 503, provider "already in progress" races → 409.
+    /// Anything unanticipated becomes a logged 500 (never-throw endpoints).
+    /// </summary>
+    private static IResult MapCaptureError(Exception ex, string flow)
+    {
+        switch (ex)
+        {
+            case MicOwnerConflictException conflict:
+                return Results.Json(new { error = conflict.Message }, statusCode: StatusCodes.Status409Conflict);
+            case AudioCaptureException audio:
+                return Results.Json(new { error = audio.Message }, statusCode: StatusCodes.Status503ServiceUnavailable);
+            case InvalidOperationException invalid when invalid.Message.Contains("already", StringComparison.OrdinalIgnoreCase):
+                // a Talk/rolling session grabbed the provider between our check and the start
+                return Results.Json(new { error = invalid.Message }, statusCode: StatusCodes.Status409Conflict);
+            case TimeoutException:
+                return Results.Json(new { error = $"the {flow} did not finalize in time" },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            default:
+                return Results.Json(new { error = $"{flow} failed: {ex.Message}" },
+                    statusCode: StatusCodes.Status500InternalServerError);
+        }
+    }
+}

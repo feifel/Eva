@@ -1,6 +1,7 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Api;
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Attachments;
 using Eva.Backend.Services.Audio;
 using Eva.Backend.Services.Capture;
 using Eva.Backend.Services.Chat;
@@ -605,6 +606,49 @@ try
     builder.Services.AddSingleton<IAudioCaptureProvider>(audioCapture.Capture);
     builder.Services.AddSingleton<IMicrophoneCapture>(audioCapture.Recorder);
 
+    // -- Wave 2a: RAM-only attachment list + record/screenshot/bullseye (§5.2/§5.4,
+    //    CR 2026-12-25) --------------------------------------------------------------------
+    //    ADDITIVE ONLY: the Phase-4/5 recording toggles, the template system and the
+    //    /api/capture/screen chat-attachment flow stay untouched until Wave 2b/3 re-point
+    //    them. The attachment list never persists (§6.1 — no vault/disk/SQLite/cache);
+    //    record/bullseye drive the SAME shared mic provider instances registered above
+    //    (one mic owner — MicOwnerArbiter serializes the two new owners against each
+    //    other; Talk contention surfaces through the providers). The E2E seam
+    //    (attachments:e2e, DEFAULT OFF, §13) swaps a fixture audio source + synthetic
+    //    screenshots into the NEW endpoints only — the DI providers above keep serving
+    //    Talk/Audio→TODO/worklog unchanged.
+    builder.Services.AddSingleton(sp => AttachmentOptions.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton<MicOwnerArbiter>();
+    builder.Services.AddSingleton(sp => new AttachmentStore(
+        sp.GetRequiredService<AttachmentOptions>(),
+        sp.GetRequiredService<EvaEventHub>()));
+    builder.Services.AddSingleton(sp => AttachmentMediaSeam.Create(
+        sp.GetRequiredService<AttachmentOptions>(),
+        sp.GetRequiredService<IAudioCaptureProvider>(),
+        sp.GetRequiredService<IMicrophoneCapture>(),
+        sp.GetRequiredService<IScreenCaptureProvider>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Attachments")));
+    // §5.4 system-audio loopback opt-in — the SAME consent file AudioTodoService uses
+    // (it constructs its own instance inline; the file is the source of truth).
+    builder.Services.AddSingleton(_ => new SystemAudioOptIn(Path.Combine(paths.DataDir, "system-audio-optin")));
+    builder.Services.AddSingleton(sp => new RecordingService(
+        sp.GetRequiredService<AttachmentMediaSeam>(),
+        sp.GetRequiredService<AttachmentStore>(),
+        sp.GetRequiredService<AttachmentOptions>(),
+        sp.GetRequiredService<MicOwnerArbiter>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<RecordingService>(),
+        sp.GetRequiredService<SystemAudioOptIn>()));
+    builder.Services.AddSingleton(sp => new BullseyeService(
+        sp.GetRequiredService<AttachmentMediaSeam>(),
+        sp.GetRequiredService<AttachmentStore>(),
+        sp.GetRequiredService<AttachmentOptions>(),
+        sp.GetRequiredService<CaptureOptions>(),
+        sp.GetRequiredService<MicOwnerArbiter>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<BullseyeService>(),
+        sp.GetRequiredService<SystemAudioOptIn>()));
+
     // -- Audio→TODO pipeline (§5.4, Phase 5 Unit 2) ---------------------------------------
     //    Toggle-ON arms a rolling mic capture (~voicetodo:chunkSeconds chunks, trailing
     //    silence trimmed) → STT via the sidecar → transcripts persisted vault-first
@@ -706,6 +750,8 @@ try
 
     app.MapEvaApi();
     app.MapCaptureApi();
+    // Wave 2a: attachment list + record/screenshot/bullseye (loopback + origin guard, §9).
+    app.MapAttachmentApi();
     app.MapLlmApi();
     app.MapM365Api();
     if (app.Services.GetRequiredService<M365Options>().TokenMode)
