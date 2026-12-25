@@ -58,6 +58,10 @@ public sealed class WorklogSessionService
     private readonly ILogger<WorklogSessionService> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    /// <summary>§6.1 Wave 3a: manual entry adds are app interactions — they reset the
+    /// idle-capture interaction clock (optional test seam; production DI supplies it).</summary>
+    private readonly AppInteractionClock? _interactionClock;
+
     private WorklogEntryRecord? _openEntry;
 
     public WorklogSessionService(
@@ -65,13 +69,15 @@ public sealed class WorklogSessionService
         EvaEventHub events,
         WorklogRepository repository,
         Func<DateTimeOffset>? clock = null,
-        ILogger<WorklogSessionService>? logger = null)
+        ILogger<WorklogSessionService>? logger = null,
+        AppInteractionClock? interactionClock = null)
     {
         _vault = vault;
         _events = events;
         _repository = repository;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _logger = logger ?? NullLogger<WorklogSessionService>.Instance;
+        _interactionClock = interactionClock;
     }
 
     /// <summary>The currently-open entry (null when none is open). Tests/single-threaded reads.</summary>
@@ -124,7 +130,7 @@ public sealed class WorklogSessionService
                 ProcessName = observation.ProcessName,
                 Confidence = observation.Confidence,
             };
-            await _vault.AppendEntryAsync(entry, ct);
+            await _vault.AppendEntryAsync(entry, ct: ct);
             _openEntry = entry; // in-memory state follows the durable write (m6)
             PublishWorklog("created", entry.Id);
         }
@@ -168,12 +174,17 @@ public sealed class WorklogSessionService
                         $"activity must be one of: {string.Join(", ", VisionPrompts.Activities)}");
             }
 
+            // §6.1 Jira ticket (Wave 3a): trimmed Jira-key shape, ≤ 32 chars —
+            // garbage throws (the endpoint surfaces 400); empty/whitespace clears.
+            var jiraTicket = WorklogTicketValidation.Normalize(patch.JiraTicket);
+
             var updated = record with
             {
                 Project = patch.Project ?? record.Project,
                 Task = patch.Task ?? record.Task,
                 Activity = activity,
                 Notes = patch.Notes ?? record.Notes,
+                JiraTicket = patch.JiraTicket is null ? record.JiraTicket : jiraTicket,
             };
 
             // Vault first, cache mirror after (§6.7) — UpdateEntryAsync mirrors internally.
@@ -185,6 +196,55 @@ public sealed class WorklogSessionService
             PublishWorklog("edited", id);
             _logger.LogInformation("worklog entry {Id} edited by user", id);
             return updated.ToRow();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Manual entry creation (§6.1 "Add to worklog", Wave 3a): a user-written entry of
+    /// kind <c>manual</c>. Runs under the SAME gate as ticks/edits (one serialized
+    /// writer per daily file), validates text (required, capped) + jiraTicket (Jira-key
+    /// shape), writes vault-first, mirrors the cache and publishes
+    /// <c>worklog-updated</c>("created"). The project is deliberately NOT inferred from
+    /// the foreground window — the user writes about their work, not about the window
+    /// in front of them (the widget fires this while the user is in Eva itself).
+    /// </summary>
+    public async Task<WorklogEntryRow> AddManualEntryAsync(
+        WorklogEntryCreateDto dto, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(dto.Text))
+            throw new ArgumentException("text is required");
+        if (dto.Text.Length > WorklogEntryPatchDto.MaxFieldLength)
+            throw new ArgumentException(
+                $"text must be at most {WorklogEntryPatchDto.MaxFieldLength} characters");
+        var jiraTicket = WorklogTicketValidation.Normalize(dto.JiraTicket);
+
+        var entry = new WorklogEntryRecord
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            StartedAt = _clock(),
+            Task = dto.Text.Trim(),
+            Source = WorklogEntryRecord.KindManual,
+            Kind = WorklogEntryRecord.KindManual,
+            JiraTicket = jiraTicket,
+        };
+
+        await _gate.WaitAsync(ct);
+        try
+        {
+            await _vault.AppendEntryAsync(entry, ct: ct);
+
+            // §6.1 Wave 3a (lead decision): a manual add is an app interaction — it
+            // resets the idle-capture clock (the entry itself is the record; logging a
+            // SEPARATE interaction entry would double-count the same action).
+            _interactionClock?.Touch();
+
+            PublishWorklog("created", entry.Id);
+            _logger.LogInformation("manual worklog entry {Id} added by user", entry.Id);
+            return entry.ToRow();
         }
         finally
         {
@@ -219,6 +279,12 @@ public sealed class WorklogSessionService
         ProcessName = row.ProcessName,
         Confidence = row.Confidence,
         Notes = row.Notes,
+        // v10 (Wave 3a, §6.1): kind/jiraTicket/capturePath survive the cache round-trip
+        // (the repository's tolerant read already defaults a legacy NULL kind to
+        // "activity" — NormalizeKind here is belt-and-braces for direct constructions).
+        Kind = WorklogEntryRecord.NormalizeKind(row.Kind),
+        JiraTicket = row.JiraTicket,
+        CapturePath = row.CapturePath,
     };
 
     private static DateTimeOffset ParseTimestamp(string value) =>

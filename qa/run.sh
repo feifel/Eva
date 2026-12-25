@@ -333,6 +333,7 @@ echo "== starting backend (pid tracked)"
     EVA_VOICE_SIDECAR_PYTHON="$FAKE_SIDECAR_PY" \
     Worklog__TickSeconds=2 \
     Worklog__IdleAfterSeconds=86400 \
+    Worklog__IdleCapture__E2e=true \
     Worklog__Rules__0__Project=QAProbe \
     Worklog__Rules__0__TitleRegex='.*'     Capture__E2E__Enabled=true \
     VoiceTodo__E2E__Enabled=true \
@@ -790,7 +791,10 @@ cap_leak="no"
 # capture's bytes: raw magic (PNG \x89PNG, WAV "RIFF") and base64 (PNG "iVBORw0KGgo",
 # WAV "UklGR" = base64 of "RIFF") — a base64-embedded capture would otherwise slip
 # past the raw-byte grep.
-LC_ALL=C grep -rqsaF -e "iVBORw0KGgo" -e "UklGR" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && cap_leak="yes"
+# Wave 3a: worklog-captures/ under the data dir is the §6.1-BINDING idle-capture
+# exception (PNGs live OUTSIDE the vault, 5-day retention, never committed) — it is
+# excluded here; the dedicated worklog-png-leak check proves the vault stays clean.
+LC_ALL=C grep -rqsaF --exclude-dir=worklog-captures -e "iVBORw0KGgo" -e "UklGR" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && cap_leak="yes"
 if [[ "$cap_code" == "200" && -n "$cap_id" && "$cap_evil" == "403" && "$cap_reuse" == "410" && "$cap_leak" == "no" ]]         && grep -q "chat-done" "$RUNTIME_DIR/capture-chat.txt" && ! grep -q "iVBOR" "$RUNTIME_DIR/capture.json"; then
     add_check "capture-screen-attachment" "true" "POST /api/capture/screen → metadata only; chat turn consumes it (reuse → 410); foreign Origin → 403; no pixels in vault/data/config (synthetic image)"
 else
@@ -945,7 +949,10 @@ except Exception as e:
 entries = [e for g in d.get("days", []) for e in g.get("entries", [])]
 if not entries:
     print("empty"); raise SystemExit
-e = entries[0]
+# Wave 3a: interaction/inactivity/idle-capture/manual entries now share the list —
+# the check is about the stage-0 pipeline, so prefer the EARLIEST stage0 entry
+# (a locked-session start can leave a later-filed interaction entry at index 0).
+e = next((x for x in entries if x.get("source") == "stage0"), entries[0])
 probs = []
 if e.get("source") != "stage0":
     probs.append(f"source={e.get('source')!r} (expected 'stage0')")
@@ -1124,6 +1131,188 @@ if [[ "$wl_sync_res" == ok* ]]; then
     add_check "worklog-sync" "true" "POST /api/worklog/sync → 200 ${wl_sync_res#ok } (batched vault commit, §6.7)"
 else
     add_check "worklog-sync" "false" "${wl_sync_res#fail:}"
+fi
+
+# -- Wave 3a (§6.1, CR 2026-12-25): entry kinds — manual POST + jiraTicket + kind filter -------
+# (additive to the Wave-2b worklog checks above; everything here is id/range-scoped.)
+wl_kinds_hook_title="wave3a-hook-$$"
+wl_manual_code=$(curl -s -o "$RUNTIME_DIR/wl-kinds-manual.json" -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' \
+    -d '{"text":"QA wave3a manual entry","jiraTicket":"QA-123"}' \
+    "$BASE_URL/api/worklog")
+wl_kinds_manual_id=$(python3 - "$wl_manual_code" "$RUNTIME_DIR/wl-kinds-manual.json" <<'PY'
+import json, sys
+try:
+    if sys.argv[1] == "201":
+        print(json.load(open(sys.argv[2], encoding="utf-8")).get("id", ""))
+except Exception:
+    pass
+PY
+)
+wl_ticket_set_code="skipped"; wl_ticket_garbage_code="skipped"; wl_manual_bad_code="skipped"
+if [[ -n "$wl_kinds_manual_id" ]]; then
+    wl_ticket_set_code=$(curl -s -o "$RUNTIME_DIR/wl-kinds-ticket.json" -w "%{http_code}" -X PATCH \
+        -H 'Content-Type: application/json' -d '{"jiraTicket":"QA-456"}' \
+        "$BASE_URL/api/worklog/$wl_kinds_manual_id")
+fi
+wl_ticket_garbage_code=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH \
+    -H 'Content-Type: application/json' -d '{"jiraTicket":"not a ticket!"}' \
+    "$BASE_URL/api/worklog/$wl_kinds_manual_id")
+wl_manual_bad_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' -d '{"text":"x","jiraTicket":"not a ticket!"}' \
+    "$BASE_URL/api/worklog")
+
+# The interaction hook proof: a todo quick-add must surface as an `interaction` entry
+# (fire-and-forget logger — poll the bounded drain).
+wl_todo_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+    -H 'Content-Type: application/json' -d "{\"title\":\"$wl_kinds_hook_title\"}" \
+    "$BASE_URL/api/todos")
+wl_hook_found="false"
+for _ in $(seq 1 10); do
+    sleep 1.5
+    curl -sf "$BASE_URL/api/worklog?kind=interaction" -o "$RUNTIME_DIR/wl-kinds-inter.json" 2>/dev/null || true
+    wl_hook_hit=$(python3 - "$wl_kinds_hook_title" "$RUNTIME_DIR/wl-kinds-inter.json" <<'PY'
+import json, sys
+title, path = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(path, encoding="utf-8"))
+except Exception:
+    print("0"); raise SystemExit
+n = sum(1 for g in d.get("days", []) for e in g.get("entries", [])
+        if title in (e.get("task") or ""))
+print(n)
+PY
+    )
+    if [[ "${wl_hook_hit:-0}" -ge 1 ]]; then
+        wl_hook_found="true"
+        break
+    fi
+done
+
+wl_kinds_res=$(python3 - "$wl_manual_code" "$wl_ticket_set_code" "$wl_ticket_garbage_code" \
+    "$wl_manual_bad_code" "$wl_todo_code" "$wl_hook_found" "$wl_kinds_manual_id" \
+    "$RUNTIME_DIR/wl-kinds-manual.json" "$RUNTIME_DIR/wl-kinds-ticket.json" \
+    "$RUNTIME_DIR/wl-kinds-inter.json" <<'PY'
+import json, sys
+(manual_code, set_code, garbage_code, bad_code, todo_code, hook_found, manual_id,
+ manual_path, ticket_path, inter_path) = sys.argv[1:11]
+probs = []
+manual = ticket = inter = None
+try: manual = json.load(open(manual_path, encoding="utf-8"))
+except Exception: pass
+try: ticket = json.load(open(ticket_path, encoding="utf-8"))
+except Exception: pass
+try: inter = json.load(open(inter_path, encoding="utf-8"))
+except Exception: pass
+
+if manual_code != "201" or not manual:
+    probs.append(f"POST /api/worklog → HTTP {manual_code}")
+else:
+    if manual.get("kind") != "manual":
+        probs.append(f"manual kind={manual.get('kind')!r} (expected 'manual')")
+    if manual.get("jiraTicket") != "QA-123":
+        probs.append(f"manual jiraTicket={manual.get('jiraTicket')!r} (expected 'QA-123')")
+
+if set_code != "200" or not ticket or ticket.get("jiraTicket") != "QA-456":
+    probs.append(f"PATCH jiraTicket → HTTP {set_code}, ticket={ticket and ticket.get('jiraTicket')!r} (expected 200/QA-456)")
+if garbage_code != "400":
+    probs.append(f"PATCH garbage jiraTicket → HTTP {garbage_code} (expected 400)")
+if bad_code != "400":
+    probs.append(f"POST garbage jiraTicket → HTTP {bad_code} (expected 400)")
+if todo_code != "201":
+    probs.append(f"POST /api/todos → HTTP {todo_code}")
+if hook_found != "true":
+    probs.append("no interaction entry for the todo quick-add within 15 s (hook did not fire)")
+else:
+    entries = [e for g in (inter or {}).get("days", []) for e in g.get("entries", [])]
+    hit = [e for e in entries if "wave3a-hook-" in (e.get("task") or "")]
+    if not hit:
+        probs.append("interaction list unreadable")
+    elif hit[0].get("kind") != "interaction":
+        probs.append(f"hook entry kind={hit[0].get('kind')!r} (expected 'interaction')")
+if probs:
+    print("fail:" + ";".join(probs)); raise SystemExit
+print(f"ok manual={manual_id[:8]}… jira QA-123→QA-456 garbage→400 hook interaction entry live")
+PY
+)
+if [[ "$wl_kinds_res" == ok* ]]; then
+    add_check "worklog-kinds" "true" "${wl_kinds_res#ok }"
+else
+    add_check "worklog-kinds" "false" "${wl_kinds_res#fail:}"
+fi
+
+# -- Wave 3a: idle-capture E2E (§6.1; Worklog__IdleCapture__E2e=true → 5 s threshold) ----------
+# capture:e2e is ON in this harness → the SyntheticScreenCaptureProvider files a PNG under
+# the DATA dir (worklog-captures/). The entry may legitimately be metadata-only when the
+# capture is unavailable — both are honest, but a PNG must NEVER land in the vault.
+# A LOCKED session is an honest skip: the OS-idle gate (§6.1 split — the inactivity
+# sampler owns locked periods) keeps the capture from firing, same as the XTEST checks.
+wl_idle_found="false"
+if [[ "$wl_lock" == "true" ]]; then
+    wl_idle_res="skip:locked session — the OS-idle gate owns that period (§6.1); idle-capture cannot fire by design"
+else
+for _ in $(seq 1 12); do
+    sleep 2
+    curl -sf "$BASE_URL/api/worklog?kind=idle-capture" -o "$RUNTIME_DIR/wl-idle.json" 2>/dev/null || true
+    wl_idle_n=$(python3 - "$RUNTIME_DIR/wl-idle.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(sum(len(g.get("entries", [])) for g in d.get("days", [])))
+except Exception:
+    print(0)
+PY
+    )
+    if [[ "${wl_idle_n:-0}" -ge 1 ]]; then
+        wl_idle_found="true"
+        break
+    fi
+done
+
+wl_idle_res=$(python3 - "$wl_idle_found" "$RUNTIME_DIR/wl-idle.json" "$RUNTIME_DIR/data" <<'PY'
+import json, os, sys
+found, path, data_dir = sys.argv[1:4]
+if found != "true":
+    print("fail:no idle-capture entry within 24 s (E2E threshold is 5 s from app start — check Worklog__IdleCapture__E2e and the OS-idle gate)"); raise SystemExit
+try:
+    d = json.load(open(path, encoding="utf-8"))
+except Exception as e:
+    print(f"fail:unreadable: {e}"); raise SystemExit
+entries = [e for g in d.get("days", []) for e in g.get("entries", [])
+           if e.get("kind") == "idle-capture"]
+if not entries:
+    print("fail:list returned no idle-capture entries"); raise SystemExit
+e = entries[-1]
+cap = e.get("capturePath")
+if cap:
+    full = os.path.join(data_dir, cap)
+    if not os.path.isfile(full):
+        print(f"fail:capturePath '{cap}' not found under the data dir ({data_dir})"); raise SystemExit
+    mode = f"png captured ({os.path.basename(cap)}, {os.path.getsize(full)} bytes)"
+else:
+    mode = "metadata-only (capture unavailable — honest degradation)"
+if not (e.get("windowTitle") or e.get("processName")):
+    # A metadata-only entry without ANY context is suspicious on an X11 box, but a
+    # transient foreground miss is legitimate — warn-level detail only.
+    mode += " (no window context)"
+print(f"ok {e['id'][:8]}… {mode}")
+PY
+)
+fi
+if [[ "$wl_idle_res" == skip:* ]]; then
+    add_skip "worklog-idle-capture" "${wl_idle_res#skip:}"
+elif [[ "$wl_idle_res" == ok* ]]; then
+    add_check "worklog-idle-capture" "true" "${wl_idle_res#ok }"
+else
+    add_check "worklog-idle-capture" "false" "${wl_idle_res#fail:}"
+fi
+
+# -- Wave 3a: vault PNG leak scan (§6.1/§9 — idle-capture PNGs live OUTSIDE the vault) ---------
+wl_leak_count=$(find "$RUNTIME_DIR/vault" -name '*.png' 2>/dev/null | wc -l)
+if [[ "$wl_leak_count" -eq 0 ]]; then
+    add_check "worklog-png-leak" "true" "no *.png anywhere under the vault — idle-capture screenshots stay in the data dir (§6.1 retention/§9)"
+else
+    add_check "worklog-png-leak" "false" "$wl_leak_count PNG file(s) leaked into the vault (must be 0 — §6.1/§9)"
 fi
 
 # -- 5f. Phase-5 Audio→TODO E2E roundtrip (§5.4 DoD; Wave 2b): the listen toggle is
@@ -1508,7 +1697,9 @@ shot_evil=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Origin: http://ev
 shot_leak="no"
 # N6: scope = vault/data/config (see the capture-screen-attachment comment); needles
 # cover raw PNG magic AND its base64 form "iVBORw0KGgo" (+ WAV needles for symmetry).
-LC_ALL=C grep -rqsaF -e "iVBORw0KGgo" -e "UklGR" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && shot_leak="yes"
+# Wave 3a: worklog-captures/ excluded — the §6.1-binding idle-capture exception lives
+# there by design (outside the vault, 5-day retention); worklog-png-leak covers the vault.
+LC_ALL=C grep -rqsaF --exclude-dir=worklog-captures -e "iVBORw0KGgo" -e "UklGR" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && shot_leak="yes"
 shot_res=$(python3 - "$RUNTIME_DIR/shot.json" "$RUNTIME_DIR/shot-list.json" "$shot_code" "$shot_evil" "$shot_leak" <<'PY'
 import json, sys
 path, list_path, code, evil, leak = sys.argv[1:6]
@@ -1563,8 +1754,9 @@ curl -s "$BASE_URL/api/bullseye/cache" > "$RUNTIME_DIR/bull-cache-after.json" 2>
 bull_leak="no"
 # N6: scope = vault/data/config (see the capture-screen-attachment comment); needles
 # cover BOTH encodings of the ring audio (raw "RIFF" / base64 "UklGR") and of the
-# cached screenshots (raw PNG magic / base64 "iVBORw0KGgo").
-LC_ALL=C grep -rqsaF -e "RIFF" -e "UklGR" -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && bull_leak="yes"
+# cached screenshots (raw PNG magic / base64 "iVBORw0KGgo"). Wave 3a: worklog-captures/
+# excluded (the §6.1-binding idle-capture exception; worklog-png-leak covers the vault).
+LC_ALL=C grep -rqsaF --exclude-dir=worklog-captures -e "RIFF" -e "UklGR" -e "iVBORw0KGgo" -e $'\x89PNG' "$RUNTIME_DIR/vault" "$RUNTIME_DIR/data" "$RUNTIME_DIR/config" && bull_leak="yes"
 bull_res=$(python3 - "$RUNTIME_DIR/bull-start.json" "$RUNTIME_DIR/bull-pick-audio.json" "$RUNTIME_DIR/bull-pick-image.json" \
     "$RUNTIME_DIR/bull-list.json" "$RUNTIME_DIR/bull-cache-after.json" "$RUNTIME_DIR/sse-wave2a.txt" \
     "$bull_start_code" "$bull_rec_conflict" "$bull_pick_audio_code" "$bull_pick_img_code" \

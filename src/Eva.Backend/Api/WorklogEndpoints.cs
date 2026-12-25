@@ -28,6 +28,7 @@ public static class WorklogEndpoints
             string? to,
             string? activity,
             string? project,
+            string? kind,
             WorklogQueryService worklog,
             CancellationToken ct) =>
         {
@@ -36,10 +37,20 @@ public static class WorklogEndpoints
 
             // Empty-string filters bind to NULL (unfiltered) — an empty `activity=` must
             // not become `WHERE activity = ''` (QA phase4 MAJOR, second facet).
+            // Review NIT: a NON-empty kind outside the §6.1 vocabulary is a client bug
+            // → 400 (silently returning an empty 200 hides the typo).
+            var kindNorm = string.IsNullOrWhiteSpace(kind) ? null : kind.Trim().ToLowerInvariant();
+            if (kindNorm is not null && !WorklogEntryRecord.AllKinds.Contains(kindNorm, StringComparer.Ordinal))
+                return Results.BadRequest(new
+                {
+                    error = $"unknown kind '{kind}' — expected one of: {string.Join(", ", WorklogEntryRecord.AllKinds)}",
+                });
+
             var rows = await worklog.GetEntriesAsync(
                 fromTs, toTs,
                 string.IsNullOrWhiteSpace(activity) ? null : activity,
                 string.IsNullOrWhiteSpace(project) ? null : project,
+                kindNorm,
                 ct);
             var spans = WorklogQueryService.DeriveSpans(rows);
 
@@ -91,6 +102,7 @@ public static class WorklogEndpoints
             string? format,
             string? from,
             string? to,
+            string? kind,
             WorklogQueryService worklog,
             CancellationToken ct) =>
         {
@@ -101,7 +113,16 @@ public static class WorklogEndpoints
             if (fmt is not ("markdown" or "csv"))
                 return Results.BadRequest("format must be 'markdown' or 'csv'");
 
-            var rows = await worklog.GetEntriesAsync(fromTs, toTs, activity: null, project: null, ct);
+            // Review NIT (export kind facet): the kind filter passes through when given
+            // (same vocabulary + 400 shape as the list endpoint; empty = unfiltered).
+            var kindNorm = string.IsNullOrWhiteSpace(kind) ? null : kind.Trim().ToLowerInvariant();
+            if (kindNorm is not null && !WorklogEntryRecord.AllKinds.Contains(kindNorm, StringComparer.Ordinal))
+                return Results.BadRequest(new
+                {
+                    error = $"unknown kind '{kind}' — expected one of: {string.Join(", ", WorklogEntryRecord.AllKinds)}",
+                });
+
+            var rows = await worklog.GetEntriesAsync(fromTs, toTs, activity: null, project: null, kind: kindNorm, ct);
 
             var (contentType, extension) = fmt == "csv"
                 ? ("text/csv; charset=utf-8", "csv")
@@ -113,6 +134,30 @@ public static class WorklogEndpoints
                 System.Text.Encoding.UTF8.GetBytes(content),
                 contentType,
                 filename);
+        });
+
+        // -- manual entry (§6.1 "Add to worklog", Wave 3a) -------------------------------------
+        //    The Wave-4 widget action and the WorkLog tab both post here: a user-written
+        //    entry of kind `manual` (text required, jiraTicket optional). Vault-first +
+        //    cache mirror + SSE `worklog-updated` happen inside the session service under
+        //    the same gate as ticks/edits.
+
+        api.MapPost("/worklog", async (
+            [FromBody] WorklogEntryCreateDto dto,
+            WorklogSessionService session,
+            CancellationToken ct) =>
+        {
+            WorklogEntryRow created;
+            try
+            {
+                created = await session.AddManualEntryAsync(dto, ct);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+
+            return Results.Created($"/api/worklog/{created.Id}", ToDto(created));
         });
 
         // -- user review/edit (§6.7 user-owned partition) ----------------------------------
@@ -165,7 +210,10 @@ public static class WorklogEndpoints
             ? null
             : DateTimeOffset.Parse(row.EndedAt, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
         row.Project, row.Task, row.Activity, row.Source, row.WindowTitle, row.ProcessName,
-        row.Confidence, row.Notes);
+        row.Confidence, row.Notes,
+        // v10 (Wave 3a, §6.1): kind/jiraTicket/capturePath on the API surface — the
+        // repository's tolerant read already defaults a legacy NULL kind to "activity".
+        row.Kind, row.JiraTicket, row.CapturePath);
 
     private static bool TryParseRange(
         string? from, string? to, out DateTimeOffset? fromTs, out DateTimeOffset? toTs, out string? error)

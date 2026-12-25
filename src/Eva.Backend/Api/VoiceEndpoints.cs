@@ -1,6 +1,7 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Processes;
 using Eva.Backend.Services.Voice;
+using Eva.Backend.Services.Worklog;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Eva.Backend.Api;
@@ -22,6 +23,7 @@ public static class VoiceEndpoints
         api.MapPost("/voice/record/start", async (
             [FromBody] VoiceRecordStartRequestDto? dto,
             VoiceService voice,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             try
@@ -29,6 +31,14 @@ public static class VoiceEndpoints
                 // m10 (§6.5 "configurable"): optional per-recording STT language;
                 // null/absent body → the configured default.
                 await voice.StartRecordingAsync(dto?.Language, ct);
+
+                // §6.1 Wave 3a (review m6): starting a Talk recording is a user
+                // interaction — fire-and-forget, TEXT-FREE label (audio/transcripts
+                // stay RAM-only per §6.1/§9).
+                if (interaction is not null)
+                    await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                        "voice: started recording");
+
                 return Results.Json(new VoiceRecordStartDto(true,
                     (int)VoiceSidecarOptions.RecordCap.TotalSeconds, voice.SidecarRunning));
             }
@@ -50,13 +60,23 @@ public static class VoiceEndpoints
             }
         });
 
-        api.MapPost("/voice/record/stop", async (VoiceService voice, CancellationToken ct) =>
+        api.MapPost("/voice/record/stop", async (
+            VoiceService voice,
+            WorklogInteractionLogger? interaction,
+            CancellationToken ct) =>
         {
             try
             {
                 // Lazy sidecar start happens here on first use (§6.5). STT may take a
                 // few seconds (model load) — the client timeout is generous by design.
                 var transcript = await voice.StopRecordingAsync(ct);
+
+                // §6.1 Wave 3a (review m6): the Talk flow completed — interaction
+                // entry with a TEXT-FREE label (the transcript never leaves RAM; §6.1).
+                if (interaction is not null)
+                    await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                        "voice: talk transcript produced");
+
                 return Results.Json(transcript); // {text, language, duration_s}
             }
             catch (AudioCaptureException ex)
@@ -89,6 +109,7 @@ public static class VoiceEndpoints
         api.MapPost("/voice/transcribe", async (
             [FromForm] VoiceTranscribeForm form,
             VoiceService voice,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             if (form.File is null || form.File.Length == 0)
@@ -114,6 +135,14 @@ public static class VoiceEndpoints
                 // lazy-starts the process on first use (§6.5).
                 var transcript = await voice.TranscribeAsync(buffer.GetBuffer().AsMemory(0, (int)buffer.Length),
                     form.Language ?? voice.DefaultLanguage, ct);
+
+                // §6.1 Wave 3a (review m6): an uploaded-audio transcription is a user
+                // interaction — TEXT-FREE label (transcript content stays out of the
+                // worklog JSONL; §6.1 privacy).
+                if (interaction is not null)
+                    await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                        "voice: uploaded audio transcribed");
+
                 return Results.Json(transcript);
             }
             catch (VoiceSidecarException ex) when (ex.StatusCode is >= 400 and < 500)

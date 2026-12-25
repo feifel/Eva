@@ -69,6 +69,12 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         // Same reasoning for the collector scan loop (10E-a, live by default): a
         // background collection pass must never race request-state assertions.
         Environment.SetEnvironmentVariable("REQUESTS__COLLECTORS__ENABLED", "false");
+        // Wave 3a (§6.1 idle capture): the capture service scans on a timer and files
+        // idle-capture entries into the shared vault — a background write that must
+        // never race worklog-state assertions (and whose PNG writes belong to the
+        // opt-in service-level tests, not the API suite). Kill switch per the lead
+        // decision; tests that want idle capture opt in via their own config.
+        Environment.SetEnvironmentVariable("WORKLOG__IDLECAPTURE__ENABLED", "false");
         // NOTE — the backlog counter service (10E-c, requests:backlogLoop:enabled,
         // default TRUE) is deliberately NOT disabled here: the mail/teams counter
         // cache rows are part of the /api/state shape API tests assert, and the
@@ -106,7 +112,8 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
                                      "REQUESTS__PROPOSELOOP__ENABLED",
                                      "REQUESTS__EXECUTELOOP__ENABLED",
                                      "REQUESTS__LEGACYMIGRATION__ENABLED",
-                                     "REQUESTS__COLLECTORS__ENABLED" })
+                                     "REQUESTS__COLLECTORS__ENABLED",
+                                     "WORKLOG__IDLECAPTURE__ENABLED" })
             Environment.SetEnvironmentVariable(key, null);
         TestDirectory.Delete(Root);
         return base.DisposeAsync();

@@ -1,5 +1,6 @@
 using Eva.Backend.Services.Storage.Vault;
 using Eva.Backend.Services.Todos;
+using Eva.Backend.Services.Worklog;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -69,6 +70,7 @@ public static class TodoEndpoints
             ITodoService todos,
             TodoProposalService proposals,
             ILoggerFactory loggerFactory,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             TodoSource? source = null;
@@ -118,6 +120,11 @@ public static class TodoEndpoints
                     .LogWarning(ex, "proposal attachment failed for new todo {Id}", record.Id);
             }
 
+            // §6.1 Wave 3a: a quick-add is a user interaction — fire-and-forget.
+            if (interaction is not null)
+                await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                    $"todo quick-add: {record.Title}");
+
             return Results.Created($"/api/todos/{record.Id}", ToDto(record));
         });
 
@@ -138,6 +145,7 @@ public static class TodoEndpoints
             string id,
             [FromBody] TodoPatchDto dto,
             ITodoService todos,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             TodoStatus? status = null;
@@ -165,9 +173,20 @@ public static class TodoEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
-            return record is null
-                ? Results.NotFound(new { error = $"todo '{id}' not found" })
-                : Results.Json(ToDto(record));
+            if (record is null)
+                return Results.NotFound(new { error = $"todo '{id}' not found" });
+
+            // §6.1 Wave 3a: a todo edit (including a status change = "done") is a
+            // user interaction — fire-and-forget.
+            if (interaction is not null)
+            {
+                var what = status is not null && status.Value == TodoStatus.Done
+                    ? "todo done"
+                    : "todo edit";
+                await interaction.LogAsync(WorklogEntryRecord.KindInteraction, $"{what}: {id}");
+            }
+
+            return Results.Json(ToDto(record));
         });
 
         // -- delete ------------------------------------------------------------------------------------

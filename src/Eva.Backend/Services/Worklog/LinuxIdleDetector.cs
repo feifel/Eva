@@ -187,38 +187,51 @@ public sealed class LinuxIdleDetector : IIdleDetector
     {
         get
         {
-            lock (_gate)
+            var idleMilliseconds = ProbeIdleMilliseconds();
+            // §5.4: the toggle is authoritative — an unavailable idle source must NOT
+            // suppress ticks (cached unavailability → NOT idle).
+            return idleMilliseconds is { } ms ? ms >= _idleAfterMilliseconds : false;
+        }
+    }
+
+    /// <summary>
+    /// The RAW idle reading (Wave 3a §6.1 inactivity sampler): milliseconds since the
+    /// last user activity, or null when unavailable. Shares the TTL cache + the
+    /// once-per-episode unavailability log with <see cref="IsIdle"/> — back-to-back
+    /// reads never spawn extra subprocesses.
+    /// </summary>
+    public long? TryGetIdleMilliseconds() => ProbeIdleMilliseconds();
+
+    private long? ProbeIdleMilliseconds()
+    {
+        lock (_gate)
+        {
+            var now = _clock();
+            if (_hasCachedResult && now - _cachedAt < _cacheTtl)
+                return _cachedIdleMilliseconds;
+
+            var idleMilliseconds = _source.TryGetIdleMilliseconds();
+            if (idleMilliseconds is null)
             {
-                var now = _clock();
-                if (_hasCachedResult && now - _cachedAt < _cacheTtl)
-                    return _cachedIdleMilliseconds is { } cached
-                        ? cached >= _idleAfterMilliseconds
-                        : false; // cached unavailability → NOT idle (§5.4)
-
-                var idleMilliseconds = _source.TryGetIdleMilliseconds();
-                if (idleMilliseconds is null)
+                // §5.4: the toggle is authoritative — an unavailable idle source must
+                // NOT suppress work. Log once per episode, cache the unavailability
+                // for the TTL so a broken D-Bus can't spawn a subprocess per call.
+                if (!_unavailabilityLogged)
                 {
-                    // §5.4: the toggle is authoritative — an unavailable idle source must
-                    // NOT suppress ticks. Log once per episode, cache the unavailability
-                    // for the TTL so a broken D-Bus can't spawn a subprocess per call.
-                    if (!_unavailabilityLogged)
-                    {
-                        _unavailabilityLogged = true;
-                        _logger.LogWarning(
-                            "Idle detection unavailable (org.freedesktop.ScreenSaver activity time) — treating the user as NOT idle; the recording toggle remains authoritative (§5.4)");
-                    }
-                    _hasCachedResult = true;
-                    _cachedIdleMilliseconds = null;
-                    _cachedAt = now;
-                    return false;
+                    _unavailabilityLogged = true;
+                    _logger.LogWarning(
+                        "Idle detection unavailable (org.freedesktop.ScreenSaver activity time) — treating the user as NOT idle; the recording toggle remains authoritative (§5.4)");
                 }
-
-                _unavailabilityLogged = false; // recovered — re-arm the once-per-episode log
-                _hasCachedResult = true;
-                _cachedIdleMilliseconds = idleMilliseconds;
-                _cachedAt = now;
-                return idleMilliseconds >= _idleAfterMilliseconds;
             }
+            else
+            {
+                _unavailabilityLogged = false; // recovered — re-arm the once-per-episode log
+            }
+
+            _hasCachedResult = true;
+            _cachedIdleMilliseconds = idleMilliseconds;
+            _cachedAt = now;
+            return idleMilliseconds;
         }
     }
 }

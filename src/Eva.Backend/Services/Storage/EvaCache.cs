@@ -44,8 +44,16 @@ public sealed class EvaCache : IDisposable
     ///     the `templates` cache table is DROPPED on pre-existing databases (fresh
     ///     databases never get a CREATE for it anymore). The vault `templates/` folder
     ///     is user data and stays untouched on disk.
+    /// 10 = Wave 3a (CR 2026-12-25): the §6.1 interaction-based worklog model —
+    ///     `worklog_entries` gains `kind` (interaction/inactivity/idle-capture/manual/
+    ///     activity; legacy NULL rows read as "activity" at every read site — the
+    ///     tolerant default, NO vault rewrite), `jira_ticket` (the Tempo anchor, §6.1)
+    ///     and `capture_path` (the OUTSIDE-the-vault idle-capture PNG reference, §6.1
+    ///     5-day retention). `worklog_fts` is reshaped to index kind + jira_ticket:
+    ///     FTS5 cannot ALTER a virtual table, so the migration drops the old triggers
+    ///     + table and recreates them from the shared constants, then one 'rebuild'.
     /// </summary>
-    public const int SchemaVersion = 9;
+    public const int SchemaVersion = 10;
 
     public string ConnectionString { get; }
 
@@ -93,6 +101,17 @@ public sealed class EvaCache : IDisposable
         // gets both column sets before the schema script + triggers run.
         if (await TableExistsAsync(conn, "wiki_entries", ct))
             await EnsureWikiV5ColumnsAsync(conn, ct);
+
+        // v10 pre-pass (Wave 3a, §6.1): an EXISTING (pre-v10) worklog_entries table
+        // must gain kind/jira_ticket/capture_path BEFORE the shared schema script
+        // below creates the worklog FTS triggers — SQLite validates trigger column
+        // references (new.kind …) at CREATE TRIGGER time and would reject them
+        // otherwise (the same reason the v4/v5 wiki pre-passes exist). Fresh
+        // databases skip this (the table does not exist yet; SchemaStatements
+        // creates the full v10 shape in order). The v10 migration below re-runs the
+        // same idempotent helper.
+        if (await TableExistsAsync(conn, "worklog_entries", ct))
+            await EnsureWorklogV10ColumnsAsync(conn, ct);
 
         foreach (var statement in SchemaStatements)
         {
@@ -149,6 +168,27 @@ public sealed class EvaCache : IDisposable
                 await using var dropTemplates = conn.CreateCommand();
                 dropTemplates.CommandText = "DROP TABLE IF EXISTS templates;";
                 await dropTemplates.ExecuteNonQueryAsync(ct);
+            }
+
+            // v10 (Wave 3a, §6.1): the worklog entries table gains kind/jira_ticket/
+            // capture_path (additive columns — a pre-existing table keeps its rows;
+            // their NULL kind reads as "activity" everywhere, the tolerant legacy
+            // default). worklog_fts CANNOT be reshaped in place (FTS5 virtual tables
+            // have no ALTER): drop the old triggers + table, recreate them from the
+            // shared v10 constants (the same ones SchemaStatements uses for fresh
+            // databases) and re-derive the whole index with one 'rebuild' — the same
+            // pattern the v4→v5 wiki migration uses. Idempotent for fresh databases
+            // (the columns exist → ALTERs skip; the drop/recreate just re-runs).
+            if (current < 10)
+            {
+                await EnsureWorklogV10ColumnsAsync(conn, ct);
+
+                foreach (var statement in WorklogFtsReshapeStatements)
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = statement;
+                    await cmd.ExecuteNonQueryAsync(ct);
+                }
             }
 
             await using var set = conn.CreateCommand();
@@ -353,6 +393,31 @@ public sealed class EvaCache : IDisposable
             {
                 await using var add = conn.CreateCommand();
                 add.CommandText = $"ALTER TABLE wiki_entries ADD COLUMN {column} {definition};";
+                await add.ExecuteNonQueryAsync(ct);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds the v10 worklog_entries columns one by one, only when missing
+    /// (idempotent) — called from the InitializeAsync pre-pass (existing pre-v10
+    /// tables, BEFORE the FTS triggers are created) and from the v10 migration.
+    /// A pre-existing table keeps its rows; their NULL kind reads as "activity"
+    /// at every read site (the §6.1 tolerant default — no vault rewrite).
+    /// </summary>
+    private static async Task EnsureWorklogV10ColumnsAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        foreach (var (column, definition) in new[]
+                 {
+                     ("kind", "TEXT"),
+                     ("jira_ticket", "TEXT"),
+                     ("capture_path", "TEXT"),
+                 })
+        {
+            if (!await ColumnExistsAsync(conn, "worklog_entries", column, ct))
+            {
+                await using var add = conn.CreateCommand();
+                add.CommandText = $"ALTER TABLE worklog_entries ADD COLUMN {column} {definition};";
                 await add.ExecuteNonQueryAsync(ct);
             }
         }
@@ -619,6 +684,60 @@ public sealed class EvaCache : IDisposable
         SkillsTableSql,
     ];
 
+    // -- worklog FTS statements (v10, Wave 3a, §6.1) ---------------------------------------
+    //    Defined ONCE and referenced from both SchemaStatements (fresh databases) and
+    //    WorklogFtsReshapeStatements (the v10 migration on pre-existing databases —
+    //    FTS5 virtual tables cannot be ALTERed, so the migration drops the old table +
+    //    triggers and recreates them from these very constants, then rebuilds).
+
+    private const string WorklogFtsSql = """
+        CREATE VIRTUAL TABLE IF NOT EXISTS worklog_fts USING fts5(
+          project, task, notes, kind, jira_ticket, content=worklog_entries, content_rowid=rowid);
+        """;
+
+    private const string WorklogFtsAiSql = """
+        CREATE TRIGGER IF NOT EXISTS worklog_entries_ai AFTER INSERT ON worklog_entries BEGIN
+          INSERT INTO worklog_fts(rowid, project, task, notes, kind, jira_ticket)
+          VALUES (new.rowid, new.project, new.task, new.notes, new.kind, new.jira_ticket);
+        END;
+        """;
+
+    private const string WorklogFtsAdSql = """
+        CREATE TRIGGER IF NOT EXISTS worklog_entries_ad AFTER DELETE ON worklog_entries BEGIN
+          INSERT INTO worklog_fts(worklog_fts, rowid, project, task, notes, kind, jira_ticket)
+          VALUES ('delete', old.rowid, old.project, old.task, old.notes, old.kind, old.jira_ticket);
+        END;
+        """;
+
+    private const string WorklogFtsAuSql = """
+        CREATE TRIGGER IF NOT EXISTS worklog_entries_au AFTER UPDATE ON worklog_entries BEGIN
+          INSERT INTO worklog_fts(worklog_fts, rowid, project, task, notes, kind, jira_ticket)
+          VALUES ('delete', old.rowid, old.project, old.task, old.notes, old.kind, old.jira_ticket);
+          INSERT INTO worklog_fts(rowid, project, task, notes, kind, jira_ticket)
+          VALUES (new.rowid, new.project, new.task, new.notes, new.kind, new.jira_ticket);
+        END;
+        """;
+
+    /// <summary>
+    /// The v10 FTS reshape on a PRE-EXISTING database (v9 or older): the old
+    /// (project, task, notes) triggers + virtual table are dropped and recreated from
+    /// the v10 constants (kind + jira_ticket indexed), then one 'rebuild' re-derives
+    /// the whole index from the content table — the same pattern the v4→v5 wiki
+    /// migration uses. Idempotent (every step is IF [NOT] EXISTS / DROP IF EXISTS).
+    /// </summary>
+    public static IReadOnlyList<string> WorklogFtsReshapeStatements { get; } =
+    [
+        "DROP TRIGGER IF EXISTS worklog_entries_ai;",
+        "DROP TRIGGER IF EXISTS worklog_entries_ad;",
+        "DROP TRIGGER IF EXISTS worklog_entries_au;",
+        "DROP TABLE IF EXISTS worklog_fts;",
+        WorklogFtsSql,
+        WorklogFtsAiSql,
+        WorklogFtsAdSql,
+        WorklogFtsAuSql,
+        "INSERT INTO worklog_fts(worklog_fts) VALUES('rebuild');",
+    ];
+
     /// <summary>
     /// §6.7 "SQLite cache schema draft (v1)". Cache artifacts only — every row maps to a
     /// durable vault record id and can be regenerated from the vault.
@@ -631,6 +750,12 @@ public sealed class EvaCache : IDisposable
     public static IReadOnlyList<string> SchemaStatements { get; } =
     [
         // -- worklog ------------------------------------------------------------
+        //    v10 (Wave 3a, §6.1): kind/jira_ticket/capture_path joined the table —
+        //    kind defaults to "activity" at every READ site for legacy NULL rows (the
+        //    tolerant default; no vault rewrite). The FTS table indexes kind +
+        //    jira_ticket too (searching a ticket number or a kind is a legitimate
+        //    WorkLog-tab query); FTS5 has no ALTER, so the v10 migration reshapes an
+        //    existing table via WorklogFtsReshapeStatements (drop → recreate → rebuild).
         """
         CREATE TABLE IF NOT EXISTS worklog_entries (
           id TEXT PRIMARY KEY,
@@ -639,7 +764,8 @@ public sealed class EvaCache : IDisposable
           source TEXT NOT NULL,
           window_title TEXT, process_name TEXT,
           confidence REAL, notes TEXT,
-          exported_jira_id TEXT, exported_wiki_path TEXT
+          exported_jira_id TEXT, exported_wiki_path TEXT,
+          kind TEXT, jira_ticket TEXT, capture_path TEXT
         );
         """,
         // Range queries (GET /api/worklog) filter + sort on started_at — without the
@@ -647,30 +773,10 @@ public sealed class EvaCache : IDisposable
         """
         CREATE INDEX IF NOT EXISTS idx_worklog_entries_started_at ON worklog_entries(started_at);
         """,
-        """
-        CREATE VIRTUAL TABLE IF NOT EXISTS worklog_fts USING fts5(
-          project, task, notes, content=worklog_entries, content_rowid=rowid);
-        """,
-        """
-        CREATE TRIGGER IF NOT EXISTS worklog_entries_ai AFTER INSERT ON worklog_entries BEGIN
-          INSERT INTO worklog_fts(rowid, project, task, notes)
-          VALUES (new.rowid, new.project, new.task, new.notes);
-        END;
-        """,
-        """
-        CREATE TRIGGER IF NOT EXISTS worklog_entries_ad AFTER DELETE ON worklog_entries BEGIN
-          INSERT INTO worklog_fts(worklog_fts, rowid, project, task, notes)
-          VALUES ('delete', old.rowid, old.project, old.task, old.notes);
-        END;
-        """,
-        """
-        CREATE TRIGGER IF NOT EXISTS worklog_entries_au AFTER UPDATE ON worklog_entries BEGIN
-          INSERT INTO worklog_fts(worklog_fts, rowid, project, task, notes)
-          VALUES ('delete', old.rowid, old.project, old.task, old.notes);
-          INSERT INTO worklog_fts(rowid, project, task, notes)
-          VALUES (new.rowid, new.project, new.task, new.notes);
-        END;
-        """,
+        WorklogFtsSql,
+        WorklogFtsAiSql,
+        WorklogFtsAdSql,
+        WorklogFtsAuSql,
         """
         CREATE TABLE IF NOT EXISTS segments (
           id TEXT PRIMARY KEY,

@@ -603,7 +603,40 @@ body {
     font-weight: 600;
 }
 
+/* -- manual add form (§6.1 "Add to worklog", Wave 3a) ------------------------ */
+
+/* One collapsible row under the toolbar: text (flexes) + Jira ticket + actions. */
+.worklog-add {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.55rem 1rem;
+    background: var(--eva-panel);
+    border-bottom: 1px solid var(--eva-border);
+}
+
+.worklog-add-text {
+    flex: 1;
+    min-width: 16ch;
+}
+
+.worklog-add-jira {
+    flex: none;
+    width: 12ch;
+}
+
+.worklog-add-error {
+    flex-basis: 100%;
+    margin: 0;
+    color: #f0b8be;
+    font-size: 0.78rem;
+}
+
 /* -- recording chip (mirrors the widget's ⏺ indicator, §5.4) ---------------- */
+
+/* Audio→TODO indicator only (Wave 3b / QA MINOR-1): the screen-recording chip was
+   removed — the §5.4 toggle is retired and the worklog pipeline is always-on. */
 
 .worklog-rec {
     display: inline-flex;
@@ -731,6 +764,26 @@ body {
     font-size: 0.8rem;
     padding: 0.25rem 0.7rem;
     cursor: pointer;
+}
+
+/* "Show more" — long-session safety (Wave 3b): the timeline renders a capped window
+   of entries; this grows it one page at a time. */
+.worklog-show-more {
+    display: block;
+    margin: 0.6rem auto 0.2rem;
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    color: var(--eva-muted);
+    font: inherit;
+    font-size: 0.8rem;
+    padding: 0.35rem 0.9rem;
+    cursor: pointer;
+}
+
+.worklog-show-more:hover {
+    border-color: var(--eva-accent);
+    color: var(--eva-text);
 }
 
 .worklog-week-header {
@@ -928,6 +981,54 @@ body {
     color: #e0b568;
 }
 
+/* -- entry-kind badges (Wave 3b, §6.1): one tint per kind — the kind is the primary
+   classification of an interaction-based worklog row. All text colors ≥ 4.5:1 on the
+   tints (interaction 8.1:1, idle-capture 7.6:1, manual 7.9:1, activity 6.1:1,
+   inactivity uses the measured 6.98:1 muted on the row bg). */
+.worklog-badge.kind {
+    border: 1px solid;
+}
+
+.worklog-badge.kind-interaction {
+    background: #1e2c44;
+    border-color: #3d5f8f;
+    color: #a8c8f0;
+}
+
+.worklog-badge.kind-inactivity {
+    background: transparent;
+    border-color: #4a4f5c;
+    color: var(--eva-muted);
+}
+
+.worklog-badge.kind-idle-capture {
+    background: #1c332a;
+    border-color: #35654f;
+    color: #7fd4ae;
+}
+
+.worklog-badge.kind-manual {
+    background: #2a2745;
+    border-color: #6a5f9e;
+    color: #c3b8ff;
+}
+
+.worklog-badge.kind-activity {
+    background: #21242c;
+    border-color: var(--eva-border);
+    color: var(--eva-muted);
+}
+
+/* Compact Jira ticket chip (§6.1 — the Tempo worklog anchor): cyan tint, distinct
+   from the violet project badge; tabular figures keep keys scannable. */
+.worklog-badge.jira {
+    background: #173038;
+    border: 1px solid #2f6672;
+    color: #8fd4de;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.02em;
+}
+
 /* Labeled confidence chip (§5.5: confidence must be readable). #9AA3B2 on the row
    background #16181d = 6.98:1, on hover #21242c = 6.10:1, on active #2a3140 = 5.12:1
    — all ≥ 4.5:1 (WCAG AA). */
@@ -1103,6 +1204,19 @@ body {
     margin: 0;
     color: #f0b8be;
     font-size: 0.8rem;
+}
+
+/* Idle-capture honesty note (§6.1, Wave 3b): the PNG lives in the data dir OUTSIDE
+   the vault with a 5-day retention — a caption, not an image viewer. */
+.worklog-capture-note {
+    margin: 0;
+    color: var(--eva-muted);
+    font-size: 0.74rem;
+    line-height: 1.45;
+    background: #21242c;
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    padding: 0.4rem 0.55rem;
 }
 
 .worklog-detail-actions {

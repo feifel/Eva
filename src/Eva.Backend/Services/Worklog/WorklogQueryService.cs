@@ -38,8 +38,8 @@ public sealed class WorklogQueryService
 
     public Task<IReadOnlyList<WorklogEntryRow>> GetEntriesAsync(
         DateTimeOffset? from, DateTimeOffset? to, string? activity, string? project,
-        CancellationToken ct = default) =>
-        _repository.QueryAsync(from, to, activity, project, ct);
+        string? kind = null, CancellationToken ct = default) =>
+        _repository.QueryAsync(from, to, activity, project, kind, ct);
 
     public Task<IReadOnlyList<SegmentRow>> GetSegmentsAsync(
         DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct = default) =>
@@ -109,15 +109,17 @@ public sealed class WorklogQueryService
     {
         var sb = new StringBuilder();
         sb.Append('\uFEFF'); // UTF-8 BOM — Excel-on-Windows encoding hint (review m1)
-        sb.Append("id,started_at,ended_at,project,task,activity,source,window_title,process_name,confidence,notes\r\n");
+        sb.Append("id,started_at,ended_at,kind,project,task,activity,jira_ticket,source,window_title,process_name,confidence,notes\r\n");
         foreach (var entry in entries)
         {
             sb.Append(CsvField(entry.Id)).Append(',')
               .Append(CsvField(entry.StartedAt)).Append(',')
               .Append(CsvField(entry.EndedAt)).Append(',')
+              .Append(CsvField(entry.Kind)).Append(',')
               .Append(CsvField(entry.Project)).Append(',')
               .Append(CsvField(entry.Task)).Append(',')
               .Append(CsvField(entry.Activity)).Append(',')
+              .Append(CsvField(entry.JiraTicket)).Append(',')
               .Append(CsvField(entry.Source)).Append(',')
               .Append(CsvField(entry.WindowTitle)).Append(',')
               .Append(CsvField(entry.ProcessName)).Append(',')
@@ -150,16 +152,18 @@ public sealed class WorklogQueryService
                     sb.AppendLine();
                 sb.AppendLine($"## {day}");
                 sb.AppendLine();
-                sb.AppendLine("| Started | Ended | Project | Task | Activity | Source | Conf | Window | Process | Notes |");
-                sb.AppendLine("|---------|-------|---------|------|----------|--------|------|--------|---------|-------|");
+                sb.AppendLine("| Started | Ended | Kind | Project | Task | Activity | Jira | Source | Conf | Window | Process | Notes |");
+                sb.AppendLine("|---------|-------|------|---------|------|----------|------|--------|------|--------|---------|-------|");
                 currentDate = day;
             }
 
             sb.Append("| ").Append(MdCell(entry.StartedAt))
               .Append(" | ").Append(MdCell(entry.EndedAt))
+              .Append(" | ").Append(MdCell(entry.Kind))
               .Append(" | ").Append(MdCell(entry.Project))
               .Append(" | ").Append(MdCell(entry.Task))
               .Append(" | ").Append(MdCell(entry.Activity))
+              .Append(" | ").Append(MdCell(entry.JiraTicket))
               .Append(" | ").Append(MdCell(entry.Source))
               .Append(" | ").Append(MdCell(entry.Confidence?.ToString("0.##", CultureInfo.InvariantCulture)))
               .Append(" | ").Append(MdCell(entry.WindowTitle))

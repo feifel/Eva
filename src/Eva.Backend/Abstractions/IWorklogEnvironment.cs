@@ -30,11 +30,26 @@ public interface IForegroundWindowProvider
 /// remains the authoritative recording signal (§5.4) — this seam only gates ticks.
 /// The platform unit implements the real detector (GetLastInputInfo / XScreenSaver);
 /// the default fake reports "not idle" so the pipeline is testable without input hooks.
+///
+/// Wave 3a (CR 2026-12-25): <see cref="TryGetIdleMilliseconds"/> exposes the RAW idle
+/// reading so the §6.1 inactivity sampler can apply its OWN (lower) threshold
+/// (<c>Worklog:InactivityThresholdSeconds</c>, default 120 s) instead of the tick
+/// gate's threshold — the default implementation reports "unavailable" so a detector
+/// that only knows the boolean degrades honestly (no inactivity entries, no fakes).
 /// </summary>
 public interface IIdleDetector
 {
     /// <summary>True while no user input was detected for the idle threshold.</summary>
     bool IsIdle { get; }
+
+    /// <summary>
+    /// Milliseconds since the last user activity, or <c>null</c> when the source is
+    /// unavailable (no idle source, probe failed, session locked on platforms where
+    /// that is not measurable). Consumers must treat null as "unknown" — never as
+    /// idle, never as active (§6.1 honesty: degradations suppress work, they never
+    /// invent it).
+    /// </summary>
+    long? TryGetIdleMilliseconds() => null;
 }
 
 /// <summary>

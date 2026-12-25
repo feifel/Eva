@@ -24,6 +24,32 @@ public sealed record WorklogEntryRecord
     public const string SourceStage0 = "stage0";
     public const string SourceStage1 = "stage1";
 
+    // -- §6.1 entry kinds (Wave 3a, CR 2026-12-25 — interaction-based time tracking) ----
+    /// <summary>Every user interaction with Eva (§6.1: prompt sent, action approved,
+    /// todo/wiki/worklog edit, capture, settings change …).</summary>
+    public const string KindInteraction = "interaction";
+    /// <summary>A system-idle period (started_at → ended_at, §6.1).</summary>
+    public const string KindInactivity = "inactivity";
+    /// <summary>Active-at-OS but idle-in-app capture entry (§6.1, 10-minute rule).</summary>
+    public const string KindIdleCapture = "idle-capture";
+    /// <summary>User-written entry ("Add to worklog", §5.2).</summary>
+    public const string KindManual = "manual";
+    /// <summary>The always-on stage-0/stage-1 tick entries — the context backbone.
+    /// LEGACY entries (vault lines without a <c>kind</c>) read as this kind: the
+    /// tolerant parser defaults to it and no vault rewrite migrates old lines.</summary>
+    public const string KindActivity = "activity";
+
+    /// <summary>The complete §6.1 kind vocabulary (API validation + tolerant reads).</summary>
+    public static readonly IReadOnlyList<string> AllKinds =
+        [KindInteraction, KindInactivity, KindIdleCapture, KindManual, KindActivity];
+
+    /// <summary>Tolerant kind resolution: null/unknown → <see cref="KindActivity"/>
+    /// (legacy lines carry no kind — §6.1/§16: read-time default, no migration).</summary>
+    public static string NormalizeKind(string? kind) =>
+        kind is not null && AllKinds.Contains(kind, StringComparer.Ordinal)
+            ? kind
+            : KindActivity;
+
     public required string Id { get; init; }
     public required DateTimeOffset StartedAt { get; init; }
     public DateTimeOffset? EndedAt { get; set; }
@@ -35,6 +61,21 @@ public sealed record WorklogEntryRecord
     public string? ProcessName { get; set; }
     public double? Confidence { get; set; }
     public string? Notes { get; set; }
+
+    /// <summary>The §6.1 entry kind. Defaults to <see cref="KindActivity"/> so legacy
+    /// JSONL lines (no <c>kind</c> key) deserialize without a vault rewrite.</summary>
+    public string Kind { get; set; } = KindActivity;
+
+    /// <summary>Optional Jira ticket number (§6.1 — the Tempo worklog-submission anchor).
+    /// User-owned: trimmed, ≤ 32 characters (WorklogEntryPatchDto.MaxJiraTicketLength),
+    /// Jira-key shaped — the API rejects garbage with 400.</summary>
+    public string? JiraTicket { get; set; }
+
+    /// <summary>Relative path (under the Eva DATA directory, OUTSIDE the vault — never
+    /// committed to Git) of an idle-capture screenshot, §6.1 5-day retention. Null for
+    /// every entry except <see cref="KindIdleCapture"/> (and only when a capture
+    /// succeeded; degraded boxes file metadata-only entries).</summary>
+    public string? CapturePath { get; set; }
 
     /// <summary>The vault-relative path of this entry's daily JSONL file (UTC date).
     /// Computed — never serialized into the JSONL line.</summary>
@@ -55,7 +96,10 @@ public sealed record WorklogEntryRecord
         Confidence,
         Notes,
         ExportedJiraId: null,
-        ExportedWikiPath: null);
+        ExportedWikiPath: null,
+        Kind,
+        JiraTicket,
+        CapturePath);
 }
 
 /// <summary>

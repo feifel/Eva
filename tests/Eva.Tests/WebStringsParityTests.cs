@@ -209,6 +209,41 @@ public sealed class WebStringsParityTests
         }
     }
 
+    [Fact]
+    public void Strings_WorklogTabKeys_ExistInBothLanguages()
+    {
+        // The Wave-3b WorkLog-tab contract (§5.5 tab 4 / §6.1): kind facet, Jira
+        // ticket, manual add and the idle-capture note render these keys directly,
+        // so a missing key would surface as the raw key string in the UI (§10).
+        var en = EmbeddedSet("en");
+        var de = EmbeddedSet("de");
+
+        foreach (var key in new[]
+        {
+            "worklog.kind", "worklog.kindAny",
+            "worklog.kind.interaction", "worklog.kind.inactivity",
+            "worklog.kind.idleCapture", "worklog.kind.manual", "worklog.kind.activity",
+            "worklog.fieldJira", "worklog.jiraPlaceholder",
+            "worklog.addEntry", "worklog.addPlaceholder", "worklog.add",
+            "worklog.addFailed", "worklog.textRequired",
+            "worklog.captureNote", "worklog.showMore",
+            "worklog.recAudioOn", "worklog.recAudioTooltip",
+        })
+        {
+            Assert.True(en.ContainsKey(key), $"Strings-en.json is missing '{key}'");
+            Assert.True(de.ContainsKey(key), $"Strings-de.json is missing '{key}'");
+        }
+
+        // Wave 3b / QA MINOR-1: the screen-recording chip is gone — the §5.4 toggle
+        // is retired and the worklog pipeline is always-on, so a "Screen recording
+        // off" state must not be rendered (and its keys must not linger).
+        foreach (var key in new[] { "worklog.recOn", "worklog.recOff", "worklog.recTooltip" })
+        {
+            Assert.False(en.ContainsKey(key), $"Strings-en.json still carries dead key '{key}'");
+            Assert.False(de.ContainsKey(key), $"Strings-de.json still carries dead key '{key}'");
+        }
+    }
+
     private static Dictionary<string, string> EmbeddedSet(string language)
     {
         var assembly = typeof(WebStrings).Assembly;

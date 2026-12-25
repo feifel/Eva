@@ -112,8 +112,10 @@ public sealed class VaultCacheBuilder
                 cmd.Transaction = tx;
                 cmd.CommandText = """
                     INSERT OR REPLACE INTO worklog_entries(id, started_at, ended_at, project, task, activity,
-                        source, window_title, process_name, confidence, notes)
-                    VALUES ($id, $started, $ended, $project, $task, $activity, $source, $window, $process, $conf, $notes);
+                        source, window_title, process_name, confidence, notes,
+                        kind, jira_ticket, capture_path)
+                    VALUES ($id, $started, $ended, $project, $task, $activity, $source, $window, $process, $conf, $notes,
+                        $kind, $jiraTicket, $capturePath);
                     """;
                 cmd.Parameters.AddWithValue("$id", id);
                 cmd.Parameters.AddWithValue("$started", started);
@@ -129,6 +131,13 @@ public sealed class VaultCacheBuilder
                 else
                     cmd.Parameters.AddWithValue("$conf", DBNull.Value);
                 AddParam(cmd, "$notes", GetString(entry, "notes"));
+                // v10 (Wave 3a, §6.1): the tolerant kind read — legacy lines without a
+                // "kind" key rebuild as "activity" (the pre-Wave-3 tick entries), never
+                // as NULL, so the rebuilt cache and the tolerant JSONL reader agree.
+                AddParam(cmd, "$kind", Eva.Backend.Services.Worklog.WorklogEntryRecord.NormalizeKind(
+                    GetString(entry, "kind")));
+                AddParam(cmd, "$jiraTicket", GetString(entry, "jira_ticket", "jiraTicket"));
+                AddParam(cmd, "$capturePath", GetString(entry, "capture_path", "capturePath"));
                 await cmd.ExecuteNonQueryAsync(ct);
                 worklogEntries++;
             }

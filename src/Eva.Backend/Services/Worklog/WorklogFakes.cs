@@ -32,10 +32,19 @@ public sealed class FakeForegroundWindowProvider : IForegroundWindowProvider
 /// Idle gate fake (§13): reports "not idle" by default so ticks are never suppressed in
 /// tests/demos; tests flip <see cref="IsIdle"/> to exercise the gating. The platform
 /// unit implements the real detector later.
+///
+/// Wave 3a: <see cref="IdleMilliseconds"/> backs the raw §6.1 inactivity reading —
+/// null (default) = unavailable, so the inactivity sampler degrades honestly in every
+/// test that does not opt in; tests that exercise inactivity set it explicitly.
 /// </summary>
 public sealed class FakeIdleDetector : IIdleDetector
 {
     public bool IsIdle { get; set; }
+
+    /// <summary>Raw idle milliseconds for the §6.1 inactivity sampler (null = unavailable).</summary>
+    public long? IdleMilliseconds { get; set; }
+
+    public long? TryGetIdleMilliseconds() => IdleMilliseconds;
 }
 
 /// <summary>

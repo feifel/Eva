@@ -71,14 +71,18 @@ public sealed class WorklogVaultService
 
     // -- entries ----------------------------------------------------------------------
 
-    /// <summary>Appends a new entry line to its daily file, then mirrors it to the cache.</summary>
-    public async Task AppendEntryAsync(WorklogEntryRecord entry, CancellationToken ct = default)
+    /// <summary>Appends a new entry line to its daily file, then mirrors it to the cache.
+    /// <paramref name="commit"/> flags a BATCH BOUNDARY (shutdown, explicit sync): the
+    /// normal path commits nothing (§6.7 — the daily rollover/sync/shutdown flush commits
+    /// the tree), a boundary write commits immediately.</summary>
+    public async Task AppendEntryAsync(
+        WorklogEntryRecord entry, bool commit = false, CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct);
         try
         {
             var serialized = JsonSerializer.Serialize(entry, WorklogJson.Options);
-            await RewriteDailyFileAsync(entry.VaultRelativePath, lines => lines.Add(serialized), ct);
+            await RewriteDailyFileAsync(entry.VaultRelativePath, lines => lines.Add(serialized), commit, ct);
             await MirrorEntryAsync(entry, ct);
         }
         finally
@@ -106,7 +110,7 @@ public sealed class WorklogVaultService
                         "worklog entry {Id} not found in the daily file — appending (self-heal)", entry.Id);
                     lines.Add(serialized);
                 }
-            }, ct);
+            }, commit: false, ct);
             await MirrorEntryAsync(entry, ct);
         }
         finally
@@ -123,7 +127,7 @@ public sealed class WorklogVaultService
         try
         {
             var serialized = JsonSerializer.Serialize(segment, WorklogJson.Options);
-            await RewriteDailyFileAsync(segment.VaultRelativePath, lines => lines.Add(serialized), ct);
+            await RewriteDailyFileAsync(segment.VaultRelativePath, lines => lines.Add(serialized), commit: false, ct);
             await MirrorSegmentAsync(segment, ct);
         }
         finally
@@ -146,7 +150,7 @@ public sealed class WorklogVaultService
                         "segment {Id} not found in the daily file — appending (self-heal)", segment.Id);
                     lines.Add(serialized);
                 }
-            }, ct);
+            }, commit: false, ct);
             await MirrorSegmentAsync(segment, ct);
         }
         finally
@@ -236,7 +240,7 @@ public sealed class WorklogVaultService
     /// simulates a concurrent external writer (review m7's conflict-retry path).
     /// </summary>
     private async Task RewriteDailyFileAsync(
-        string relativePath, Action<List<string>> modify, CancellationToken ct)
+        string relativePath, Action<List<string>> modify, bool commit, CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
         {
@@ -247,10 +251,11 @@ public sealed class WorklogVaultService
                 await _beforeDurableWrite(_vault.Resolve(relativePath), ct);
 
             var content = lines.Count == 0 ? string.Empty : string.Join('\n', lines) + "\n";
-            // commit=false — the Git commit is deferred to a batch boundary (§6.7).
+            // commit=false — the Git commit is deferred to a batch boundary (§6.7);
+            // boundary writes (shutdown, explicit sync) commit immediately.
             var result = await _vault.WriteRecordAsync(
                 relativePath, content, "worklog: pending changes",
-                expectedHash: expectedHash, commit: false, ct: ct);
+                expectedHash: expectedHash, commit: commit, ct: ct);
 
             if (result.Status != VaultWriteStatus.Conflict)
                 return; // Written / Unchanged — the durable file holds our record.

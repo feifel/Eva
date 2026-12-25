@@ -281,7 +281,7 @@ public sealed class WorklogApiTests
 
         var body = await response.Content.ReadAsStringAsync();
         // UTF-8 BOM first (review m1 — Excel on Windows ignores charset=utf-8) …
-        Assert.StartsWith("\uFEFFid,started_at,ended_at,project,task,activity,source,window_title,process_name,confidence,notes\r\n", body);
+        Assert.StartsWith("\uFEFFid,started_at,ended_at,kind,project,task,activity,jira_ticket,source,window_title,process_name,confidence,notes\r\n", body);
         Assert.Contains("\"Eva, Inc.\"", body); // comma → quoted
         Assert.EndsWith("\r\n", body);
     }

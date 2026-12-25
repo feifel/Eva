@@ -2,6 +2,7 @@ using System.Text;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Storage.Vault;
+using Eva.Backend.Services.Worklog;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -84,6 +85,10 @@ public sealed class RequestPipelineService
     private readonly ILogger<RequestPipelineService> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    /// <summary>§6.1 Wave 3a: ReviewApp transitions (approve/reject/refine/retry)
+    /// are user interactions — each logs an `interaction` entry (optional test seam).</summary>
+    private readonly WorklogInteractionLogger? _interaction;
+
     /// <summary>
     /// In-process transition observers (Phase 10E-c seam — the SSE hub is client-facing
     /// only, so a transition had NO server-side consumer hook). Fired SYNCHRONOUSLY
@@ -101,7 +106,8 @@ public sealed class RequestPipelineService
         EvaEventHub events,
         RequestOptions? options = null,
         Func<DateTimeOffset>? clock = null,
-        ILogger<RequestPipelineService>? logger = null)
+        ILogger<RequestPipelineService>? logger = null,
+        WorklogInteractionLogger? interaction = null)
     {
         _store = store;
         _repository = repository;
@@ -109,6 +115,7 @@ public sealed class RequestPipelineService
         _options = options ?? new RequestOptions();
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _logger = logger ?? NullLogger<RequestPipelineService>.Instance;
+        _interaction = interaction;
     }
 
     /// <summary>Payload of the <c>request-updated</c> SSE event.</summary>
@@ -1326,6 +1333,16 @@ public sealed class RequestPipelineService
                 "request-updated observer failed for '{Kind}' {Id} — the transition is already committed",
                 kind, record.Id);
         }
+
+        // §6.1 Wave 3a: ReviewApp transitions are user interactions. The four kinds
+        // below are user-driven (approve / reject / refine / retry — the retry is a
+        // manual ReviewApp action too). Executor-driven kinds (created/proposed/
+        // completed/failed via the proposer/executor loops) are deliberately NOT
+        // logged as interactions — they are machine transitions, documented in the
+        // Wave-3a report. LogAsync never throws and never blocks (bounded queue).
+        if (_interaction is not null && kind is "approved" or "rejected" or "action_refined" or "retried")
+            _ = _interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                $"request {kind}: {record.TaskType} {record.Id}");
     }
 
     private static IReadOnlyList<string> NormalizeParticipants(IReadOnlyList<string>? participants)

@@ -164,6 +164,13 @@ public sealed class WorklogPipelineService : BackgroundService
         if (window?.IsOwn == true)
             return; // working in Eva itself is neither logged nor captured
 
+        // §6.1 (Wave 3a, lead-approved resolution): a non-Eva foreground window does NOT
+        // reset the idle-capture interaction clock — §6.1 defines idle-capture as
+        // "active at OS level but has not interacted with THE APP (Eva) for 10 minutes";
+        // working in another app IS the app-idle state the capture exists for. The clock
+        // is driven solely by genuine app interactions (WorklogInteractionLogger hooks +
+        // manual worklog adds).
+
         var title = window?.Title;
         var process = window?.ProcessName;
         if (window is not null)

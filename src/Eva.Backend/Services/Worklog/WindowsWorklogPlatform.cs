@@ -40,6 +40,14 @@ public sealed class WindowsIdleDetector : IIdleDetector
     public TimeSpan IdleAfter { get; }
 
     public bool IsIdle => _locked() || (_idleTime() is { } idle && idle >= IdleAfter);
+
+    /// <summary>
+    /// The RAW idle reading (Wave 3a §6.1 inactivity sampler): a session LOCK reports
+    /// "unknown" (null) — lock time is not user-input idle on every platform build and
+    /// the sampler must not invent a start; IsIdle still treats a lock as idle.
+    /// </summary>
+    public long? TryGetIdleMilliseconds() =>
+        _locked() ? null : _idleTime() is { } idle ? (long)idle.TotalMilliseconds : null;
 }
 
 /// <summary>

@@ -1,5 +1,6 @@
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Voice;
+using Eva.Backend.Services.Worklog;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Eva.Backend.Api;
@@ -29,13 +30,21 @@ public static class VoiceTodoEndpoints
         api.MapPost("/voice/system-audio", async (
             [FromBody] VoiceTodoListenRequestDto? dto,
             AudioTodoService audioTodo,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             if (dto?.Enabled is not { } include)
                 return Results.BadRequest(new { error = "'enabled' (true/false) is required" });
             try
             {
-                return Results.Json(ToDto(await audioTodo.SetIncludeSystemAudioAsync(include, ct)));
+                var result = await audioTodo.SetIncludeSystemAudioAsync(include, ct);
+
+                // §6.1 Wave 3a: a settings change is a user interaction.
+                if (interaction is not null)
+                    await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                        $"system-audio setting: {include}");
+
+                return Results.Json(ToDto(result));
             }
             catch (NotSupportedException ex)
             {

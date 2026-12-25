@@ -18,7 +18,7 @@ public sealed class WorklogQueryServiceTests
         string source = "stage0", double? confidence = 1.0, string? notes = null,
         string window = "Rider", string process = "rider") =>
         new(id, startedAt, endedAt, project, task, "coding", source, window, process,
-            confidence, notes, null, null);
+            confidence, notes, null, null, "activity", null, null);
 
     // -- span derivation -------------------------------------------------------------------
 
@@ -95,7 +95,7 @@ public sealed class WorklogQueryServiceTests
         // UTF-8 BOM first (review m1 — Excel on Windows ignores charset=utf-8) …
         Assert.StartsWith("\uFEFF", csv, StringComparison.Ordinal);
         var lines = csv.Split("\r\n");
-        Assert.Equal("id,started_at,ended_at,project,task,activity,source,window_title,process_name,confidence,notes", lines[0][1..]);
+        Assert.Equal("id,started_at,ended_at,kind,project,task,activity,jira_ticket,source,window_title,process_name,confidence,notes", lines[0][1..]);
         // Comma → quoted; embedded quotes doubled; newline inside a quoted field.
         Assert.Contains("\"Eva, Inc.\"", csv);
         Assert.Contains("\"say \"\"hello\"\"\nworld\"", csv);
@@ -108,7 +108,7 @@ public sealed class WorklogQueryServiceTests
     public void ToCsv_EmptyRange_HeaderOnly()
     {
         var csv = WorklogQueryService.ToCsv([]);
-        Assert.Equal("\uFEFFid,started_at,ended_at,project,task,activity,source,window_title,process_name,confidence,notes\r\n", csv);
+        Assert.Equal("\uFEFFid,started_at,ended_at,kind,project,task,activity,jira_ticket,source,window_title,process_name,confidence,notes\r\n", csv);
     }
 
     [Fact]
@@ -150,7 +150,7 @@ public sealed class WorklogQueryServiceTests
         Assert.Contains("# Work Log Export", md);
         Assert.Contains("## 2026-12-21", md);
         Assert.Contains("## 2026-12-22", md);
-        Assert.Contains("| Started | Ended | Project | Task | Activity | Source | Conf | Window | Process | Notes |", md);
+        Assert.Contains("| Started | Ended | Kind | Project | Task | Activity | Jira | Source | Conf | Window | Process | Notes |", md);
         Assert.Contains(@"a\|b", md); // pipe escaped inside the cell
         // The day-21 section holds two rows, day-22 one.
         var day21 = md[md.IndexOf("## 2026-12-21", StringComparison.Ordinal)..md.IndexOf("## 2026-12-22", StringComparison.Ordinal)];

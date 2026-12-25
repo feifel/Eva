@@ -125,8 +125,9 @@ public sealed class WikiCacheSchemaTests : IDisposable
         Assert.Equal(EvaCache.SchemaVersion, (long)(await version.ExecuteScalarAsync() ?? 0L));
         // 8 = Phase 10D-2a: requests.source_ref column (the sourceRef list filter).
         // 9 = Wave 2b: the templates table is dropped (template system removed, §5.3).
+        // 10 = Wave 3a: worklog_entries kind/jira_ticket/capture_path + FTS reshape (§6.1).
         // (7 was the Phase 10B request pipeline; the v8 ALTER adds the column + index.)
-        Assert.Equal(9, EvaCache.SchemaVersion);
+        Assert.Equal(10, EvaCache.SchemaVersion);
 
         // The migrated table works end-to-end: a fresh write is FTS-searchable immediately.
         var repo = new WikiRepository(cache);
@@ -260,10 +261,10 @@ public sealed class WikiCacheSchemaTests : IDisposable
             // The table (and its row) are gone …
             Assert.False(await TableExistsAsync(conn, "templates"));
 
-            // … and the version bumped to 9. Idempotent re-run.
+            // … and the version bumped to the current schema (10, Wave 3a). Idempotent re-run.
             await using var version = conn.CreateCommand();
             version.CommandText = "PRAGMA user_version;";
-            Assert.Equal(9L, (long)(await version.ExecuteScalarAsync() ?? 0L));
+            Assert.Equal(10L, (long)(await version.ExecuteScalarAsync() ?? 0L));
 
             await cache.InitializeAsync();
             Assert.False(await TableExistsAsync(conn, "templates"));

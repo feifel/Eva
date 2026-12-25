@@ -7,8 +7,12 @@ namespace Eva.Web.Services;
 
 /// <summary>
 /// One worklog entry (§5.5 tab 2). Eva-owned fields (source, confidence, timestamps,
-/// window/process) are read-only in the UI; project/task/activity/notes are the
-/// user-owned partition (§6.7) editable via PATCH.
+/// window/process, kind) are read-only in the UI; project/task/activity/notes and the
+/// optional Jira ticket are the user-owned partition (§6.7) editable via PATCH.
+/// Wave 3a (CR 2026-12-25): <c>kind</c> (§6.1 entry kind — legacy entries read as
+/// "activity"), <c>jiraTicket</c> (the optional Tempo anchor, §6.1) and
+/// <c>capturePath</c> (the OUTSIDE-the-vault idle-capture PNG reference, §6.1) joined
+/// the surface — mirrors of the Eva.Backend.Api records of the same names.
 /// </summary>
 public sealed record WorklogEntryDto(
     string Id,
@@ -21,7 +25,10 @@ public sealed record WorklogEntryDto(
     string? WindowTitle,
     string? ProcessName,
     double? Confidence,
-    string? Notes);
+    string? Notes,
+    string Kind,
+    string? JiraTicket,
+    string? CapturePath);
 
 /// <summary>A derived task span (§5.4: consecutive entries with the same project+task).</summary>
 public sealed record WorklogSpanDto(
@@ -55,12 +62,24 @@ public sealed record WorklogSegmentsDto(IReadOnlyList<WorklogSegmentDto> Segment
 /// PATCH /api/worklog/{id} — user review/edit. Only non-null fields change; everything
 /// else is preserved server-side. <c>activity</c> must be one of the seven §6.1 values.
 /// An empty string clears a field (null would keep the old value server-side).
+/// Wave 3a: <c>jiraTicket</c> — trimmed Jira-key shape, ≤ 32 chars (garbage → 400;
+/// empty/whitespace clears); <c>kind</c> is Eva-owned and NOT patchable.
 /// </summary>
 public sealed record WorklogEntryPatchDto(
     string? Project = null,
     string? Task = null,
     string? Activity = null,
-    string? Notes = null);
+    string? Notes = null,
+    string? JiraTicket = null);
+
+/// <summary>
+/// POST /api/worklog — manual entry (§6.1 "Add to worklog", Wave 3a): a user-written
+/// entry of kind <c>manual</c>. Text required (≤ 8 KB), jiraTicket optional with the
+/// same validation as the PATCH surface.
+/// </summary>
+public sealed record WorklogEntryCreateDto(
+    string Text,
+    string? JiraTicket = null);
 
 /// <summary>POST /api/worklog/sync — the batched vault-commit outcome (§6.7).</summary>
 public sealed record WorklogSyncDto(bool Committed, string? Commit);

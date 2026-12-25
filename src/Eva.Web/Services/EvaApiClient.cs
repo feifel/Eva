@@ -84,18 +84,22 @@ public sealed class EvaApiClient : IDisposable
         return result ?? [];
     }
 
-    // -- Worklog (§5.5 tab 2, Phase 4) ------------------------------------------------------
+    // -- Worklog (§5.5 tab 2, Phase 4; Wave 3a kinds/manual entry) ---------------------------
 
-    /// <summary>GET /api/worklog — day-grouped entries + derived task spans for a range.</summary>
+    /// <summary>GET /api/worklog — day-grouped entries + derived task spans for a range.
+    /// <paramref name="kind"/> is the §6.1 entry-kind facet (Wave 3a); null/empty =
+    /// unfiltered (the backend treats an empty param as absent too).</summary>
     public async Task<WorklogListDto> GetWorklogAsync(
         string? from,
         string? to,
         string? activity,
         string? project,
+        string? kind = null,
         CancellationToken ct = default)
     {
         var url = "/api/worklog?" + BuildQuery(
-            ("from", from), ("to", to), ("activity", activity), ("project", project));
+            ("from", from), ("to", to), ("activity", activity), ("project", project),
+            ("kind", kind));
         var result = await _rest.GetFromJsonAsync<WorklogListDto>(url, Json, ct);
         return result ?? new WorklogListDto([], []);
     }
@@ -122,6 +126,24 @@ public sealed class EvaApiClient : IDisposable
     {
         using var response = await _rest.PatchAsync(
             $"/api/worklog/{Uri.EscapeDataString(id)}", JsonContent.Create(patch, options: Json), ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var entry = await response.Content.ReadFromJsonAsync<WorklogEntryDto>(Json, ct);
+        return (entry, null);
+    }
+
+    /// <summary>POST /api/worklog — manual entry (§6.1 "Add to worklog", Wave 3a):
+    /// kind <c>manual</c>, text required, optional Jira ticket. Returns the created
+    /// entry, or the backend's error text (400 missing/oversized text / bad ticket).
+    /// The SSE <c>worklog-updated</c>("created") echo arrives for every open tab.</summary>
+    public async Task<(WorklogEntryDto? Entry, string? Error)> AddWorklogEntryAsync(
+        WorklogEntryCreateDto dto,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            "/api/worklog", JsonContent.Create(dto, options: Json), ct);
 
         if (!response.IsSuccessStatusCode)
             return (null, await ReadErrorAsync(response, ct));

@@ -206,9 +206,57 @@ try
         sp.GetRequiredService<WorklogVaultService>(),
         sp.GetRequiredService<EvaEventHub>(),
         sp.GetRequiredService<WorklogRepository>(),
-        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogSessionService>()));
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogSessionService>(),
+        interactionClock: sp.GetRequiredService<AppInteractionClock>()));
     builder.Services.AddSingleton<WorklogQueryService>(sp => new WorklogQueryService(
         sp.GetRequiredService<WorklogRepository>()));
+
+    // -- Wave 3a (CR 2026-12-25): interaction-based time tracking (§6.1) -------------------
+    //    AppInteractionClock — when the user last interacted with EVA itself (idle-capture
+    //    trigger); WorklogInteractionLogger — the fire-and-forget funnel for interaction
+    //    entries (bounded queue, never throws, batched commits per §6.7);
+    //    WorklogInactivityService — one `inactivity` entry per OS-idle period
+    //    (Worklog:InactivityThresholdSeconds, default 120 s); WorklogIdleCaptureService —
+    //    the 10-minute "active at OS / idle in app" screenshot rule with 5-day retention
+    //    OUTSIDE the vault (§6.1, §15 risk 15; kill switch worklog:idleCapture:enabled).
+    builder.Services.AddSingleton(sp => new AppInteractionClock());
+    builder.Services.AddSingleton(sp => new WorklogInteractionLogger(
+        sp.GetRequiredService<WorklogVaultService>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<IForegroundWindowProvider>(),
+        sp.GetRequiredService<WorklogOptions>(),
+        sp.GetRequiredService<AppInteractionClock>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogInteractionLogger>()));
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<WorklogInteractionLogger>());
+    builder.Services.AddHostedService(sp => new WorklogInactivityService(
+        sp.GetRequiredService<IIdleDetector>(),
+        sp.GetRequiredService<WorklogVaultService>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<WorklogOptions>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogInactivityService>()));
+    // Review NIT: a contrived misconfig that resolves the vault INSIDE the data dir
+    // would let idle-capture PNGs land under Git — file writes are disabled then
+    // (metadata-only entries keep flowing; the service logs the loud warning).
+    var vaultInsideDataDir = IsInsideDirectory(paths.VaultDir, paths.DataDir);
+    builder.Services.AddHostedService(sp => new WorklogIdleCaptureService(
+        sp.GetRequiredService<IIdleDetector>(),
+        sp.GetRequiredService<IScreenCaptureProvider>(),
+        sp.GetRequiredService<IVisionProvider>(),
+        sp.GetRequiredService<VisionOptions>(),
+        sp.GetRequiredService<IForegroundWindowProvider>(),
+        sp.GetRequiredService<AppInteractionClock>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<WorklogVaultService>(),
+        paths.DataDir,
+        sp.GetRequiredService<WorklogOptions>(),
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorklogIdleCaptureService>(),
+        allowCaptureFiles: !vaultInsideDataDir));
+
+    static bool IsInsideDirectory(string candidate, string parent)
+    {
+        var rel = Path.GetRelativePath(Path.GetFullPath(parent), Path.GetFullPath(candidate));
+        return !Path.IsPathRooted(rel) && !rel.StartsWith("..", StringComparison.Ordinal);
+    }
     // Wave 2b (CR 2026-12-25): the pipeline is interim ALWAYS-ON — no recording-toggle
     // gate, no EvaStateService dependency (the §5.4 toggle is retired; Wave 3 replaces
     // the interim behavior with the interaction/inactivity/idle-capture segment model).
@@ -364,7 +412,8 @@ try
         sp.GetRequiredService<RequestRepository>(),
         sp.GetRequiredService<EvaEventHub>(),
         sp.GetRequiredService<RequestOptions>(),
-        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestPipelineService>()));
+        logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestPipelineService>(),
+        interaction: sp.GetRequiredService<WorklogInteractionLogger>()));
 
     // -- Skills + Proposer (§6.10, Phase 10C) -----------------------------------------------------------
     //    Skill contracts live in the vault (skills/<Name>/Skill.md + Agents.md policy —

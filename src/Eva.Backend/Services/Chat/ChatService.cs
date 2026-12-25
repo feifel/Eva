@@ -8,6 +8,7 @@ using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Todos;
 using Eva.Backend.Services.Vision;
 using Eva.Backend.Services.Wiki;
+using Eva.Backend.Services.Worklog;
 
 namespace Eva.Backend.Services.Chat;
 
@@ -88,6 +89,10 @@ public sealed class ChatService
     private readonly TodoRepository? _todoRepository;
     private readonly ActionExecutionService? _actionExecution;
 
+    /// <summary>§6.1 Wave 3a: chat sends are user interactions — each one logs an
+    /// `interaction` entry (optional test seam; production DI always supplies it).</summary>
+    private readonly WorklogInteractionLogger? _interaction;
+
     // Wiki domain (Phase 6 Unit 1) — optional seams: chat-only tests build ChatService
     // without wiki infrastructure; production DI always supplies them.
     private readonly WikiService? _wiki;
@@ -104,7 +109,8 @@ public sealed class ChatService
         TodoRepository? todoRepository = null,
         ActionExecutionService? actionExecution = null,
         WikiService? wiki = null,
-        WikiDraftService? wikiDraft = null)
+        WikiDraftService? wikiDraft = null,
+        WorklogInteractionLogger? interaction = null)
     {
         _provider = provider;
         _store = store;
@@ -115,6 +121,7 @@ public sealed class ChatService
         _actionExecution = actionExecution;
         _wiki = wiki;
         _wikiDraft = wikiDraft;
+        _interaction = interaction;
     }
 
     public async IAsyncEnumerable<ChatStreamEvent> StreamTurnAsync(
@@ -133,6 +140,15 @@ public sealed class ChatService
         //    never serialized as bytes.
         await _store.AppendUserMessageAsync(
             conversation, turn.Text, BuildAttachmentJson(turn.Attachments), ct);
+
+        // 3a. §6.1 Wave 3a: a chat send is a user interaction — fire-and-forget
+        //     `interaction` entry (never throws, never blocks). Review m5: the
+        //     description is a TEXT-FREE short label — the prompt content stays in the
+        //     chat conversation (§6.1 allows only a short description here; the
+        //     conversation is the content's home, findable by timestamp).
+        if (_interaction is not null)
+            await _interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                "chat: sent a prompt");
 
         // 3b. Chat confirmation (§5.5: "ok, please do this") — intercepted BEFORE any
         //     LLM call: a plain-text turn matching a configured phrase executes the

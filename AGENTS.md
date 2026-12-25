@@ -42,6 +42,16 @@ yourself.
 5. **Report.** Short phase report: what changed, final QA verdict + test table, DoD status
    against SPECS.md §14, known remaining weaknesses. Then commit the phase.
 
+## User availability (learned 2026-12-25)
+
+- The user (Roman) is frequently away for HOURS and cannot attend or answer questions
+  in the meantime. **Never block on a question you expect no answer to** — do not use
+  interactive question prompts that stall the work.
+- When a decision is needed: pick the recommended/safe default, proceed, and record the
+  decision + rationale in the final report so the user can review it on return.
+- Only stop for input when the task is genuinely impossible without it AND no safe
+  default exists — otherwise finish autonomously and deliver a complete report.
+
 ## Delegation rules
 
 - Every subagent prompt must be self-contained: goal, relevant SPECS.md sections, files to

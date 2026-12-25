@@ -3,12 +3,14 @@
 @using System.Text.Json
 @inject NavigationManager NavigationManager
 
-@* §5.5 tab 2 — Work Log: timeline of work segments + breaks with entries nested under
-   their span, day/week grouping with sticky headers, review/edit (PATCH), filters,
+@* §5.5 tab 4 — Work Log (Wave 3b): timeline of §6.1 interaction-based entries with
+   kind badges, day/week grouping with sticky headers, kind/activity/project filters,
+   review/edit (PATCH incl. the Jira ticket), manual add (POST /api/worklog), Jira
+   chips, an idle-capture retention caption, a capped timeline with "show more",
    Markdown/CSV export, explicit vault sync and the §6.2 degraded-state banner.
    THIN CLIENT: every rendered value comes from the backend API; the only local state is
-   UI state (filters, selection, edit draft, toolbar messages). Live updates ride the
-   shared SSE stream (worklog-updated / recording-state) — no polling here. *@
+   UI state (filters, selection, edit draft, add form, toolbar messages). Live updates
+   ride the shared SSE stream (worklog-updated / recording-state) — no polling here. *@
 
 <div class="worklog-panel">
 
@@ -60,6 +62,19 @@
                 </select>
             </label>
 
+            @* §6.1 entry-kind facet (Wave 3b): the kind is the primary classification
+               of an interaction-based worklog — server-side filter (GET …&kind=). *@
+            <label class="worklog-field">
+                <span>@Strings.Get("worklog.kind")</span>
+                <select class="worklog-select" value="@_kindFilter" @onchange="OnKindFilterChanged">
+                    <option value="">@Strings.Get("worklog.kindAny")</option>
+                    @foreach (var kind in Kinds)
+                    {
+                        <option value="@kind">@KindLabel(kind)</option>
+                    }
+                </select>
+            </label>
+
             <div class="worklog-group-toggle" role="group" aria-label="@Strings.Get("worklog.group")">
                 <button type="button" class="@(_groupMode == "day" ? "active" : "")"
                         @onclick='() => SetGroupMode("day")'>@Strings.Get("worklog.groupDay")</button>
@@ -67,24 +82,21 @@
                         @onclick='() => SetGroupMode("week")'>@Strings.Get("worklog.groupWeek")</button>
             </div>
 
-            @* Recording state chip groups with the filters (ui-review P4-10): the right
-               side stays a tight action cluster (Sync / export) instead of a floating chip. *@
-            @if (_state is not null)
+            @* Audio→TODO indicator — the only recording chip left (QA MINOR-1): the
+               §5.4 screen-recording toggle is retired (Wave 2b) and the worklog
+               pipeline is always-on, so a "Screen recording off" chip next to it was
+               semantically stale. AudioRecording mirrors the Audio→TODO capture loop. *@
+            @if (_state is not null && _recAudio)
             {
-                <span class="worklog-rec @(_recScreen ? "on" : "off")" title="@Strings.Get("worklog.recTooltip")">
-                    <span class="worklog-rec-dot"></span>
-                    @(_recScreen ? Strings.Get("worklog.recOn") : Strings.Get("worklog.recOff"))
+                <span class="worklog-rec audio on" title="@Strings.Get("worklog.recAudioTooltip")">
+                    🎙 @Strings.Get("worklog.recAudioOn")
                 </span>
-                @if (_recAudio)
-                {
-                    <span class="worklog-rec audio on" title="@Strings.Get("worklog.recAudioTooltip")">
-                        🎙 @Strings.Get("worklog.recAudioOn")
-                    </span>
-                }
             }
         </div>
 
         <div class="worklog-actions">
+            <button type="button" class="worklog-btn" aria-expanded="@(_addOpen ? "true" : "false")"
+                    @onclick="ToggleAddForm">+ @Strings.Get("worklog.addEntry")</button>
             <button type="button" class="worklog-btn" disabled="@_syncPending"
                     @onclick="SyncAsync">⇪ @Strings.Get("worklog.sync")</button>
             @if (_syncMessage is not null)
@@ -96,6 +108,34 @@
             <a class="worklog-btn" href="@ExportUrl("csv")">@Strings.Get("worklog.exportCsv")</a>
         </div>
     </div>
+
+    @* Manual entry (§6.1 "Add to worklog", Wave 3a): a collapsible one-line form —
+       text (required, capped like the backend's 8 KB field limit) + optional Jira
+       ticket. POST /api/worklog → 201 kind `manual`; the SSE `worklog-updated` echo
+       refreshes the list (the local reload is idempotent belt-and-braces). *@
+    @if (_addOpen)
+    {
+        <div class="worklog-add">
+            <input class="worklog-input worklog-add-text" type="text" maxlength="8192"
+                   placeholder="@Strings.Get("worklog.addPlaceholder")"
+                   aria-label="@Strings.Get("worklog.addEntry")"
+                   value="@_addText" @oninput='e => _addText = e.Value?.ToString() ?? ""'
+                   @onkeydown="OnAddKeyDown" />
+            <input class="worklog-input worklog-add-jira" type="text" maxlength="32"
+                   placeholder="@Strings.Get("worklog.jiraPlaceholder")"
+                   aria-label="@Strings.Get("worklog.fieldJira")"
+                   value="@_addJira" @oninput='e => _addJira = e.Value?.ToString() ?? ""' />
+            <button type="button" class="worklog-btn primary" disabled="@_addPending"
+                    @onclick="AddEntryAsync">@Strings.Get("worklog.add")</button>
+            <button type="button" class="worklog-btn" @onclick="ToggleAddForm">
+                @Strings.Get("worklog.cancel")
+            </button>
+            @if (_addError is not null)
+            {
+                <p class="worklog-add-error" role="alert">@_addError</p>
+            }
+        </div>
+    }
 
     @if (_state?.Worklog is { CaptureAvailable: false } degraded)
     {
@@ -121,7 +161,7 @@
             {
                 <div class="worklog-error-block">
                     <p>@Strings.Get("chat.offline")</p>
-                    <button type="button" @onclick="ReloadAsync">@Strings.Get("worklog.retry")</button>
+                    <button type="button" @onclick="() => ReloadAsync()">@Strings.Get("worklog.retry")</button>
                 </div>
             }
             else if (_days.Count == 0)
@@ -137,7 +177,11 @@
             }
             else
             {
-                @foreach (var section in Sections)
+                @* Long-session safety (Wave 3b): the interaction-based pipeline can
+                   produce hundreds of entries per day — the timeline renders a capped
+                   window of entries (_visibleEntries) with a "show more" affordance
+                   instead of an unbounded DOM. ViewState is memoized per render pass. *@
+                @foreach (var section in ViewState.Sections)
                 {
                     if (_groupMode == "week")
                     {
@@ -185,6 +229,13 @@
                         </section>
                     }
                 }
+
+                @if (ViewState.HiddenCount > 0)
+                {
+                    <button type="button" class="worklog-show-more" @onclick="ShowMore">
+                        @string.Format(CultureInfo.InvariantCulture, Strings.Get("worklog.showMore"), ViewState.HiddenCount)
+                    </button>
+                }
             }
         </div>
 
@@ -210,13 +261,29 @@
             {
                 <dl class="worklog-detail-meta">
                     <div><dt>@Strings.Get("worklog.started")</dt><dd>@TimeRangeDisplay(_selected.StartedAt, _selected.EndedAt)</dd></div>
-                    <div><dt>@Strings.Get("worklog.source")</dt>
-                        <dd><span class="worklog-badge stage @StageToneClass(_selected)">@StageLabel(_selected.Source)</span></dd></div>
+                    <div><dt>@Strings.Get("worklog.kind")</dt>
+                        <dd><span class="worklog-badge kind kind-@_selected.Kind">@KindLabel(_selected.Kind)</span> @JiraChip(_selected)</dd></div>
+                        @* The stage badge describes the §6.1 capture pipeline (rule-engine
+                           stage 0 vs VLM stage 1) — only legacy stage-sourced entries have
+                           one; Wave-3 kinds carry their classification in the kind badge. *@
+                        @if (_selected.Source is "stage0" or "stage1")
+                        {
+                            <div><dt>@Strings.Get("worklog.source")</dt>
+                                <dd><span class="worklog-badge stage @StageToneClass(_selected)">@StageLabel(_selected.Source)</span></dd></div>
+                        }
                     <div><dt>@Strings.Get("worklog.confidence")</dt>
                         <dd>@(_selected.Confidence is null ? "—" : FormattableString.Invariant($"{_selected.Confidence.Value * 100:0.#}%"))</dd></div>
                     <div><dt>@Strings.Get("worklog.window")</dt><dd>@(_selected.WindowTitle ?? "—")</dd></div>
                     <div><dt>@Strings.Get("worklog.process")</dt><dd>@(_selected.ProcessName ?? "—")</dd></div>
                 </dl>
+
+                @* Idle-capture honesty note (§6.1): the PNG lives in the data dir
+                   OUTSIDE the vault with a 5-day retention — a caption, not a viewer
+                   (no image is fetched/rendered this wave). *@
+                @if (_selected.Kind == "idle-capture" && !string.IsNullOrEmpty(_selected.CapturePath))
+                {
+                    <p class="worklog-capture-note">📷 @Strings.Get("worklog.captureNote")</p>
+                }
 
                 <label class="worklog-field">
                     <span>@Strings.Get("worklog.fieldProject")</span>
@@ -237,6 +304,16 @@
                             <option value="@activity">@activity</option>
                         }
                     </select>
+                </label>
+                @* §6.1 Jira ticket (the Tempo anchor): trimmed Jira-key shape, ≤ 32
+                   chars (backend-validated — garbage → 400 shown below); clearing the
+                   input clears the field (empty string = explicit clear server-side). *@
+                <label class="worklog-field">
+                    <span>@Strings.Get("worklog.fieldJira")</span>
+                    <input class="worklog-input" type="text" maxlength="32"
+                           placeholder="@Strings.Get("worklog.jiraPlaceholder")"
+                           value="@_editJira"
+                           @oninput='e => _editJira = e.Value?.ToString() ?? ""' />
                 </label>
                 <label class="worklog-field">
                     <span>@Strings.Get("worklog.fieldNotes")</span>
@@ -268,13 +345,16 @@
 
     private const int EventReconnectMs = 2000;
 
+    /// <summary>Entries rendered before "show more" is needed (long-session safety —
+    /// the interaction-based pipeline can produce hundreds of entries per day).</summary>
+    private const int EntryPageSize = 150;
+
     private EvaApiClient? _api;
     private readonly CancellationTokenSource _disposeCts = new();
 
     private IReadOnlyList<WorklogDayGroupDto> _days = [];
     private IReadOnlyList<WorklogSegmentDto> _segments = [];
     private WebStateDto? _state;
-    private bool _recScreen;
     private bool _recAudio;
     private bool _loadFailed;
 
@@ -284,6 +364,7 @@
     private DateTime? _customTo;
     private string _activityFilter = "";
     private string _projectFilter = "";
+    private string _kindFilter = "";
     private string _groupMode = "day";
 
     private WorklogEntryDto? _selected;
@@ -291,15 +372,27 @@
     private string _editTask = "";
     private string _editActivity = "other";
     private string _editNotes = "";
+    private string _editJira = "";
     private string? _saveError;
     private bool _savePending;
+
+    // -- manual add (§6.1 "Add to worklog") ---------------------------------------------------
+    private bool _addOpen;
+    private string _addText = "";
+    private string _addJira = "";
+    private string? _addError;
+    private bool _addPending;
+
+    /// <summary>Rendered-entry budget for the timeline cap (reset on filter changes,
+    /// grown by "show more" — SSE reloads keep the current expansion).</summary>
+    private int _visibleEntries = EntryPageSize;
 
     private string? _syncMessage;
     private bool _syncPending;
     private static bool _stringsLoaded;
 
     private bool _hasAnyFilter =>
-        _activityFilter.Length > 0 || _projectFilter.Length > 0;
+        _activityFilter.Length > 0 || _projectFilter.Length > 0 || _kindFilter.Length > 0;
 
     /// <summary>Distinct project values across the loaded entries (dropdown source).</summary>
     private IEnumerable<string> ProjectOptions =>
@@ -327,25 +420,84 @@
     /// <summary>
     /// Day (or week) sections with segments + entries merged chronologically, entries
     /// nested under the work segment they fall into (§5.5: "entries nested under their
-    /// span"). Recomputed per render — the loaded range is small.
+    /// span"), capped at the rendered-entry budget (long-session safety) — returns the
+    /// visible sections plus how many entries are still hidden behind "show more".
+    /// Memoized per render pass (the loop AND the show-more button read it); every
+    /// input change — ReloadAsync / SetGroupMode / ShowMore — invalidates the cache.
     /// </summary>
-    private IReadOnlyList<Section> Sections
+    private (IReadOnlyList<Section> Sections, int HiddenCount)? _viewCache;
+
+    private (IReadOnlyList<Section> Sections, int HiddenCount) ViewState
     {
         get
         {
+            if (_viewCache is { } cached)
+                return cached;
+
             var days = _days.Select(BuildDay).ToList();
 
-            if (_groupMode == "day")
-                return [new Section("", days)];
+            IReadOnlyList<Section> sections = _groupMode == "day"
+                ? [new Section("", days)]
+                : days
+                    .GroupBy(d => WeekStart(d.Date), StringComparer.Ordinal)
+                    .OrderBy(g => g.Key, StringComparer.Ordinal)
+                    .Select(g => new Section(
+                        Strings.Get("worklog.weekOf") + " " + g.Key,
+                        g.ToList()))
+                    .ToList();
 
-            return days
-                .GroupBy(d => WeekStart(d.Date), StringComparer.Ordinal)
-                .OrderBy(g => g.Key, StringComparer.Ordinal)
-                .Select(g => new Section(
-                    Strings.Get("worklog.weekOf") + " " + g.Key,
-                    g.ToList()))
-                .ToList();
+            var total = sections.Sum(s => s.Days.Sum(d => d.Items.Sum(EntryCountOf)));
+            var result = total <= _visibleEntries
+                ? (sections, 0)
+                : (CapSections(sections, _visibleEntries), total - _visibleEntries);
+
+            _viewCache = result;
+            return result;
         }
+    }
+
+    private static int EntryCountOf(TimelineItem item) =>
+        item is SegmentBand band ? band.NestedEntries.Count : 1;
+
+    /// <summary>Renders sections/days until the entry budget runs out (bands without
+    /// nested entries never consume budget — the time structure stays honest).</summary>
+    private static IReadOnlyList<Section> CapSections(IReadOnlyList<Section> sections, int cap)
+    {
+        var visible = 0;
+        var result = new List<Section>();
+
+        foreach (var section in sections)
+        {
+            var days = new List<DayView>();
+            foreach (var day in section.Days)
+            {
+                var items = new List<TimelineItem>();
+                foreach (var item in day.Items)
+                {
+                    var cost = EntryCountOf(item);
+                    if (visible + cost > cap)
+                        break; // budget spent — this item and everything after is hidden
+
+                    items.Add(item);
+                    visible += cost;
+                }
+
+                if (items.Count > 0)
+                    days.Add(day with { Items = items });
+            }
+
+            if (days.Count > 0)
+                result.Add(section with { Days = days });
+        }
+
+        return result;
+    }
+
+    private void ShowMore()
+    {
+        _visibleEntries += EntryPageSize;
+        _viewCache = null;
+        StateHasChanged();
     }
 
     protected override async Task OnInitializedAsync()
@@ -373,17 +525,25 @@
 
     // -- data loading ----------------------------------------------------------------------
 
-    private async Task ReloadAsync()
+    /// <param name="resetPage">True when the user changed range/filters — the timeline
+    /// entry budget snaps back to the first page. SSE-driven reloads keep the current
+    /// expansion so a "show more" view is never collapsed under the user.</param>
+    private async Task ReloadAsync(bool resetPage = false)
     {
         if (_api is null)
             return;
 
+        if (resetPage)
+            _visibleEntries = EntryPageSize;
+
+        _viewCache = null; // the data (or the budget) changed — rebuild on next read
         var (from, to) = ComputeRange();
 
         try
         {
             var worklogTask = _api.GetWorklogAsync(
-                from, to, NullIfEmpty(_activityFilter), NullIfEmpty(_projectFilter), _disposeCts.Token);
+                from, to, NullIfEmpty(_activityFilter), NullIfEmpty(_projectFilter),
+                NullIfEmpty(_kindFilter), _disposeCts.Token);
             var segmentsTask = _api.GetSegmentsAsync(from, to, _disposeCts.Token);
             var stateTask = _api.GetStateAsync(_disposeCts.Token);
 
@@ -394,7 +554,6 @@
             if (stateTask.Result is { } state)
             {
                 _state = state; // unreachable backend keeps the last known chip/banner
-                _recScreen = state.Recording.ScreenRecording;
                 _recAudio = state.Recording.AudioRecording;
             }
             _loadFailed = false;
@@ -408,6 +567,8 @@
             _loadFailed = true; // keep the last rendered data; the error block owns the view
         }
 
+        // The data (or the load outcome) changed — never serve a cached view.
+        _viewCache = null;
         StateHasChanged();
     }
 
@@ -443,7 +604,7 @@
     private async Task OnRangePresetChanged(ChangeEventArgs e)
     {
         _rangePreset = e.Value?.ToString() ?? "7d";
-        await ReloadAsync();
+        await ReloadAsync(resetPage: true);
     }
 
     private async Task OnCustomDateChanged(ChangeEventArgs e, bool isFrom)
@@ -458,19 +619,25 @@
         else
             _customTo = parsed;
 
-        await ReloadAsync(); // datetime-local fires on commit — refresh immediately
+        await ReloadAsync(resetPage: true); // datetime-local fires on commit — refresh immediately
     }
 
     private async Task OnActivityFilterChanged(ChangeEventArgs e)
     {
         _activityFilter = e.Value?.ToString() ?? "";
-        await ReloadAsync();
+        await ReloadAsync(resetPage: true);
     }
 
     private async Task OnProjectFilterChanged(ChangeEventArgs e)
     {
         _projectFilter = e.Value?.ToString() ?? "";
-        await ReloadAsync();
+        await ReloadAsync(resetPage: true);
+    }
+
+    private async Task OnKindFilterChanged(ChangeEventArgs e)
+    {
+        _kindFilter = e.Value?.ToString() ?? "";
+        await ReloadAsync(resetPage: true);
     }
 
     private void SetGroupMode(string mode)
@@ -479,6 +646,7 @@
             return;
 
         _groupMode = mode;
+        _viewCache = null;
         StateHasChanged();
     }
 
@@ -536,6 +704,7 @@
         _editTask = entry.Task ?? "";
         _editActivity = string.IsNullOrEmpty(entry.Activity) ? "other" : entry.Activity;
         _editNotes = entry.Notes ?? "";
+        _editJira = entry.JiraTicket ?? "";
         _saveError = null;
         StateHasChanged();
     }
@@ -563,7 +732,10 @@
                     Project: _editProject.Trim(),
                     Task: _editTask.Trim(),
                     Activity: _editActivity,
-                    Notes: _editNotes),
+                    Notes: _editNotes,
+                    // §6.1 Jira ticket: always sent (never null — null = "keep old"),
+                    // "" clears, garbage 400s with the backend's message below.
+                    JiraTicket: _editJira.Trim()),
                 _disposeCts.Token);
 
             if (error is not null)
@@ -587,7 +759,102 @@
         }
     }
 
+    // -- manual add (§6.1 "Add to worklog", Wave 3a) ------------------------------------------
+
+    private void ToggleAddForm()
+    {
+        _addOpen = !_addOpen;
+        _addError = null;
+        StateHasChanged();
+    }
+
+    /// <summary>Enter in the text field submits (Shift+Enter stays a newline).</summary>
+    private async Task OnAddKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter" && !e.ShiftKey)
+            await AddEntryAsync();
+    }
+
+    private async Task AddEntryAsync()
+    {
+        if (_addPending || _api is null)
+            return;
+
+        var text = _addText.Trim();
+        if (text.Length == 0)
+        {
+            // Mirrors the backend's 400 ("text is required") — one fewer round-trip.
+            _addError = Strings.Get("worklog.textRequired");
+            StateHasChanged();
+            return;
+        }
+
+        _addPending = true;
+        _addError = null;
+        try
+        {
+            var (_, error) = await _api.AddWorklogEntryAsync(
+                new WorklogEntryCreateDto(text, _addJira.Trim()),
+                _disposeCts.Token);
+
+            if (error is not null)
+            {
+                _addError = error; // backend validation text (oversized / bad ticket shape)
+            }
+            else
+            {
+                _addText = "";
+                _addJira = "";
+                _addOpen = false;
+                await ReloadAsync(); // the SSE echo arrives too — reload is idempotent
+            }
+        }
+        catch (Exception)
+        {
+            _addError = Strings.Get("worklog.addFailed");
+        }
+        finally
+        {
+            _addPending = false;
+            StateHasChanged();
+        }
+    }
+
     // -- shared SSE event stream (no polling) ---------------------------------------------------
+
+    /// <summary>Trailing-debounce scheduler for worklog-updated bursts (review m4).</summary>
+    private CancellationTokenSource? _worklogReloadCts;
+    private const int WorklogReloadDebounceMs = 400;
+
+    private void ScheduleWorklogReload()
+    {
+        if (_disposeCts.IsCancellationRequested)
+            return;
+
+        _worklogReloadCts?.Cancel();
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        _worklogReloadCts = cts;
+        _ = DebouncedWorklogReloadAsync(cts);
+    }
+
+    private async Task DebouncedWorklogReloadAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(WorklogReloadDebounceMs, cts.Token);
+            await InvokeAsync(async () =>
+            {
+                await ReloadAsync();
+                StateHasChanged();
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
 
     private async Task EventLoopAsync()
     {
@@ -631,12 +898,17 @@
         {
             case "worklog-updated":
                 // created / extended / closed / edited — refresh respecting the filters.
-                await ReloadAsync();
+                // Trailing debounce: interaction entries arrive in bursts (every chat
+                // send files one), so reload at most once per WorklogReloadDebounceMs
+                // and always after the last event of a burst (review m4).
+                ScheduleWorklogReload();
                 break;
 
             case "recording-state":
-                // §5.4: keep the toolbar chip in sync with backend truth.
-                _recScreen = ReadBool(frame, "screenRecording");
+                // Audio→TODO indicator: keep the toolbar chip in sync with backend
+                // truth. (The screen-recording chip is gone — QA MINOR-1: the toggle
+                // is retired and the pipeline always-on, so there is no screen state
+                // to display; Wave 2b.)
                 _recAudio = ReadBool(frame, "audioRecording");
                 break;
         }
@@ -661,7 +933,9 @@
     /// <summary>One entry row (timeline item): clickable → detail/review panel.
     /// The row shows its own START time (the band above carries the full span — no
     /// duplicated "02:07–02:07", ui-review P4-8), the muted window/process context
-    /// line (§5.5, P4-5), a labeled confidence chip (P4-2) and a chevron affordance (P4-4).</summary>
+    /// line (§5.5, P4-5), its §6.1 KIND badge (Wave 3b), a labeled confidence chip
+    /// (P4-2), the optional Jira ticket chip and a chevron affordance (P4-4). The
+    /// stage badge stays reserved for legacy stage-sourced entries.</summary>
     private RenderFragment EntryRow(WorklogEntryDto entry, bool nested) => @<div class="worklog-entry @(nested ? "nested" : "") @(entry.Id == _selected?.Id ? "active" : "")"
          role="button" tabindex="0"
          title="@SpanTooltip(entry.StartedAt, entry.EndedAt)"
@@ -674,6 +948,7 @@
                 <span class="worklog-entry-context">@context</span>
             }
         </span>
+        <span class="worklog-badge kind kind-@entry.Kind" title="@KindLabel(entry.Kind)">@KindLabel(entry.Kind)</span>
         @if (!string.IsNullOrEmpty(entry.Project))
         {
             <span class="worklog-badge project">@entry.Project</span>
@@ -682,7 +957,14 @@
         {
             <span class="worklog-badge activity">@entry.Activity</span>
         }
-        <span class="worklog-badge stage @StageToneClass(entry)">@StageLabel(entry.Source)</span>
+        @if (entry.Source is "stage0" or "stage1")
+        {
+            <span class="worklog-badge stage @StageToneClass(entry)">@StageLabel(entry.Source)</span>
+        }
+        @if (!string.IsNullOrEmpty(entry.JiraTicket))
+        {
+            @JiraChip(entry)
+        }
         @if (entry.Confidence is not null)
         {
             <span class="worklog-conf" title="@Strings.Get("worklog.confidence")">@ConfidenceLabel(entry.Confidence.Value)</span>
@@ -691,6 +973,30 @@
             <path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
     </div>;
+
+    /// <summary>The five §6.1 entry kinds (the kind facet's option list — the backend
+    /// normalizes legacy/unknown kinds to "activity" at read time).</summary>
+    private static readonly string[] Kinds =
+        ["interaction", "inactivity", "idle-capture", "manual", "activity"];
+
+    /// <summary>Localized kind label; an unknown value renders as-is (honest data,
+    /// the backend's NormalizeKind makes that unreachable in practice).</summary>
+    private static string KindLabel(string kind) => kind switch
+    {
+        "interaction" => Strings.Get("worklog.kind.interaction"),
+        "inactivity" => Strings.Get("worklog.kind.inactivity"),
+        "idle-capture" => Strings.Get("worklog.kind.idleCapture"),
+        "manual" => Strings.Get("worklog.kind.manual"),
+        "activity" => Strings.Get("worklog.kind.activity"),
+        _ => kind,
+    };
+
+    /// <summary>Compact Jira ticket chip (§6.1 — the Tempo worklog anchor); renders
+    /// nothing when the entry carries no ticket.</summary>
+    private static RenderFragment? JiraChip(WorklogEntryDto entry) =>
+        string.IsNullOrEmpty(entry.JiraTicket)
+            ? null
+            : @<span class="worklog-badge jira" title="@Strings.Get("worklog.fieldJira")">@entry.JiraTicket</span>;
 
     private static string BandKindLabel(string kind) =>
         kind == "work" ? Strings.Get("worklog.bandWork") : Strings.Get("worklog.bandBreak");
@@ -857,6 +1163,8 @@
 
     public async ValueTask DisposeAsync()
     {
+        _worklogReloadCts?.Cancel();
+        _worklogReloadCts?.Dispose();
         _disposeCts.Cancel();
         _disposeCts.Dispose();
         _api?.Dispose();

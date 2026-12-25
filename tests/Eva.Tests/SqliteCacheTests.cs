@@ -111,7 +111,8 @@ public sealed class SqliteCacheTests : IDisposable
             Id: "w1", StartedAt: "2026-12-20T10:00:00Z", EndedAt: null,
             Project: "Eva", Task: "Refactoring der Datenbankpipeline", Activity: "coding",
             Source: "stage0", WindowTitle: "Rider", ProcessName: "rider",
-            Confidence: 0.9, Notes: null, ExportedJiraId: null, ExportedWikiPath: null));
+            Confidence: 0.9, Notes: null, ExportedJiraId: null, ExportedWikiPath: null,
+            Kind: "activity", JiraTicket: null, CapturePath: null));
 
         var hits = await repo.SearchAsync("Datenbankpipeline");
         Assert.Single(hits);

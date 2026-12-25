@@ -1,5 +1,6 @@
 using Eva.Backend.Services.Storage.Vault;
 using Eva.Backend.Services.Wiki;
+using Eva.Backend.Services.Worklog;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Eva.Backend.Api;
@@ -59,6 +60,7 @@ public static class WikiEndpoints
             string id,
             [FromBody] WikiApproveDto? dto,
             WikiService wiki,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             WikiEntry entry;
@@ -85,6 +87,11 @@ public static class WikiEndpoints
                 return Results.Json(new { error = ex.Message },
                     statusCode: StatusCodes.Status409Conflict);
             }
+
+            // §6.1 Wave 3a: approving an inbox proposal is a user interaction.
+            if (interaction is not null)
+                await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                    $"wiki approve: {entry.Title}");
 
             return Results.Json(ToDto(entry));
         });
@@ -142,6 +149,7 @@ public static class WikiEndpoints
         api.MapPost("/wiki", async (
             [FromBody] WikiCreateDto dto,
             WikiService wiki,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             WikiSource source;
@@ -172,6 +180,11 @@ public static class WikiEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            // §6.1 Wave 3a: creating a wiki entry is a user interaction.
+            if (interaction is not null)
+                await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                    $"wiki create: {entry.Title}");
+
             return Results.Created($"/api/wiki/{entry.Id}", ToDto(entry));
         });
 
@@ -179,6 +192,7 @@ public static class WikiEndpoints
             string id,
             [FromBody] WikiPatchDto dto,
             WikiService wiki,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             WikiEntry? entry;
@@ -205,20 +219,33 @@ public static class WikiEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
-            return entry is null
-                ? Results.NotFound(new { error = $"wiki entry '{id}' not found" })
-                : Results.Json(ToDto(entry));
+            if (entry is null)
+                return Results.NotFound(new { error = $"wiki entry '{id}' not found" });
+
+            // §6.1 Wave 3a: editing a wiki entry is a user interaction.
+            if (interaction is not null)
+                await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                    $"wiki edit: {id}");
+
+            return Results.Json(ToDto(entry));
         });
 
         api.MapDelete("/wiki/{id}", async (
             string id,
             WikiService wiki,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             var deleted = await wiki.DeleteAsync(id, ct);
-            return deleted
-                ? Results.NoContent()
-                : Results.NotFound(new { error = $"wiki entry '{id}' not found" });
+            if (!deleted)
+                return Results.NotFound(new { error = $"wiki entry '{id}' not found" });
+
+            // §6.1 Wave 3a: deleting a wiki entry is a user interaction.
+            if (interaction is not null)
+                await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                    $"wiki delete: {id}");
+
+            return Results.NoContent();
         });
 
         // -- chat-context toggle (§5.5: "entries can be toggled as chat context") --------------

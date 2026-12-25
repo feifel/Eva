@@ -2,6 +2,7 @@ using System.Text;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Attachments;
 using Eva.Backend.Services.Capture;
+using Eva.Backend.Services.Worklog;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Eva.Backend.Api;
@@ -80,11 +81,18 @@ public static class AttachmentEndpoints
 
         app.MapPost("/api/recordings/stop", async (
             RecordingService recordings,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             try
             {
                 var item = await recordings.StopAsync(ct).ConfigureAwait(false);
+
+                // §6.1 Wave 3a: stopping a recording is a user interaction.
+                if (interaction is not null)
+                    await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                        "recording stopped");
+
                 return Results.Json(item.ToDto(), statusCode: StatusCodes.Status201Created);
             }
             catch (Exception ex)
@@ -112,6 +120,7 @@ public static class AttachmentEndpoints
             CaptureOptions options,
             AttachmentStore store,
             ILoggerFactory loggers,
+            WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
         {
             try
@@ -120,6 +129,12 @@ public static class AttachmentEndpoints
                 loggers.CreateLogger("Eva.Capture").LogInformation(
                     "Screenshot attachment filed ({Width}x{Height}, RAM only)", shot.Width, shot.Height);
                 var item = store.Add(AttachmentKind.Image, shot.PngBytes, AttachmentSource.Screenshot);
+
+                // §6.1 Wave 3a: attaching a screenshot is a user interaction.
+                if (interaction is not null)
+                    await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                        "screenshot attachment filed");
+
                 return Results.Json(new ScreenshotAttachmentDto(
                         item.Id, "image", item.CreatedAt, item.SizeBytes, "screenshot",
                         shot.Width, shot.Height),
