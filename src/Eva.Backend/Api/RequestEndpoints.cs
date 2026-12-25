@@ -1,3 +1,4 @@
+using Eva.Backend.Services.Counters;
 using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.Storage;
 using Microsoft.AspNetCore.Mvc;
@@ -47,6 +48,15 @@ public static class RequestEndpoints
                 return Results.BadRequest(new { error = ex.Message });
             }
         });
+
+        // -- per-task-type backlog counts (§5.6 policy, Wave 4-prep) ------------------------------------
+        //    { "<TaskType>": <01-Requests pointer count> } — the SAME source the mail/teams
+        //    counter tiles use (top-level *.ptr, _failed/ excluded, missing folder = 0).
+        //    Additive convenience for the widget icon row; the list endpoint stays the
+        //    source of truth for individual requests. Pure read — the backlog loop's
+        //    kill-switch never affects it.
+        api.MapGet("/requests/counts", ([FromServices] RequestBacklogCounterService counters) =>
+            Results.Json(counters.CountAllBacklog()));
 
         // -- detail (state + actions + log) -------------------------------------------------------------
         //    The route carries the task type: request ids are unique per task type per

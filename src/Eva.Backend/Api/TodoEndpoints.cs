@@ -69,6 +69,7 @@ public static class TodoEndpoints
             [FromBody] TodoCreateDto dto,
             ITodoService todos,
             TodoProposalService proposals,
+            Eva.Backend.Services.Attachments.AttachmentStore attachmentList,
             ILoggerFactory loggerFactory,
             WorklogInteractionLogger? interaction,
             CancellationToken ct) =>
@@ -80,6 +81,39 @@ public static class TodoEndpoints
                     dto.Attachment.Kind, dto.Attachment.MimeType,
                     dto.Attachment.SizeBytes, dto.Attachment.Name);
 
+            // Wave 4-prep (§5.2 "Add to Todo list"): RAM attachment-list ids resolve
+            // BEFORE the todo exists — text rides into the body (user text, durable),
+            // images persist with the todo (the TodoFollowUp request's data folder —
+            // the explicit user-attached exception to §6.1), audio is rejected until a
+            // transcription flow exists. Unknown/blank ids → honest 400 (never skipped).
+            var body = dto.Body;
+            var images = new List<TodoImageAttachment>();
+            var consumedAttachmentIds = new List<string>();
+            foreach (var attachmentId in dto.AttachmentIds ?? [])
+            {
+                if (!AttachmentResolution.TryResolve(
+                        attachmentList, attachmentId, out var resolved, out var resolveError))
+                    return Results.BadRequest(new { error = resolveError });
+
+                consumedAttachmentIds.Add(attachmentId);
+                if (resolved.Kind == "text")
+                {
+                    body = string.IsNullOrWhiteSpace(body)
+                        ? "Attached text:\n" + resolved.Text
+                        : body + "\n\nAttached text:\n" + resolved.Text;
+                }
+                else
+                {
+                    images.Add(new TodoImageAttachment("screenshot.png", resolved.ImageBytes!));
+                }
+            }
+
+            // A screenshot persists with the todo — its METADATA rides the todo record
+            // (the Phase-2 metadata-only discipline); the BYTES persist with the
+            // TodoFollowUp request (below). Only the first image when several ride.
+            if (attachment is null && images.Count > 0)
+                attachment = new TodoAttachment("image", "image/png", images[0].Content.Length, images[0].OriginalName);
+
             TodoRecord record;
             try
             {
@@ -87,7 +121,7 @@ public static class TodoEndpoints
                     source = TodoVocabulary.ParseSource(dto.Source);
 
                 record = await todos.CreateAsync(new TodoCreateInput(
-                    dto.Title, dto.Body, source, dto.Project, dto.Due, attachment), ct);
+                    dto.Title, body, source, dto.Project, dto.Due, attachment), ct);
             }
             catch (ArgumentException ex)
             {
@@ -107,7 +141,9 @@ public static class TodoEndpoints
             // 201 body carries them once attached).
             try
             {
-                await proposals.EnsureProposalsAsync(record.Id, ct);
+                // Wave 4-prep: image attachments persist into the TodoFollowUp request's
+                // data folder as part of the proposal guarantee (best effort inside).
+                await proposals.EnsureProposalsAsync(record.Id, images, ct);
                 record = await todos.GetAsync(record.Id, ct) ?? record;
             }
             catch (OperationCanceledException)
@@ -124,6 +160,12 @@ public static class TodoEndpoints
             if (interaction is not null)
                 await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
                     $"todo quick-add: {record.Title}");
+
+            // §5.2 post-action drop: everything resolved above is now durable (text in
+            // the todo body, images in the request data folder) — drop the RAM items
+            // (drop-on-attempt, the same decision as the chat path).
+            foreach (var consumedId in consumedAttachmentIds)
+                attachmentList.Remove(consumedId);
 
             return Results.Created($"/api/todos/{record.Id}", ToDto(record));
         });

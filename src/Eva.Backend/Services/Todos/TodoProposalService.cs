@@ -4,10 +4,20 @@ using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.Storage;
+using Eva.Backend.Services.Storage.Vault;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Eva.Backend.Services.Todos;
+
+/// <summary>
+/// One image to persist with a todo's TodoFollowUp request (Wave 4-prep, §5.2 "Add to
+/// Todo list persists the screenshot"): the display name + the RAM bytes of an
+/// attachment-list image. The persistence (request data folder, sanitized names, size
+/// cap) is the explicit user-attached exception to §6.1's RAM-only rule — the same
+/// exception template-8 carried.
+/// </summary>
+public sealed record TodoImageAttachment(string OriginalName, byte[] Content);
 
 /// <summary>
 /// Proposal generation (§5.5: "every todo shows at least one AI-proposed next
@@ -74,7 +84,8 @@ public sealed class TodoProposalService
         RequestPipelineService requests,
         RequestRepository requestRepository,
         ILogger<TodoProposalService>? logger = null,
-        M365Options? m365 = null)
+        M365Options? m365 = null,
+        VaultStore? vault = null)
     {
         _m365 = m365 ?? new M365Options();
         _provider = provider;
@@ -82,9 +93,15 @@ public sealed class TodoProposalService
         _requests = requests;
         _requestRepository = requestRepository;
         _logger = logger ?? NullLogger<TodoProposalService>.Instance;
+        _vault = vault;
     }
 
     private readonly M365Options _m365;
+
+    /// <summary>The vault — image persistence (Wave 4-prep), the SAME raw VaultStore
+    /// the collector injects for its inbound attachment writes. Null in chat-only
+    /// test rigs; production DI always supplies it.</summary>
+    private readonly VaultStore? _vault;
 
     /// <summary>
     /// Model output for draft actions: dropped unless the feature is on, and recipients
@@ -133,7 +150,23 @@ public sealed class TodoProposalService
     /// Idempotent: an existing <c>TodoFollowUp</c> request (ANY status, sourceRef
     /// lookup) OR a legacy pending action short-circuits.
     /// </summary>
-    public async Task<int> EnsureProposalsAsync(string todoId, CancellationToken ct = default)
+    public Task<int> EnsureProposalsAsync(string todoId, CancellationToken ct = default) =>
+        EnsureProposalsAsync(todoId, null, ct);
+
+    /// <summary>
+    /// Wave 4-prep overload (§5.2 "Add to Todo list"): carries the todo's image
+    /// attachments — after the TodoFollowUp request is born-proposed they are
+    /// persisted into its data folder (sanitized names, §6.10 size cap, ONE batched
+    /// commit, references in <c>request.md</c>) and the <c>todo.create</c> action
+    /// payloads (when the proposal pass offers one) gain an <c>attachments</c> key
+    /// pointing at the persisted files. Everything is BEST-EFFORT: a failed
+    /// persistence is logged, never fails the quick-add (the todo + its proposals
+    /// are already durable).
+    /// </summary>
+    public async Task<int> EnsureProposalsAsync(
+        string todoId,
+        IReadOnlyList<TodoImageAttachment>? images,
+        CancellationToken ct)
     {
         var todo = await _todos.GetAsync(todoId, ct);
         if (todo is null)
@@ -188,6 +221,10 @@ public sealed class TodoProposalService
             _logger.LogInformation(
                 "todo {Id}: TodoFollowUp request {RequestId} proposed ({Actions} actions)",
                 todoId, record.Id, proposeActions.Count);
+
+            if (images is { Count: > 0 })
+                await PersistImagesAsync(record, images, proposeActions, ct);
+
             return proposeActions.Count;
         }
         catch (OperationCanceledException)
@@ -198,6 +235,111 @@ public sealed class TodoProposalService
         {
             _logger.LogWarning(ex, "could not create the TodoFollowUp request for todo {Id}", todoId);
             return 0;
+        }
+    }
+
+    /// <summary>
+    /// Persists the todo's image attachments into its TodoFollowUp request's data
+    /// folder (Wave 4-prep, §6.10 "Attachments"): the OUTBOUND writer
+    /// (<see cref="RequestAttachments.WriteOutboundAsync"/> — sanitized + collision-free
+    /// names, never overwrite, the per-task-type size cap → placeholder note), relative
+    /// references in <c>request.md</c> (self-contained folder) and ONE Git commit for
+    /// the whole request ("requests: todo attachments for &lt;id&gt;" — never per file),
+    /// the SAME discipline as the collector's inbound path. Runs strictly AFTER the
+    /// create transaction returned (its gate is closed — no deadlock).
+    ///
+    /// The <c>todo.create</c> actions among the proposals carry the references (an
+    /// <c>attachments</c> payload key, comma-joined relative paths — other handlers
+    /// ignore unknown payload keys); the rewrite goes through the pipeline's refine
+    /// seam (gated, committed, audited). Best-effort throughout: a failure is logged
+    /// and never escapes (the request + proposals are already durable).
+    /// </summary>
+    private async Task PersistImagesAsync(
+        RequestRecord record,
+        IReadOnlyList<TodoImageAttachment> images,
+        IReadOnlyList<ProposeActionInput> actions,
+        CancellationToken ct)
+    {
+        if (_vault is null)
+        {
+            _logger.LogWarning(
+                "todo {TodoId}: no request vault wired — the {Count} image attachment(s) of " +
+                "TodoFollowUp request {RequestId} are NOT persisted",
+                record.Subject, images.Count, record.Id);
+            return;
+        }
+
+        // TodoFollowUp has no collector config of its own — the §6.10 default cap
+        // (25 MB) applies; a config-driven cap can follow when the type gets one.
+        var maxAttachmentMb = RequestAttachments.DefaultMaxAttachmentMb;
+        var results = new List<AttachmentWriteResult>();
+        foreach (var image in images)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                results.Add(await RequestAttachments.WriteOutboundAsync(
+                    _vault, record.DataPath, image.OriginalName, image.Content,
+                    maxAttachmentMb, ct));
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "todo {TodoId}: image attachment '{Name}' ({Bytes} bytes) could not be " +
+                    "written into {TaskType}/{RequestId} — the todo keeps its proposals without it",
+                    record.Subject, RequestAttachments.SanitizeName(image.OriginalName),
+                    image.Content.Length, record.TaskType, record.Id);
+            }
+        }
+
+        if (results.Count == 0)
+            return;
+
+        if (!await RequestAttachments.AppendReferencesAsync(_vault, record.DataPath, results, ct))
+            _logger.LogWarning(
+                "todo {TodoId}: could not reference the attachments in {TaskType}/{RequestId}'s " +
+                "request.md (external change?) — the files are on disk",
+                record.Subject, record.TaskType, record.Id);
+
+        try
+        {
+            await _vault.CommitPendingAsync($"requests: todo attachments for {record.Id}", ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "todo {TodoId}: could not commit the attachments of {TaskType}/{RequestId} — " +
+                "the startup flush will", record.Subject, record.TaskType, record.Id);
+        }
+
+        // The todo.create actions carry the references (best effort — one refine per
+        // such action; the pipeline seam validates, commits and audits the rewrite).
+        // The CURRENT payload is the one the proposal pass built (actions[i].Payload)
+        // — no re-read needed: nothing else touched the file between creation and here.
+        var references = string.Join(", ", results.Select(r => r.Reference));
+        for (var i = 0; i < actions.Count; i++)
+        {
+            if (!actions[i].Skill.Equals(ActionHandlerIds.TodoCreate, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            try
+            {
+                var actionId = RequestActionFile.BuildId(i + 1);
+                var line = RequestActionPayload.Line("attachments", references);
+                var payload = actions[i].Payload;
+                await _requests.RefineActionAsync(
+                    record.TaskType, record.Id, actionId,
+                    summary: null,
+                    payload: string.IsNullOrWhiteSpace(payload) ? line : payload + "\n" + line,
+                    ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "todo {TodoId}: could not attach the reference to a todo.create action of " +
+                    "{TaskType}/{RequestId} — request.md still references the files",
+                    record.Subject, record.TaskType, record.Id);
+            }
         }
     }
 

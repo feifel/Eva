@@ -127,6 +127,13 @@ try
             sp.GetRequiredService<GitHubAuthService>(),
             sp.GetRequiredService<ICopilotRuntime>())));
 
+    // ▾ "Refine the prompt text with AI" (§5.2, Wave 4-prep) — bounded 15 s leg with
+    // the honest fallback (original text + note); MockProvider parity via marker
+    // dispatch (§13), so tests/demos run it without a model.
+    builder.Services.AddSingleton(sp => new PromptRefineService(
+        sp.GetRequiredService<ILlmProvider>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<PromptRefineService>()));
+
     // Microsoft 365 (§6.4): off by default; MSAL and Graph are only touched once enabled.
     builder.Services.AddSingleton(sp => M365Options.Bind(sp.GetRequiredService<IConfiguration>()));
     builder.Services.AddSingleton<IM365Auth>(sp =>
@@ -313,7 +320,10 @@ try
         sp.GetRequiredService<RequestPipelineService>(),
         sp.GetRequiredService<RequestRepository>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoProposalService>(),
-        sp.GetRequiredService<M365Options>()));
+        sp.GetRequiredService<M365Options>(),
+        // Wave 4-prep (§5.2 "Add to Todo list"): image attachments persist into the
+        // TodoFollowUp request's data folder via the outbound writer seam.
+        sp.GetRequiredService<VaultStore>()));
 
     builder.Services.AddSingleton<IActionHandler>(sp => new TodoCreateActionHandler(
         sp.GetRequiredService<ITodoService>(),
@@ -762,13 +772,16 @@ try
     //    derived from the vault, cached in SQLite for the widget strip. Triggers:
     //    startup + EVERY request-updated transition (event-driven, single-flight) + a
     //    ~60 s safety-net tick. Kill-switch: requests:backlogLoop:enabled=false.
-    builder.Services.AddHostedService(sp => new RequestBacklogCounterService(
+    //    Registered as a CONCRETE singleton (Wave 4-prep: GET /api/requests/counts
+    //    injects it) — AddHostedService(factory) alone only registers IHostedService.
+    builder.Services.AddSingleton(sp => new RequestBacklogCounterService(
         sp.GetRequiredService<CountersRepository>(),
         sp.GetRequiredService<RequestVaultStore>(),
         sp.GetRequiredService<RequestPipelineService>(),
         sp.GetRequiredService<RequestOptions>().BacklogScanSeconds,
         enabled: sp.GetRequiredService<RequestOptions>().BacklogLoopEnabled,
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestBacklogCounterService>()));
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<RequestBacklogCounterService>());
 
     builder.Services.AddRazorComponents()
         .AddInteractiveServerComponents();

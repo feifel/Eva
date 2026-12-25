@@ -48,6 +48,11 @@ public sealed record TodoDto(
 /// POST /api/todos — quick-add (§5.5). Title is required (≤ 2 KB); body/notes ≤ 8 KB;
 /// source defaults to <c>manual</c>; due is an optional ISO-8601 date (normalized to
 /// <c>yyyy-MM-dd</c>); project ≤ 1 KB; attachment carries METADATA only (§6.1).
+/// `attachmentIds` (Wave 4-prep, §5.2 "Add to Todo list"): ids from the RAM attachment
+/// list (GET /api/attachments) — text ids ride into the body, image ids PERSIST with
+/// the todo (the TodoFollowUp request's data folder — the explicit user-attached
+/// exception to §6.1's RAM-only rule); audio ids are rejected (400) until a
+/// transcription flow exists. Unknown ids → 400 naming the id; consumed on success.
 /// </summary>
 public sealed record TodoCreateDto(
     string Title,
@@ -55,7 +60,8 @@ public sealed record TodoCreateDto(
     string? Source = null,
     string? Project = null,
     string? Due = null,
-    TodoAttachmentDto? Attachment = null);
+    TodoAttachmentDto? Attachment = null,
+    IReadOnlyList<string>? AttachmentIds = null);
 
 /// <summary>
 /// PATCH /api/todos/{id} — user-editable fields only (§6.7 user-owned partition;

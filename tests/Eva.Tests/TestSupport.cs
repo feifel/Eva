@@ -12,6 +12,41 @@ namespace Eva.Tests;
 public sealed class SerialEnvCollection;
 
 /// <summary>
+/// Shared §6.1 scan carve-out for the whole-root "no capture bytes on disk" assertions
+/// (CaptureApiTests / AttachmentApiTests): the request pipeline's
+/// <c>requests/&lt;Type&gt;/Data/…/attachments/</c> folder is the DESIGNATED persistence
+/// home of explicitly user-persisted attachments (§6.10 — Wave 4-prep's "Add to Todo
+/// list" persists screenshots there; the collector's inbound attachments land there
+/// too). The capture flows themselves still write NOTHING to disk (RamAttachmentStore /
+/// RAM-only AttachmentStore) — excluding this other feature's vault area keeps the
+/// assertion aimed at its intent (vault cache, conversation files, config, logs stay
+/// under full scan).
+/// </summary>
+internal static class CaptureByteScanScope
+{
+    /// <summary>True when <paramref name="file"/> lives inside a request data folder's
+    /// attachments subfolder (relative to the test root). The canonical layout is
+    /// <c>requests/&lt;Type&gt;/Data/yyyy/MM/dd/#####/attachments/&lt;file&gt;</c> — the
+    /// vault itself may sit under a <c>vault/</c> prefix (the API factory nests it),
+    /// so the check is segment-based, not prefix-based.</summary>
+    public static bool IsRequestAttachmentFile(string root, string file)
+    {
+        var segments = Path.GetRelativePath(root, file)
+            .Replace('\\', '/')
+            .Split('/', StringSplitOptions.RemoveEmptyEntries);
+
+        var attachmentsIdx = Array.IndexOf(segments, "attachments");
+        if (attachmentsIdx < 0)
+            return false;
+
+        var requestsIdx = Array.IndexOf(segments, "requests");
+        return requestsIdx >= 0
+               && requestsIdx < attachmentsIdx
+               && Array.IndexOf(segments, "Data", requestsIdx, attachmentsIdx - requestsIdx) >= 0;
+    }
+}
+
+/// <summary>
 /// In-memory HTTP fake — the OpenAiCompatProviderTests pattern, shared so download /
 /// health-gate tests can run with zero network access.
 /// </summary>

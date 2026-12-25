@@ -31,14 +31,18 @@ public sealed record TodoDto(
 
 /// <summary>POST /api/todos — quick-add (§5.5). The todo's ≥1 AI-proposed next action
 /// lives in the request pipeline as a <c>TodoFollowUp</c> request (10D-2a), not on the
-/// todo record — the TODO band reads it via <c>/api/requests?taskType=TodoFollowUp</c>.</summary>
+/// todo record — the TODO band reads it via <c>/api/requests?taskType=TodoFollowUp</c>.
+/// `AttachmentIds` (Wave 4-prep, §5.2 "Add to Todo list"): RAM attachment-list ids —
+/// text rides into the body, images persist with the todo (the TodoFollowUp request's
+/// data folder); audio is rejected until a transcription flow exists.</summary>
 public sealed record TodoCreateDto(
     string Title,
     string? Body = null,
     string? Source = null,
     string? Project = null,
     string? Due = null,
-    TodoAttachmentDto? Attachment = null);
+    TodoAttachmentDto? Attachment = null,
+    IReadOnlyList<string>? AttachmentIds = null);
 
 /// <summary>
 /// PATCH /api/todos/{id} — user-editable fields only (§6.7). <c>null</c> = keep,

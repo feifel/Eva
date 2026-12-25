@@ -67,13 +67,19 @@ public sealed record ChatAttachmentDto(
 /// `draftWiki` (Wave 2b, CR 2026-12-25): explicit wiki-draft intent — the turn is
 /// answered by <see cref="Services.Wiki.WikiDraftService"/> (strict-JSON draft →
 /// born-proposed WikiDraft request → one readable preview). Replaces the retired
-/// template system's `templateId="wiki-entry"` detection.</summary>
+/// template system's `templateId="wiki-entry"` detection.
+/// `attachmentIds` (Wave 4-prep, CR 2026-12-25): ids from the RAM attachment list
+/// (§5.2, GET /api/attachments) — additive to the classic `attachments` flow below;
+/// text/image ids resolve to turn attachments and are CONSUMED (dropped) once the
+/// turn is accepted (§5.2 post-send drop, drop-on-attempt); audio ids are rejected
+/// (400) until a transcription flow exists. Unknown ids → 400 naming the id.</summary>
 public sealed record ChatRequestDto(
     string Text,
     string? ConversationId = null,
     bool DraftWiki = false,
     IReadOnlyList<ChatAttachmentDto>? Attachments = null,
-    string? Title = null);
+    string? Title = null,
+    IReadOnlyList<string>? AttachmentIds = null);
 
 /// <summary>Conversation row (Chat tab sidebar).</summary>
 public sealed record ConversationDto(

@@ -48,13 +48,16 @@ public sealed record ChatAttachmentDto(
 /// conversation is created. `DraftWiki` (Wave 2b, CR 2026-12-25): explicit wiki-draft
 /// intent — the turn is answered by the backend's WikiDraftService (strict-JSON draft →
 /// born-proposed WikiDraft request → one readable preview). Replaces the retired
-/// template system.</summary>
+/// template system. `AttachmentIds` (Wave 4-prep, CR 2026-12-25): ids from the RAM
+/// attachment list (§5.2) — additive to `Attachments`; resolved + consumed by the
+/// backend (§5.2 post-send drop).</summary>
 public sealed record ChatRequestDto(
     string Text,
     string? ConversationId = null,
     bool DraftWiki = false,
     IReadOnlyList<ChatAttachmentDto>? Attachments = null,
-    string? Title = null);
+    string? Title = null,
+    IReadOnlyList<string>? AttachmentIds = null);
 
 /// <summary>
 /// One SSE frame from /api/chat/stream or /api/events:

@@ -322,7 +322,10 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
 
     private const int WavSize = 44 + 2 * 16_000 * 2; // fake: 2 s × 16 kHz mono × 16-bit + header
 
-    /// <summary>§6.1 assertion: the magic bytes (raw or base64) appear in NO file under root.</summary>
+    /// <summary>§6.1 assertion: the magic bytes (raw or base64) appear in NO file under root.
+    /// §6.1 carve-out: the request pipeline's attachments folder is the designated home of
+    /// explicitly persisted attachments (Wave 4-prep / §6.10) — excluded, same as
+    /// CaptureApiTests; the recording/capture flows themselves still write nothing to disk.</summary>
     private static async Task AssertNoBytesUnderAsync(string root, string needle)
     {
         var raw = Encoding.Latin1.GetBytes(needle);
@@ -330,6 +333,9 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         var scanned = 0;
         foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
         {
+            if (CaptureByteScanScope.IsRequestAttachmentFile(root, file))
+                continue;
+
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var copy = new MemoryStream();
             await stream.CopyToAsync(copy);

@@ -87,6 +87,7 @@ public static class ApiEndpoints
             ChatService chat,
             ConversationStore conversations,
             RamAttachmentStore captures,
+            Eva.Backend.Services.Attachments.AttachmentStore attachmentList,
             CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(dto.Text))
@@ -135,6 +136,32 @@ public static class ApiEndpoints
                 if (!captures.TryTake(screenshotId, out _))
                     return Expired(); // a concurrent turn or the sweep got there first
             }
+
+            // Wave 4-prep (§5.2): attachment-list ids (GET /api/attachments) ride
+            // ALONGSIDE the classic attachment flow above — additive, the Phase-8
+            // screenshot/base64 path is untouched. Every id resolves BEFORE the SSE
+            // stream starts (clean REST errors), then is consumed.
+            var consumedAttachmentIds = new List<string>();
+            foreach (var attachmentId in dto.AttachmentIds ?? [])
+            {
+                if (!AttachmentResolution.TryResolve(
+                        attachmentList, attachmentId, out var resolved, out var resolveError))
+                    return Results.BadRequest(new { error = resolveError });
+
+                attachments.Add(new ChatAttachment(
+                    resolved.Kind, resolved.Text, resolved.ImageBytes, resolved.MimeType));
+                consumedAttachmentIds.Add(attachmentId);
+            }
+
+            // §5.2 post-send drop — DECISION (Wave 4-prep): DROP-ON-ATTEMPT. The ids
+            // are consumed once the whole request is valid (before the stream starts),
+            // the SAME semantics as the Phase-8 screenshot TryTake above. A
+            // failed/cancelled turn drops them too: holding RAM bytes for turns that
+            // never answered would grow the list indefinitely (§6.1 anti-goal), and
+            // the user re-captures/re-attaches on a retry. The turn's user message
+            // (incl. attachment metadata) is already durable at this point.
+            foreach (var consumedId in consumedAttachmentIds)
+                attachmentList.Remove(consumedId);
 
             return await StreamChatAsync(context, new ChatTurn(
                 dto.Text, dto.ConversationId, dto.DraftWiki, attachments, dto.Title), chat, ct);

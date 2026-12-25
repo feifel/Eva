@@ -140,6 +140,27 @@ public sealed class AttachmentStore
             return _items.ContainsKey(id);
     }
 
+    /// <summary>
+    /// Metadata lookup for in-process consumers (Wave 4-prep): the chat/refine/todo
+    /// paths need the KIND before they resolve the bytes (audio is rejected until
+    /// transcribed; text and image map to different payloads). Same MaybeNullWhen
+    /// discipline as <see cref="TryGetData"/>; never serialized onto any REST response.
+    /// </summary>
+    public bool TryGetMeta(string id, [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out AttachmentItem item)
+    {
+        lock (_gate)
+        {
+            if (_items.TryGetValue(id, out var entry))
+            {
+                item = entry.Meta;
+                return true;
+            }
+        }
+
+        item = null;
+        return false;
+    }
+
     /// <summary>FIFO eviction — oldest first, until both caps hold. Caller holds the gate.</summary>
     private void EvictOverflow(string newestId, List<AttachmentItem> evicted)
     {

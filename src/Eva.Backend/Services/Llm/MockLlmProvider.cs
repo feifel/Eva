@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Requests;
@@ -93,7 +94,34 @@ public sealed class MockLlmProvider : ILlmProvider
         if (lastUser.Contains(TodoProposalPrompts.RequestMarker, StringComparison.Ordinal))
             return BuildTodoProposal(lastUser);
 
+        // Refine requests (§5.2 ▾ "Refine the prompt text with AI", Wave 4-prep):
+        // deterministic formatting-only rewrite — trim every line, drop blank lines —
+        // so the whole refine leg (prompt → provider → outcome shaping) runs without
+        // a model (§13). The text is unchanged when it is already clean; the
+        // endpoint's `refined` flag still distinguishes the mock success path from
+        // the service-level fallback.
+        if (lastUser.Contains(PromptRefinePrompts.RequestMarker, StringComparison.Ordinal))
+            return Refine(PromptRefinePrompts.Extract(lastUser) ?? lastUser);
+
         return $"mock: {lastUser}".Trim();
+    }
+
+    /// <summary>The mock refiner: deterministic formatting pass — trim every line,
+    /// drop blank lines (each kept line already ends with '\n', so a blank would
+    /// otherwise survive as an extra separator) — honest, observable, never
+    /// fabricates words.</summary>
+    private static string Refine(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        foreach (var rawLine in text.Replace("\r\n", "\n").Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0)
+                continue; // blank lines collapse — no extra separator needed
+            sb.Append(line).Append('\n');
+        }
+
+        return sb.ToString().Trim();
     }
 
     /// <summary>

@@ -307,6 +307,12 @@ public sealed class CaptureApiTests(EvaApiFactory factory)
         var scanned = 0;
         foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
         {
+            // §6.1 carve-out: the request pipeline's attachments folder is the
+            // designated home of explicitly persisted attachments (Wave 4-prep /
+            // §6.10) — the capture flow still writes nothing to disk.
+            if (CaptureByteScanScope.IsRequestAttachmentFile(root, file))
+                continue;
+
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var copy = new MemoryStream();
             stream.CopyTo(copy);

@@ -171,6 +171,54 @@ public sealed class RequestBacklogCounterService : BackgroundService
             folder, "*" + RequestVaultStore.PointerExtension, SearchOption.TopDirectoryOnly).Count();
     }
 
+    /// <summary>
+    /// ALL task types' backlog counts (§5.6 policy — the SAME counting rules as the
+    /// tiles: top-level <c>*.ptr</c> in the type's <c>01-Requests</c>, <c>_failed/</c>
+    /// excluded, missing folder = 0) — the <c>GET /api/requests/counts</c> surface for
+    /// the widget icon row (Wave 4-prep, CR 2026-12-25).
+    ///
+    /// Type set = the valid task-type directories that EXIST in the vault UNION the
+    /// collector-config seed defaults (Mails/Teams) — the widget gets stable keys on a
+    /// fresh vault too, and any externally registered type (Phase 11 JIRA adapters)
+    /// appears as soon as its folder does. Pure read, never throws for a missing
+    /// folder; an enumeration surprise degrades that type to 0 with a warning (the
+    /// endpoint shape stays stable for the icon row).
+    /// </summary>
+    public IReadOnlyDictionary<string, int> CountAllBacklog()
+    {
+        var types = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var (taskType, _, _, _) in RequestCollectorConfigSeeder.Defaults)
+            types.Add(taskType);
+
+        var root = Path.Combine(_store.RootPath, RequestVaultStore.RootDirectory);
+        if (Directory.Exists(root))
+        {
+            foreach (var dir in Directory.EnumerateDirectories(root))
+            {
+                var name = Path.GetFileName(dir);
+                if (TaskTypeNames.IsValid(name))
+                    types.Add(name);
+            }
+        }
+
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var taskType in types)
+        {
+            try
+            {
+                counts[taskType] = CountBacklogPointers(taskType);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "backlog count failed for task type '{TaskType}' — reporting 0", taskType);
+                counts[taskType] = 0;
+            }
+        }
+
+        return counts;
+    }
+
     private static string SourceFor(string taskType) => "pipeline:" + taskType;
 
     /// <summary>Stale fallback on a counting failure — mirrors CounterRefreshService's
