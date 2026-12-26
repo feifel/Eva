@@ -17,3 +17,29 @@ public sealed record PixelRegion(int X, int Y, int Width, int Height)
     public (double X, double Y, double Width, double Height) ToLocal(int originX, int originY, double scaling) =>
         ((X - originX) / scaling, (Y - originY) / scaling, Width / scaling, Height / scaling);
 }
+
+/// <summary>
+/// A COMPLETED region selection plus the action that puts Eva's own windows back.
+/// <para>
+/// The contract (the difference to the Phase-8 Windows-era selector): when
+/// <see cref="IRegionSelector.SelectAsync"/> returns non-null, the overlay windows are
+/// already closed but EVERY other Eva window is still HIDDEN. The caller must run
+/// <see cref="Restore"/> — in a <c>finally</c> — only AFTER the backend capture call has
+/// returned (success, error or otherwise). Reason: on X11 the root grab cannot exclude
+/// windows (unlike Windows' WDA_EXCLUDEFROMCAPTURE display affinity), so a re-shown
+/// widget could land inside the captured region. <see cref="Restore"/> is idempotent.
+/// </para>
+/// </summary>
+public sealed record RegionSelection(PixelRegion Region, Action Restore);
+
+/// <summary>The §5.2 region-select overlay.</summary>
+public interface IRegionSelector
+{
+    /// <summary>
+    /// Runs one selection session. Returns null when cancelled (Esc / right-click /
+    /// window close) — the overlay is gone AND every hidden Eva window is restored
+    /// before the null comes back, so no capture may follow. On success the overlay is
+    /// gone but the windows stay hidden: the caller owns <see cref="RegionSelection.Restore"/>.
+    /// </summary>
+    Task<RegionSelection?> SelectAsync();
+}

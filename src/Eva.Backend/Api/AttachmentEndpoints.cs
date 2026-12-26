@@ -23,6 +23,7 @@ namespace Eva.Backend.Api;
 ///   POST   /api/recordings/stop        finalize → audio attachment
 ///   GET    /api/recordings/state       red ● + cap + bullseye flag
 ///   POST   /api/capture/screenshot     📷 full-screen → image attachment
+///   POST   /api/capture/screenshot-region  Partial Screenshot: region → image attachment
 ///   POST   /api/bullseye/start|stop    ◎ ambient rings (409 vs record)
 ///   GET    /api/bullseye/cache         cached ring items (id/kind/createdAt/age/size)
 ///   POST   /api/bullseye/pick          {id} → attachment (cache item stays)
@@ -201,6 +202,66 @@ public static class AttachmentEndpoints
             }
         });
 
+        // -- Partial Screenshot (§5.2, widget + menu): REGION of the screen → attachment ----------
+        //
+        // Same discipline as the full screenshot above: the widget's region overlay sends
+        // PHYSICAL virtual-desktop pixels (X/Y may be negative on multi-monitor), the crop
+        // happens backend-side at native resolution (§16, 2026-12-26), and the result is
+        // filed into the NEW attachment list. The region-crop bytes stay RAM-only (§6.1) —
+        // no persistence, same as POST /api/capture/screenshot. Validation mirrors the
+        // legacy /api/capture/region endpoint (CaptureEndpoints.IsValid); that chat-flow
+        // endpoint and its RamAttachmentStore stay untouched (additive wave).
+
+        app.MapPost("/api/capture/screenshot-region", async (
+            [FromBody] ScreenshotRegionRequestDto dto,
+            IScreenCaptureProvider screen,
+            AttachmentStore store,
+            ILoggerFactory loggers,
+            WorklogInteractionLogger? interaction,
+            CancellationToken ct) =>
+        {
+            if (!IsValidRegion(dto.X, dto.Y, dto.Width, dto.Height))
+                return Results.BadRequest(new { error = "invalid region" });
+
+            try
+            {
+                // User-facing capture: native screen resolution (§16) — the VLM paths
+                // keep their own ≤1024 bound.
+                var shot = await screen.CaptureRegionAsync(
+                        new EvaRectangle(dto.X, dto.Y, dto.Width, dto.Height), ct,
+                        CaptureOptions.NativeLongEdge).ConfigureAwait(false);
+                loggers.CreateLogger("Eva.Capture").LogInformation(
+                    "Region screenshot attachment filed ({Width}x{Height}, RAM only)", shot.Width, shot.Height);
+                var item = store.Add(AttachmentKind.Image, shot.PngBytes, AttachmentSource.Screenshot);
+
+                // §6.1 Wave 3a: filing a partial screenshot is a user interaction —
+                // TEXT-FREE label (the pixels never enter the worklog JSONL).
+                if (interaction is not null)
+                    await interaction.LogAsync(WorklogEntryRecord.KindInteraction,
+                        "partial screenshot attachment filed");
+
+                return Results.Json(new ScreenshotAttachmentDto(
+                        item.Id, "image", item.CreatedAt, item.SizeBytes, "screenshot",
+                        shot.Width, shot.Height),
+                    statusCode: StatusCodes.Status201Created);
+            }
+            catch (NotSupportedException ex)
+            {
+                // Honest degraded state (platform without a capture implementation): 501, never fake.
+                return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status501NotImplemented);
+            }
+            catch (RegionOutsideScreenException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                loggers.CreateLogger("Eva.Capture").LogWarning("region screenshot attachment failed: {Reason}", ex.Message);
+                return Results.Json(new { error = "screen capture failed" },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+        });
+
         // -- ◎ bullseye (§5.4 ambient ring buffers) ---------------------------------------------
 
         app.MapPost("/api/bullseye/start", async (
@@ -358,6 +419,20 @@ public static class AttachmentEndpoints
             Math.Round(recordings.Elapsed.TotalSeconds, 1),
             recordings.MaxSeconds,
             arbiter?.BullseyeActive ?? false);
+
+    /// <summary>
+    /// Region validation — the same rules as the legacy /api/capture/region endpoint
+    /// (CaptureEndpoints.IsValid): finite coordinates within ±100 000 physical pixels,
+    /// sides ≥ 8 px and ≤ 100 000 px. Non-finite JSON numbers (e.g. 1e999 → ∞) are
+    /// rejected here, never handed to the capture provider.
+    /// </summary>
+    private static bool IsValidRegion(double x, double y, double width, double height)
+    {
+        const double limit = 100_000;
+        const double minSide = 8;
+        return double.IsFinite(x) && double.IsFinite(y) && Math.Abs(x) <= limit && Math.Abs(y) <= limit
+            && width is >= minSide and <= limit && height is >= minSide and <= limit;
+    }
 
     /// <summary>
     /// Maps the capture-flow errors onto the §9 shapes: mic-owner conflicts → 409,

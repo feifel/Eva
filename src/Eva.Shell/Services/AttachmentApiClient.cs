@@ -45,6 +45,13 @@ public interface IAttachmentApiClient
     /// <summary>POST /api/capture/screenshot — full-screen capture → attachment.</summary>
     Task<AttachmentDto> TakeScreenshotAsync(CancellationToken ct = default);
 
+    /// <summary>POST /api/capture/screenshot-region — Partial Screenshot (§5.2): the
+    /// region overlay's rectangle (PHYSICAL virtual-desktop pixels; X/Y may be negative
+    /// on multi-monitor) → image attachment. 400 invalid/outside-screen, 501 not
+    /// implemented, 503 capture failed — all as ApiException with the backend's message.</summary>
+    Task<AttachmentDto> TakePartialScreenshotAsync(
+        int x, int y, int width, int height, CancellationToken ct = default);
+
     /// <summary>GET /api/recordings/state — recording + bullseye indicator data.</summary>
     Task<RecordingsStateDto> GetRecordingStateAsync(CancellationToken ct = default);
 
@@ -93,6 +100,17 @@ public sealed class AttachmentApiClient(HttpClient http) : IAttachmentApiClient
     public async Task<AttachmentDto> TakeScreenshotAsync(CancellationToken ct = default)
     {
         using var response = await http.PostAsync("/api/capture/screenshot", content: null, ct);
+        return await ApiErrors.ReadAsync<AttachmentDto>(response, ct);
+    }
+
+    public async Task<AttachmentDto> TakePartialScreenshotAsync(
+        int x, int y, int width, int height, CancellationToken ct = default)
+    {
+        // The region response (ScreenshotAttachmentDto) is a SUPERSET of AttachmentDto —
+        // the extra width/height are ignored by the record deserializer. Failure bodies
+        // are always {"error": …} → ApiErrors surfaces the backend's message + status.
+        using var response = await http.PostAsJsonAsync(
+            "/api/capture/screenshot-region", new { x, y, width, height }, ct);
         return await ApiErrors.ReadAsync<AttachmentDto>(response, ct);
     }
 

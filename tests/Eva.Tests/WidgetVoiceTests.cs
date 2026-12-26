@@ -515,10 +515,18 @@ public sealed class WidgetVoiceTests
             flyout,
             attachments,
             new UnusedActionsApi(),
-            voice ?? new FakeVoiceApi());
+            voice ?? new FakeVoiceApi(),
+            new CancelledRegionSelector());
         // Headless: apply async pushes synchronously (no Avalonia dispatcher running).
         vm.UiInvoke = static action => action();
         return vm;
+    }
+
+    /// <summary>Voice tests never touch the ✂ Partial flow — a selector that always
+    /// cancels keeps the contract honest (null → no capture, windows already restored).</summary>
+    private sealed class CancelledRegionSelector : IRegionSelector
+    {
+        public Task<RegionSelection?> SelectAsync() => Task.FromResult<RegionSelection?>(null);
     }
 
     private static Dictionary<string, string> EmbeddedSet(string language)
@@ -576,6 +584,10 @@ public sealed class WidgetVoiceTests
 
         public Task<AttachmentDto> TakeScreenshotAsync(CancellationToken ct = default) =>
             throw new NotSupportedException();
+
+        public Task<AttachmentDto> TakePartialScreenshotAsync(
+            int x, int y, int width, int height, CancellationToken ct = default) =>
+            throw new NotSupportedException(); // voice tests never touch the ✂ Partial flow
 
         public Task<RecordingsStateDto> GetRecordingStateAsync(CancellationToken ct = default) =>
             Task.FromResult(new RecordingsStateDto(Recording, Elapsed, MaxSeconds, BullseyeActive));

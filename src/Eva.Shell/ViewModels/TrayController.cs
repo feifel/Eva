@@ -66,25 +66,6 @@ public sealed partial class TrayController : IWindowActions
         _window.Activate();
     });
 
-    public async Task<IDisposable> ExcludeFromCaptureAsync()
-    {
-        if (!OperatingSystem.IsWindows())
-            return new CaptureExclusion([]);
-
-        var handles = await Dispatcher.UIThread.InvokeAsync(WindowsCaptureAffinity.ExcludeProcessWindows);
-        await Task.Delay(150); // let the compositor drop the windows from the next frame
-        return new CaptureExclusion(handles);
-    }
-
-    private sealed class CaptureExclusion(IReadOnlyList<nint> handles) : IDisposable
-    {
-        public void Dispose()
-        {
-            if (OperatingSystem.IsWindows())
-                WindowsCaptureAffinity.Restore(handles);
-        }
-    }
-
     // -- Tray menu commands (bound to NativeMenuItem.Command in App.axaml.cs) ------------
 
     [RelayCommand]

@@ -56,6 +56,17 @@ public sealed record RecordingsStateDto(
 public sealed record BullseyePickRequestDto(string? Id = null);
 
 /// <summary>
+/// POST /api/capture/screenshot-region — the widget's "Partial Screenshot" region:
+/// PHYSICAL virtual-desktop pixels (X/Y may be negative on multi-monitor); the crop
+/// happens backend-side, the pixels stay in the backend (§6.1).
+/// </summary>
+public sealed record ScreenshotRegionRequestDto(
+    double X = 0,
+    double Y = 0,
+    double Width = 0,
+    double Height = 0);
+
+/// <summary>
 /// POST /api/capture/screenshot — the attachment metadata plus the capture geometry
 /// (the pixels stay in the backend, §6.1).
 /// </summary>

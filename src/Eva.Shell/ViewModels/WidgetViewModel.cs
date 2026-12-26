@@ -104,6 +104,7 @@ public partial class WidgetViewModel : ObservableObject
     private readonly IAttachmentApiClient _attachments;
     private readonly IWidgetActionsApiClient _actions;
     private readonly IVoiceApiClient _voice;
+    private readonly IRegionSelector _regions;
 
     /// <summary>Recording-state poll interval while ● record is live (elapsed comes from
     /// the backend — never a local stopwatch; thin-client discipline).</summary>
@@ -326,6 +327,8 @@ public partial class WidgetViewModel : ObservableObject
 
     public string AddClipboardLabel => Strings.Get("add.clipboard");
 
+    public string AddPartialLabel => Strings.Get("add.partial");
+
     public string AddScreenshotsLabel => Strings.Get("add.screenshotsCache");
 
     public string AddAudioLabel => Strings.Get("add.audioCache");
@@ -402,7 +405,8 @@ public partial class WidgetViewModel : ObservableObject
         IChatFlyout flyout,
         IAttachmentApiClient attachments,
         IWidgetActionsApiClient actions,
-        IVoiceApiClient voice)
+        IVoiceApiClient voice,
+        IRegionSelector regions)
     {
         _window = window;
         _browser = browser;
@@ -414,6 +418,7 @@ public partial class WidgetViewModel : ObservableObject
         _attachments = attachments;
         _actions = actions;
         _voice = voice;
+        _regions = regions;
 
         _flyout.StopRequested += () => _sendCts?.Cancel();
     }
@@ -879,6 +884,9 @@ public partial class WidgetViewModel : ObservableObject
     [RelayCommand(AllowConcurrentExecutions = false)]
     private async Task TakeScreenshot()
     {
+        if (IsCapturing)
+            return; // re-entrancy — also blocks while the ✂ partial overlay/capture is live
+
         IsCapturing = true;
         try
         {
@@ -897,6 +905,59 @@ public partial class WidgetViewModel : ObservableObject
         }
         finally
         {
+            IsCapturing = false;
+        }
+    }
+
+    /// <summary>
+    /// ✂ Partial screenshot (+ add menu, §5.2): drag a region on the overlay, the BACKEND
+    /// crops it (native resolution) and files it into the attachment list. Hide/restore
+    /// discipline: the selector hides every Eva window; on cancel everything is already
+    /// back, but on selection the windows stay hidden until this method's finally — the
+    /// X11 root grab cannot exclude windows (no WDA_EXCLUDEFROMCAPTURE equivalent), so a
+    /// re-shown widget could land inside the captured region.
+    /// </summary>
+    [RelayCommand(AllowConcurrentExecutions = false)]
+    private async Task TakePartialScreenshot()
+    {
+        if (IsCapturing)
+            return; // re-entrancy — a second click while the overlay/capture is live is a no-op
+
+        CloseAllPopups();
+        IsCapturing = true;
+        HintText = null;
+        RegionSelection? selection = null;
+        try
+        {
+            selection = await _regions.SelectAsync();
+            if (selection is null)
+                return; // cancelled — the selector already restored the windows
+            if (selection.Region.IsTooSmall)
+            {
+                HintText = Strings.Get("add.partial.tooSmall");
+                return;
+            }
+
+            try
+            {
+                var item = await _attachments.TakePartialScreenshotAsync(
+                    selection.Region.X, selection.Region.Y,
+                    selection.Region.Width, selection.Region.Height);
+                AddAttachment(item);
+                HintText = Strings.Get("add.partial.attached");
+            }
+            catch (ApiException ex) when (ex.StatusCode == 501)
+            {
+                HintText = Strings.Get("screenshot.unavailable");
+            }
+        }
+        catch (Exception ex)
+        {
+            HintText = ex.Message; // 400 invalid/outside-screen, 503 capture failed, transport
+        }
+        finally
+        {
+            selection?.Restore(); // ALL paths: the windows are back before anything else proceeds
             IsCapturing = false;
         }
     }

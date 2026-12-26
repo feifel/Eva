@@ -51,6 +51,8 @@
           <TextBlock Text="{Binding AddTitle}" Classes="popup-title"/>
           <Button Classes="menu-item menu-compact" Command="{Binding AddClipboardTextCommand}"
                   Content="{Binding AddClipboardLabel}"/>
+          <Button Classes="menu-item menu-compact" Command="{Binding TakePartialScreenshotCommand}"
+                  Content="{Binding AddPartialLabel}"/>
           <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="image"
                   Content="{Binding AddScreenshotsLabel}"/>
           <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="audio"

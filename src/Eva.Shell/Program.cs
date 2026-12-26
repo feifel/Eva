@@ -61,6 +61,9 @@ public static class Program
         services.AddSingleton<M365TokenEvents>();
         services.AddSingleton<IBrowserLauncher, BrowserLauncher>();
         services.AddSingleton<IClipboardService, ClipboardService>();
+        // §5.2 Partial Screenshot: the region-select overlay (standalone Topmost windows,
+        // one per screen — the VM hides/restores Eva's windows around the backend capture).
+        services.AddSingleton<IRegionSelector, Views.Overlays.RegionSelector>();
         services.AddSingleton<TrayController>();
         // TrayController implements IWindowActions — expose the SAME singleton under
         // both identities so WidgetViewModel and App share one window controller.

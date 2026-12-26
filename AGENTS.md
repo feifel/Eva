@@ -691,6 +691,31 @@ yourself.
   16384→8192 per AddGemmaE4B.md); Windows CUDA binary path/VRAM policy unverified;
   full harness re-run on a clean desktop pending. The user's running Eva on :5080 was
   started before the fix — restart Eva to load it.
+- **Partial Screenshot (2026-12-26, user request): + menu item + region overlay, live-verified on X11.**
+  The Phase-8 region select (removed in Wave 4) returns: **Backend** — new
+  `POST /api/capture/screenshot-region` (`{x,y,width,height}` physical virtual-desktop
+  pixels, sides ≥ 8, native resolution) → `CaptureRegionAsync` → image attachment in the
+  Wave-2a `AttachmentStore`; 400/501/503 shapes + foreign-origin 403 tested
+  (`ScreenshotRegionApiTests`, 11); legacy `/api/capture/region` + `RamAttachmentStore`
+  untouched. **Shell** — `RegionSelector` recovered from `b0685b4` and adapted: per-screen
+  transparent Topmost overlays, physical-pixel drag, Esc/right-click/focus-loss cancel
+  (300 ms handoff delay), 10 s never-mapped watchdog, `EVA_SHELL_OVERLAY_BACKDROP=synthetic`
+  QA seam kept; **hide-until-capture contract**: all Eva windows (incl. latecomers shown
+  during selection) stay hidden until the capture POST returns — the X11 root grab cannot
+  exclude windows, so hiding replaces the old Windows display-affinity plumbing
+  (`ExcludeFromCaptureAsync`/`CaptureExclusion`/WDA members deleted as dead code).
+  Widget: `TakePartialScreenshot` command (IsCapturing guard also blocks 📷 mid-overlay,
+  too-small selection → honest hint, restore in `finally` on every path), + menu item
+  "✂ Partial screenshot", 4 new EN/DE i18n keys (`add.partial*`, `overlay.partial.hint`).
+  Review SHIP-WITH-POLISH (no BLOCKER/CRITICAL/MAJOR; M1 enumeration race + M2
+  restore-after-POST gate test fixed, N1–N3 fixed). xUnit **1659 passed / 0 failed /
+  22 skipped**; QA live probe on this box: real 300×200 crop → 201, listed, downloadable
+  (valid PNG IHDR), 400/403 paths green, RAM-only verified, no strays. SPECS §5.2 +
+  §16 row added. **Open:** interactive overlay drag UX (multi-monitor drag, KWin
+  per-screen behavior) needs a real-mouse pass by the user; full XTEST harness skipped
+  this round (user active at desktop); stale Windows-only `widget-partial-*` checks in
+  `qa/widget_windows.py` target the old chip layout and need rewriting at the next
+  Windows verification.
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

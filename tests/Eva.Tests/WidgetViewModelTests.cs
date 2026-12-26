@@ -350,6 +350,180 @@ public sealed class WidgetViewModelTests
         Assert.Equal("screen capture failed", vm.HintText);
     }
 
+    // -- ✂ Partial screenshot (§5.2: region overlay → POST /api/capture/screenshot-region) ----------
+    //
+    // The hide-until-capture-done contract: the selector hides every Eva window; on cancel
+    // it restores them before returning null; on selection the VM restores them in its
+    // finally — only AFTER the backend capture returned (the X11 root grab cannot exclude
+    // windows, so a re-shown widget could land inside the captured region).
+
+    [Fact]
+    public async Task PartialScreenshot_Selection_PostsTheRegionAttachesAndRestores()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var regions = new FakeRegionSelector { NextRegion = new PixelRegion(100, 50, 320, 240) };
+        var vm = Build(new FakeFlyout(), attachments: attachments, regions: regions);
+
+        await vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+
+        var call = Assert.Single(attachments.PartialCalls);
+        Assert.Equal((100, 50, 320, 240), call); // physical pixels, verbatim from the overlay
+        var item = Assert.Single(vm.Attachments);
+        Assert.Equal("image", item.Item.Kind);
+        Assert.Equal("screenshot", item.Item.Source);
+        Assert.Equal(Strings.Get("add.partial.attached"), vm.HintText);
+        Assert.Equal(1, regions.RestoreCount); // the windows are back after the capture
+        Assert.False(vm.IsCapturing);
+    }
+
+    [Fact]
+    public async Task PartialScreenshot_Cancel_NoCaptureAndWindowsRestored()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var regions = new FakeRegionSelector(); // no scripted region → Esc/right-click cancel
+        var vm = Build(new FakeFlyout(), attachments: attachments, regions: regions);
+
+        await vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+
+        Assert.Empty(attachments.PartialCalls); // cancel never captures
+        Assert.Empty(vm.Attachments);
+        Assert.Equal(1, regions.RestoreCount);
+        Assert.False(vm.IsCapturing);
+    }
+
+    [Fact]
+    public async Task PartialScreenshot_TooSmall_NoCaptureHonestHintAndRestored()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var regions = new FakeRegionSelector { NextRegion = new PixelRegion(10, 10, 4, 4) };
+        var vm = Build(new FakeFlyout(), attachments: attachments, regions: regions);
+
+        await vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+
+        Assert.Empty(attachments.PartialCalls); // an accidental click never reaches the API
+        Assert.Equal(Strings.Get("add.partial.tooSmall"), vm.HintText);
+        Assert.Equal(1, regions.RestoreCount);
+        Assert.False(vm.IsCapturing);
+    }
+
+    [Fact]
+    public async Task PartialScreenshot_501_ReusesTheUnavailableHintAndRestores()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi { PartialError = new ApiException(501, "no capture implementation") };
+        var regions = new FakeRegionSelector { NextRegion = new PixelRegion(0, 0, 100, 100) };
+        var vm = Build(new FakeFlyout(), attachments: attachments, regions: regions);
+
+        await vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+
+        Assert.Single(attachments.PartialCalls);
+        Assert.Equal(Strings.Get("screenshot.unavailable"), vm.HintText);
+        Assert.Equal(1, regions.RestoreCount);
+        Assert.False(vm.IsCapturing);
+    }
+
+    [Fact]
+    public async Task PartialScreenshot_CaptureFails_BackendMessageSurfacedAndRestored()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi { PartialError = new ApiException(503, "screen capture failed") };
+        var regions = new FakeRegionSelector { NextRegion = new PixelRegion(0, 0, 100, 100) };
+        var vm = Build(new FakeFlyout(), attachments: attachments, regions: regions);
+
+        await vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+
+        Assert.Equal("screen capture failed", vm.HintText); // the 503 body, not a generic message
+        Assert.Equal(1, regions.RestoreCount);
+        Assert.False(vm.IsCapturing);
+    }
+
+    [Fact]
+    public async Task PartialScreenshot_ReEntrancy_SecondInvocationIsANoOp()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi();
+        var regions = new FakeRegionSelector
+        {
+            NextRegion = new PixelRegion(0, 0, 64, 64),
+            Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+        };
+        var vm = Build(new FakeFlyout(), attachments: attachments, regions: regions);
+
+        var first = vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+        // The first invocation sits inside the overlay (gated) — a second click while it
+        // is live must be a no-op (the toolkit's AllowConcurrentExecutions=false only
+        // greys the UI out; the IsCapturing guard is the real gate).
+        await vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+
+        Assert.Equal(1, regions.CallCount);
+        Assert.Empty(attachments.PartialCalls);
+
+        regions.Gate!.SetResult();
+        await first;
+
+        Assert.Single(attachments.PartialCalls);
+        Assert.Equal(1, regions.RestoreCount);
+        Assert.False(vm.IsCapturing);
+    }
+
+    [Fact]
+    public async Task PartialScreenshot_WindowsStayHiddenUntilTheCaptureReturns()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            PartialGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+        };
+        var regions = new FakeRegionSelector { NextRegion = new PixelRegion(0, 0, 64, 64) };
+        var vm = Build(new FakeFlyout(), attachments: attachments, regions: regions);
+
+        var running = vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+
+        // The command runs up to the gated POST (both fakes complete their pre-POST
+        // awaits inline — xUnit has no SynchronizationContext): the call is on file,
+        // the windows MUST still be hidden. Restoring before the backend capture
+        // returns is the exact X11 defect the hide-until-capture-done contract exists
+        // to prevent (a re-shown widget could land inside the captured region).
+        for (var i = 0; i < 100 && attachments.PartialCalls.Count == 0; i++)
+            await Task.Delay(10);
+        Assert.Single(attachments.PartialCalls);
+        Assert.Equal(0, regions.RestoreCount);
+
+        attachments.PartialGate!.SetResult();
+        await running;
+
+        Assert.Equal(1, regions.RestoreCount); // restore only after the POST returned
+        Assert.False(vm.IsCapturing);
+    }
+
+    [Fact]
+    public async Task PartialScreenshot_Live_FullScreenshotIsGuardedToNoOp()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            PartialGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+        };
+        var regions = new FakeRegionSelector { NextRegion = new PixelRegion(0, 0, 64, 64) };
+        var vm = Build(new FakeFlyout(), attachments: attachments, regions: regions);
+
+        var running = vm.TakePartialScreenshotCommand.ExecuteAsync(null);
+        for (var i = 0; i < 100 && attachments.PartialCalls.Count == 0; i++)
+            await Task.Delay(10);
+
+        // 📷 while the ✂ selection/capture is live — the IsCapturing guard makes it a
+        // no-op: no API call, because the full-screen grab WOULD capture the overlay.
+        await vm.TakeScreenshotCommand.ExecuteAsync(null);
+        Assert.Equal(0, attachments.ScreenshotCalls);
+
+        attachments.PartialGate!.SetResult();
+        await running;
+        Assert.Equal(0, attachments.ScreenshotCalls);
+    }
+
     // -- 📎 popup remove ----------------------------------------------------------------------------
 
     [Fact]
@@ -804,7 +978,8 @@ public sealed class WidgetViewModelTests
         FakeAttachmentApi? attachments = null,
         FakeActionsApi? actions = null,
         IBrowserLauncher? browser = null,
-        IClipboardService? clipboard = null)
+        IClipboardService? clipboard = null,
+        FakeRegionSelector? regions = null)
     {
         var vm = new WidgetViewModel(
             new NoopWindowActions(),
@@ -816,7 +991,8 @@ public sealed class WidgetViewModelTests
             flyout,
             attachments ?? new FakeAttachmentApi(),
             actions ?? new FakeActionsApi(),
-            new UnusedVoiceApi());
+            new UnusedVoiceApi(),
+            regions ?? new FakeRegionSelector());
         // Headless: apply async pushes synchronously (no Avalonia dispatcher running).
         vm.UiInvoke = static action => action();
         return vm;
@@ -901,14 +1077,38 @@ public sealed class WidgetViewModelTests
             return Task.FromResult(item);
         }
 
+        public int ScreenshotCalls { get; private set; }
+
         public Task<AttachmentDto> TakeScreenshotAsync(CancellationToken ct = default)
         {
+            ScreenshotCalls++;
             if (ScreenshotError is not null)
                 throw ScreenshotError;
             var item = new AttachmentDto($"s{Items.Count + 1}", "image", DateTimeOffset.UnixEpoch,
                 4096, "screenshot");
             Items.Add(item);
             return Task.FromResult(item);
+        }
+
+        public List<(int X, int Y, int Width, int Height)> PartialCalls { get; } = [];
+        public ApiException? PartialError { get; set; }
+
+        /// <summary>Optional gate: TakePartialScreenshotAsync stays pending until it fires
+        /// (the restore-after-POST contract tests).</summary>
+        public TaskCompletionSource? PartialGate { get; set; }
+
+        public async Task<AttachmentDto> TakePartialScreenshotAsync(
+            int x, int y, int width, int height, CancellationToken ct = default)
+        {
+            PartialCalls.Add((x, y, width, height));
+            if (PartialGate is not null)
+                await PartialGate.Task;
+            if (PartialError is not null)
+                throw PartialError;
+            var item = new AttachmentDto($"p{x}x{width}y{y}", "image", DateTimeOffset.UnixEpoch,
+                2048, "screenshot");
+            Items.Add(item);
+            return item;
         }
 
         public Task<RecordingsStateDto> GetRecordingStateAsync(CancellationToken ct = default) =>
@@ -961,6 +1161,36 @@ public sealed class WidgetViewModelTests
                 2048, "cache-pick");
             Items.Add(item);
             return Task.FromResult(item);
+        }
+    }
+
+    /// <summary>
+    /// The ✂ Partial region overlay as a test double: hands out a scripted selection and
+    /// counts restores (the hide-until-capture-done contract — on cancel the selector
+    /// restores internally before returning null; on selection the VM owns Restore).
+    /// </summary>
+    private sealed class FakeRegionSelector : IRegionSelector
+    {
+        public PixelRegion? NextRegion { get; set; }
+        public int CallCount { get; private set; }
+        public int RestoreCount { get; private set; }
+
+        /// <summary>Optional gate: SelectAsync stays pending until it fires (re-entrancy tests).</summary>
+        public TaskCompletionSource? Gate { get; set; }
+
+        public async Task<RegionSelection?> SelectAsync()
+        {
+            CallCount++;
+            if (Gate is not null)
+                await Gate.Task;
+            var region = NextRegion;
+            if (region is null)
+            {
+                RestoreCount++; // production restores the hidden windows before returning null
+                return null;
+            }
+
+            return new RegionSelection(region, () => RestoreCount++);
         }
     }
 
