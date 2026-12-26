@@ -21,7 +21,10 @@ namespace Eva.Backend.Services.Models;
 ///   <item><c>models:manifestDir</c> — extra directory with model manifest JSON files.</item>
 ///   <item><c>models:contextSize</c> — llama-server <c>-c</c> (default 8192, §6.6).</item>
 ///   <item><c>models:ngl</c> — llama-server <c>-ngl</c>; default 0 = CPU-only on the
-///     Linux dev box, the GPU belongs to the user-managed Strata server (§8).</item>
+///     Linux dev box, the GPU belongs to the user-managed Strata server (§8).
+///     <c>-1</c> (or the string <c>auto</c>) omits <c>-ngl</c> so llama-server's own
+///     <c>--fit</c> picks the offload that fits the VRAM (8 GB laptop). A manifest's
+///     own <c>ngl</c> overrides this per model (VisionPsy2/Nemotron stay pinned 0).</item>
 ///   <item><c>models:healthTimeoutSeconds</c> — readiness wait (default 120 s).</item>
 ///   <item><c>models:gracefulStopTimeoutSeconds</c> — SIGTERM budget (default 8 s).</item>
 /// </list>
@@ -60,7 +63,11 @@ public sealed record ModelManagerOptions
         if (int.TryParse(section["contextSize"], out var contextSize) && contextSize > 0)
             options = options with { ContextSize = contextSize };
 
-        if (int.TryParse(section["ngl"], out var ngl) && ngl >= 0)
+        var nglRaw = section["ngl"];
+        if (!string.IsNullOrWhiteSpace(nglRaw) &&
+            nglRaw.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase))
+            options = options with { Ngl = -1 }; // let llama-server --fit decide
+        else if (int.TryParse(nglRaw, out var ngl) && ngl >= -1)
             options = options with { Ngl = ngl };
 
         if (double.TryParse(section["healthTimeoutSeconds"],
@@ -436,7 +443,8 @@ public sealed class ModelManager : IModelManager
                 var keyFilePath = apiKey is null ? null : apiKeyFile.Write(apiKey);
                 return BuildLlamaArguments(
                     manifest, modelDirectory, port, keyFilePath,
-                    manifest.ContextSize ?? _options.ContextSize, _options.Ngl);
+                    manifest.ContextSize ?? _options.ContextSize,
+                    ResolveEffectiveNgl(manifest, _options.Ngl));
             },
             HealthPath = "/health",
             UseApiKey = true,
@@ -458,6 +466,11 @@ public sealed class ModelManager : IModelManager
                 $"or configure models:seedDir (dev seed). Needed for model '{manifest.ModelId}' (§6.6).");
         return resolved;
     }
+
+    /// <summary>Effective <c>-ngl</c>: the manifest's per-model override wins over the
+    /// shared <c>models:ngl</c> (VisionPsy2/Nemotron pinned 0, Gemma inherits config).</summary>
+    internal static int ResolveEffectiveNgl(ModelManifest manifest, int globalNgl) =>
+        manifest.Ngl ?? globalNgl;
 
     /// <summary>
     /// §6.6 spawn command: <c>-m &lt;gguf&gt; [--mmproj &lt;mmproj&gt;] --host 127.0.0.1
@@ -496,8 +509,40 @@ public sealed class ModelManager : IModelManager
             "--host", "127.0.0.1",
             "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture),
             "-c", contextSize.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            "-ngl", ngl.ToString(System.Globalization.CultureInfo.InvariantCulture),
         ]);
+
+        // ngl < 0 (models:ngl "auto"/-1): omit -ngl entirely so llama-server's --fit
+        // chooses the offload that fits the available VRAM (8 GB laptop).
+        if (ngl >= 0)
+        {
+            arguments.Add("-ngl");
+            arguments.Add(ngl.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        // Optional per-model runtime flags (manifest-driven): Gemma 4 E4B-it pins q8_0
+        // KV cache + flash attention (VRAM on 8 GB) and --jinja (chat template).
+        if (manifest.FlashAttention is { } flash)
+        {
+            arguments.Add("--flash-attn");
+            arguments.Add(flash ? "on" : "off");
+        }
+        if (manifest.CacheTypeK is { } cacheTypeK)
+        {
+            arguments.Add("--cache-type-k");
+            arguments.Add(cacheTypeK);
+        }
+        if (manifest.CacheTypeV is { } cacheTypeV)
+        {
+            arguments.Add("--cache-type-v");
+            arguments.Add(cacheTypeV);
+        }
+        if (manifest.ImageMaxTokens is { } imageMaxTokens)
+        {
+            arguments.Add("--image-max-tokens");
+            arguments.Add(imageMaxTokens.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (manifest.Jinja == true)
+            arguments.Add("--jinja");
 
         if (manifest.EmbeddingOnly)
             arguments.Add("--embedding");

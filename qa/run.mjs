@@ -679,69 +679,69 @@ try {
 //    Real JIRA traffic verifies on Windows (§14.1 row 7); this proves the wiring.
 //    H1 (Wave-7a fixes, QA's FAIL): the product's proposer loop (3 s scan) races
 //    this check's explicit propose seam — when the loop wins, the seam correctly
-//    409s, but the loop's MockProvider proposal carries an EMPTY payload (by
-//    design). Deterministic resolution: TOLERATE the 409 and REFINE action-01
-//    with the QA payload (the refine seam — proven in wiki-draft-refine), so the
-//    payload is controlled in EITHER branch. (The reviewer's alternative — gating
-//    the proposer loop for the check's window — is NOT viable: the loop is
+//    409s, but the loop's MockProvider proposal picks `todo.create` (its fixed
+//    preference) with an EMPTY payload (by design), and refine can only rewrite
+//    summary/payload (the skill is fixed at proposal time). Resolution: on a 409
+//    REJECT the raced request and retry intake+propose clean (up to 3× — same
+//    pattern as requests-action-approve-confirm), so the seam wins. (Gating the
+//    proposer loop for the check's window is NOT viable: the loop is
 //    process-global and requests-lifecycle + jira-extensibility depend on it.) --
 try {
     const problems = [];
-    let proposedBy = 'seam'; // which proposal branch won the race (record() message)
-    const intake = await postJson('/api/requests', {
-        taskType: 'JiraTickets',
-        subject: `${unique} create_issue proof`,
-        body: 'Harness proof for the jira.create_issue handler.',
-    });
-    if (intake.code !== 201 || !intake.body?.id) {
-        problems.push(`intake → HTTP ${intake.code} ${JSON.stringify(intake.body)?.slice(0, 120)}`);
-    } else {
-        const reqId = intake.body.id;
+    let reqId = null;
+    for (let attempt = 0; attempt < 3 && !reqId; attempt++) {
+        const subject = `${unique} create_issue proof${attempt ? `-${attempt}` : ''}`;
+        const intake = await postJson('/api/requests', {
+            taskType: 'JiraTickets',
+            subject,
+            body: 'Harness proof for the jira.create_issue handler.',
+        });
+        if (intake.code !== 201 || !intake.body?.id) {
+            problems.push(`intake → HTTP ${intake.code} ${JSON.stringify(intake.body)?.slice(0, 120)}`);
+            break;
+        }
+        const id = intake.body.id;
         const qaPayload = [
             'title: "QA probe: jira.create_issue end-to-end"',
             'body: "Filed by the Wave-7a harness proof."',
             'issuetype: Task',
             'labels: qa-probe, wave7a',
         ].join('\n');
-        let proposed = false;
-        const propose = await sendJson('POST', `/api/requests/JiraTickets/${reqId}/propose`, {
+        const propose = await sendJson('POST', `/api/requests/JiraTickets/${id}/propose`, {
             actions: [{ skill: 'jira.create_issue', summary: 'Create the QA probe issue', payload: qaPayload }],
         });
         if (propose.code === 200) {
-            proposed = true; // the seam won the race — its proposal is in
+            reqId = id; // the seam won the race — its proposal is in
         } else if (propose.code === 409) {
-            // The proposer loop beat us to it — REFINE action-01 with the QA payload
-            // (the loop's mock payload is empty by design; refine makes it controlled).
-            const refine = await sendJson(
-                'PATCH', `/api/requests/JiraTickets/${reqId}/actions/action-01`,
-                { summary: 'Create the QA probe issue', payload: qaPayload });
-            if (refine.code !== 200) {
-                problems.push(`propose 409 (loop won) + refine fallback → HTTP ${refine.code} ${JSON.stringify(refine.json)?.slice(0, 120)}`);
-            } else {
-                proposed = true;
-                proposedBy = 'loop+refine';
-            }
+            // The proposer loop beat us to it with MockProvider's todo.create
+            // proposal; the skill is fixed at proposal time (refine only rewrites
+            // summary/payload), so reject this request and retry clean — same
+            // pattern as requests-action-approve-confirm.
+            await sendJson('POST', `/api/requests/JiraTickets/${id}/reject`, {});
         } else {
             problems.push(`propose → HTTP ${propose.code} ${JSON.stringify(propose.json)?.slice(0, 120)}`);
+            break;
         }
+    }
+    if (!reqId && problems.length === 0)
+        problems.push('could not land the jira.create_issue proposal (proposer loop raced 3×)');
 
-        if (proposed) {
-            const approve = await sendJson('POST', `/api/requests/JiraTickets/${reqId}/approve`, { actions: ['action-01'] });
-            if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
-            const done = await pollRequestStatus('JiraTickets', reqId, ['completed', 'failed']);
-            if (!done) problems.push('request never reached a terminal state (executor loop)');
-            else {
-                if (done.status !== 'completed') problems.push(`final status '${done.status}' (expected completed)`);
-                const a1 = (done.actions || []).find((a) => a.id === 'action-01');
-                if (a1?.status !== 'executed') problems.push(`action-01 status '${a1?.status}' (expected executed)`);
-                else if (!(a1.result ?? '').includes('EVAFAKE-1')) {
-                    problems.push(`action-01 result '${(a1.result ?? '').slice(0, 120)}' lacks the created issue key (EVAFAKE-1)`);
-                }
+    if (reqId) {
+        const approve = await sendJson('POST', `/api/requests/JiraTickets/${reqId}/approve`, { actions: ['action-01'] });
+        if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
+        const done = await pollRequestStatus('JiraTickets', reqId, ['completed', 'failed']);
+        if (!done) problems.push('request never reached a terminal state (executor loop)');
+        else {
+            if (done.status !== 'completed') problems.push(`final status '${done.status}' (expected completed)`);
+            const a1 = (done.actions || []).find((a) => a.id === 'action-01');
+            if (a1?.status !== 'executed') problems.push(`action-01 status '${a1?.status}' (expected executed)`);
+            else if (!(a1.result ?? '').includes('EVAFAKE-1')) {
+                problems.push(`action-01 result '${(a1.result ?? '').slice(0, 120)}' lacks the created issue key (EVAFAKE-1)`);
             }
         }
     }
     record('jira-create-issue-e2e', problems.length === 0, problems.length === 0
-        ? `manual intake → proposal (${proposedBy} branch — the proposer-loop race is tolerated via the refine fallback) → approve → executor → fake JIRA created EVAFAKE-1; the action outcome carries the issue key`
+        ? `manual intake → proposal (seam) → approve → executor → fake JIRA created EVAFAKE-1; the action outcome carries the issue key`
         : problems.join('; '));
 } catch (err) {
     record('jira-create-issue-e2e', false, err.message);

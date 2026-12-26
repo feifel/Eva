@@ -22,7 +22,8 @@ public static class LlmProviderFactory
     public static ILlmProvider Create(
         IConfiguration configuration, ILogger? logger = null, ISecretStore? secrets = null,
         Func<ILlmProvider>? gitHubCopilot = null,
-        Func<ILlmProvider>? m365 = null, bool m365SignedIn = false)
+        Func<ILlmProvider>? m365 = null, bool m365SignedIn = false,
+        IModelManager? modelManager = null)
     {
         var log = logger ?? NullLogger.Instance;
 
@@ -56,6 +57,18 @@ public static class LlmProviderFactory
             return new OpenAiCompatProvider(options);
         }
 
+        if (name.Equals(LocalModelLlmProvider.ProviderId, StringComparison.OrdinalIgnoreCase))
+        {
+            if (modelManager is null)
+            {
+                log.LogWarning("llm:provider=local-model but no model manager is registered — falling back to mock");
+                return new MockLlmProvider();
+            }
+
+            return new LocalModelLlmProvider(
+                modelManager, LocalModelLlmOptions.Bind(configuration), logger: log);
+        }
+
         if (name.Equals(GitHubCopilotProvider.ProviderId, StringComparison.OrdinalIgnoreCase) &&
             gitHubCopilot is not null)
         {
@@ -69,7 +82,7 @@ public static class LlmProviderFactory
             return m365();
         }
 
-        log.LogWarning("Unknown llm:provider '{Name}' — falling back to mock (known: mock, openai-compat, m365-graph, github-copilot, auto)", name);
+        log.LogWarning("Unknown llm:provider '{Name}' — falling back to mock (known: mock, openai-compat, local-model, m365-graph, github-copilot, auto)", name);
         return new MockLlmProvider();
     }
 
@@ -90,7 +103,11 @@ public static class LlmProviderFactory
         var copilot = GitHubCopilotOptions.Bind(configuration);
         if (copilot.ClientId is not null && secretStoreAvailable)
             return GitHubCopilotProvider.ProviderId;
-        return string.IsNullOrWhiteSpace(configuration["llm:openaiCompat:baseUrl"]) ? "mock" : "openai-compat";
+        if (!string.IsNullOrWhiteSpace(configuration["llm:openaiCompat:baseUrl"]))
+            return "openai-compat";
+        if (!string.IsNullOrWhiteSpace(configuration["llm:localModel:modelId"]))
+            return LocalModelLlmProvider.ProviderId;
+        return "mock";
     }
 
     /// <summary>Env var named by `llm:openaiCompat:apiKeyEnv` (default EVA_LLM_API_KEY), else the

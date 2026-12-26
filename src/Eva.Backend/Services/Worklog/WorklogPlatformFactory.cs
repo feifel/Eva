@@ -76,7 +76,7 @@ public static class WorklogPlatformFactory
             var reason =
                 !WgcCapture.IsSupported ? WindowsWorklogCaptureProbe.UnsupportedReason
                 : options.Stage1CaptureConfigured && !options.Stage1Capture ? WindowsWorklogCaptureProbe.Stage1OffReason
-                : !vision.UseLocalVisionOnly ? WindowsWorklogCaptureProbe.VisionOffReason
+                : !(vision.UseLocalVisionOnly || vision.BackgroundEnabled) ? WindowsWorklogCaptureProbe.VisionOffReason
                 : null;
             log.LogInformation(
                 "Worklog platform: Windows stage 0 (user32), idle via GetLastInputInfo/session lock (threshold {Idle}s), stage 1: {Stage1}",

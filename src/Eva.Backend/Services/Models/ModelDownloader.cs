@@ -15,8 +15,14 @@ public sealed class ModelDownloader
 
     private readonly HttpClient _http;
 
-    public ModelDownloader(HttpMessageHandler? handler = null) =>
+    public ModelDownloader(HttpMessageHandler? handler = null)
+    {
         _http = new HttpClient(handler ?? new SocketsHttpHandler(), disposeHandler: true);
+        // Model files are multi-GB (Gemma 4 E4B Q4_K_M ≈ 4.98 GB): the HttpClient
+        // default 100 s timeout would abort the download mid-stream. Long transfers are
+        // bounded by the caller's CancellationToken, not a wall-clock timeout.
+        _http.Timeout = Timeout.InfiniteTimeSpan;
+    }
 
     /// <summary>
     /// Downloads <paramref name="file"/> to <paramref name="destinationPath"/>.

@@ -122,6 +122,7 @@ try
         m365: () => new M365GraphProvider(
             sp.GetRequiredService<M365Options>(), sp.GetRequiredService<GraphClient>()),
         m365SignedIn: IsM365SignedIn(sp),
+        modelManager: sp.GetRequiredService<IModelManager>(),
         gitHubCopilot: () => new GitHubCopilotProvider(
             sp.GetRequiredService<GitHubCopilotOptions>(),
             sp.GetRequiredService<GitHubAuthService>(),

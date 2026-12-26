@@ -52,6 +52,90 @@ public sealed class ModelCatalogTests : IDisposable
     }
 
     [Fact]
+    public void BuiltIn_Gemma4E4BIt_IsKnown_WithPinnedRevisionAndHashes()
+    {
+        var catalog = new ModelCatalog();
+
+        Assert.Contains(ModelCatalog.Gemma4E4BItId, catalog.ModelIds);
+        var manifest = catalog.Find(ModelCatalog.Gemma4E4BItId);
+
+        // Pinned HF revision in every URL (never main) + verified sizes/hashes.
+        Assert.Equal(ModelCatalog.Gemma4E4BItRevision, manifest.Revision);
+        Assert.False(manifest.EmbeddingOnly);
+        Assert.Equal(16384, manifest.ContextSize); // 8 GB laptop-safe start (AddGemmaE4B.md)
+        Assert.Equal("q8_0", manifest.CacheTypeK);
+        Assert.Equal("q8_0", manifest.CacheTypeV);
+        Assert.True(manifest.FlashAttention);
+        Assert.True(manifest.Jinja);
+        Assert.Null(manifest.Ngl); // inherits models:ngl (GPU machine config / 0 default)
+
+        Assert.Equal("gemma-4-E4B-it-Q4_K_M.gguf", manifest.MainFile.FileName);
+        Assert.Equal(4_977_171_584, manifest.MainFile.SizeBytes);
+        Assert.Equal(ModelCatalog.Gemma4E4BItQ4KmSha256, manifest.MainFile.Sha256);
+        Assert.Equal("mmproj-F16.gguf", manifest.MmprojFile!.FileName);
+        Assert.Equal(990_372_672, manifest.MmprojFile.SizeBytes);
+        Assert.Equal(ModelCatalog.Gemma4E4BItMmprojF16Sha256, manifest.MmprojFile.Sha256);
+        Assert.All(manifest.Files, f =>
+        {
+            Assert.Contains($"/resolve/{ModelCatalog.Gemma4E4BItRevision}/", f.Url, StringComparison.Ordinal);
+            Assert.DoesNotContain("/resolve/main/", f.Url, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public void BackgroundModels_ArePinnedToCpu_SoGpuChatDoesNotDragThemVram()
+    {
+        var catalog = new ModelCatalog();
+
+        Assert.Equal(0, catalog.Find(ModelCatalog.VisionPsy2_850MId).Ngl);
+        Assert.Equal(0, catalog.Find(ModelCatalog.NemotronEmbed1BId).Ngl);
+    }
+
+    [Fact]
+    public void Manifest_ParsesTheRuntimeFlagFields()
+    {
+        var manifest = ModelManifest.Parse("""
+        {
+          "modelId": "g",
+          "displayName": "G",
+          "contextSize": 16384,
+          "ngl": 99,
+          "cacheTypeK": "q8_0",
+          "cacheTypeV": "q8_0",
+          "flashAttention": true,
+          "imageMaxTokens": 280,
+          "jinja": true,
+          "files": [
+            { "fileName": "g.gguf", "url": "https://x.invalid/g", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sizeBytes": 10 }
+          ]
+        }
+        """);
+        Assert.Equal(99, manifest.Ngl);
+        Assert.Equal("q8_0", manifest.CacheTypeK);
+        Assert.Equal("q8_0", manifest.CacheTypeV);
+        Assert.True(manifest.FlashAttention);
+        Assert.Equal(280, manifest.ImageMaxTokens);
+        Assert.True(manifest.Jinja);
+    }
+
+    [Fact]
+    public void Manifest_RejectsUnknownCacheTypeAndNegativeNgl()
+    {
+        Assert.Throws<InvalidOperationException>(() => ModelManifest.Parse("""
+        {
+          "modelId": "bad", "displayName": "Bad", "cacheTypeK": "q3_99",
+          "files": [{ "fileName": "b.gguf", "url": "https://x.invalid/b", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sizeBytes": 1 }]
+        }
+        """));
+        Assert.Throws<InvalidOperationException>(() => ModelManifest.Parse("""
+        {
+          "modelId": "bad2", "displayName": "Bad", "ngl": -2,
+          "files": [{ "fileName": "b.gguf", "url": "https://x.invalid/b", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sizeBytes": 1 }]
+        }
+        """));
+    }
+
+    [Fact]
     public void Manifest_ParsesTheUnit2Fields()
     {
         var manifest = ModelManifest.Parse("""

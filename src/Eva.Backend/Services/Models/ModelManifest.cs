@@ -74,6 +74,40 @@ public sealed class ModelManifest
     [JsonPropertyName("contextSize")]
     public int? ContextSize { get; init; }
 
+    /// <summary>
+    /// Per-model <c>-ngl</c> override (§6.6): when set, wins over the shared
+    /// <c>models:ngl</c> config. Used to PIN background models (VisionPsy2,
+    /// Nemotron-3-Embed) to CPU (<c>0</c>) so a GPU-enabled chat LLM never drags
+    /// them into VRAM on the 8 GB laptop budget. <c>null</c> = use the shared
+    /// <c>models:ngl</c> setting (Gemma 4 E4B-it).
+    /// </summary>
+    [JsonPropertyName("ngl")]
+    public int? Ngl { get; init; }
+
+    /// <summary>Optional llama-server <c>--cache-type-k</c> (e.g. <c>q8_0</c>) — saves KV
+    /// VRAM on the 8 GB laptop. <c>null</c> = llama-server default.</summary>
+    [JsonPropertyName("cacheTypeK")]
+    public string? CacheTypeK { get; init; }
+
+    /// <summary>Optional llama-server <c>--cache-type-v</c> (e.g. <c>q8_0</c>).</summary>
+    [JsonPropertyName("cacheTypeV")]
+    public string? CacheTypeV { get; init; }
+
+    /// <summary>Optional llama-server <c>--flash-attn</c> (true = <c>on</c>, false =
+    /// <c>off</c>, null = omit / llama-server default).</summary>
+    [JsonPropertyName("flashAttention")]
+    public bool? FlashAttention { get; init; }
+
+    /// <summary>Optional llama-server <c>--image-max-tokens N</c> (vision token budget per
+    /// image). <c>null</c> = llama-server default.</summary>
+    [JsonPropertyName("imageMaxTokens")]
+    public int? ImageMaxTokens { get; init; }
+
+    /// <summary>Optional llama-server <c>--jinja</c> flag (chat template + tool calling).
+    /// <c>null</c> or false = omit (current builds default to jinja enabled anyway).</summary>
+    [JsonPropertyName("jinja")]
+    public bool? Jinja { get; init; }
+
     /// <summary>The primary GGUF (everything that is not an mmproj file).</summary>
     public ModelFileEntry MainFile =>
         Files.FirstOrDefault(f => !f.FileName.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase))
@@ -147,6 +181,29 @@ public sealed class ModelManifest
             if (file.SizeBytes <= 0)
                 throw new InvalidOperationException($"Manifest '{manifest.ModelId}': file '{file.FileName}' has a non-positive size");
         }
+
+        if (manifest.ContextSize is <= 0)
+            throw new InvalidOperationException($"Manifest '{manifest.ModelId}': contextSize must be positive");
+        if (manifest.ImageMaxTokens is <= 0)
+            throw new InvalidOperationException($"Manifest '{manifest.ModelId}': imageMaxTokens must be positive");
+        if (manifest.Ngl is < -1)
+            throw new InvalidOperationException($"Manifest '{manifest.ModelId}': ngl must be >= 0 (or -1 = auto)");
+        ValidateCacheType(manifest.ModelId, "cacheTypeK", manifest.CacheTypeK);
+        ValidateCacheType(manifest.ModelId, "cacheTypeV", manifest.CacheTypeV);
+    }
+
+    private static readonly HashSet<string> KnownCacheTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl",
+    };
+
+    private static void ValidateCacheType(string modelId, string field, string? value)
+    {
+        if (value is null)
+            return;
+        if (!KnownCacheTypes.Contains(value))
+            throw new InvalidOperationException(
+                $"Manifest '{modelId}': {field} '{value}' is not a known KV cache type ({string.Join(", ", KnownCacheTypes)})");
     }
 
     // -- hash helpers -----------------------------------------------------------------

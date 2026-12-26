@@ -194,14 +194,14 @@ public sealed class ChatService
         }
 
         // 4. What answers this turn?
-        //    - image + vision available: the VLM extraction IS the answer (Markdown,
-        //      copyable, source=screenshot provenance) — no chat-LLM call (Wave 2b:
-        //      every image turn takes this path when vision:useLocalVisionOnly; the former
-        //      template-8 screenshot→todo pass is now the todo.create action handler).
-        //    - everything else (incl. images without vision): plain LLM turn; image
-        //      bytes ride RAM-only to the LLM provider as content parts.
+        //    - image + vision that HANDLES CHAT IMAGES: the VLM extraction IS the answer
+        //      (Markdown, copyable, source=screenshot provenance) — no chat-LLM call
+        //      (every image turn takes this path when vision:useLocalVisionOnly).
+        //    - everything else (incl. images with a background-only vision provider or
+        //      vision disabled): plain LLM turn; image bytes ride RAM-only to the LLM
+        //      provider as content parts (a vision-capable local LLM like Gemma 4 E4B-it).
         var image = FirstImage(turn);
-        var visionTurn = image is not null && _vision.IsAvailable;
+        var visionTurn = image is not null && _vision.HandlesChatImages;
 
         string? directAnswer = null;
         string? source = null;

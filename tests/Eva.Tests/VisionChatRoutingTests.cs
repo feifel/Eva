@@ -135,6 +135,28 @@ public sealed class VisionChatRoutingTests : IDisposable
     }
 
     [Fact]
+    public async Task ImageTurn_BackgroundOnlyVision_ImageRidesToLlmNotVision()
+    {
+        // vision:backgroundEnabled=true with useLocalVisionOnly=false: VisionPsy2 stays
+        // available for worklog/idle classification, but chat images go to the configured
+        // (vision-capable) LLM provider — e.g. Gemma 4 E4B-it via llm:provider=local-model.
+        var provider = new FakeProvider();
+        provider.StreamImpl = (_, _) => Chunks("gemma answer");
+        var vision = new FakeVisionProvider { IsAvailable = true, HandlesChatImagesOverride = false };
+
+        var events = await CollectAsync(CreateService(provider, vision), new ChatTurn(
+            "what is on the screenshot?",
+            Attachments: [new ChatAttachment("image", ImageBytes: TinyPng, MimeType: "image/png")]));
+
+        Assert.Equal(0, vision.ExtractCalls);
+        var request = provider.Requests.Single();
+        Assert.Equal(TinyPng, Assert.Single(request.Attachments ?? []).ImageBytes);
+        var done = Assert.Single(events, e => e.Kind == "done");
+        Assert.Null(done.Source); // no screenshot-extraction provenance — normal LLM answer
+        Assert.Contains(events, e => e.Kind == "token" && e.Text == "gemma answer");
+    }
+
+    [Fact]
     public async Task Turn_WithoutImage_NormalPathEvenWhenVisionAvailable()
     {
         var provider = new FakeProvider();
@@ -226,6 +248,10 @@ public sealed class VisionChatRoutingTests : IDisposable
     private sealed class FakeVisionProvider : IVisionProvider
     {
         public bool IsAvailable { get; set; } = true;
+
+        /// <summary>Defaults to IsAvailable (interface default); set false for background-only mode.</summary>
+        public bool? HandlesChatImagesOverride { get; set; }
+        public bool HandlesChatImages => HandlesChatImagesOverride ?? IsAvailable;
 
         public string ExtractResult { get; set; } = ExtractedMarkdown;
         public Exception? ExtractError { get; set; }

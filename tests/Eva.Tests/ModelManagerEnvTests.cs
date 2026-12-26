@@ -125,10 +125,21 @@ public sealed class ModelManagerEnvTests : IDisposable
     {
         var options = ModelManagerOptions.Bind(Config(
             ("models:contextSize", "not-a-number"),
-            ("models:ngl", "-1")));
+            ("models:ngl", "-5")));
 
         Assert.Equal(8192, options.ContextSize);
         Assert.Equal(0, options.Ngl);
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("auto")]
+    [InlineData("AUTO")]
+    public void Bind_NglAuto_MapsToMinusOne_LetLlamaServerFitChoose(string value)
+    {
+        var options = ModelManagerOptions.Bind(Config(("models:ngl", value)));
+
+        Assert.Equal(-1, options.Ngl); // -ngl omitted at spawn → llama-server --fit decides
     }
 
     // -- LlamaServerPathResolver: config → PATH → seedDir ----------------------------------

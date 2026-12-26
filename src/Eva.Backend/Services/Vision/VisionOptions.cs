@@ -17,6 +17,11 @@ namespace Eva.Backend.Services.Vision;
 ///     chat images ride to the configured LLM provider instead, nothing spawns).
 ///     Renamed 2026-12-26 from <c>vision:enabled</c>; the legacy key is still
 ///     honoured as a fallback so old configs keep their meaning (§16).</item>
+///   <item><c>vision:backgroundEnabled</c> — enable the local vision model (VisionPsy2)
+///     ONLY for background classification (worklog stage 1, idle capture) while chat
+///     images keep flowing to the configured LLM provider (e.g. Gemma 4 E4B-it via
+///     <c>llm:provider=local-model</c>). Default false; <c>useLocalVisionOnly=true</c>
+///     implies it.</item>
 ///   <item><c>vision:modelId</c> — which ModelManager entry backs vision (§6.6);
 ///     default <see cref="ModelCatalog.VisionPsy2_850MId"/>.</item>
 ///   <item><c>vision:maxLongEdge</c> — long edge (px) the vision pipeline downscales
@@ -46,6 +51,7 @@ public sealed record VisionOptions
     public const int MaxMaxLongEdge = 8192;
 
     public bool UseLocalVisionOnly { get; init; }
+    public bool BackgroundEnabled { get; init; }
     public string ModelId { get; init; } = ModelCatalog.VisionPsy2_850MId;
     public int MaxLongEdge { get; init; } = DefaultMaxLongEdge;
     public double TimeoutSeconds { get; init; } = DefaultTimeoutSeconds;
@@ -66,6 +72,9 @@ public sealed record VisionOptions
             options = options with { UseLocalVisionOnly = useLocalVisionOnly };
         else if (bool.TryParse(section["enabled"], out var legacyEnabled))
             options = options with { UseLocalVisionOnly = legacyEnabled };
+
+        if (bool.TryParse(section["backgroundEnabled"], out var backgroundEnabled))
+            options = options with { BackgroundEnabled = backgroundEnabled };
 
         var modelId = section["modelId"];
         if (!string.IsNullOrWhiteSpace(modelId))

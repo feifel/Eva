@@ -25,10 +25,19 @@ public static class VisionProviderFactory
 
         var log = logger ?? NullLogger.Instance;
 
-        if (!options.UseLocalVisionOnly)
+        if (!options.UseLocalVisionOnly && !options.BackgroundEnabled)
         {
             log.LogInformation("Vision provider: mock (vision disabled — no model server will spawn, §13)");
             return new MockVisionProvider(available: false);
+        }
+
+        if (!options.UseLocalVisionOnly)
+        {
+            log.LogInformation(
+                "Vision provider: local → model '{ModelId}' for BACKGROUND classification only " +
+                "(chat images ride to the configured LLM provider, vision:backgroundEnabled)",
+                options.ModelId);
+            return new LocalVisionProvider(options, modelManager, options.HttpHandler, log);
         }
 
         log.LogInformation("Vision provider: local → model '{ModelId}' (lazy spawn on first use, §6.6)",

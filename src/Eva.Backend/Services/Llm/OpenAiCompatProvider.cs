@@ -18,7 +18,13 @@ public sealed record OpenAiCompatOptions(
     string Model = "default",
     double? Temperature = null,
     int? MaxTokens = null,
-    TimeSpan? Timeout = null);
+    TimeSpan? Timeout = null,
+    double? TopP = null,
+    int? TopK = null,
+    bool? EnableThinking = null);
+
+/// <summary>Resolved base URL + optional in-memory API key for one request (local-model mode).</summary>
+public sealed record OpenAiCompatEndpoint(string BaseUrl, string? ApiKey);
 
 /// <summary>Raised when the endpoint answers with a non-success status.</summary>
 public sealed class OpenAiCompatException(int statusCode, string body)
@@ -44,41 +50,106 @@ public sealed class OpenAiCompatProvider : ILlmProvider
 
     private readonly OpenAiCompatOptions _options;
     private readonly HttpClient _http;
+    private readonly Func<CancellationToken, Task<OpenAiCompatEndpoint>>? _endpointResolver;
+    private readonly string _providerId;
+    private readonly string _displayName;
+    private readonly bool _isLocal;
 
     public OpenAiCompatProvider(OpenAiCompatOptions options, HttpMessageHandler? handler = null)
+        : this(
+            Validate(options),
+            providerId: "openai-compat",
+            displayName: "OpenAI-compatible",
+            isLocal: IsLoopback(options.BaseUrl),
+            endpointResolver: null,
+            handler: handler)
+    {
+    }
+
+    private OpenAiCompatProvider(
+        OpenAiCompatOptions options,
+        string providerId,
+        string displayName,
+        bool isLocal,
+        Func<CancellationToken, Task<OpenAiCompatEndpoint>>? endpointResolver,
+        HttpMessageHandler? handler)
+    {
+        _options = options;
+        _providerId = providerId;
+        _displayName = displayName;
+        _isLocal = isLocal;
+        _endpointResolver = endpointResolver;
+        _http = new HttpClient(handler ?? new SocketsHttpHandler(), disposeHandler: true);
+        if (options.Timeout is { } timeout)
+            _http.Timeout = timeout;
+        // Static endpoint mode: key rides as a default header (per provider instance).
+        // Resolver mode: key is resolved per request (a fresh per-run key after restart).
+        if (endpointResolver is null && !string.IsNullOrEmpty(options.ApiKey))
+            _http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", $"Bearer {options.ApiKey}");
+
+        Info = BuildInfo();
+    }
+
+    /// <summary>
+    /// Builds a provider whose base URL + API key are resolved per request via
+    /// <paramref name="endpointResolver"/> — the local-model mode: the ModelManager
+    /// spawns/returns a dynamic loopback endpoint + per-run key (§6.6/§9) on each call.
+    /// </summary>
+    public static OpenAiCompatProvider CreateWithEndpointResolver(
+        Func<CancellationToken, Task<OpenAiCompatEndpoint>> endpointResolver,
+        string model,
+        string providerId = "local-model",
+        string displayName = "Local model (llama-server)",
+        double? temperature = null,
+        int? maxTokens = null,
+        TimeSpan? timeout = null,
+        double? topP = null,
+        int? topK = null,
+        bool? enableThinking = null,
+        HttpMessageHandler? handler = null)
+    {
+        ArgumentNullException.ThrowIfNull(endpointResolver);
+        var options = new OpenAiCompatOptions(
+            BaseUrl: "http://127.0.0.1:1/v1", // placeholder — never used: resolver supplies the URL
+            ApiKey: null,
+            Model: model,
+            Temperature: temperature,
+            MaxTokens: maxTokens,
+            Timeout: timeout,
+            TopP: topP,
+            TopK: topK,
+            EnableThinking: enableThinking);
+        return new OpenAiCompatProvider(
+            options, providerId, displayName, isLocal: true, endpointResolver, handler);
+    }
+
+    private static OpenAiCompatOptions Validate(OpenAiCompatOptions options)
     {
         if (string.IsNullOrWhiteSpace(options.BaseUrl))
             throw new ArgumentException("OpenAiCompatOptions.BaseUrl is required", nameof(options));
         if (!Uri.TryCreate(options.BaseUrl, UriKind.Absolute, out var parsed) ||
             (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
             throw new ArgumentException("OpenAiCompatOptions.BaseUrl must be an absolute http(s) URL", nameof(options));
-
-        _options = options;
-        _http = new HttpClient(handler ?? new SocketsHttpHandler(), disposeHandler: true);
-        if (options.Timeout is { } timeout)
-            _http.Timeout = timeout;
-        if (!string.IsNullOrEmpty(options.ApiKey))
-            _http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", $"Bearer {options.ApiKey}");
-
-        Info = BuildInfo();
+        return options;
     }
 
     public LlmProviderInfo Info { get; }
 
+    private static bool IsLoopback(string baseUrl) =>
+        Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) &&
+        (uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+         uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+         uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase));
+
     private LlmProviderInfo BuildInfo()
     {
-        var isLocal = Uri.TryCreate(_options.BaseUrl, UriKind.Absolute, out var uri) &&
-                      (uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
-                       uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-                       uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase));
-
         return new LlmProviderInfo(
-            Id: "openai-compat",
-            DisplayName: "OpenAI-compatible",
+            Id: _providerId,
+            DisplayName: _displayName,
             Models: [string.IsNullOrWhiteSpace(_options.Model) ? "default" : _options.Model],
             SupportsStreaming: true,
             SupportsVision: true, // llama-server vision path (§6.3) — images ride as data URLs
-            IsLocal: isLocal);
+            IsLocal: _isLocal);
     }
 
     public Task<LlmResponse> CompleteAsync(LlmRequest request, CancellationToken ct = default) =>
@@ -188,11 +259,26 @@ public sealed class OpenAiCompatProvider : ILlmProvider
 
     private async Task<HttpResponseMessage> PostAsync(string body, CancellationToken ct)
     {
-        var url = _options.BaseUrl.TrimEnd('/') + "/chat/completions";
+        string baseUrl;
+        string? perRequestKey = null;
+        if (_endpointResolver is not null)
+        {
+            var endpoint = await _endpointResolver(ct).ConfigureAwait(false);
+            baseUrl = endpoint.BaseUrl;
+            perRequestKey = endpoint.ApiKey;
+        }
+        else
+        {
+            baseUrl = _options.BaseUrl;
+        }
+
+        var url = baseUrl.TrimEnd('/') + "/chat/completions";
         using var request = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json"),
         };
+        if (!string.IsNullOrEmpty(perRequestKey))
+            request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {perRequestKey}");
         return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
     }
 
@@ -223,6 +309,20 @@ public sealed class OpenAiCompatProvider : ILlmProvider
             root["temperature"] = temperature;
         if ((request.MaxTokens ?? _options.MaxTokens) is { } maxTokens)
             root["max_tokens"] = maxTokens;
+        if (_options.TopP is { } topP)
+            root["top_p"] = topP;
+        if (_options.TopK is { } topK)
+            root["top_k"] = topK;
+        // Gemma 4 thinking is on by default and lands in `reasoning_content` (ignored
+        // by the stream/complete parsers); disabling it via the template kwarg yields
+        // the direct answer in `content` (verified against llama.cpp b13558).
+        if (_options.EnableThinking is { } enableThinking)
+        {
+            root["chat_template_kwargs"] = new JsonObject
+            {
+                ["enable_thinking"] = enableThinking,
+            };
+        }
 
         var lastUser = request.Messages.LastOrDefault(m => m.Role == "user");
         var messages = new JsonArray();

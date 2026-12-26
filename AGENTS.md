@@ -630,6 +630,54 @@ yourself.
   `wave11e-linux` **100/0/5 QA PASS** (pre-change; the post-rename full harness was
   skipped to keep port 5080 free for the user's own testing). Open: user real-mouse
   menu check; Windows 📷 path unchanged (WGC); full harness re-run pending.
+- **Gemma 4 E4B-it local chat + vision LLM (2026-12-26, user decision)** — replaces
+  the external Strata Qwen4 (`openai-compat` :8080; user stopped Strata) with a
+  built-in catalog model `gemma4-e4b-it` hosted by Eva's ModelManager (one
+  llama-server process per model; dynamic port, per-run key via 0600 file, lazy
+  spawn, idle-stop): `unsloth/gemma-4-E4B-it-GGUF` @ `bfc15c3…`,
+  `gemma-4-E4B-it-Q4_K_M.gguf` (4.98 GB) + `mmproj-F16.gguf` (0.99 GB), pinned
+  URLs/SHA-256/sizes; both hash-verified in `~/.local/share/Eva/models/gemma4-e4b-it/`.
+  CUDA llama-server b13558 + bundled cudart installed at
+  `~/.local/share/Eva/llama-cuda/llama-server` (wrapper sets `LD_LIBRARY_PATH`;
+  repo config points `models.llamaServerPath` there). **New provider
+  `llm:provider=local-model`** (`LocalModelLlmProvider`): resolves endpoint + key
+  per request via `IModelManager.EnsureServerAsync`, loopback guard, forwards image
+  content parts (chat images go to the LLM, `source: null`), sampling from
+  `llm:localModel.{temperature,maxTokens,topP,topK}`, and sends
+  `chat_template_kwargs.enable_thinking=false` by default (`llm:localModel.enableThinking`)
+  — live probe showed Gemma 4 thinks by default into `reasoning_content` with
+  empty streamed `content`; `reasoning_content` frames are ignored regardless.
+  Manifest gained per-model `ngl`, `cacheTypeK/V`, `flashAttention`,
+  `imageMaxTokens`, `jinja`; VisionPsy2 + Nemotron pinned `ngl: 0`, Gemma leaves it
+  unset (inherits `models:ngl`; `auto`/`-1` omits `-ngl` → llama.cpp `--fit`).
+  Gemma spawn: `--mmproj`, `-c 16384`, `--flash-attn on`, `--cache-type-k/v q8_0`,
+  `--jinja`. **Vision decoupled from chat:** `vision:backgroundEnabled` keeps
+  VisionPsy2 for background classification (worklog stage 1, idle capture) while
+  `useLocalVisionOnly=false` routes chat images to the configured LLM
+  (`IVisionProvider.HandlesChatImages`); `useLocalVisionOnly=true` still sends all
+  chat images to VisionPsy2. `ModelDownloader` HTTP timeout infinite (default 100 s
+  aborted multi-GB downloads; cancellation stays caller-bounded). User config
+  `~/.config/Eva/config.json` switched to `llm.provider=local-model`,
+  `llm.localModel.modelId=gemma4-e4b-it` (1.0 / 0.95 / 64),
+  `vision.{useLocalVisionOnly:false,backgroundEnabled:true}`,
+  `models.{ngl:"auto",llamaServerPath:<wrapper>}` (app restart needed to load it).
+  **Verified live on the RTX 4070 Ti SUPER** (4.6 GB VRAM, auto `-ngl`): opt-in
+  real smoke passes (German text 2.2 s incl. lazy spawn; 3-blue-squares count 108 ms;
+  Wikipedia fixture 174 ms); isolated app-level stream answered text + screenshot
+  via Gemma with background vision initialised; graceful stop leaves no orphan.
+  xUnit **1639 passed / 0 failed / 22 skipped** (build 0/0). Harness
+  `gemma-local-model` (Release, isolated ports 5090–5092): **95 pass / 7 fail /
+  5 skip** — 6 failures environmental (the user's simultaneously running app on
+  :5080 trips `vision-disabled`'s pre-scan with its VisionPsy2 process and its
+  widget steals the XTEST clicks for `widget-flyout`, `widget-mic-talk`,
+  `widget-actions-dropdown`, `widget-add-popup`, `widget-settings-popup`), 1
+  pre-existing harness race `jira-create-issue-e2e` (proposer loop beat the seam
+  with MockProvider's `todo.create`, which refine cannot reskill) fixed by
+  reject+retry in `qa/run.mjs` and verified against an isolated backend (forced
+  409 → reject → retry seam → approve → executor → `EVAFAKE-1`). Open: 8 GB laptop
+  materialization/OOM fallback untested (image-max-tokens 280→140→70, ctx
+  16384→8192 per AddGemmaE4B.md); Windows CUDA binary path/VRAM policy unverified;
+  full harness re-run on a clean desktop pending.
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

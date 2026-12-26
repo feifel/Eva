@@ -63,6 +63,17 @@ public sealed class VisionDiTests(EvaApiFactory factory)
         Assert.Equal(VisionOptions.DefaultMaxLongEdge, options.MaxLongEdge);
         Assert.Equal(0, options.MaxLongEdge); // native: screenshots are never downscaled (§16)
         Assert.Equal(VisionOptions.DefaultTimeoutSeconds, options.TimeoutSeconds);
+        Assert.False(options.BackgroundEnabled); // background-only vision stays off by default
+    }
+
+    [Fact]
+    public void VisionOptionsBind_ParsesBackgroundEnabled()
+    {
+        var options = VisionOptions.Bind(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["vision:backgroundEnabled"] = "true" }).Build());
+
+        Assert.True(options.BackgroundEnabled);
+        Assert.False(options.UseLocalVisionOnly); // chat images still go to the configured LLM
     }
 
     [Fact]
@@ -128,7 +139,22 @@ public sealed class VisionDiTests(EvaApiFactory factory)
         var enabled = VisionProviderFactory.Create(new VisionOptions { UseLocalVisionOnly = true }, manager);
         Assert.IsType<LocalVisionProvider>(enabled);
         Assert.True(enabled.IsAvailable);
+        Assert.True(enabled.HandlesChatImages); // chat images answered by the local VLM
         Assert.Equal(0, manager.EnsureCalls); // lazy: the factory never spawns (§6.6/§13)
+    }
+
+    [Fact]
+    public void Factory_BackgroundOnly_IsLocalAvailable_ButDoesNotHandleChatImages()
+    {
+        var manager = new IdleModelManager();
+
+        var background = VisionProviderFactory.Create(
+            new VisionOptions { UseLocalVisionOnly = false, BackgroundEnabled = true }, manager);
+
+        var local = Assert.IsType<LocalVisionProvider>(background);
+        Assert.True(local.IsAvailable);           // worklog stage-1 + idle capture classify locally
+        Assert.False(local.HandlesChatImages);    // chat images ride to the vision-capable LLM
+        Assert.Equal(0, manager.EnsureCalls);     // still lazy (§6.6/§13)
     }
 
     /// <summary>Records that nothing ever asked for a server (lazy-spawn proof).</summary>

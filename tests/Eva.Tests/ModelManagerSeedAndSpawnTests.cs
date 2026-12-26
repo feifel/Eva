@@ -270,6 +270,63 @@ public sealed class ModelManagerSeedAndSpawnTests : IDisposable
     }
 
     /// <summary>
+    /// Gemma 4 E4B-it spawn shape: Q4_K_M + mmproj-F16, -c 16384, GPU ngl from the
+    /// machine config, q8_0 KV cache, flash attention and --jinja (AddGemmaE4B.md).
+    /// The per-model manifest ngl=0 on VisionPsy2/Nemotron keeps background models on
+    /// CPU even when models:ngl is set for the chat LLM.
+    /// </summary>
+    [Fact]
+    public void BuildLlamaArguments_Gemma4E4BIt_AddsQ8KvFlashAttnJinja()
+    {
+        var args = ModelManager.BuildLlamaArguments(
+            ModelCatalog.Gemma4E4BIt, "/models/gemma4-e4b-it", 4321, "/tmp/eva-key.key",
+            ModelCatalog.Gemma4E4BIt.ContextSize!.Value, ngl: 99);
+
+        Assert.Equal("-m", args[0]);
+        Assert.EndsWith(Path.Combine("gemma4-e4b-it", "gemma-4-E4B-it-Q4_K_M.gguf"), args[1], StringComparison.Ordinal);
+        Assert.Equal("--mmproj", args[2]);
+        Assert.EndsWith(Path.Combine("gemma4-e4b-it", "mmproj-F16.gguf"), args[3], StringComparison.Ordinal);
+        Assert.Equal("-c", args[8]);
+        Assert.Equal("16384", args[9]);
+        Assert.Equal("-ngl", args[10]);
+        Assert.Equal("99", args[11]);
+        Assert.Equal("--flash-attn", args[12]);
+        Assert.Equal("on", args[13]);
+        Assert.Equal("--cache-type-k", args[14]);
+        Assert.Equal("q8_0", args[15]);
+        Assert.Equal("--cache-type-v", args[16]);
+        Assert.Equal("q8_0", args[17]);
+        Assert.Equal("--jinja", args[18]);
+        Assert.Equal("--api-key-file", args[19]);
+        Assert.Equal("/tmp/eva-key.key", args[20]);
+        Assert.DoesNotContain("--embedding", args);
+    }
+
+    [Fact]
+    public void BuildLlamaArguments_NglAuto_OmitsNglFlag()
+    {
+        var args = ModelManager.BuildLlamaArguments(
+            ModelCatalog.Gemma4E4BIt, "/models/gemma4-e4b-it", 4321, null,
+            ModelCatalog.Gemma4E4BIt.ContextSize!.Value, ngl: -1);
+
+        Assert.DoesNotContain("-ngl", args); // llama-server --fit chooses the offload
+        Assert.Contains("--jinja", args);
+    }
+
+    /// <summary>
+    /// The manifest's own ngl wins over the shared models:ngl (VisionPsy2 pinned 0
+    /// while the chat LLM gets the GPU setting).
+    /// </summary>
+    [Fact]
+    public void ResolveEffectiveNgl_ManifestOverrideWinsOverGlobal()
+    {
+        Assert.Equal(0, ModelManager.ResolveEffectiveNgl(ModelCatalog.VisionPsy2_850M, 99));
+        Assert.Equal(0, ModelManager.ResolveEffectiveNgl(ModelCatalog.NemotronEmbed1B, 99));
+        Assert.Equal(99, ModelManager.ResolveEffectiveNgl(ModelCatalog.Gemma4E4BIt, 99));
+        Assert.Equal(-1, ModelManager.ResolveEffectiveNgl(ModelCatalog.Gemma4E4BIt, -1));
+    }
+
+    /// <summary>
     /// M3/§9: while the health gate is still open, the key file exists with 0600
     /// (owner-only) permissions and its content IS the run's API key; once the gate
     /// passes, EnsureRunningAsync deletes it.

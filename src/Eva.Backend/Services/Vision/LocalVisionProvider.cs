@@ -53,6 +53,11 @@ public sealed class LocalVisionProvider : IVisionProvider
         _log = logger ?? NullLogger.Instance;
     }
 
+    /// <summary>True when chat images are answered by this provider (<c>vision:useLocalVisionOnly</c>).
+    /// Background-only mode (<c>vision:backgroundEnabled</c> without useLocalVisionOnly) is false:
+    /// worklog/idle classify locally, chat images ride to the LLM provider instead.</summary>
+    public bool HandlesChatImages => _options.UseLocalVisionOnly;
+
     /// <summary>Configured → available. The server itself spawns lazily on first use.</summary>
     public bool IsAvailable => true;
 

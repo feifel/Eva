@@ -54,4 +54,13 @@ public interface IVisionProvider
     /// fallback (vision disabled) — consumers then degrade to the plain LLM path.
     /// </summary>
     bool IsAvailable { get; }
+
+    /// <summary>
+    /// True when chat image turns are answered by this vision provider (the VLM
+    /// extraction IS the chat answer, <c>vision:useLocalVisionOnly=true</c>). False
+    /// for background-only vision (<c>vision:backgroundEnabled=true</c>): the local
+    /// VisionPsy2 still classifies worklog/idle screenshots, while chat images flow to
+    /// the configured (vision-capable) LLM provider.
+    /// </summary>
+    bool HandlesChatImages => IsAvailable;
 }
