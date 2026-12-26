@@ -9,9 +9,10 @@ namespace Eva.Tests;
 /// <summary>
 /// Vision DI/config resolution (§13 MockProvider discipline): the app must resolve a
 /// working <see cref="IVisionProvider"/> with ZERO models — default config yields the
-/// non-available <see cref="MockVisionProvider"/> (nothing ever spawns), `vision:enabled`
-/// yields the lazy <see cref="LocalVisionProvider"/> through the same factory call
-/// Program.cs makes, and <see cref="VisionOptions.Bind"/> parses every config key.
+/// non-available <see cref="MockVisionProvider"/> (nothing ever spawns),
+/// `vision:useLocalVisionOnly` yields the lazy <see cref="LocalVisionProvider"/> through
+/// the same factory call Program.cs makes, the legacy `vision:enabled` key still works
+/// as a fallback, and <see cref="VisionOptions.Bind"/> parses every config key.
 /// </summary>
 [Collection("eva-api")] // shares the hermetic host fixture — proves the REAL Program.cs wiring
 public sealed class VisionDiTests(EvaApiFactory factory)
@@ -36,7 +37,7 @@ public sealed class VisionDiTests(EvaApiFactory factory)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["vision:enabled"] = "true",
+            ["vision:useLocalVisionOnly"] = "true",
             ["vision:modelId"] = "  custom-vlm  ",
             ["vision:maxLongEdge"] = "512",
             ["vision:timeoutSeconds"] = "42",
@@ -45,7 +46,7 @@ public sealed class VisionDiTests(EvaApiFactory factory)
 
         var options = VisionOptions.Bind(configuration);
 
-        Assert.True(options.Enabled);
+        Assert.True(options.UseLocalVisionOnly);
         Assert.Equal("custom-vlm", options.ModelId);
         Assert.Equal(512, options.MaxLongEdge);
         Assert.Equal(42, options.TimeoutSeconds);
@@ -57,10 +58,43 @@ public sealed class VisionDiTests(EvaApiFactory factory)
     {
         var options = VisionOptions.Bind(new ConfigurationBuilder().Build());
 
-        Assert.False(options.Enabled); // §13: zero models unless explicitly configured
+        Assert.False(options.UseLocalVisionOnly); // §13: zero models unless explicitly configured
         Assert.Equal(ModelCatalog.VisionPsy2_850MId, options.ModelId);
         Assert.Equal(VisionOptions.DefaultMaxLongEdge, options.MaxLongEdge);
+        Assert.Equal(0, options.MaxLongEdge); // native: screenshots are never downscaled (§16)
         Assert.Equal(VisionOptions.DefaultTimeoutSeconds, options.TimeoutSeconds);
+    }
+
+    [Fact]
+    public void VisionOptionsBind_LegacyEnabledKey_StillWorks_AsFallback()
+    {
+        // 2026-12-26 rename: `vision:enabled` → `vision:useLocalVisionOnly`. An old
+        // config.json must keep working; the new key wins when both are present.
+        var legacy = VisionOptions.Bind(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["vision:enabled"] = "true" }).Build());
+        Assert.True(legacy.UseLocalVisionOnly);
+
+        var both = VisionOptions.Bind(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["vision:enabled"] = "true",
+                ["vision:useLocalVisionOnly"] = "false",
+            }).Build());
+        Assert.False(both.UseLocalVisionOnly);
+    }
+
+    [Fact]
+    public void VisionOptionsBind_NativeEdge_SurvivesZerosAndNegatives()
+    {
+        // maxLongEdge 0 = native (the default); negatives fall back to native instead
+        // of crashing the pipeline.
+        var zero = VisionOptions.Bind(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["vision:maxLongEdge"] = "0" }).Build());
+        Assert.Equal(0, zero.MaxLongEdge);
+
+        var negative = VisionOptions.Bind(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["vision:maxLongEdge"] = "-1" }).Build());
+        Assert.Equal(0, negative.MaxLongEdge);
     }
 
     [Fact]
@@ -71,7 +105,7 @@ public sealed class VisionDiTests(EvaApiFactory factory)
             ["vision:maxLongEdge"] = "999999",   // clamped to MaxMaxLongEdge
             ["vision:timeoutSeconds"] = "-5",    // ignored (must be > 0)
             ["vision:minConfidence"] = "2",      // ignored (must be in [0,1])
-            ["vision:enabled"] = "maybe",        // ignored (unparseable)
+            ["vision:useLocalVisionOnly"] = "maybe", // ignored (unparseable)
         }).Build();
 
         var options = VisionOptions.Bind(configuration);
@@ -79,7 +113,7 @@ public sealed class VisionDiTests(EvaApiFactory factory)
         Assert.Equal(VisionOptions.MaxMaxLongEdge, options.MaxLongEdge);
         Assert.Equal(VisionOptions.DefaultTimeoutSeconds, options.TimeoutSeconds);
         Assert.Equal(0, options.MinConfidence);
-        Assert.False(options.Enabled);
+        Assert.False(options.UseLocalVisionOnly);
     }
 
     [Fact]
@@ -87,11 +121,11 @@ public sealed class VisionDiTests(EvaApiFactory factory)
     {
         var manager = new IdleModelManager();
 
-        var disabled = VisionProviderFactory.Create(new VisionOptions { Enabled = false }, manager);
+        var disabled = VisionProviderFactory.Create(new VisionOptions { UseLocalVisionOnly = false }, manager);
         var disabledMock = Assert.IsType<MockVisionProvider>(disabled);
         Assert.False(disabledMock.IsAvailable);
 
-        var enabled = VisionProviderFactory.Create(new VisionOptions { Enabled = true }, manager);
+        var enabled = VisionProviderFactory.Create(new VisionOptions { UseLocalVisionOnly = true }, manager);
         Assert.IsType<LocalVisionProvider>(enabled);
         Assert.True(enabled.IsAvailable);
         Assert.Equal(0, manager.EnsureCalls); // lazy: the factory never spawns (§6.6/§13)

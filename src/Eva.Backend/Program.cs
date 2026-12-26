@@ -169,10 +169,12 @@ try
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Copilot")));
 
     // -- Vision pipeline (§6.3 image turns, §6.6 local VLM) -----------------------------
-    //    MockProvider discipline (§13): `vision:enabled` defaults to false →
-    //    MockVisionProvider (IsAvailable=false) — the app runs with zero models and
-    //    nothing spawns. When enabled, LocalVisionProvider talks to the ModelManager's
-    //    local llama-server (VisionPsy2), spawning it lazily on the first vision call.
+    //    MockProvider discipline (§13): `vision:useLocalVisionOnly` (legacy:
+    //    `vision:enabled`) defaults to false → MockVisionProvider (IsAvailable=false) —
+    //    the app runs with zero models and nothing spawns; chat images ride to the
+    //    configured LLM provider. When true, LocalVisionProvider answers EVERY chat
+    //    image locally (the LLM provider never sees them), talking to the ModelManager's
+    //    local llama-server (VisionPsy2), spawned lazily on the first vision call.
     builder.Services.AddSingleton<IModelManager>(sp => sp.GetRequiredService<ModelManager>());
     builder.Services.AddSingleton<VisionOptions>(sp => VisionOptions.Bind(sp.GetRequiredService<IConfiguration>()));
     builder.Services.AddSingleton<IVisionProvider>(sp => VisionProviderFactory.Create(
@@ -709,7 +711,7 @@ try
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<TodoMigrationService>()));
 
     // -- Wiki embeddings (§6.7 contract, Phase 6 Unit 2) -------------------------------------------
-    //    DEFAULT OFF — matches the vision:enabled=false precedent (§13: the app runs
+    //    DEFAULT OFF — matches the vision:useLocalVisionOnly=false precedent (§13: the app runs
     //    without models; the production default is decided in Phase 7). Disabled →
     //    EmbeddingProviderFactory returns null, no rebuild pass exists, search stays
     //    searchMode:"fts" and NOTHING spawns. Enabled → mock (deterministic 2048D

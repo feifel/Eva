@@ -26,7 +26,7 @@ public sealed class LocalVisionProviderTests
 
     private static VisionOptions Options() => new()
     {
-        Enabled = true,
+        UseLocalVisionOnly = true,
         ModelId = ModelCatalog.VisionPsy2_850MId,
         TimeoutSeconds = 5,
     };
@@ -155,14 +155,35 @@ public sealed class LocalVisionProviderTests
     }
 
     [Fact]
-    public async Task Classify_DownscalesOversizedImageBeforeEncoding()
+    public async Task Classify_NativeDefault_SendsBytesUntouched()
     {
-        // §5.2: the bytes that reach the endpoint must be ≤1024 long edge, even when
-        // the caller hands over a raw 2000 px screenshot.
+        // §16 (2026-12-26): the default is NATIVE — a raw 2000 px screenshot must
+        // reach the endpoint byte-identical, never downscaled.
         var oversized = GeneratePng(2000, 500);
         var handler = new FakeHandler(_ => ChatCompletion(
             """{"activity":"other","confidence":0.1,"summary":"x"}"""));
         var provider = CreateProvider(handler);
+
+        await provider.ClassifyAsync(new ImageInput(oversized, "image/png"));
+
+        using var body = JsonDocument.Parse(handler.Bodies.Single());
+        var url = body.RootElement.GetProperty("messages")[0].GetProperty("content")
+            .EnumerateArray().Single(p => p.GetProperty("type").GetString() == "image_url")
+            .GetProperty("image_url").GetProperty("url").GetString()!;
+        var decoded = Convert.FromBase64String(url["data:image/png;base64,".Length..]);
+        Assert.Equal(oversized, decoded); // byte-identical — no decode, no re-encode
+    }
+
+    [Fact]
+    public async Task Classify_ExplicitMaxLongEdge_DownscalesBeforeEncoding()
+    {
+        // Opt-in downscale (vision:maxLongEdge > 0): the bytes that reach the endpoint
+        // must be ≤ the configured long edge.
+        var oversized = GeneratePng(2000, 500);
+        var handler = new FakeHandler(_ => ChatCompletion(
+            """{"activity":"other","confidence":0.1,"summary":"x"}"""));
+        var provider = new LocalVisionProvider(
+            Options() with { MaxLongEdge = 1024 }, new FakeModelManager(Endpoint), handler);
 
         await provider.ClassifyAsync(new ImageInput(oversized, "image/png"));
 

@@ -38,7 +38,8 @@ public sealed class ImagePreprocessorTests
     [Fact]
     public void Prepare_LandscapeOversized_DownscaledTo1024LongEdge()
     {
-        var prepared = ImagePreprocessor.Prepare(new ImageInput(Png(2000, 500), "image/png"));
+        var prepared = ImagePreprocessor.Prepare(
+            new ImageInput(Png(2000, 500), "image/png"), maxLongEdge: 1024);
 
         var (width, height) = Decode(prepared.Bytes);
         Assert.Equal(1024, width);   // long edge
@@ -49,7 +50,8 @@ public sealed class ImagePreprocessorTests
     [Fact]
     public void Prepare_PortraitOversized_DownscaledTo1024LongEdge()
     {
-        var prepared = ImagePreprocessor.Prepare(new ImageInput(Png(500, 2000), "image/png"));
+        var prepared = ImagePreprocessor.Prepare(
+            new ImageInput(Png(500, 2000), "image/png"), maxLongEdge: 1024);
 
         var (width, height) = Decode(prepared.Bytes);
         Assert.Equal(1024, height);
@@ -57,9 +59,12 @@ public sealed class ImagePreprocessorTests
     }
 
     [Fact]
-    public void Prepare_FullHd_ScalesTo1024x576()
+    public void Prepare_FullHd_ScalesTo1024x576_WhenDownscaleRequested()
     {
-        var prepared = ImagePreprocessor.Prepare(new ImageInput(Png(1920, 1080), "image/png"));
+        // Downscaling is opt-in now (maxLongEdge > 0); the native default is covered
+        // by Prepare_NativeDefault_* below.
+        var prepared = ImagePreprocessor.Prepare(
+            new ImageInput(Png(1920, 1080), "image/png"), maxLongEdge: 1024);
 
         var (width, height) = Decode(prepared.Bytes);
         Assert.Equal(1024, width);
@@ -79,12 +84,52 @@ public sealed class ImagePreprocessorTests
     [Fact]
     public void Prepare_OversizedJpeg_ReEncodedAsLosslessPng()
     {
-        var prepared = ImagePreprocessor.Prepare(new ImageInput(Jpeg(1600, 900), "image/jpeg"));
+        var prepared = ImagePreprocessor.Prepare(
+            new ImageInput(Jpeg(1600, 900), "image/jpeg"), maxLongEdge: 1024);
 
         Assert.Equal("image/png", prepared.MimeType); // re-encode is lossless PNG
         var (width, height) = Decode(prepared.Bytes);
         Assert.Equal(1024, width);
         Assert.Equal(576, height);
+    }
+
+    // -- native mode (default since 2026-12-26, §16): screenshots are NEVER downscaled --
+
+    [Fact]
+    public void Prepare_NativeDefault_NeverDownscales_BigScreenshot()
+    {
+        var bytes = Png(3840, 2160); // 4K — the old 1024 default would have shrunk this
+        var prepared = ImagePreprocessor.Prepare(new ImageInput(bytes, "image/png"));
+
+        Assert.Same(bytes, prepared.Bytes); // original array, no decode, no re-encode
+        Assert.Equal("image/png", prepared.MimeType);
+    }
+
+    [Fact]
+    public void Prepare_NativeDefault_Jpeg_PassesThroughAsJpeg()
+    {
+        var bytes = Jpeg(1600, 900);
+        var prepared = ImagePreprocessor.Prepare(new ImageInput(bytes, "image/jpeg"));
+
+        Assert.Same(bytes, prepared.Bytes);       // no forced PNG re-encode in native mode
+        Assert.Equal("image/jpeg", prepared.MimeType);
+    }
+
+    [Fact]
+    public void Prepare_NativeDefault_StillProbesDecompressionBomb()
+    {
+        // The header probe runs in native mode too — a bomb is rejected BEFORE it is
+        // forwarded to the model server.
+        Assert.Throws<VisionException>(() =>
+            ImagePreprocessor.Prepare(
+                new ImageInput(Png(100, 100), "image/png"), maxDecodePixels: 5_000));
+    }
+
+    [Fact]
+    public void Prepare_NegativeLongEdge_ThrowsOutOfRange()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            ImagePreprocessor.Prepare(new ImageInput(Png(10, 10), "image/png"), maxLongEdge: -1));
     }
 
     [Fact]
@@ -118,8 +163,12 @@ public sealed class ImagePreprocessorTests
     [Fact]
     public void Prepare_Undecodable_ThrowsVisionException()
     {
+        // Native mode (default) deliberately does NOT decode — garbage bytes pass
+        // through for the model server to reject. The decode validation applies in
+        // downscale mode (explicit maxLongEdge > 0).
         var ex = Assert.Throws<VisionException>(() =>
-            ImagePreprocessor.Prepare(new ImageInput([1, 2, 3], "image/png")));
+            ImagePreprocessor.Prepare(
+                new ImageInput([1, 2, 3], "image/png"), maxLongEdge: 1024));
         Assert.Contains("decode", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 

@@ -153,7 +153,7 @@ public sealed class WorklogPipelineTests : IDisposable
     [Fact]
     public async Task Tick_Stage1_Skipped_WhenCaptureAvailableButVisionDisabled()
     {
-        // Capture works but the vision pipeline is off (vision:enabled=false default,
+        // Capture works but the vision pipeline is off (vision:useLocalVisionOnly=false default,
         // §13): stage 1 must not run — no MockVisionProvider answers on a live path.
         var pipeline = _rig.Pipeline(vision: new MockVisionProvider(available: false));
         _rig.Capture.CaptureAvailable = true;

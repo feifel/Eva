@@ -141,7 +141,7 @@ public sealed class ScreenCaptureTests
     [InlineData(true, null, null)]
     public void WindowsPlatform_Stage1Availability_IsHonest(bool vision, string? stage1, string? reasonPart)
     {
-        var values = new Dictionary<string, string?> { ["vision:enabled"] = vision ? "true" : "false" };
+        var values = new Dictionary<string, string?> { ["vision:useLocalVisionOnly"] = vision ? "true" : "false" };
         if (stage1 is not null)
             values["worklog:stage1Capture"] = stage1;
 

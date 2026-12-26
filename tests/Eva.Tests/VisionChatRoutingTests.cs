@@ -15,7 +15,7 @@ namespace Eva.Tests;
 /// system is REMOVED) — hermetic (fake vision provider + fake LLM provider, real
 /// ConversationStore/vault on temporary directories, no models, §13):
 /// ANY chat turn carrying an image attachment runs the VLM path when
-/// <c>vision:enabled</c> — the extraction IS the chat answer (source=screenshot
+/// <c>vision:useLocalVisionOnly</c> — the extraction IS the chat answer (source=screenshot
 /// provenance, no chat-LLM call); vision disabled degrades to the plain LLM path
 /// (image bytes ride RAM-only as content parts). The former template-8
 /// screenshot→todo proposal pass is GONE — screenshot→todo is the todo.create

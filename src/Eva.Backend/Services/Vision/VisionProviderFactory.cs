@@ -5,11 +5,13 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Eva.Backend.Services.Vision;
 
 /// <summary>
-/// Config-driven vision provider selection (§6.3 / §13 discipline): <c>vision:enabled</c>
-/// false (the default) → <see cref="MockVisionProvider"/> with <c>IsAvailable=false</c>
-/// — the app runs with zero models and nothing ever spawns. Enabled →
-/// <see cref="LocalVisionProvider"/> over the ModelManager's local llama-server
-/// (lazy spawn on first use, resident afterwards, §6.6).
+/// Config-driven vision provider selection (§6.3 / §13 discipline):
+/// <c>vision:useLocalVisionOnly</c> (legacy key: <c>vision:enabled</c>) false (the
+/// default) → <see cref="MockVisionProvider"/> with <c>IsAvailable=false</c> — the app
+/// runs with zero models and nothing ever spawns; chat images then ride to the
+/// configured LLM provider instead. When true, <see cref="LocalVisionProvider"/>
+/// answers EVERY chat image locally over the ModelManager's local llama-server (the
+/// LLM provider never sees them; lazy spawn on first use, resident afterwards, §6.6).
 /// </summary>
 public static class VisionProviderFactory
 {
@@ -23,7 +25,7 @@ public static class VisionProviderFactory
 
         var log = logger ?? NullLogger.Instance;
 
-        if (!options.Enabled)
+        if (!options.UseLocalVisionOnly)
         {
             log.LogInformation("Vision provider: mock (vision disabled — no model server will spawn, §13)");
             return new MockVisionProvider(available: false);

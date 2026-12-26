@@ -66,7 +66,7 @@ public sealed class VisionRealSmokeTests(ITestOutputHelper output)
             output.WriteLine($"llama-server ready: {endpoint.BaseUrl} (pid {endpoint.ProcessId})");
 
             var vision = new LocalVisionProvider(
-                new VisionOptions { Enabled = true, TimeoutSeconds = 300 },
+                new VisionOptions { UseLocalVisionOnly = true, TimeoutSeconds = 300 },
                 manager);
 
             var image = new ImageInput(await File.ReadAllBytesAsync(fixturePath), "image/png");

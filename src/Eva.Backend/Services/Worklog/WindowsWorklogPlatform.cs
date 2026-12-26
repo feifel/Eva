@@ -58,7 +58,7 @@ public sealed class WindowsIdleDetector : IIdleDetector
 public sealed class WindowsWorklogCaptureProbe : IWorklogCaptureProbe
 {
     public const string VisionOffReason =
-        "Vision is off (vision:enabled=false) — no screenshots are taken; entries come from window-title rules only";
+        "Vision is off (vision:useLocalVisionOnly=false) — no screenshots are taken; entries come from window-title rules only";
 
     public const string Stage1OffReason =
         "Automatic screen capture is off (worklog:stage1Capture=false) — entries come from window-title rules only";

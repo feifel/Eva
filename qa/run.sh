@@ -833,7 +833,7 @@ else
 fi
 
 # -- 5c. Phase-3 vision gate (§6.3/§13): disabled by default → nothing spawns. Wave 2b:
-# ANY chat turn with an image attachment takes the vision path when vision:enabled —
+# ANY chat turn with an image attachment takes the vision path when vision:useLocalVisionOnly —
 # with the gate off, the image turn falls back to the plain LLM path (no template id).
 LLAMA_PAT='llama[-]server'
 if [[ -n "$(scan_procs "$LLAMA_PAT")" ]]; then
@@ -863,7 +863,7 @@ print("ok" if not probs else "fail:" + ";".join(probs))
 PY
 )
     if [[ "$vd_res" == "ok" && -z "$(scan_procs "$LLAMA_PAT")" ]]; then
-        add_check "vision-disabled" "true" "vision:enabled=false → image turn falls back to the LLM path (token+done, no error) and no llama-server spawned (§6.3/§13; Wave 2b: no template id — any image turn takes the vision path when enabled)"
+        add_check "vision-disabled" "true" "vision:useLocalVisionOnly=false → image turn falls back to the LLM path (token+done, no error) and no llama-server spawned (§6.3/§13; Wave 2b: no template id — any image turn takes the vision path when enabled)"
     else
         add_check "vision-disabled" "false" "${vd_res#fail:} (llama-server-running=$([[ -n "$(scan_procs "$LLAMA_PAT")" ]] && echo yes || echo no))"
     fi

@@ -613,13 +613,23 @@ yourself.
   32bpp alpha=255 stamp (server zero-fills the 4th byte — `Encode`'s premultiplied
   downscale would render transparent-black otherwise; found live, fixed). 📷 +
   `/api/capture/*` work on this box now, and 📷 files at **native** resolution
-  (1920×1080 live-verified; the VLM paths — idle capture, bullseye — keep their
-  ≤1024 bound, §16); Wayland portal still unimplemented;
+  (1920×1080 live-verified); Wayland portal still unimplemented;
   idle-capture (default-ON since the Wave 3a CR) activates on X11 — real screenshots
   to `<dataDir>/worklog-captures/`, 5-day retention, kill switch
-  `worklog:idleCapture:enabled` (§16 caveat). xUnit **1605/0/22**; harness
-  `wave11e-linux` **100/0/5 QA PASS**. Open: user real-mouse menu check; Windows
-  📷 path unchanged (WGC).
+  `worklog:idleCapture:enabled` (§16 caveat). **Vision config reworked for local
+  VisionPsy2 testing** (2026-12-26, user decision): `vision:enabled` renamed →
+  `vision:useLocalVisionOnly` (legacy key still works as Bind fallback), and the
+  vision pipeline is **native by default** (`vision:maxLongEdge` 0 = never downscale —
+  a downscaled screenshot may become unreadable for the model; positive values still
+  clamp to [64, 8192]; idle capture's stored-png cap and the bullseye ring keep their
+  1024 bounds). User config enables it on this box: `useLocalVisionOnly: true` +
+  `models.seedDir` → `spike/` (binary + hash-verified model seed; the verified model
+  copy was pre-staged to `~/.local/share/Eva/models/visionpsy2-850m`). Live end-to-end
+  proof: 📷 1920×1080 → chat turn → VisionPsy2 extraction, `source: "screenshot"` done
+  frame, ~16 s total (copy+spawn+CPU inference). xUnit **1612/0/22**; harness
+  `wave11e-linux` **100/0/5 QA PASS** (pre-change; the post-rename full harness was
+  skipped to keep port 5080 free for the user's own testing). Open: user real-mouse
+  menu check; Windows 📷 path unchanged (WGC); full harness re-run pending.
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

@@ -58,7 +58,7 @@ public sealed record ChatStreamEvent(
 ///     <see cref="WikiDraftService"/> — strict-JSON draft, bounded LLM leg, deterministic
 ///     fallback, ONE readable preview, born-proposed <c>WikiDraft</c> request.</item>
 ///   <item><b>Vision turns</b> (§6.3): ANY turn carrying an image attachment runs the
-///     vision path when <c>vision:enabled</c> — the VLM Markdown extraction IS the chat
+///     vision path when <c>vision:useLocalVisionOnly</c> — the VLM Markdown extraction IS the chat
 ///     answer (<c>source=screenshot</c> provenance). Without vision the image bytes ride
 ///     RAM-only to the chat LLM as content parts (§6.1/§9: metadata-only in the vault).</item>
 ///   <item><b>Screenshot→todo</b> (was: template #8's chat-only proposal pass): now the
@@ -196,7 +196,7 @@ public sealed class ChatService
         // 4. What answers this turn?
         //    - image + vision available: the VLM extraction IS the answer (Markdown,
         //      copyable, source=screenshot provenance) — no chat-LLM call (Wave 2b:
-        //      every image turn takes this path when vision:enabled; the former
+        //      every image turn takes this path when vision:useLocalVisionOnly; the former
         //      template-8 screenshot→todo pass is now the todo.create action handler).
         //    - everything else (incl. images without vision): plain LLM turn; image
         //      bytes ride RAM-only to the LLM provider as content parts.

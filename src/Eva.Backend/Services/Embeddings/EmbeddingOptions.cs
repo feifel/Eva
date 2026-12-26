@@ -12,7 +12,7 @@ public sealed class EmbeddingException(string message, Exception? inner = null)
 /// <summary>
 /// Wiki embedding configuration (§6.9 layering: appsettings defaults &lt; user
 /// config.json &lt; env <c>wiki__embeddings__*</c>). DEFAULT OFF — matches the
-/// <c>vision:enabled=false</c> precedent (§13: the app runs without models; the
+/// <c>vision:useLocalVisionOnly=false</c> precedent (§13: the app runs without models; the
 /// production default is decided in Phase 7).
 /// </summary>
 public sealed record EmbeddingOptions

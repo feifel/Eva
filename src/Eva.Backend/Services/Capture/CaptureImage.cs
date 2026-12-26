@@ -81,7 +81,9 @@ public static class CaptureImage
     {
         var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
         var longEdge = Math.Max(width, height);
-        var scale = longEdge > maxLongEdge ? (double)maxLongEdge / longEdge : 1.0;
+        // maxLongEdge <= 0 = native (never downscaled — 2026-12-26 user directive, §16);
+        // positive values downscale, never upscale.
+        var scale = maxLongEdge > 0 && longEdge > maxLongEdge ? (double)maxLongEdge / longEdge : 1.0;
 
         using var bitmap = new SKBitmap();
         bitmap.InstallPixels(info, pixels, rowBytes);

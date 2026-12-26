@@ -51,7 +51,7 @@ Rules:
     /// <summary>
     /// Screenshot text extraction → Markdown (§5.5/§6.3). Wave 2b (CR 2026-12-25):
     /// every chat turn carrying an image attachment runs the vision path when
-    /// <c>vision:enabled</c> — the extraction IS the chat answer (source=screenshot).
+    /// <c>vision:useLocalVisionOnly</c> — the extraction IS the chat answer (source=screenshot).
     /// (The former template-8 screenshot→todo pass is gone: screenshot→todo is now
     /// the <c>todo.create</c> action-handler path, §6.8.)
     /// </summary>

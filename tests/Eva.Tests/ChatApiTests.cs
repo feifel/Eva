@@ -123,7 +123,7 @@ public sealed class ChatApiTests
         // §13 MockProvider discipline through the real API: vision disabled (repo
         // default) → an image turn degrades to the plain LLM path; the done frame
         // carries no source marker. (Wave 2b: no template id needed — ANY image
-        // turn takes the vision path when vision:enabled.)
+        // turn takes the vision path when vision:useLocalVisionOnly.)
         var frames = await PostChatStreamAsync(new ChatRequestDto(
             "extract please",
             Attachments: [new ChatAttachmentDto("image", ImageBase64: TinyPngBase64, MimeType: "image/png")]));

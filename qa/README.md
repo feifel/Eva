@@ -89,7 +89,7 @@ capture and playback are manual checks.
 | voice-transcribe | generierte Tone-WAV-Upload → 200 `{text=fake-Transkript, language=en, duration_s≈0.5}`; Sidecar lazy gestartet |
 | voice-speak | `play=false` → 200 `audio/wav` + `X-Sample-Rate=24000`/`X-Voice`/`X-Language`, RIFF-PCM-mono-16-bit-Body; `play=true` → getrackter Player, danach **keine** orphan pw-play/paplay |
 | voice-talk-flow | `record/start` (Cap 120 s) → State recording=true → `record/stop` → `{fake-Transkript, ~2 s}` → recording=false (§5.2) |
-| vision-disabled | `vision:enabled=false` → Template #6 + Bild fällt auf den LLM-Pfad zurück (token+done, kein error); kein llama-server gespawnt (§6.3/§13) |
+| vision-disabled | `vision:useLocalVisionOnly=false` → Bild-Anhang fällt auf den LLM-Pfad zurück (token+done, kein error); kein llama-server gespawnt (§6.3/§13) |
 | vision-smoke | **opt-in** (`EVA_QA_VISION_SMOKE=1`): Golden-Fixture-Klassifikation durch echtes VisionPsy2 (CPU-only, dynamischer Port, nie :8080), Latenz im Detail; Server danach weg |
 | widget-talk-recording | XTEST-Klick auf die 🎤-Chip → Recording-State (rotes ● + Backend-Elapsed) als `widget-recording-screenshot.png` |
 | widget-talk-transcript | zweiter Klick stoppt → Transript im Prompt editierbar (§5.2) als `widget-transcribed-screenshot.png` |

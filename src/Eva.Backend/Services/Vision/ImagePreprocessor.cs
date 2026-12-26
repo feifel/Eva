@@ -7,10 +7,12 @@ namespace Eva.Backend.Services.Vision;
 public sealed record PreparedImage(byte[] Bytes, string MimeType);
 
 /// <summary>
-/// §5.2 image preprocessing: screenshots are downscaled to ≤ <c>maxLongEdge</c> px
-/// (default 1024, §8 budget: downscale &lt; 100 ms) before they are base64-encoded for
-/// the VLM — smaller images cost less prompt tokens and encode faster, and the spike
-/// measured its golden results on exactly this path.
+/// §5.2 image preprocessing: the vision pipeline sends screenshots to the VLM at
+/// NATIVE resolution by default (<c>maxLongEdge &lt;= 0</c>, 2026-12-26 user directive
+/// §16 — a downscaled screenshot may become unreadable for the model). A positive
+/// <c>maxLongEdge</c> downscales to that long edge (the old 1024 default, §8 budget:
+/// downscale &lt; 100 ms); the Phase-0 spike measured its golden results on exactly
+/// that path.
 ///
 /// Library decision: <b>SkiaSharp</b> (MIT, dotnet/SkiaSharp, stable 4.x line) —
 /// SixLabors.ImageSharp was rejected because its Split License requires a paid
@@ -22,10 +24,12 @@ public sealed record PreparedImage(byte[] Bytes, string MimeType);
 /// — the LANCZOS-equivalent on this stack (the Phase-0 spike measured PIL Lanczos3;
 /// the two are visually near-identical for screenshot content — noted as a deviation).
 ///
-/// Inputs at or below the long-edge limit pass through UNTOUCHED (original bytes and
-/// MIME type — no re-encode, no quality loss). Oversized inputs are resized and
-/// re-encoded losslessly as PNG (extraction fidelity matters for template 6/8).
-/// Images exist in RAM only (§6.1/§9) — nothing here touches disk.
+/// Native-mode inputs pass through UNTOUCHED (original bytes and MIME type — no
+/// decode, no re-encode, no quality loss); the decompression-bomb header probe still
+/// runs. In downscale mode, inputs at or below the long-edge limit pass through
+/// untouched and oversized inputs are resized and re-encoded losslessly as PNG
+/// (extraction fidelity matters). Images exist in RAM only (§6.1/§9) — nothing here
+/// touches disk.
 /// </summary>
 public static class ImagePreprocessor
 {
@@ -38,10 +42,14 @@ public static class ImagePreprocessor
     public const long DefaultMaxDecodePixels = 100_000_000;
 
     /// <summary>
-    /// Prepares <paramref name="image"/> for VLM transport. Throws
-    /// <see cref="VisionException"/> when the bytes are not a decodable image or when
-    /// the decoded dimensions would exceed <paramref name="maxDecodePixels"/>
-    /// (decompression bomb, m6).
+    /// Prepares <paramref name="image"/> for VLM transport. <c>maxLongEdge &lt;= 0</c>
+    /// (the default since 2026-12-26) passes the image through at NATIVE resolution —
+    /// never downscaled, because a downscaled screenshot may become unreadable for the
+    /// VLM (user directive, §16). A positive <c>maxLongEdge</c> downscales to that long
+    /// edge (the old 1024 default). Throws <see cref="VisionException"/> when the bytes
+    /// are not a decodable image or when the decoded dimensions would exceed
+    /// <paramref name="maxDecodePixels"/> (decompression bomb, m6 — the header probe
+    /// runs in native mode too, so a bomb is rejected before it is forwarded).
     /// </summary>
     public static PreparedImage Prepare(
         ImageInput image,
@@ -51,14 +59,18 @@ public static class ImagePreprocessor
         ArgumentNullException.ThrowIfNull(image);
         if (image.Bytes is null || image.Bytes.Length == 0)
             throw new VisionException("vision image is empty");
-        if (maxLongEdge < VisionOptions.MinMaxLongEdge)
-            throw new ArgumentOutOfRangeException(nameof(maxLongEdge), $"maxLongEdge must be >= {VisionOptions.MinMaxLongEdge}");
+        if (maxLongEdge < 0 || (maxLongEdge is > 0 and < VisionOptions.MinMaxLongEdge))
+            throw new ArgumentOutOfRangeException(
+                nameof(maxLongEdge), $"maxLongEdge must be 0 (native) or >= {VisionOptions.MinMaxLongEdge}");
         if (maxDecodePixels <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxDecodePixels), "maxDecodePixels must be positive");
 
         // m6: probe the dimensions from the header BEFORE allocating the decode buffer —
         // SKBitmap.Decode on a bomb-sized image would try to allocate ~GBs of RAM.
         EnsureWithinPixelBudget(image.Bytes, maxDecodePixels);
+
+        if (maxLongEdge <= 0)
+            return new PreparedImage(image.Bytes, NormalizeMimeType(image.MimeType)); // native: no decode, no re-encode
 
         SKBitmap? decoded;
         try
