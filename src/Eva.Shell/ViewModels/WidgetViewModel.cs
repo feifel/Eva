@@ -335,9 +335,14 @@ public partial class WidgetViewModel : ObservableObject
 
     public bool ShowIdleHint => IsConnected && !HasHint;
 
-    /// <summary>True while ANY popup overlay is open (drives the dim layer).</summary>
+    /// <summary>True while any IN-WINDOW popup card is open (drives the dim layer). The
+    /// ▾ actions menu is deliberately NOT part of this: it is a dedicated Topmost window
+    /// (ActionsMenuView, owned by ActionsMenuController) that can exceed the widget
+    /// window — a visible dim veil on top of it is exactly what we removed.
+    /// <see cref="IsActionsOpen"/> still closes via <c>CloseAllPopups</c> when another popup
+    /// opens or an action runs.</summary>
     public bool IsAnyPopupOpen => IsAttachmentsOpen || IsAddMenuOpen || IsPromptsOpen
-        || IsActionsOpen || IsSettingsOpen || IsCacheOpen || IsWorklogConfirmOpen;
+        || IsSettingsOpen || IsCacheOpen || IsWorklogConfirmOpen;
 
     partial void OnHintTextChanged(string? value)
     {
@@ -355,7 +360,6 @@ public partial class WidgetViewModel : ObservableObject
     partial void OnIsAttachmentsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
     partial void OnIsAddMenuOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
     partial void OnIsPromptsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
-    partial void OnIsActionsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
     partial void OnIsSettingsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
     partial void OnIsCacheOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
     partial void OnIsWorklogConfirmOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
@@ -1155,6 +1159,10 @@ public partial class WidgetViewModel : ObservableObject
         if (string.IsNullOrEmpty(text) || IsBusy)
             return;
 
+        // Wave 5 review E: quick chat always closes the ▾ menu (and any in-window
+        // popup) — the other action commands already did; this was the only gap.
+        CloseAllPopups();
+
         HintText = null;
         IsSending = true;
         _flyout.StartTurn();
@@ -1246,9 +1254,6 @@ public partial class WidgetViewModel : ObservableObject
         CloseAllPopups();
         IsActionsOpen = true;
     }
-
-    [RelayCommand]
-    private void CloseActions() => IsActionsOpen = false;
 
     /// <summary>▾ "Send to new chat": the turn runs in the background (persisted by the
     /// backend on completion), then the maximized Chats view opens. Attachments ride

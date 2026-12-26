@@ -95,6 +95,12 @@ public partial class App : Application
             // -- Response flyout (§5.1) — anchored next to the widget ----------------------
             _services.GetRequiredService<FlyoutController>().AttachWindow(window);
 
+            // -- ▾ actions menu (Wave 11 Path B): a dedicated borderless Topmost window
+            // that can grow LARGER than the widget; shown/hidden from IsActionsOpen,
+            // positioned from the ▾ button, closed on toggle / action click / Escape /
+            // hide-to-tray / outside-click. Created lazily on first open.
+            _ = new ActionsMenuController(viewModel, window, window.ActionsButton);
+
             ShowTokenDialogWhenAsked(_services.GetRequiredService<TokenPromptViewModel>());
 
             // -- State polling (GET /api/state, ~5 s; offline-safe) ----------------------

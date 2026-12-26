@@ -1,0 +1,64 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:Eva.Shell.ViewModels"
+        x:Class="Eva.Shell.Views.ActionsMenuView"
+        x:DataType="vm:WidgetViewModel"
+        Title="{Binding ActionsTitle}"
+        SizeToContent="WidthAndHeight"
+        Topmost="True"
+        ShowInTaskbar="False"
+        SystemDecorations="None"
+        Background="Transparent"
+        TransparencyLevelHint="Transparent"
+        Icon="/Assets/eva.png"
+        FontFamily="Inter"
+        FontSize="12">
+
+  <!-- ============ ▾ actions menu (§5.2) — Wave 11 Path B ============
+       A dedicated borderless Topmost WINDOW (NOT an Avalonia Popup): on this X11/KWin
+       stack a Popup's override-redirect surface never receives the pointer RELEASE of
+       a click (verified with per-event logging: the press is processed, the release
+       never arrives; a synthetic capture-loss+release lands ~3 ms after the press and
+       Avalonia's Button.OnPointerCaptureLost clears IsPressed — the click dies), while
+       normal top-level windows (widget, flyout) receive clicks correctly. As a window
+       it also satisfies §5.2's "menu may be LARGER than the widget window": ONE column,
+       all NINE actions, no scrollbar, independent of the widget height.
+
+       Visual contract: the SAME popup-card card as the in-window popups — the
+       popup-card / popup-title / menu-item / menu-compact styles live at APP level
+       (App.axaml), ONE definition shared by both surfaces (they cannot drift apart).
+       The transparent padding ring gives the card's BoxShadow room to render (the OS
+       surface is sized to the content) and doubles as the click-outside dismiss area
+       (Wave 5 review N-1). Close paths live in ActionsMenuController (toggle / action
+       click / Escape / hide-to-tray / outside-click via Deactivated / ring press). -->
+  <Border Background="Transparent" Padding="10" x:Name="MenuRing">
+    <Border Classes="popup-card" MinWidth="200">
+      <StackPanel Spacing="1" MinWidth="200">
+        <!-- Local left inset: the menu-item rows carry Padding="8,3", so their text
+             starts 8 px deeper than a bare title — align the title with them (Wave 5
+             review L). The shared popup-title style stays untouched for the in-window
+             popups, whose rows carry no extra padding. -->
+        <TextBlock Text="{Binding ActionsTitle}" Classes="popup-title" Margin="8,0,0,2"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding SendToNewChatCommand}"
+                Content="{Binding ActionNewChatLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding QuickSendCommand}"
+                Content="{Binding ActionQuickChatLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding AddToTodoCommand}"
+                Content="{Binding ActionTodoLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding OpenWorklogConfirmCommand}"
+                Content="{Binding ActionWorklogLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding RefineCommand}"
+                Content="{Binding ActionRefineLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding SpeechToTextCommand}"
+                Content="{Binding ActionSpeechToTextLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="de"
+                Content="{Binding ActionSpeakDeLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="en"
+                Content="{Binding ActionSpeakEnLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="{x:Null}"
+                Content="{Binding ActionPickCacheLabel}"/>
+      </StackPanel>
+    </Border>
+  </Border>
+
+</Window>

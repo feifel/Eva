@@ -2540,8 +2540,10 @@ fi
 # mid-gesture. The press-time LATCH (set in OnPointerPressed, cleared only in
 # OnPointerReleased; OnPointerMoved consults the latch) fixes it. Two XTEST drags:
 #   (a) widget-drag-move      — press on ▾, drag ~80 px: the window geometry MUST move
-#                               AND the ▾ dropdown MUST stay closed (the drag killed the
-#                               Click — pixel probes show no card);
+#                               AND the ▾ menu MUST stay closed (the drag killed the
+#                               Click — geometric proof: no menu window next to the
+#                               widget; the ▾ menu is a DEDICATED window since Wave 11
+#                               Path B, so the old in-widget pixel probes are moot);
 #   (b) widget-drag-textinput — drag from the prompt text box: the window MUST NOT move
 #                               (text-input exclusion, §5.1).
 # Runs after 8b (window on-screen + fresh WX/WY); the pre-drag position is RESTORED
@@ -2549,6 +2551,65 @@ fi
 # read-only in 8a (it must still see bottom-right before ANY move).
 DRAG_SHOT="$OUT_DIR/widget-drag-screenshot.png"
 rm -f "$DRAG_SHOT"
+
+# Wave 5 retune — the ▾ actions menu is a DEDICATED Topmost window (Wave 11 Path B),
+# so its presence/absence is a GEOMETRIC fact, not a pixel pattern. Enumerate the
+# shell's viewable windows and print one line per menu-shaped window
+# ("<wid-hex> <w>x<h> active|not-active"), or "none". Used by widget-drag-move
+# (menu must be ABSENT after the drag) and widget-actions-dropdown (menu must be
+# PRESENT after the click). Menu window ≈ ring 10×2 + card ~218 wide ≈ 238×267 at
+# scale 1 (generous bounds); the widget (~400×156) and the flyout (~380 wide) fall
+# outside the band.
+dd_menu_state() {   # $1 = shell pid
+    "$VENV_PY" - "$1" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
+import sys
+from Xlib import display, X
+
+pid = int(sys.argv[1])
+d = display.Display()
+root = d.screen().root
+pid_atom = d.intern_atom("_NET_WM_PID")
+
+try:
+    active_atom = d.intern_atom("_NET_ACTIVE_WINDOW")
+    ap = root.get_full_property(active_atom, X.AnyPropertyType)
+    active = int(ap.value[0]) if ap and ap.value else None
+except Exception:
+    active = None
+
+
+def walk(w):
+    try:
+        kids = w.query_tree().children
+    except Exception:
+        return
+    for c in kids:
+        yield c
+        yield from walk(c)
+
+
+rows = []
+for w in walk(root):
+    try:
+        g = w.get_geometry()
+        a = w.get_attributes()
+    except Exception:
+        continue
+    if g.width <= 0 or a.map_state != X.IsViewable or a.override_redirect:
+        continue
+    try:
+        if int(w.get_full_property(pid_atom, X.AnyPropertyType).value[0]) != pid:
+            continue
+    except Exception:
+        continue
+    if 180 <= g.width <= 340 and 200 <= g.height <= 360:
+        state = "active" if active == w.id else "not-active"
+        rows.append(f"{w.id:x} {g.width}x{g.height} {state}")
+
+print("\n".join(rows) if rows else "none")
+PY
+}
+
 echo "== widget drag-anywhere: XTEST drag proof (MUST-1)"
 if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
     add_check "widget-drag-move" "false" "widget not viewable or no DISPLAY — drag checks skipped"
@@ -2618,7 +2679,7 @@ PY
         # when it is NOT fully on-screen, so a bottom-right-placed widget (1504,864)
         # runs out of room to the right — dragging toward the screen edge makes
         # KWin's _NET_WM_MOVERESIZE go haywire (observed: Δ=(-544,-324)) and can
-        # leave the dropdown overlay open, which then swallows later checks' clicks.
+        # leave the ▾ menu window open, which then swallows later checks' clicks.
         # (100,100) leaves ≥480 px of slack in every direction.
         "$VENV_PY" - "$WID" 100 100 <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
@@ -2632,15 +2693,18 @@ PY
 
         # (a) POSITIVE — press on ▾ (378,50 window-relative), drag 80 px right. The
         # drag must move the window (latch alive across synthetic motions) and the
-        # ▾ Click must NOT fire (dropdown stays closed).
+        # ▾ Click must NOT fire (menu stays closed).
         xtest_drag "$((X0 + 378))" "$((Y0 + 50))" "$((X0 + 378 + 80))" "$((Y0 + 50))"
         sleep 0.8
         read -r X1 Y1 <<< "$(widget_abspos)"
         DX=$((X1 - X0)); DY=$((Y1 - Y0))
         if [[ $DX -ge 60 && $DX -le 100 && ${DY#-} -le 4 ]]; then
-            # dropdown-closed pixel proof: capture the widget and probe the card
-            # region — the open card renders the bright panel (#262A3A family);
-            # closed, those points show the dark widget background.
+            # menu-closed proof — WAVE-5 retune: the ▾ menu is now a DEDICATED
+            # Topmost window (Wave 11 Path B), so the old in-widget card pixel probes
+            # prove nothing. Prove it geometrically instead: if the drag's Click had
+            # fired, a menu-shaped window would exist next to the widget. The
+            # spectacle capture is kept as visual evidence (post-drag widget).
+            menu_state=$(dd_menu_state "$SHELL_PID")
             "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
 from Xlib import display, X
@@ -2657,30 +2721,12 @@ PY
             if spectacle -b -n -a -e -o "$DRAG_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$DRAG_SHOT" ]]; then
                 drag_shot_ok=true
             fi
-            if [[ "$drag_shot_ok" != "true" ]]; then
-                add_check "widget-drag-move" "false" "window moved ($DX,$DY) but the post-drag capture failed — dropdown-closed proof unavailable (see runtime/shell.log)"
+            if [[ "$menu_state" != "none" ]]; then
+                add_check "widget-drag-move" "false" "window moved ($DX,$DY px) but the ▾ menu OPENED anyway (menu window $menu_state next to the widget — the drag did not kill the ▾ Click)"
+            elif [[ "$drag_shot_ok" != "true" ]]; then
+                add_check "widget-drag-move" "false" "window moved ($DX,$DY) and no menu window exists, but the post-drag capture failed — visual evidence missing (see runtime/shell.log)"
             else
-                card_res=$("$VENV_PY" - "$DRAG_SHOT" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
-import sys
-from PIL import Image
-im = Image.open(sys.argv[1]).convert("RGB")
-px = im.load()
-# probe points inside the ▾ card region (window-relative; verified against
-# qa/out/*/widget-dropdown-screenshot.png open vs widget-screenshot.png closed)
-probes = [(160, 100), (200, 120), (240, 95), (250, 130)]
-card = 0
-for x, y in probes:
-    r, g, b = px[x, y]
-    if r >= 35 and b >= 50:   # the bright card panel, never the dark background
-        card += 1
-print(card)
-PY
-                )
-                if [[ "${card_res:-4}" -eq 0 ]]; then
-                    add_check "widget-drag-move" "true" "drag-anywhere WORKS: ▾ press + 80 px drag moved the window ($DX,$DY px) and the dropdown stayed CLOSED (0/4 card probes lit — the drag killed the Click) → qa/out/$LABEL/widget-drag-screenshot.png"
-                else
-                    add_check "widget-drag-move" "false" "window moved ($DX,$DY px) but the ▾ dropdown OPENED anyway ($card_res/4 card probes lit — the drag did not kill the ▾ Click)"
-                fi
+                add_check "widget-drag-move" "true" "drag-anywhere WORKS: ▾ press + 80 px drag moved the window ($DX,$DY px) and the ▾ menu stayed CLOSED (no menu-shaped window next to the widget — geometric proof; the drag killed the Click) → qa/out/$LABEL/widget-drag-screenshot.png"
             fi
         else
             add_check "widget-drag-move" "false" "▾ press + 80 px drag did NOT move the window as expected (Δ=($DX,$DY), expected ~(+80,0)) — the MUST-1 latch regression is back (see runtime/shell.log)"
@@ -3295,13 +3341,15 @@ PY
 fi
 fi
 
-# -- 8f. Widget ▾ actions dropdown (Wave 10 §5.2) — XTEST open + capture ----------------------
-# The ▾ dropdown carries NINE actions (incl. "Speech to text") at natural card height with
-# NO scrollbar at the default AND minimum window size. At the 400×156 default (=minimum) the
-# code-behind flips the UniformGrid to TWO columns (5/4) so all nine stay inside the window.
-# This is the LAST widget check, so the open dropdown (a dim-layer overlay) cannot interfere
-# with anything after it. The screenshot is the visual proof (nine actions, two columns, no
-# scrollbar) — reviewed by eye, like the other widget shots.
+# -- 8f. Widget ▾ actions menu (Wave 11 §5.2) — XTEST open + capture ----------------------
+# The ▾ menu carries NINE actions (incl. "Speech to text") in ONE column with NO scrollbar,
+# at the default AND minimum window size. Since Wave 11 (Path B) it is a DEDICATED borderless
+# Topmost WINDOW (ActionsMenuView) — not an in-widget popup — so it may be LARGER than the
+# widget window and is independent of the widget height. This is the LAST widget check, so the
+# open menu cannot interfere with anything after it. WAVE-5 retune: the open state is proven
+# GEOMETRICALLY (a menu-shaped window must exist next to the widget — dd_menu_state); the
+# screenshot is the visual proof (nine actions, one column, no scrollbar), reviewed by eye
+# like the other widget shots.
 DROPDOWN_SHOT="$OUT_DIR/widget-dropdown-screenshot.png"
 rm -f "$DROPDOWN_SHOT"
 echo "== widget ▾ actions dropdown: XTEST open + capture"
@@ -3346,24 +3394,32 @@ click(wx + 378, wy + 50)
 PY
     }
 
-    dd_open="false"
+    # WAVE-5 retune: the menu must actually EXIST as a dedicated window — the old
+    # loop treated a successful capture as "menu open", but a capture succeeds even
+    # when the ▾ Click was swallowed. Click until a menu-shaped window appears
+    # (max 3 attempts), then capture as visual evidence.
+    menu_state="none"
     for attempt in 1 2 3; do
         dd_click
-        sleep 0.8   # let the overlay card render
-        # The dropdown is open when the widget shows the popup overlay — proof is the
-        # capture itself (nine actions visible); retry the click if the first was swallowed.
-        if spectacle -b -n -a -e -o "$DROPDOWN_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$DROPDOWN_SHOT" ]]; then
-            dd_open="true"
-            break
-        fi
-        echo "dropdown probe attempt $attempt: capture failed — retrying" >> "$RUNTIME_DIR/shell.log"
+        sleep 0.8   # let the menu window render
+        menu_state=$(dd_menu_state "$SHELL_PID")
+        [[ "$menu_state" == "none" ]] || break
+        echo "menu probe attempt $attempt: no menu window next to the widget — retrying the ▾ click" >> "$RUNTIME_DIR/shell.log"
     done
 
-    if [[ "$dd_open" != "true" ]]; then
-        add_check "widget-actions-dropdown" "false" "spectacle capture of the ▾ dropdown failed after 3 attempts (see runtime/shell.log)"
+    if [[ "$menu_state" == "none" ]]; then
+        add_check "widget-actions-dropdown" "false" "▾ click produced no menu window after 3 attempts (no menu-shaped window next to the widget — the click was swallowed or the menu regressed; see runtime/shell.log)"
     else
-        dims=$(python3 -c "from PIL import Image;im=Image.open('$DROPDOWN_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
-        add_check "widget-actions-dropdown" "true" "▾ actions dropdown opened (NINE actions, two columns 5/4 at the 400×156 default, no scrollbar — visual proof) ($dims) → qa/out/$LABEL/widget-dropdown-screenshot.png"
+        shot_ok=false
+        if spectacle -b -n -a -e -o "$DROPDOWN_SHOT" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$DROPDOWN_SHOT" ]]; then
+            shot_ok=true
+        fi
+        if [[ "$shot_ok" != "true" ]]; then
+            add_check "widget-actions-dropdown" "false" "menu window PRESENT ($menu_state) but the capture failed (see runtime/shell.log)"
+        else
+            dims=$(python3 -c "from PIL import Image;im=Image.open('$DROPDOWN_SHOT');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+            add_check "widget-actions-dropdown" "true" "▾ menu window PRESENT next to the widget ($menu_state — geometric proof; NINE actions, ONE column, may extend beyond the widget, no scrollbar — visual proof $dims) → qa/out/$LABEL/widget-dropdown-screenshot.png"
+        fi
     fi
 fi
 

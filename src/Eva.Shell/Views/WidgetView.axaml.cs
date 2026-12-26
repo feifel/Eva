@@ -10,10 +10,11 @@ using Eva.Shell.ViewModels;
 namespace Eva.Shell.Views;
 
 /// <summary>
-/// Frameless always-on-top widget (§5.1 Wave-4 redesign, Wave-10 window behaviour). The
-/// code-behind contains ONLY window plumbing — resize on every edge, drag-anywhere with a
-/// movement threshold, the SE resize grip, the adaptive ▾ dropdown layout and the
-/// state-class assignment; all state/commands live in WidgetViewModel.
+/// Frameless always-on-top widget (§5.1 Wave-4 redesign, Wave-10 window behaviour,
+/// Wave-11 ▾-menu window). The code-behind contains ONLY window plumbing — resize on
+/// every edge, drag-anywhere with a movement threshold, the SE resize grip, the ▾
+/// actions menu window's Escape-to-close and the state-class assignment; all state/commands
+/// live in WidgetViewModel.
 /// </summary>
 public partial class WidgetView : Window
 {
@@ -31,14 +32,6 @@ public partial class WidgetView : Window
     /// covered. The bottom-right grip stays the visible affordance.
     /// </summary>
     private const double ResizeZonePx = 6.0;
-
-    /// <summary>
-    /// Window height (px) at which the ▾ dropdown's NINE single-column rows fit without
-    /// a scrollbar (9×23 rows + 8×1 spacing + title + card padding + border ≈ 246, +4
-    /// safety). Below it the code-behind flips the grid to TWO columns (5/4) so all nine
-    /// actions stay inside the window at the minimum height (§5.1 Wave 10).
-    /// </summary>
-    private const double SingleColumnDropdownFitsAtHeight = 250.0;
 
     private WidgetViewModel? _stateVm;
 
@@ -88,11 +81,19 @@ public partial class WidgetView : Window
             BeginResizeDrag(WindowEdge.SouthEast, e);
         };
 
-        // Wave 10 item 3 — the ▾ dropdown flips between one column and the 2-column
-        // (5/4) grid with the window height (all nine actions stay visible, no
-        // scrollbar, at default AND minimum size).
-        SizeChanged += (_, _) => SyncActionsLayout();
-        SyncActionsLayout();
+        // Wave 11 Path B — Escape closes the ▾ actions menu window (ActionsMenuView,
+        // owned by ActionsMenuController). The menu normally holds focus while open (it
+        // activates on show), but if focus sits here instead, Escape must still close
+        // it. The menu window handles its own KeyDown too — either way: Escape closes.
+        KeyDown += (_, e) =>
+        {
+            if (e.Key == Avalonia.Input.Key.Escape
+                && DataContext is WidgetViewModel vm && vm.IsActionsOpen)
+            {
+                vm.IsActionsOpen = false;
+                e.Handled = true;
+            }
+        };
     }
 
     /// <summary>
@@ -142,8 +143,19 @@ public partial class WidgetView : Window
 
     // -- Wave 10 item 1 — resize on every edge/corner -------------------------------------
 
+    /// <summary>Wave-11 root-cause defense: only react to pointer events whose visual
+    /// root is THIS widget window. Events originating in another window (the ▾ menu
+    /// window, a flyout) were observed reaching these handlers on this X11/KWin stack —
+    /// acting on them made the widget's edge-resize/drag fire for foreign presses
+    /// (BeginResizeDrag/BeginMoveDrag → Pointer.Capture(null) on the SHARED primary
+    /// mouse device), which silently killed the foreign window's button clicks.</summary>
+    private bool IsOwnWindowPointerEvent(PointerEventArgs e)
+        => ReferenceEquals((e.Source as Visual)?.GetVisualRoot(), this);
+
     private void OnPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (!IsOwnWindowPointerEvent(e))
+            return;
         _dragStarted = false;
         _dragOrigin = null;
         _dragOriginPressed = null;
@@ -204,6 +216,8 @@ public partial class WidgetView : Window
 
     private void OnPointerMoved(object? sender, PointerEventArgs e)
     {
+        if (!IsOwnWindowPointerEvent(e))
+            return;
         // MUST-1: consult the PRESS-time latch, never a live per-motion button query —
         // synthetic input (empty mask) and hardware state lag made a live query drop the
         // pending drag mid-gesture. The latch is cleared only by OnPointerReleased.
@@ -229,6 +243,8 @@ public partial class WidgetView : Window
 
     private void OnPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        if (!IsOwnWindowPointerEvent(e))
+            return;
         _dragOrigin = null;
         _dragOriginPressed = null;
         _dragStarted = false;
@@ -261,38 +277,5 @@ public partial class WidgetView : Window
         }
 
         return false;
-    }
-
-    // -- Wave 10 item 3 — adaptive ▾ dropdown (one column ↔ 2-column 5/4) -------------------
-
-    private void SyncActionsLayout()
-    {
-        if (ActionsGrid is null || ActionsInner is null)
-            return;
-
-        var singleColumnFits = Bounds.Height >= SingleColumnDropdownFitsAtHeight;
-        ActionsGrid.Columns = singleColumnFits ? 1 : 2;
-        // Two ~120 px columns fit the longest label ("Send to new chat") without
-        // clipping; one column keeps the compact Wave-9 width.
-        ActionsInner.MinWidth = singleColumnFits ? 200 : 260;
-
-        // Wave-10 fix round (ui-review NIT, optional polish): a single-column card
-        // (~246 px) centered in a tall window floats mid-screen — top-anchor it just
-        // under the ▾ button instead (row 1's right grid is Top-aligned, so ▾ never
-        // moves). The two-column card (~150 px) stays CENTERED at the default/minimum
-        // height, where centering is the only thing that fits.
-        if (ActionsCard is not null)
-        {
-            if (singleColumnFits)
-            {
-                ActionsCard.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top;
-                ActionsCard.Margin = new Thickness(0, 66, 14, 0);
-            }
-            else
-            {
-                ActionsCard.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center;
-                ActionsCard.Margin = new Thickness(0, 0, 14, 0);
-            }
-        }
     }
 }

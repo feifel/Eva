@@ -4,6 +4,52 @@
              RequestedThemeVariant="Dark">
   <Application.Styles>
     <FluentTheme/>
+
+    <!-- Shared popup look (Wave 5 review N-6): ONE definition for the card surfaces
+         both the in-widget popup cards (WidgetView) and the ▾ actions menu window
+         (ActionsMenuView) use — byte-identical before this move, shared from here on
+         so the two can never drift apart. Widget-view-specific styles (popup-dim,
+         popup-close/remove/download/pick, popup-empty) stay in WidgetView.axaml. -->
+    <Style Selector="Border.popup-card">
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="BorderBrush" Value="#3D4258"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="8,6"/>
+      <Setter Property="BoxShadow" Value="0 4 14 0 #66000000"/>
+    </Style>
+
+    <Style Selector="TextBlock.popup-title">
+      <Setter Property="Foreground" Value="#E8EAF2"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,2"/>
+    </Style>
+
+    <Style Selector="Button.menu-item">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+      <Setter Property="HorizontalContentAlignment" Value="Left"/>
+      <Setter Property="Padding" Value="8,3"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="CornerRadius" Value="5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.menu-item:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <!-- Compact fixed-height menu rows (~24 px per §5.1 Wave 9) for the BOUNDED menus —
+         the ▾ actions menu window (Wave 11 Path B: ONE column, all nine actions, a
+         dedicated window that may exceed the widget) and the + add menu. Wrapping
+         lists (the §5.3 prompt rows) keep the natural-height menu-item. -->
+    <Style Selector="Button.menu-compact">
+      <Setter Property="Height" Value="23"/>
+    </Style>
   </Application.Styles>
 
   <!-- Tray icon (§5.1 / Phase 1 DoD) is created PROGRAMMATICALLY in App.axaml.cs

@@ -25,18 +25,21 @@
        Row 2 — reserved hint strip + resize grip (§5.1: resizable — the prompt grows).
        Wave 10 window behaviour: DEFAULT HEIGHT HUGS THE CONTENT (icon row + capture
        grids + prompt + hint + margins — the Wave-9 280 px dead space is gone); the
-       minimum is dropdown-driven (the ▾ card must fit at default AND minimum, §5.1).
+       minimum is CONTENT-driven — the ▾ menu is a dedicated window (Wave 11 Path B),
+       so it can exceed the window and no longer sets the minimum.
        RESIZE ON EVERY EDGE/CORNER (~6 px hit zones inside the existing margins so no
        control is covered; the bottom-right grip stays the visible affordance) and
        DRAG ANYWHERE: pressing on any icon/button/empty area and dragging past a small
        movement threshold moves the window — ordinary clicks still fire, the prompt
        keeps caret/selection (text input is never drag-hijacked). Placement: bottom-right
        of the primary work area at every startup (§16, no position persistence).
-       Popups are in-widget overlay cards (deterministic on this WM stack — no
-       overlay-layer/placement quirks; click the dim layer to close); the ▾ actions
-       dropdown carries NINE actions (§5.2 incl. "Speech to text") and shows them ALL
-       without a scrollbar at default AND minimum window size — adaptive: single column
-       when the window is tall enough, 2-column (5/4) grid when it is too short. -->
+       Popups are a HYBRID (Wave 11 Path B): the ▾ actions menu is a DEDICATED
+       borderless Topmost window (ActionsMenuView) — it can grow LARGER than the
+       widget window (one column, ALL NINE actions §5.2 incl. "Speech to text", no
+       scrollbar, independent of the widget height) and closes via ▾ toggle /
+       Escape / action click / outside-click / ring press. The remaining popups stay
+       in-widget overlay cards (deterministic on this WM stack — click the dim layer
+       to close). -->
   <Border Classes="widget-root" CornerRadius="10"
           ToolTip.Tip="{Binding VersionText}"
           Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
@@ -167,7 +170,7 @@
               <TextBlock Text="▷" FontSize="12" LineHeight="14"
                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Button>
-            <Button Grid.Row="0" Grid.Column="1"
+            <Button x:Name="ActionsButton" Grid.Row="0" Grid.Column="1"
                     Classes="capture-btn" Command="{Binding ToggleActionsCommand}"
                     ToolTip.Tip="{Binding ActionsTitle}" Width="28" Height="28">
               <TextBlock Text="▾" FontSize="13" LineHeight="15"
@@ -226,9 +229,23 @@
 
       </Grid>
 
+      <!-- ============ ▾ actions menu ============
+           Wave 11 Path B: a DEDICATED borderless Topmost window (ActionsMenuView,
+           owned by ActionsMenuController) — it can grow LARGER than the widget
+           window (ONE column, all NINE actions §5.2, no scrollbar, independent of
+           the widget height). It is deliberately NOT an Avalonia Popup: on this
+           X11/KWin stack the Popup's override-redirect surface never receives the
+           pointer release of a click (verified with per-event logging), so menu
+           clicks silently died. The controller positions the window right-aligned
+           below the ▾ button (flipped above near the screen edge, clamped), closes
+           it on toggle / action click / Escape / hide-to-tray / outside-click
+           (Deactivated), and keeps it OUT of IsAnyPopupOpen so no dim veil shows. -->
+
       <!-- ============ popup overlay layer (§5.2 popups) ============
-           In-widget overlay cards instead of Avalonia Popup windows: deterministic on
-           this WM stack, no placement quirks; the dim layer closes on click. -->
+           In-widget overlay cards — deterministic on this WM stack, no placement
+           quirks; the dim layer closes on click. The ▾ actions menu is NOT part of
+           this layer (it is the dedicated window above); it stays OUT of
+           IsAnyPopupOpen, so no dim veil shows while it is open. -->
       <Grid IsVisible="{Binding IsAnyPopupOpen}">
         <Button Classes="popup-dim" Command="{Binding ClosePopupsCommand}"/>
 
@@ -310,46 +327,6 @@
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
-          </StackPanel>
-        </Border>
-
-        <!-- ▾ actions dropdown (§5.2) — ALL NINE actions (Wave 10 added "Speech to
-             text") at NATURAL card height, NO scrollbar at the default AND minimum
-             window size (§5.1; the Wave-4 MaxHeight=165 + ScrollViewer was the
-             deviation). ADAPTIVE (Wave 10): a UniformGrid the code-behind flips between
-             ONE column (window tall enough for the 9-row card) and a TWO-column (5/4)
-             grid (window too short — the card stays inside the window at the minimum
-             height). Compact 23 px rows (menu-compact) + tightened card padding. The
-             scroll fallback stays ONLY for the unbounded lists (📎 attachments, cache
-             picker). -->
-        <Border x:Name="ActionsCard" Classes="popup-card" IsVisible="{Binding IsActionsOpen}"
-                HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0">
-          <StackPanel Spacing="1" x:Name="ActionsInner" MinWidth="200">
-            <Grid>
-              <TextBlock Text="{Binding ActionsTitle}" Classes="popup-title"/>
-              <Button Classes="popup-close" Command="{Binding CloseActionsCommand}" Content="✕"
-                      HorizontalAlignment="Right"/>
-            </Grid>
-            <UniformGrid x:Name="ActionsGrid" Columns="1" Rows="0">
-              <Button Classes="menu-item menu-compact" Command="{Binding SendToNewChatCommand}"
-                      Content="{Binding ActionNewChatLabel}"/>
-              <Button Classes="menu-item menu-compact" Command="{Binding QuickSendCommand}"
-                      Content="{Binding ActionQuickChatLabel}"/>
-              <Button Classes="menu-item menu-compact" Command="{Binding AddToTodoCommand}"
-                      Content="{Binding ActionTodoLabel}"/>
-              <Button Classes="menu-item menu-compact" Command="{Binding OpenWorklogConfirmCommand}"
-                      Content="{Binding ActionWorklogLabel}"/>
-              <Button Classes="menu-item menu-compact" Command="{Binding RefineCommand}"
-                      Content="{Binding ActionRefineLabel}"/>
-              <Button Classes="menu-item menu-compact" Command="{Binding SpeechToTextCommand}"
-                      Content="{Binding ActionSpeechToTextLabel}"/>
-              <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="de"
-                      Content="{Binding ActionSpeakDeLabel}"/>
-              <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="en"
-                      Content="{Binding ActionSpeakEnLabel}"/>
-              <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="{x:Null}"
-                      Content="{Binding ActionPickCacheLabel}"/>
-            </UniformGrid>
           </StackPanel>
         </Border>
 
@@ -604,21 +581,10 @@
       <Setter Property="Background" Value="#AA101218"/>
     </Style>
 
-    <Style Selector="Border.popup-card">
-      <Setter Property="Background" Value="#262A3A"/>
-      <Setter Property="BorderBrush" Value="#3D4258"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="8"/>
-      <Setter Property="Padding" Value="8,6"/>
-      <Setter Property="BoxShadow" Value="0 4 14 0 #66000000"/>
-    </Style>
-
-    <Style Selector="TextBlock.popup-title">
-      <Setter Property="Foreground" Value="#E8EAF2"/>
-      <Setter Property="FontSize" Value="11"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Margin" Value="0,0,0,2"/>
-    </Style>
+    <!-- popup-card / popup-title / menu-item / menu-compact live at APP level
+         (App.axaml) — shared byte-for-byte between the in-window popup cards here
+         and the ▾ actions menu window (ActionsMenuView), so the two surfaces can
+         never drift apart. -->
 
     <Style Selector="TextBlock.popup-empty">
       <Setter Property="Foreground" Value="#8A8FA3"/>
@@ -695,31 +661,8 @@
       <Setter Property="Background" Value="#7D6EF0"/>
     </Style>
 
-    <Style Selector="Button.menu-item">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#D6D9E4"/>
-      <Setter Property="HorizontalAlignment" Value="Stretch"/>
-      <Setter Property="HorizontalContentAlignment" Value="Left"/>
-      <Setter Property="Padding" Value="8,3"/>
-      <Setter Property="FontSize" Value="11"/>
-      <Setter Property="CornerRadius" Value="5"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.menu-item:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#303549"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-
-    <!-- Compact fixed-height menu rows (~24 px per §5.1 Wave 9) for the BOUNDED
-         dropdowns (▾ actions, + add menu) — the ▾ actions card fits ALL NINE actions
-         without a scrollbar at the 400×156 default (= minimum; Wave 10: two-column
-         5/4 grid below 250 px height). Wrapping lists (the §5.3 prompt rows) keep the
-         natural-height menu-item. -->
-    <Style Selector="Button.menu-compact">
-      <Setter Property="Height" Value="23"/>
-    </Style>
+    <!-- menu-item / menu-item:pointerover / menu-compact live at APP level
+         (App.axaml) — shared with the ▾ actions menu window. -->
 
     <!-- Worklog-confirm popup buttons (chip / send carry the established looks). -->
     <Style Selector="Button.chip">

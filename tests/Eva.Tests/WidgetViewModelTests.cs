@@ -733,6 +733,64 @@ public sealed class WidgetViewModelTests
         Assert.Equal("conv-new", chat.LastRequest!.ConversationId);
     }
 
+    // -- Wave 5 fix round: ▾ actions menu state contract (M-2 / E / J) -------------------------------
+
+    [Fact]
+    public void ActionsMenu_IsNeverPartOfTheInWindowPopupSet()
+    {
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout());
+
+        // The ▾ menu is a DEDICATED Topmost window (ActionsMenuController) — it must
+        // never light up the in-window dim-veil set, or the veil would paint over it.
+        Assert.False(vm.IsAnyPopupOpen);
+        vm.IsActionsOpen = true;
+        Assert.True(vm.IsActionsOpen);
+        Assert.False(vm.IsAnyPopupOpen);
+
+        // …and the two sets stay independent: an in-window popup open does not close
+        // the menu flag (the controller closes it via CloseAllPopups instead).
+        vm.IsAttachmentsOpen = true;
+        Assert.True(vm.IsAnyPopupOpen);
+        Assert.True(vm.IsActionsOpen);
+    }
+
+    [Fact]
+    public async Task CloseAllPopups_ClearsTheActionsMenu()
+    {
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi());
+
+        vm.ToggleActionsCommand.Execute(null);
+        Assert.True(vm.IsActionsOpen);
+
+        // Opening any sibling popup routes through CloseAllPopups — the menu must go.
+        await vm.ToggleAttachmentsCommand.ExecuteAsync(null);
+        Assert.True(vm.IsAttachmentsOpen);
+        Assert.False(vm.IsActionsOpen);
+
+        // Sanity: the toggle command still opens and closes the menu on its own.
+        vm.ToggleActionsCommand.Execute(null);
+        Assert.True(vm.IsActionsOpen);
+        vm.ToggleActionsCommand.Execute(null);
+        Assert.False(vm.IsActionsOpen);
+    }
+
+    [Fact]
+    public async Task QuickSend_ClosesTheActionsMenu()
+    {
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout(), chat: FakeChat.Api(_ => Frames(Frame("chat-done", "{}"))));
+        vm.IsActionsOpen = true; // e.g. the menu's "Quick chat" row fired this command
+        vm.PromptText = "hi";
+
+        await vm.QuickSendCommand.ExecuteAsync(null);
+
+        // Wave 5 review E: quick chat was the only action command that left the ▾
+        // menu open — it now closes like all the others.
+        Assert.False(vm.IsActionsOpen);
+    }
+
     // -- fixtures ---------------------------------------------------------------------------------------
 
     private static WidgetViewModel Build(
