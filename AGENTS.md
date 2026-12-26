@@ -714,9 +714,9 @@ yourself.
   §16 row added. **Fix (same day, user test):** the overlay's hint pill/dim leaked
   into captures — `Window.Close()` only queues the X11 unmap and the localhost POST +
   root grab beat it → 250 ms unmap settle in `RegionSelector` before the selection is
-  handed over (covers latecomer hides too). **Open:** interactive overlay drag UX (multi-monitor drag, KWin
-  per-screen behavior) needs a real-mouse pass by the user; full XTEST harness skipped
-  this round (user active at desktop); stale Windows-only `widget-partial-*` checks in
+  handed over (covers latecomer hides too). **User-confirmed 2026-12-26:**
+  overlay drag + hint fix work flawlessly on real hardware. **Open:** full
+  XTEST harness skipped this round (user active at desktop); stale Windows-only `widget-partial-*` checks in
   `qa/widget_windows.py` target the old chip layout and need rewriting at the next
   Windows verification.
 - **Markdown rendering in the Blazor UI (2026-12-26, user decision):** assistant chat
@@ -736,9 +736,30 @@ yourself.
   disabled-checkbox control per D16 pattern, `color-scheme: dark`). Review: 68
   adversarial XSS probes, zero bypasses; FIX-THEN-SHIP (M1 + autolink pins fixed);
   ui-review 8/10 SHIP-WITH-POLISH → checkbox/th/quote fixes applied. xUnit **1703
-  passed / 0 failed / 22 skipped**; build 0/0. SPECS §16 row added. **Open:** table-cell
+  passed / 0 failed / 22 skipped**; build 0/0. SPECS §16 row added.
+  **User-confirmed 2026-12-26:** rendering works well in practice.
+  **Open:** table-cell
   alignment styles + blocked-image alt text are deliberate losses; harness fixture never
   exercises the wide-table scroll path (mechanism independently verified).
+- **Web access for the chat — INVESTIGATED, not implemented (2026-12-26, user
+  decision: follow up on Windows).** User noticed the chat has no internet
+  access. Findings: (1) the local Gemma 4 E4B is a pure LM — no tools, nothing
+  "blocks" the net; (2) the OpenCode pattern is transferable: the harness
+  executes `websearch`/`webfetch` while the model only REQUESTS them — and
+  **Gemma 4 E4B-it supports NATIVE tool calling**, probe-verified on this box
+  (isolated CPU llama-server, port 5099, Strata's GPU instance untouched:
+  `tools` param → valid `tool_calls` + `finish_reason: tool_calls`; feeding the
+  tool result back → sourced final answer). (3) OpenCode's search here =
+  hosted APIs (Exa/Firecrawl/Parallel/Tavily/TinyFish; this install:
+  `websearch.provider="random"`, no keys connected → effectively keyless
+  TinyFish). Eva options ranked: Brave Search API (free tier, one key —
+  recommended), self-hosted SearXNG, DDG-HTML scraping (fragile/ToS-grey),
+  URL-fetch-only (~half a day). Planned shape if pursued: backend `WebTools`
+  service (`web_search` + `web_fetch` w/ readability extraction) + bounded
+  tool loop in ChatService (~4 rounds, timeout) + opt-in chat toggle (repo
+  default OFF, §6.1: queries leave the machine) + tool-activity hint in the
+  chat tab; ~1–2 engineer-days incl. review/QA. User will revisit on the
+  Windows work machine.
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
