@@ -259,11 +259,7 @@
                 HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="50,0,0,46"
                 MaxWidth="280">
           <StackPanel Spacing="1" MinWidth="230">
-            <Grid>
-              <TextBlock Text="{Binding AddPromptsLabel}" Classes="popup-title"/>
-              <Button Classes="popup-close" Command="{Binding ClosePromptsCommand}" Content="✕"
-                      HorizontalAlignment="Right"/>
-            </Grid>
+            <TextBlock Text="{Binding AddPromptsLabel}" Classes="popup-title"/>
             <ItemsControl ItemsSource="{Binding Prompts}" MaxHeight="226">
               <ItemsControl.ItemTemplate>
                 <DataTemplate DataType="vm:PromptItemViewModel">
@@ -283,11 +279,7 @@
         <Border Classes="popup-card" IsVisible="{Binding IsCacheOpen}"
                 HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
           <StackPanel Spacing="4" MinWidth="270">
-            <Grid>
-              <TextBlock Text="{Binding CacheTitle}" Classes="popup-title"/>
-              <Button Classes="popup-close" Command="{Binding CloseCacheCommand}" Content="✕"
-                      HorizontalAlignment="Right"/>
-            </Grid>
+            <TextBlock Text="{Binding CacheTitle}" Classes="popup-title"/>
             <TextBlock Text="{Binding CacheEmptyLabel}" Classes="popup-empty"
                        IsVisible="{Binding HasNoCacheRows}"/>
             <ScrollViewer MaxHeight="168" HorizontalScrollBarVisibility="Disabled"
@@ -312,11 +304,7 @@
         <Border Classes="popup-card" IsVisible="{Binding IsWorklogConfirmOpen}"
                 HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
           <StackPanel Spacing="6" MinWidth="250">
-            <Grid>
-              <TextBlock Text="{Binding WorklogConfirmTitle}" Classes="popup-title"/>
-              <Button Classes="popup-close" Command="{Binding CancelWorklogConfirmCommand}" Content="✕"
-                      HorizontalAlignment="Right"/>
-            </Grid>
+            <TextBlock Text="{Binding WorklogConfirmTitle}" Classes="popup-title"/>
             <TextBox Classes="widget-prompt" Height="28"
                      Text="{Binding WorklogJiraTicket, Mode=TwoWay}"
                      Watermark="{Binding WorklogTicketWatermark}"
@@ -515,7 +503,7 @@
       <Setter Property="Background" Value="#AA101218"/>
     </Style>
 
-    <!-- popup-empty / popup-close / popup-remove / popup-link live at APP level
+    <!-- popup-empty / popup-remove / popup-link live at APP level
          (App.axaml) — the owner-child popup windows (WidgetPopupView) need them too,
          and Window.Styles here only reach the widget itself. popup-pick below stays
          widget-only (cache rows inside the in-window card). -->

@@ -917,9 +917,6 @@ public partial class WidgetViewModel : ObservableObject
         IsAttachmentsOpen = true;
     }
 
-    [RelayCommand]
-    private void CloseAttachments() => IsAttachmentsOpen = false;
-
     /// <summary>Server truth is the only source — rebuild the popup list from the API.</summary>
     public async Task RefreshAttachmentsAsync()
     {
@@ -1024,17 +1021,11 @@ public partial class WidgetViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void CloseAddMenu() => IsAddMenuOpen = false;
-
-    [RelayCommand]
     private void OpenPrompts()
     {
         CloseAllPopups();
         IsPromptsOpen = true;
     }
-
-    [RelayCommand]
-    private void ClosePrompts() => IsPromptsOpen = false;
 
     /// <summary>The six fixed §5.3 prompt list — inserted into the prompt area, user
     /// edits before send. Appended (newline-separated) so existing text survives.</summary>
@@ -1116,9 +1107,6 @@ public partial class WidgetViewModel : ObservableObject
 
         IsCacheOpen = true;
     }
-
-    [RelayCommand]
-    private void CloseCache() => IsCacheOpen = false;
 
     /// <summary>Row Pick → the cache item copies into the attachment list (the ring item
     /// stays — picks are non-destructive, §5.2).</summary>
@@ -1564,9 +1552,6 @@ public partial class WidgetViewModel : ObservableObject
 
         SettingsText = BuildSettingsText();
     }
-
-    [RelayCommand]
-    private void CloseSettings() => IsSettingsOpen = false;
 
     [ObservableProperty]
     private string _settingsText = "";

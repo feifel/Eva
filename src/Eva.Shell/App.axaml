@@ -8,8 +8,8 @@
     <!-- Shared popup look (Wave 5 review N-6): ONE definition for the card surfaces
          both the in-widget popup cards (WidgetView) and the ▾ actions menu window
          (ActionsMenuView) use — byte-identical before this move, shared from here on
-         so the two can never drift apart. The small-button styles (popup-close,
-         popup-remove, popup-empty, popup-link) are APP-level too: the owner-child
+         so the two can never drift apart. The small-button styles (popup-remove,
+         popup-empty, popup-link) are APP-level too: the owner-child
          popup windows (WidgetPopupView) need them, and Window.Styles only reach the
          widget itself. Widget-only styles (popup-dim, popup-pick) stay in
          WidgetView.axaml. -->
@@ -57,29 +57,14 @@
     <!-- Shared small-button + empty-label styles (user feedback 2026-12-26): these live
          at APP level because the owner-child popup windows (WidgetPopupView) need them
          too — Window.Styles in WidgetView.axaml only reach the widget itself, which is
-         why the popup's ✕/⬇ buttons once rendered unstyled (clipped glyph, default
-         chrome). popup-dim and popup-pick stay widget-only (in-window overlay cards). -->
+         why the popup's row buttons once rendered unstyled (clipped glyph, default
+         chrome). popup-dim and popup-pick stay widget-only (in-window overlay cards).
+         The popup-close ✕ style was removed again with the close buttons (user feedback
+         2026-12-26: menus close via toggle/Escape/outside-click — no ✕). -->
     <Style Selector="TextBlock.popup-empty">
       <Setter Property="Foreground" Value="#8A8FA3"/>
       <Setter Property="FontSize" Value="10"/>
       <Setter Property="Margin" Value="0,4,0,4"/>
-    </Style>
-
-    <Style Selector="Button.popup-close">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#9AA0B4"/>
-      <Setter Property="Width" Value="18"/>
-      <Setter Property="Height" Value="18"/>
-      <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="10"/>
-      <Setter Property="CornerRadius" Value="4"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.popup-close:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#303549"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
 
     <Style Selector="Button.popup-remove">

@@ -17,11 +17,7 @@
     <Grid>
       <Border x:Name="AttachmentsPanel" Classes="popup-card" MaxWidth="300">
         <StackPanel Spacing="4" MinWidth="230">
-          <Grid>
-            <TextBlock Text="{Binding AttachmentsTitle}" Classes="popup-title"/>
-            <Button Classes="popup-close" Command="{Binding CloseAttachmentsCommand}" Content="✕"
-                    HorizontalAlignment="Right"/>
-          </Grid>
+          <TextBlock Text="{Binding AttachmentsTitle}" Classes="popup-title"/>
           <TextBlock Text="{Binding AttachmentsEmptyLabel}" Classes="popup-empty"
                      IsVisible="{Binding HasNoAttachments}"/>
           <ScrollViewer MaxHeight="168" HorizontalScrollBarVisibility="Disabled"
@@ -52,11 +48,7 @@
 
       <Border x:Name="AddPanel" Classes="popup-card" MinWidth="190">
         <StackPanel Spacing="1">
-          <Grid>
-            <TextBlock Text="{Binding AddTitle}" Classes="popup-title"/>
-            <Button Classes="popup-close" Command="{Binding CloseAddMenuCommand}" Content="✕"
-                    HorizontalAlignment="Right"/>
-          </Grid>
+          <TextBlock Text="{Binding AddTitle}" Classes="popup-title"/>
           <Button Classes="menu-item menu-compact" Command="{Binding AddClipboardTextCommand}"
                   Content="{Binding AddClipboardLabel}"/>
           <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="image"
@@ -70,11 +62,7 @@
 
       <Border x:Name="SettingsPanel" Classes="popup-card" MinWidth="270" MaxWidth="330">
         <StackPanel Spacing="6">
-          <Grid>
-            <TextBlock Text="{Binding SettingsTitle}" Classes="popup-title"/>
-            <Button Classes="popup-close" Command="{Binding CloseSettingsCommand}" Content="✕"
-                    HorizontalAlignment="Right"/>
-          </Grid>
+          <TextBlock Text="{Binding SettingsTitle}" Classes="popup-title"/>
           <TextBlock Text="{Binding SettingsText}" TextWrapping="Wrap" FontSize="11"/>
         </StackPanel>
       </Border>
