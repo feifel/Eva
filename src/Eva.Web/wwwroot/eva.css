@@ -1,9 +1,15 @@
 :root {
+    /* Dark UI everywhere: scrollbars, selection and any control that still
+       relies on the UA scheme follow the dark theme (ui-review polish). */
+    color-scheme: dark;
     --eva-bg: #16181d;
     --eva-panel: #1f232b;
     --eva-border: #2e3440;
     --eva-text: #e8eaf0;
     --eva-muted: #9aa3b2;
+    /* Inline-code surface for rendered Markdown (.markdown-body code) — one
+       step above the panel so code reads as inset without a border fight. */
+    --eva-code-bg: #262b36;
     /* Single brand accent across surfaces (lead decision): the same violet as the
        widget / flyout primaries, white on-primary text. */
     --eva-accent: #6C5CE7;
@@ -333,6 +339,192 @@ body {
     word-break: break-word;
     font-size: 0.9rem;
     line-height: 1.45;
+}
+
+/* -- Markdown rendering (user decision 2026-12-26) ---------------------------------- */
+
+/* ONE shared typography block for every surface that renders Markdown: chat
+   assistant bubbles, the Wiki entry body and the Requests request.md/proposal
+   views (all via Eva.Web.Services.MarkdownRenderer — sanitized HTML only, no
+   raw HTML passthrough). User bubbles, streaming bubbles, edit textareas and
+   the widget flyout stay raw text and keep their pre-wrap treatment — this
+   class overrides it (white-space: normal) on the rendered containers. */
+
+.markdown-body {
+    white-space: normal;
+    word-break: normal;
+    overflow-wrap: anywhere;
+    color: var(--eva-text);
+    font-size: 0.9rem;
+    line-height: 1.5;
+}
+
+.markdown-body > :first-child {
+    margin-top: 0;
+}
+
+.markdown-body > :last-child {
+    margin-bottom: 0;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4,
+.markdown-body h5,
+.markdown-body h6 {
+    color: var(--eva-text);
+    font-weight: 700;
+    line-height: 1.3;
+    margin: 0.9em 0 0.35em;
+}
+
+.markdown-body h1 { font-size: 1.3rem; }
+.markdown-body h2 { font-size: 1.15rem; }
+.markdown-body h3 { font-size: 1.05rem; }
+.markdown-body h4 { font-size: 1rem; }
+.markdown-body h5 { font-size: 0.95rem; }
+.markdown-body h6 { font-size: 0.9rem; color: var(--eva-muted); }
+
+.markdown-body p {
+    margin: 0.45em 0;
+}
+
+.markdown-body ul,
+.markdown-body ol {
+    margin: 0.45em 0;
+    padding-left: 1.5em;
+}
+
+.markdown-body li {
+    margin: 0.15em 0;
+}
+
+/* Task-list checkboxes (Markdig emits disabled inputs). Chromium ignores
+   accent-color on DISABLED inputs — the raw light-mode control then reads as
+   broken (the highest-contrast element in the list area), so the box is
+   designed explicitly, following the repo's D16 pattern
+   (.todo-system-audio input): appearance:none, dark box + #4a4f5c border,
+   accent-soft fill + dark checkmark when checked. The disabled attribute
+   stays — the boxes are inert on purpose. */
+.markdown-body li input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    margin: 0 0.45em 0 0;
+    width: 0.95em;
+    height: 0.95em;
+    border: 1px solid #4a4f5c;
+    border-radius: 3px;
+    background: #262b35;
+    vertical-align: -0.1em;
+    position: relative;
+    cursor: default;
+}
+
+.markdown-body li input[type="checkbox"]:checked {
+    background: var(--eva-accent-soft);
+    border-color: var(--eva-accent-soft);
+}
+
+.markdown-body li input[type="checkbox"]:checked::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: #16181d;
+    /* Dark checkmark over the accent fill — clip-path polygon, no font or
+       emoji dependency, scales with the box. */
+    clip-path: polygon(14% 44%, 0 58%, 35% 95%, 100% 16%, 86% 2%, 39% 62%);
+}
+
+.markdown-body blockquote {
+    margin: 0.5em 0;
+    padding: 0.1em 0.8em;
+    /* #4a4f5c — the .worklog-band left-border family; var(--eva-border) was
+       ~1.26:1 on the panel (ui-review: nearly invisible). */
+    border-left: 3px solid #4a4f5c;
+    color: var(--eva-muted);
+}
+
+.markdown-body blockquote > :first-child {
+    margin-top: 0.2em;
+}
+
+.markdown-body blockquote > :last-child {
+    margin-bottom: 0.2em;
+}
+
+.markdown-body code {
+    background: var(--eva-code-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 4px;
+    padding: 0.05em 0.35em;
+    font-family: "Cascadia Mono", "JetBrains Mono", "Fira Mono", ui-monospace, monospace;
+    font-size: 0.85em;
+}
+
+.markdown-body pre {
+    background: var(--eva-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 8px;
+    margin: 0.5em 0;
+    max-width: 100%;
+    overflow: auto;
+    padding: 0.5rem 0.6rem;
+}
+
+.markdown-body pre code {
+    background: none;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    font-size: 0.8rem;
+    line-height: 1.45;
+}
+
+.markdown-body a {
+    color: var(--eva-accent-soft);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.markdown-body a:hover {
+    color: var(--eva-text);
+}
+
+.markdown-body hr {
+    border: none;
+    border-top: 1px solid var(--eva-border);
+    margin: 0.8em 0;
+}
+
+.markdown-body table {
+    border-collapse: collapse;
+    margin: 0.5em 0;
+    /* Horizontal scroll INSIDE the block on narrow viewports (900px check):
+       the table becomes its own scroll container instead of stretching the
+       bubble/pane. */
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+.markdown-body th,
+.markdown-body td {
+    border: 1px solid var(--eva-border);
+    padding: 0.25em 0.55em;
+    text-align: left;
+}
+
+.markdown-body th {
+    /* One step above the panel (the chat-bubble surface, ~1.26:1 against the
+       old --eva-panel fill) so the header row reads as a header on all three
+       surfaces — --eva-code-bg family (ui-review). */
+    background: var(--eva-code-bg);
+    font-weight: 700;
+}
+
+.markdown-body del {
+    color: var(--eva-muted);
 }
 
 .chat-attachment {
@@ -1870,22 +2062,16 @@ body {
 
 /* -- detail: body block + conflict hint ---------------------------------------------- */
 
-/* No Markdown renderer in the app (deliberate — no new dependency): the entry body
-   renders as a whitespace-preserving block, the same treatment the chat bubbles
-   use (pre-wrap). Monospace stack keeps the Markdown source honest. */
+/* Markdown rendering (user decision 2026-12-26): the entry body renders as
+   sanitized HTML (.markdown-body typography) inside this container; the edit
+   form stays a raw textarea. The block keeps the panel's scroll bounds. */
 
 .wiki-body {
     margin: 0;
     background: var(--eva-bg);
     border: 1px solid var(--eva-border);
     border-radius: 8px;
-    color: var(--eva-text);
-    font-family: "Cascadia Mono", "JetBrains Mono", "Fira Mono", monospace;
-    font-size: 0.78rem;
-    line-height: 1.5;
     padding: 0.5rem 0.6rem;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
     max-height: 45vh;
     overflow-y: auto;
 }
@@ -2205,7 +2391,12 @@ body {
     margin-bottom: 0.4rem;
 }
 
-pre.request-body {
+/* Detail file panes: metadata.json stays a raw <pre> (pre-wrap, monospace);
+   request.md / proposal.md render sanitized Markdown (user decision
+   2026-12-26) inside the same container chrome — .markdown-body carries the
+   typography and overrides white-space via the compound selector below. */
+
+.request-body {
     background: var(--eva-bg);
     border: 1px solid var(--eva-border);
     border-radius: 8px;
@@ -2216,8 +2407,20 @@ pre.request-body {
     max-height: 18rem;
     overflow: auto;
     padding: 0.5rem 0.6rem;
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
+}
+
+pre.request-body {
+    white-space: pre-wrap;
+}
+
+div.request-body.markdown-body {
+    font-size: 0.85rem;
+    line-height: 1.5;
+    /* Deliberately taller than the 18rem raw-<pre> bound above: rendered
+       Markdown (headings, lists, tables, code blocks) needs more vertical
+       room than the same source as plain text. */
+    max-height: 24rem;
 }
 
 .request-source {

@@ -248,7 +248,9 @@
                             }
                             else
                             {
-                                <pre class="request-body">@_selected.Body</pre>
+                                @* Markdown rendering (user decision 2026-12-26) —
+                                   sanitized HTML via the shared MarkdownRenderer. *@
+                                <div class="request-body markdown-body">@((MarkupString)MarkdownRenderer.ToHtml(_selected.Body))</div>
                             }
                         }
                         else if (_detailFile == "proposal")
@@ -259,7 +261,7 @@
                             }
                             else
                             {
-                                <pre class="request-body">@_selected.ProposalMarkdown</pre>
+                                <div class="request-body markdown-body">@((MarkupString)MarkdownRenderer.ToHtml(_selected.ProposalMarkdown))</div>
                             }
                         }
                         else if (_detailFile.StartsWith("action:", StringComparison.Ordinal))

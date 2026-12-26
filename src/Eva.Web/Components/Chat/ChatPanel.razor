@@ -89,7 +89,17 @@
                         <span class="chat-bubble-role">@RoleLabel(message.Role)</span>
                         <span class="chat-bubble-time">@FormatTime(message.CreatedAt)</span>
                     </div>
-                    <div class="chat-bubble-content">@message.Content</div>
+                    @* Assistant messages render SANITIZED Markdown (user decision
+                       2026-12-26 — Eva.Web.Services.MarkdownRenderer is the single
+                       contract); the user's own bubbles stay raw plain text. *@
+                    @if (message.Role == "user")
+                    {
+                        <div class="chat-bubble-content">@message.Content</div>
+                    }
+                    else
+                    {
+                        <div class="chat-bubble-content markdown-body">@((MarkupString)MarkdownRenderer.ToHtml(message.Content))</div>
+                    }
                     @foreach (var attachment in MessageAttachment.Parse(message.AttachmentJson))
                     {
                         <div class="chat-attachment">
@@ -117,6 +127,8 @@
                             <span class="chat-bubble-time pulse">●</span>
                         }
                     </div>
+                    @* Streaming stays RAW text (no re-parse per token) — the completed
+                       message lands in the list above and renders there (MarkdownRenderer). *@
                     <div class="chat-bubble-content">@_liveAnswerText</div>
                 </div>
             }

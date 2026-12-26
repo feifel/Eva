@@ -12,6 +12,23 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Markdown rendering for the Blazor UI (user decision 2026-12-26): chat
+         assistant bubbles, Wiki entry body and the Requests request.md/proposal
+         views render sanitized Markdown; editing surfaces and the widget flyout
+         stay raw text. Two layers (see Services/Markdown.cs): Markdig (BSD-2-Clause)
+         with DisableHtml() — raw HTML in model output is escaped into text, never
+         emitted as markup — and Ganss' HtmlSanitizer (MIT, built on AngleSharp)
+         enforcing a strict tag/attribute/scheme allowlist. All pinned to the latest
+         stable at the decision date (project convention: pinned deps with rationale,
+         cf. SkiaSharp in Eva.Backend). AngleSharp is pinned explicitly because the
+         PostProcessDom allowlist pass walks its DOM; AngleSharp.Css rides in
+         transitively through HtmlSanitizer. -->
+    <PackageReference Include="Markdig" Version="1.8.0" />
+    <PackageReference Include="HtmlSanitizer" Version="11.0.103" />
+    <PackageReference Include="AngleSharp" Version="1.11.4" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- i18n string sets (§10) — en default, de optional. Dash naming keeps them as
          NEUTRAL resources embedded in this assembly (same pattern as Eva.Shell). -->
     <EmbeddedResource Include="Resources/Strings-*.json" />

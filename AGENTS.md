@@ -719,6 +719,26 @@ yourself.
   this round (user active at desktop); stale Windows-only `widget-partial-*` checks in
   `qa/widget_windows.py` target the old chip layout and need rewriting at the next
   Windows verification.
+- **Markdown rendering in the Blazor UI (2026-12-26, user decision):** assistant chat
+  bubbles, wiki entry body and the request views (request.md + action proposals) now
+  render Markdown; user bubbles, the streaming bubble (raw until `done`), all edit
+  textareas and the widget flyout stay plain text by decision. **Stack:** Markdig 1.8.0
+  with `DisableHtml()` (Markdig 1.x passes raw HTML through by DEFAULT — `UseHtml()` was
+  removed; `DisableHtml` escapes it, verified load-bearing) + Ganss HtmlSanitizer
+  11.0.103 + AngleSharp 1.11.4 (AngleSharp core no longer ships a sanitizer), strict
+  allowlist (no script/style/iframe/img, no on*/style/class/src attrs, href http/https/
+  mailto only — the autolink path `<javascript:...>` is the one route Markdig emits a
+  LIVE dangerous href from; layer 2 strips it, pinned by tests), inert task-list
+  checkboxes. **M1 hardening:** Markdig 1.8 throws `ArgumentException` at nesting depth
+  ≥ 64 (reachable via Graph-collected mail bodies in `request.md`) — `ToHtml` catches it
+  and falls back to escaped `<pre>` source (InteractiveServer has no ErrorBoundary).
+  Shared `.markdown-body` typography (dark theme, `--eva-code-bg` token, designed
+  disabled-checkbox control per D16 pattern, `color-scheme: dark`). Review: 68
+  adversarial XSS probes, zero bypasses; FIX-THEN-SHIP (M1 + autolink pins fixed);
+  ui-review 8/10 SHIP-WITH-POLISH → checkbox/th/quote fixes applied. xUnit **1703
+  passed / 0 failed / 22 skipped**; build 0/0. SPECS §16 row added. **Open:** table-cell
+  alignment styles + blocked-image alt text are deliberate losses; harness fixture never
+  exercises the wide-table scroll path (mechanism independently verified).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

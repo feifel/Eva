@@ -249,10 +249,10 @@
                     }
                     else
                     {
-                        @* No Markdown renderer in the app (deliberate — no new
-                           dependency): the entry body renders as a whitespace-preserving
-                           block, the same treatment the chat bubbles use. *@
-                        <pre class="wiki-body">@_selected.Body</pre>
+                        @* Markdown rendering (user decision 2026-12-26): the entry body
+                           renders as sanitized HTML via the shared MarkdownRenderer; the
+                           edit form above stays a raw textarea (source of truth). *@
+                        <div class="wiki-body markdown-body">@((MarkupString)MarkdownRenderer.ToHtml(_selected.Body))</div>
                     }
                 }
                 else

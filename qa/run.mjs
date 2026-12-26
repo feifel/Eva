@@ -1772,8 +1772,9 @@ try {
             for (const expected of ['metadata.json', 'request.md', 'proposal.md', 'action-01', 'log.jsonl']) {
                 if (!fileTabs.some((t) => t.includes(expected))) problems.push(`detail file tab '${expected}' missing (tabs: ${JSON.stringify(fileTabs)})`);
             }
-            // request.md is the default file tab — the body renders
-            await page.waitForSelector('.request-panel pre.request-body', { timeout: 10000 });
+            // request.md is the default file tab — the body renders (sanitized
+            // Markdown in a div.request-body.markdown-body since 2026-12-26)
+            await page.waitForSelector('.request-panel .request-body', { timeout: 10000 });
             // the action tab shows the executed action + its booked ok result
             await page.locator('.request-panel .request-filetab', { hasText: 'action-01' }).first().click();
             await page.waitForSelector('.request-panel .request-action.executed', { timeout: 10000 });
