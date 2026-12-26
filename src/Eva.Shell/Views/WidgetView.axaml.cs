@@ -81,6 +81,13 @@ public partial class WidgetView : Window
             BeginResizeDrag(WindowEdge.SouthEast, e);
         };
 
+        // Unified send semantics (matches the Blazor chat composer, ChatPanel.razor):
+        // Enter SENDS the prompt, Shift+Enter inserts a line break. Tunnel (preview)
+        // registration: the TextBox's own Enter plumbing marks the bubbling KeyDown
+        // handled/absorbed before a bubble handler on the control sees it (verified
+        // empirically — bubble KeyDown fired for every character but never for Enter).
+        PromptBox.AddHandler(KeyDownEvent, OnPromptKeyDown, RoutingStrategies.Tunnel);
+
         // Wave 11 Path B — Escape closes the ▾ actions menu window (ActionsMenuView,
         // owned by ActionsMenuController). The menu normally holds focus while open (it
         // activates on show), but if focus sits here instead, Escape must still close
@@ -94,6 +101,24 @@ public partial class WidgetView : Window
                 e.Handled = true;
             }
         };
+    }
+
+    /// <summary>
+    /// Enter sends the prompt (▷ quick chat), Shift+Enter inserts a line break —
+    /// the same contract as the Blazor chat composer. The command gate
+    /// (AllowConcurrentExecutions = false + IsBusy check) covers a send already
+    /// in flight; a bare Enter is marked handled so no newline lands in the box.
+    /// </summary>
+    private void OnPromptKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+            return;
+
+        e.Handled = true;
+        if (DataContext is WidgetViewModel vm)
+        {
+            vm.QuickSendCommand.Execute(null);
+        }
     }
 
     /// <summary>

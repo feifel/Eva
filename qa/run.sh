@@ -2533,6 +2533,136 @@ PY
     fi
 fi
 
+# -- 8b1b. Widget Enter-send (§5.2 — unified with the chat composer) ----------------------
+# The widget prompt sends on Enter (Shift+Enter = line break), matching the Blazor
+# chat composer. REGRESSION NOTE: the handler must be a TUNNEL (preview) KeyDown —
+# the TextBox's internal Enter plumbing absorbs the BUBBING KeyDown (verified
+# empirically: bubble fired for every character but never for Enter), so a plain
+# `PromptBox.KeyDown +=` silently never sends. Proof is API-side (deterministic,
+# unlike window geometry): type a unique probe, press Return, the backend must own
+# a user message containing it. Phase 2: Shift+Return must NOT send — after
+# Shift+Return + more text + Return the stored message must be the COMBINED
+# two-line text (exact match), which is impossible if Shift+Return had sent.
+ENTER_SEND_SHOT="$OUT_DIR/widget-enter-send-screenshot.png"
+if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+    add_check "widget-enter-send" "false" "widget not viewable or no DISPLAY — Enter-send checks skipped"
+elif [[ "$lock_active" == "true" ]]; then
+    add_check "widget-enter-send" "false" "session is locked — KWin's greeter swallows XTEST input; unlock the display and re-run"
+    add_check "widget-shift-enter-newline" "false" "session is locked — KWin's greeter swallows XTEST input; unlock the display and re-run"
+else
+    # Poll helper: does ANY user message (first 5 conversations) contain $PROBE?
+    cat > "$RUNTIME_DIR/poll_msg.py" <<'PY'
+import json, os, sys, urllib.request
+probe = os.environ["PROBE"]
+base = os.environ["BASE_URL"]
+exact = os.environ.get("EXACT") == "1"
+try:
+    convs = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+for c in convs[:5]:
+    try:
+        with urllib.request.urlopen(f"{base}/api/conversations/{c['id']}", timeout=3) as r:
+            d = json.load(r)
+    except Exception:
+        continue
+    for m in d.get("messages", []):
+        content = m.get("content") or ""
+        if m.get("role") != "user":
+            continue
+        if (content == probe) if exact else (probe in content):
+            sys.exit(0)
+sys.exit(1)
+PY
+    wait_for_probe() { # $1 = probe text, $2 = exact(0/1)
+        local i
+        for i in $(seq 1 15); do
+            curl -sf "$BASE_URL/api/conversations" -o "$RUNTIME_DIR/convs.json" 2>/dev/null || true
+            if PROBE="$1" EXACT="${2:-0}" BASE_URL="$BASE_URL" "$VENV_PY" "$RUNTIME_DIR/poll_msg.py" "$RUNTIME_DIR/convs.json" 2>/dev/null; then
+                return 0
+            fi
+            sleep 1
+        done
+        return 1
+    }
+
+    # XTEST probe: $1=wid $2=wx $3=wy $4=mode(enter|shift) $5=probe text
+    xtest_enter_probe() {
+        "$VENV_PY" - "$WID" "$WX" "$WY" "$4" "$5" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time
+from Xlib import display, X
+from Xlib.ext import xtest
+from Xlib import XK
+
+wid, wx, wy, mode, probe = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+d = display.Display()
+w = d.create_resource_object('window', wid)
+try:
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(0.6)
+
+def click(x, y):
+    xtest.fake_input(d, X.MotionNotify, x=x, y=y)
+    d.sync(); time.sleep(0.15)
+    xtest.fake_input(d, X.ButtonPress, 1); time.sleep(0.05)
+    xtest.fake_input(d, X.ButtonRelease, 1); d.sync(); time.sleep(0.4)
+
+def key(kc):
+    xtest.fake_input(d, X.KeyPress, kc); time.sleep(0.06)
+    xtest.fake_input(d, X.KeyRelease, kc); d.sync(); time.sleep(0.06)
+
+click(wx + 200, wy + 80)  # prompt centre (Wave 10 400×156 layout)
+time.sleep(0.5)
+if mode == "shift":
+    for ch in probe.split("\n")[0]:
+        key(d.keysym_to_keycode(ord(ch)))
+    time.sleep(0.3)
+    # Shift+Return -> line break, must NOT send
+    shift = d.keysym_to_keycode(XK.XK_Shift_L)
+    ret = d.keysym_to_keycode(XK.XK_Return)
+    xtest.fake_input(d, X.KeyPress, shift); d.sync(); time.sleep(0.06)
+    xtest.fake_input(d, X.KeyPress, ret);   d.sync(); time.sleep(0.06)
+    xtest.fake_input(d, X.KeyRelease, ret); d.sync(); time.sleep(0.06)
+    xtest.fake_input(d, X.KeyRelease, shift); d.sync(); time.sleep(0.3)
+    for ch in probe.split("\n")[1]:
+        key(d.keysym_to_keycode(ord(ch)))
+    time.sleep(0.4)
+else:
+    for ch in probe:
+        key(d.keysym_to_keycode(ord(ch)))
+    time.sleep(0.4)
+# the send itself
+key(d.keysym_to_keycode(XK.XK_Return))
+time.sleep(1.0)
+PY
+    }
+
+    ENTER_PROBE="enterprobe$(date +%s)"
+    echo "== widget enter-send: XTEST probe '$ENTER_PROBE' + Return"
+    xtest_enter_probe "$WID" "$WX" "$WY" "enter" "$ENTER_PROBE"
+    if wait_for_probe "$ENTER_PROBE" 0; then
+        add_check "widget-enter-send" "true" "Return in the widget prompt sent — backend owns user message '$ENTER_PROBE'"
+    else
+        add_check "widget-enter-send" "false" "no user message '$ENTER_PROBE' within 15 s of Return (see runtime/shell.log)"
+    fi
+
+    echo "== widget shift-enter: XTEST probe 'senterA\\nsenterB' (Shift+Return must NOT send)"
+    xtest_enter_probe "$WID" "$WX" "$WY" "shift" $'senterA\nsenterB'
+    if wait_for_probe $'senterA\nsenterB' 1; then
+        add_check "widget-shift-enter-newline" "true" "Shift+Return inserted a line break (no send); the following Return sent the combined 'senterA\\nsenterB'"
+    else
+        add_check "widget-shift-enter-newline" "false" "no exact user message 'senterA\\nsenterB' within 15 s — Shift+Return either sent early or did not insert the newline (see runtime/shell.log)"
+    fi
+    rm -f "$RUNTIME_DIR/poll_msg.py" "$RUNTIME_DIR/convs.json"
+fi
+
 # -- 8b2. Widget drag-anywhere (Wave 10 fix round, review MUST-1) — XTEST drag proof ---------
 # The reviewer could never move the window live: OnPointerMoved re-queried the LIVE
 # button state per motion (synthetic XTEST injection carries an empty button mask, and
