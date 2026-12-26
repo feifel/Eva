@@ -674,10 +674,23 @@ yourself.
   pre-existing harness race `jira-create-issue-e2e` (proposer loop beat the seam
   with MockProvider's `todo.create`, which refine cannot reskill) fixed by
   reject+retry in `qa/run.mjs` and verified against an isolated backend (forced
-  409 → reject → retry seam → approve → executor → `EVAFAKE-1`). Open: 8 GB laptop
-  materialization/OOM fallback untested (image-max-tokens 280→140→70, ctx
+  409 → reject → retry seam → approve → executor → `EVAFAKE-1`).
+  **Screenshot-denial bug fixed (2026-12-26):** after restart the user asked "Was
+  siehst du auf dem Screenshot?" and Gemma answered "Ich kann keine Screenshots
+  sehen, da ich ein reines Textmodell bin" while quoting terminal text from the image.
+  Root cause: `OpenAiCompatProvider.BuildContentParts` sent the text part BEFORE the
+  `image_url` part, violating Gemma 4's trained image-before-text multimodal input
+  order (its template emits media tokens in content-parts order). Direct b13558 probes
+  on a 1920×1080 screenshot: text-first 5/15 refusals, image-first 0/15; isolated-app
+  repro reproduced the refusal before the fix and was 8/8 clean after. Fix: build
+  image part(s) first, then text (provider-wide, also covers multi-image order/
+  last-user-turn attachment); tests updated + new history/image-first regression test.
+  xUnit **1640 passed / 0 failed / 22 skipped**; opt-in `GemmaRealSmokeTests` PASS
+  (text 2.0 s, 3-blue-squares 112 ms, Wikipedia fixture 261 ms, graceful stop).
+  Open: 8 GB laptop materialization/OOM fallback untested (image-max-tokens 280→140→70, ctx
   16384→8192 per AddGemmaE4B.md); Windows CUDA binary path/VRAM policy unverified;
-  full harness re-run on a clean desktop pending.
+  full harness re-run on a clean desktop pending. The user's running Eva on :5080 was
+  started before the fix — restart Eva to load it.
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

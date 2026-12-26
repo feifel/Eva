@@ -342,15 +342,17 @@ public sealed class OpenAiCompatProvider : ILlmProvider
         return root.ToJsonString();
     }
 
-    /// <summary>OpenAI content-parts array: text part + one `image_url` part per image.</summary>
+    /// <summary>
+    /// OpenAI content-parts array: one `image_url` part per image FIRST, then the text
+    /// part. Order is load-bearing for Gemma 4: it was trained with image content
+    /// before text (Gemma 4 multimodal input convention), and text-first prompts made
+    /// it intermittently deny attached screenshots ("I can't see screenshots / I am a
+    /// text-only model") or treat the image as pasted text. Image-first keeps both
+    /// Gemma 4 and generic OpenAI-compatible vision models happy.
+    /// </summary>
     private static JsonArray BuildContentParts(string text, IReadOnlyList<LlmAttachment> attachments)
     {
         var parts = new JsonArray();
-        if (!string.IsNullOrEmpty(text))
-        {
-            parts.Add(new JsonObject { ["type"] = "text", ["text"] = text });
-        }
-
         foreach (var attachment in attachments)
         {
             if (attachment.ImageBytes is not { Length: > 0 } bytes)
@@ -364,6 +366,11 @@ public sealed class OpenAiCompatProvider : ILlmProvider
                     ["url"] = $"data:{mime};base64,{Convert.ToBase64String(bytes)}",
                 },
             });
+        }
+
+        if (!string.IsNullOrEmpty(text))
+        {
+            parts.Add(new JsonObject { ["type"] = "text", ["text"] = text });
         }
         return parts;
     }

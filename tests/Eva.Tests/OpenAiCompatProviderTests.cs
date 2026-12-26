@@ -99,9 +99,51 @@ public sealed class OpenAiCompatProviderTests
         var content = body.RootElement.GetProperty("messages")[0].GetProperty("content");
         Assert.Equal(JsonValueKind.Array, content.ValueKind);
         var parts = content.EnumerateArray().ToList();
-        Assert.Equal("text", parts[0].GetProperty("type").GetString());
-        Assert.Equal("image_url", parts[1].GetProperty("type").GetString());
-        Assert.StartsWith("data:image/png;base64,", parts[1].GetProperty("image_url").GetProperty("url").GetString());
+        // Gemma 4 input-order convention: image before text.
+        Assert.Equal("image_url", parts[0].GetProperty("type").GetString());
+        Assert.StartsWith("data:image/png;base64,", parts[0].GetProperty("image_url").GetProperty("url").GetString());
+        Assert.Equal("text", parts[1].GetProperty("type").GetString());
+        Assert.Equal("what is this?", parts[1].GetProperty("text").GetString());
+    }
+
+    [Fact]
+    public async Task StreamAsync_ImageAttachment_WithHistory_ImageFirstOnlyOnLastUserTurn()
+    {
+        // Regression (2026-12-26): a text-only history followed by a screenshot turn
+        // must attach the image to the new user turn only, with the image part before
+        // the text part (Gemma 4 was trained image-first; text-first made it deny the
+        // screenshot / call itself a text-only model).
+        var handler = new FakeHandler(_ => Sse(HttpMethod.Get, SseBody));
+        var provider = CreateProvider(handler);
+
+        var request = new LlmRequest(
+            [
+                new LlmMessage("user", "Hallo was für ein LLM bist du?"),
+                new LlmMessage("assistant", "Ich bin Gemma 4."),
+                new LlmMessage("user", "Was siehst du auf dem Screenshot?"),
+            ],
+            Attachments:
+            [
+                new LlmAttachment("image", ImageBytes: [1, 2, 3], MimeType: "image/png"),
+                new LlmAttachment("image", ImageBytes: [4, 5], MimeType: "image/png"),
+            ]);
+        await foreach (var _ in provider.StreamAsync(request)) { /* drain */ }
+
+        using var body = System.Text.Json.JsonDocument.Parse(handler.Bodies.Single());
+        var messages = body.RootElement.GetProperty("messages").EnumerateArray().ToList();
+        Assert.Equal(3, messages.Count);
+        Assert.Equal("Hallo was für ein LLM bist du?",
+            messages[0].GetProperty("content").GetString());
+        Assert.Equal("Ich bin Gemma 4.", messages[1].GetProperty("content").GetString());
+
+        var parts = messages[2].GetProperty("content").EnumerateArray().ToList();
+        string[] expectedTypes = ["image_url", "image_url", "text"];
+        Assert.Equal(expectedTypes, parts.Select(p => p.GetProperty("type").GetString()!).ToArray());
+        Assert.StartsWith("data:image/png;base64,AQID",
+            parts[0].GetProperty("image_url").GetProperty("url").GetString());
+        Assert.StartsWith("data:image/png;base64,BAU=",
+            parts[1].GetProperty("image_url").GetProperty("url").GetString());
+        Assert.Equal("Was siehst du auf dem Screenshot?", parts[2].GetProperty("text").GetString());
     }
 
     [Fact]

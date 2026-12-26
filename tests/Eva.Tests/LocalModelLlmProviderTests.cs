@@ -154,9 +154,11 @@ public sealed class LocalModelLlmProviderTests
         var content = body.RootElement.GetProperty("messages")[0].GetProperty("content");
         Assert.Equal(JsonValueKind.Array, content.ValueKind);
         var parts = content.EnumerateArray().ToList();
-        Assert.Equal("text", parts[0].GetProperty("type").GetString());
-        Assert.Equal("image_url", parts[1].GetProperty("type").GetString());
-        Assert.StartsWith("data:image/png;base64,", parts[1].GetProperty("image_url").GetProperty("url").GetString());
+        // Gemma 4 was trained image-first — the image part precedes the user text.
+        Assert.Equal("image_url", parts[0].GetProperty("type").GetString());
+        Assert.StartsWith("data:image/png;base64,", parts[0].GetProperty("image_url").GetProperty("url").GetString());
+        Assert.Equal("text", parts[1].GetProperty("type").GetString());
+        Assert.Equal("what is this?", parts[1].GetProperty("text").GetString());
     }
 
     [Fact]
