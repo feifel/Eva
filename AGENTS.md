@@ -599,6 +599,25 @@ yourself.
   grabs, not a product regression**. Harness hardened: the disarm/stop clicks now retry
   up to 3× (same pattern as the arm probes; a genuinely broken chip still fails).
   Re-run `phase89b`: **70 pass / 0 fail / 5 skip — QA PASS**.
+- **2026-12-26 session (voice waves + widget menus + Linux capture):** voice performance
+  waves committed (`5dcb7c5` STT Nemotron, `afded2b` gapless TTS, `fab0a0f` frame
+  streaming, `2e48063` TTS default de). Wave 11: ▾ actions menu + 📎/+/⚙ popups as
+  owner-child Topmost windows (`0aaf8e9`, `66884c4`, polish `51c7d5d`: app-level popup
+  styles, attachment name as underlined link, + menu title; `aab4fd8` every menu ✕
+  removed — user decision: menus close via toggle/Escape/outside-click). **Linux/X11
+  screen capture implemented** (`5424c0d`): root-window `XGetImage` grab (spike's
+  "XGetImage broken" claim stale for ROOT grabs — measured real pixels in ~0.01 s);
+  per-window/region = root grab + clamped crop (occlusion caveat); RandR primary
+  monitor with full-desktop fallback; per-call open→work→close M2 contract;
+  process-wide X request-error handler (BadWindow race → 503, never `exit(1)`);
+  32bpp alpha=255 stamp (server zero-fills the 4th byte — `Encode`'s premultiplied
+  downscale would render transparent-black otherwise; found live, fixed). 📷 +
+  `/api/capture/*` work on this box now; Wayland portal still unimplemented;
+  idle-capture (default-ON since the Wave 3a CR) activates on X11 — real screenshots
+  to `<dataDir>/worklog-captures/`, 5-day retention, kill switch
+  `worklog:idleCapture:enabled` (§16 caveat). xUnit **1605/0/22**; harness
+  `wave11e-linux` **100/0/5 QA PASS**. Open: user real-mouse menu check; Windows
+  📷 path unchanged (WGC).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
