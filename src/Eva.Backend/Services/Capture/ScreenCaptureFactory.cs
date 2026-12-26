@@ -1,5 +1,7 @@
 using Eva.Backend.Abstractions;
+using Eva.Backend.Services.Capture.Linux;
 using Eva.Backend.Services.Capture.Windows;
+using Eva.Backend.Services.Worklog;
 
 namespace Eva.Backend.Services.Capture;
 
@@ -13,7 +15,10 @@ public sealed record CaptureOptions(bool AllMonitors = false)
 /// <summary>OS-selected <see cref="IScreenCaptureProvider"/>.</summary>
 public static class ScreenCaptureFactory
 {
-    public static IScreenCaptureProvider Create(IConfiguration configuration, ILogger logger)
+    public static IScreenCaptureProvider Create(
+        IConfiguration configuration,
+        ILogger logger,
+        string? sessionType = null)
     {
         if (string.Equals(configuration["capture:e2e:enabled"], "true", StringComparison.OrdinalIgnoreCase))
         {
@@ -21,13 +26,25 @@ public static class ScreenCaptureFactory
             return new SyntheticScreenCaptureProvider();
         }
 
-        return OperatingSystem.IsWindows()
-            ? new WindowsScreenCaptureProvider(logger)
+        if (OperatingSystem.IsWindows())
+            return new WindowsScreenCaptureProvider(logger);
+
+        // Non-Windows: X11 sessions get the real XGetImage root-grab implementation
+        // (2026-12-26, §6.2/§16); Wayland/unknown keep the honest "unavailable"
+        // provider until the PipeWire ScreenCast portal lands.
+        var session = sessionType ?? WorklogSessionType.Detect();
+        return string.Equals(session, WorklogSessionType.X11, StringComparison.Ordinal)
+            ? new LinuxScreenCaptureProvider(logger)
             : new UnavailableScreenCaptureProvider();
     }
 }
 
-/// <summary>Platforms without a capture implementation (Linux PipeWire/XFixes is still open, §6.2).</summary>
+/// <summary>
+/// Platforms without a capture implementation: Linux Wayland sessions (the PipeWire
+/// ScreenCast portal is still open, §6.2) and unknown sessions. Linux/X11 HAS a real
+/// implementation since 2026-12-26 (<see cref="LinuxScreenCaptureProvider"/>), so this
+/// provider is only registered where no pixel source exists at all.
+/// </summary>
 public sealed class UnavailableScreenCaptureProvider : IScreenCaptureProvider
 {
     private const string Reason = "screen capture is not available on this platform yet";

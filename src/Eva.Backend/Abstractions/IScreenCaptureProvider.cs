@@ -21,8 +21,10 @@ public sealed record ForegroundInfo(
 
 /// <summary>
 /// Screen capture. Two implementations behind this interface, not one:
-/// Windows = Windows.Graphics.Capture; Linux = PipeWire ScreenCast portal / XFixes.
-/// Linux has no implementation yet (the factory registers an "unavailable" provider).
+/// Windows = Windows.Graphics.Capture; Linux/X11 = root-window XGetImage grab
+/// (since 2026-12-26; per-window = root grab + crop); Linux/Wayland = PipeWire
+/// ScreenCast portal — still open, the factory registers an "unavailable" provider
+/// on Wayland/unknown sessions.
 /// </summary>
 public interface IScreenCaptureProvider
 {
