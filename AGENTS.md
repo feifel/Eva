@@ -711,7 +711,10 @@ yourself.
   restore-after-POST gate test fixed, N1–N3 fixed). xUnit **1659 passed / 0 failed /
   22 skipped**; QA live probe on this box: real 300×200 crop → 201, listed, downloadable
   (valid PNG IHDR), 400/403 paths green, RAM-only verified, no strays. SPECS §5.2 +
-  §16 row added. **Open:** interactive overlay drag UX (multi-monitor drag, KWin
+  §16 row added. **Fix (same day, user test):** the overlay's hint pill/dim leaked
+  into captures — `Window.Close()` only queues the X11 unmap and the localhost POST +
+  root grab beat it → 250 ms unmap settle in `RegionSelector` before the selection is
+  handed over (covers latecomer hides too). **Open:** interactive overlay drag UX (multi-monitor drag, KWin
   per-screen behavior) needs a real-mouse pass by the user; full XTEST harness skipped
   this round (user active at desktop); stale Windows-only `widget-partial-*` checks in
   `qa/widget_windows.py` target the old chip layout and need rewriting at the next

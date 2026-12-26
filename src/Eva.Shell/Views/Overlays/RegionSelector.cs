@@ -32,6 +32,15 @@ public sealed class RegionSelector : IRegionSelector
     private static readonly bool SyntheticBackdrop =
         Environment.GetEnvironmentVariable("EVA_SHELL_OVERLAY_BACKDROP") == "synthetic";
 
+    /// <summary>
+    /// X11 settle time before the selection is handed to the caller. <c>Window.Close()</c>
+    /// only QUEUES the unmap (WM_DELETE_WINDOW → the compositor processes it asynchronously);
+    /// a localhost POST + root XGetImage grab can beat it — the hint pill and the dim then
+    /// leaked into the user's capture (2026-12-26 user report). 250 ms ≈ 15 compositor
+    /// frames, imperceptible after a drag release, and covers the latecomer hides below too.
+    /// </summary>
+    private const int UnmapSettleMs = 250;
+
     public async Task<RegionSelection?> SelectAsync()
     {
         if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
@@ -76,6 +85,10 @@ public sealed class RegionSelector : IRegionSelector
                 Try(latecomer.Hide);
                 restore.Add(latecomer);
             }
+
+            // Let the compositor actually remove the overlays (and the latecomer hides)
+            // BEFORE the caller fires the capture POST — see UnmapSettleMs.
+            await Task.Delay(UnmapSettleMs);
 
             return new RegionSelection(selection, restore.Run);
         }
