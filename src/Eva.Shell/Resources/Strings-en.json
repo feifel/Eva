@@ -32,6 +32,7 @@
   "attachment.source.clipboard": "clipboard",
   "attachment.source.cache-pick": "cache pick",
   "add.tooltip": "Add",
+  "add.title": "Add",
   "add.clipboard": "Text from clipboard",
   "add.screenshotsCache": "Screenshots from cache",
   "add.audioCache": "Audio from cache",

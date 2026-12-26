@@ -8,8 +8,11 @@
     <!-- Shared popup look (Wave 5 review N-6): ONE definition for the card surfaces
          both the in-widget popup cards (WidgetView) and the ▾ actions menu window
          (ActionsMenuView) use — byte-identical before this move, shared from here on
-         so the two can never drift apart. Widget-view-specific styles (popup-dim,
-         popup-close/remove/download/pick, popup-empty) stay in WidgetView.axaml. -->
+         so the two can never drift apart. The small-button styles (popup-close,
+         popup-remove, popup-empty, popup-link) are APP-level too: the owner-child
+         popup windows (WidgetPopupView) need them, and Window.Styles only reach the
+         widget itself. Widget-only styles (popup-dim, popup-pick) stay in
+         WidgetView.axaml. -->
     <Style Selector="Border.popup-card">
       <Setter Property="Background" Value="#262A3A"/>
       <Setter Property="BorderBrush" Value="#3D4258"/>
@@ -49,6 +52,71 @@
          lists (the §5.3 prompt rows) keep the natural-height menu-item. -->
     <Style Selector="Button.menu-compact">
       <Setter Property="Height" Value="23"/>
+    </Style>
+
+    <!-- Shared small-button + empty-label styles (user feedback 2026-12-26): these live
+         at APP level because the owner-child popup windows (WidgetPopupView) need them
+         too — Window.Styles in WidgetView.axaml only reach the widget itself, which is
+         why the popup's ✕/⬇ buttons once rendered unstyled (clipped glyph, default
+         chrome). popup-dim and popup-pick stay widget-only (in-window overlay cards). -->
+    <Style Selector="TextBlock.popup-empty">
+      <Setter Property="Foreground" Value="#8A8FA3"/>
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="Margin" Value="0,4,0,4"/>
+    </Style>
+
+    <Style Selector="Button.popup-close">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#9AA0B4"/>
+      <Setter Property="Width" Value="18"/>
+      <Setter Property="Height" Value="18"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="10"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.popup-close:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <Style Selector="Button.popup-remove">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#9AA0B4"/>
+      <Setter Property="Width" Value="16"/>
+      <Setter Property="Height" Value="16"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="9"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.popup-remove:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#B3454E"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+
+    <!-- Attachment name as a LINK (user feedback 2026-12-26: replaces the separate ⬇
+         button — the row's name is the download affordance). The underline sits on the
+         TextBlock itself (always underlined = unambiguous link): Avalonia 11.3 has no
+         TextElement.TextDecorations attached property a style setter can resolve
+         (AVLN2000), so a hover-underline style is not an option. -->
+    <Style Selector="Button.popup-link">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="#7EB6FF"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Padding" Value="3,0"/>
+      <Setter Property="Height" Value="20"/>
+      <Setter Property="CornerRadius" Value="3"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.popup-link:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
     </Style>
   </Application.Styles>
 

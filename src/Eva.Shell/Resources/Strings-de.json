@@ -32,6 +32,7 @@
   "attachment.source.clipboard": "Zwischenablage",
   "attachment.source.cache-pick": "Aus dem Puffer",
   "add.tooltip": "Hinzufügen",
+  "add.title": "Hinzufügen",
   "add.clipboard": "Text aus der Zwischenablage",
   "add.screenshotsCache": "Bildschirmfotos aus dem Puffer",
   "add.audioCache": "Audio aus dem Puffer",

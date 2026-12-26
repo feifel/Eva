@@ -515,69 +515,10 @@
       <Setter Property="Background" Value="#AA101218"/>
     </Style>
 
-    <!-- popup-card / popup-title / menu-item / menu-compact live at APP level
-         (App.axaml) — shared byte-for-byte between the in-window popup cards here
-         and the ▾ actions menu window (ActionsMenuView), so the two surfaces can
-         never drift apart. -->
-
-    <Style Selector="TextBlock.popup-empty">
-      <Setter Property="Foreground" Value="#8A8FA3"/>
-      <Setter Property="FontSize" Value="10"/>
-      <Setter Property="Margin" Value="0,4,0,4"/>
-    </Style>
-
-    <Style Selector="Button.popup-close">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#9AA0B4"/>
-      <Setter Property="Width" Value="18"/>
-      <Setter Property="Height" Value="18"/>
-      <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="10"/>
-      <Setter Property="CornerRadius" Value="4"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.popup-close:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#303549"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-
-    <Style Selector="Button.popup-remove">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#9AA0B4"/>
-      <Setter Property="Width" Value="16"/>
-      <Setter Property="Height" Value="16"/>
-      <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="9"/>
-      <Setter Property="CornerRadius" Value="4"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.popup-remove:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#B3454E"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-
-    <!-- ⬇ download (user request 2026-12-25): same row affordance metrics as the remove
-         button, calm blue hover (the remove hover stays red — destructive vs. export). -->
-    <Style Selector="Button.popup-download">
-      <Setter Property="Background" Value="Transparent"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#9AA0B4"/>
-      <Setter Property="Width" Value="16"/>
-      <Setter Property="Height" Value="16"/>
-      <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="9"/>
-      <Setter Property="CornerRadius" Value="4"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.popup-download:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#3D6EB5"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
+    <!-- popup-empty / popup-close / popup-remove / popup-link live at APP level
+         (App.axaml) — the owner-child popup windows (WidgetPopupView) need them too,
+         and Window.Styles here only reach the widget itself. popup-pick below stays
+         widget-only (cache rows inside the in-window card). -->
 
     <Style Selector="Button.popup-pick">
       <Setter Property="Background" Value="#6C5CE7"/>

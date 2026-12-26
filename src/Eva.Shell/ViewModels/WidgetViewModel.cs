@@ -322,6 +322,8 @@ public partial class WidgetViewModel : ObservableObject
 
     public string ActionPickCacheLabel => Strings.Get("action.pickCache");
 
+    public string AddTitle => Strings.Get("add.title");
+
     public string AddClipboardLabel => Strings.Get("add.clipboard");
 
     public string AddScreenshotsLabel => Strings.Get("add.screenshotsCache");

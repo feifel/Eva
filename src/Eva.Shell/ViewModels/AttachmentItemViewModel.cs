@@ -9,9 +9,10 @@ namespace Eva.Shell.ViewModels;
 /// the bytes never leave the backend until an explicit user action, §6.1; deliberately
 /// NO inline preview — a thumbnail would be the only pixel surface in the shell, and
 /// metadata chips keep the privacy discipline trivially airtight).
-/// Remove → DELETE /api/attachments/{id}. ⬇ Download → opens the backend download
-/// URL in the default browser (user request 2026-12-25 — the §6.1 explicit-user-action
-/// exception; the browser's save dialog is the user's choice of location).
+/// Remove → DELETE /api/attachments/{id}. Clicking the NAME (rendered as a link)
+/// downloads → opens the backend download URL in the default browser (user request
+/// 2026-12-26 — the separate ⬇ button was replaced by the link; the browser's save
+/// dialog is the user's choice of location).
 /// </summary>
 public sealed partial class AttachmentItemViewModel : ObservableObject
 {
@@ -44,7 +45,8 @@ public sealed partial class AttachmentItemViewModel : ObservableObject
     /// <summary>✕ tooltip — remove this attachment from the list.</summary>
     public string RemoveTooltip => Strings.Get("attachments.remove");
 
-    /// <summary>⬇ tooltip — download this attachment via the backend (browser save dialog).</summary>
+    /// <summary>Link tooltip — download this attachment via the backend (browser save
+    /// dialog); the attachment NAME is the clickable link (no separate ⬇ button).</summary>
     public string DownloadTooltip => Strings.Get("attachments.download");
 
     private static string FormatAge(TimeSpan age)

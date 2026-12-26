@@ -29,13 +29,17 @@
             <ItemsControl ItemsSource="{Binding Attachments}">
               <ItemsControl.ItemTemplate>
                 <DataTemplate DataType="vm:AttachmentItemViewModel">
-                  <Grid ColumnDefinitions="*,Auto,Auto" Height="22" ColumnSpacing="4">
-                    <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
-                               TextTrimming="CharacterEllipsis"/>
-                    <Button Grid.Column="1" Classes="popup-download"
+                  <!-- The NAME is the download link (user request 2026-12-26 — the
+                       separate ⬇ button is gone); ✕ removes the item. -->
+                  <Grid ColumnDefinitions="*,Auto" Height="22" ColumnSpacing="4">
+                    <Button Grid.Column="0" Classes="popup-link"
                             Command="{Binding DownloadCommand}"
-                            ToolTip.Tip="{Binding DownloadTooltip}" Content="⬇"/>
-                    <Button Grid.Column="2" Classes="popup-remove"
+                            ToolTip.Tip="{Binding DownloadTooltip}"
+                            HorizontalContentAlignment="Left">
+                      <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
+                                 TextDecorations="Underline" TextTrimming="CharacterEllipsis"/>
+                    </Button>
+                    <Button Grid.Column="1" Classes="popup-remove"
                             Command="{Binding RemoveCommand}"
                             ToolTip.Tip="{Binding RemoveTooltip}" Content="✕"/>
                   </Grid>
@@ -48,6 +52,11 @@
 
       <Border x:Name="AddPanel" Classes="popup-card" MinWidth="190">
         <StackPanel Spacing="1">
+          <Grid>
+            <TextBlock Text="{Binding AddTitle}" Classes="popup-title"/>
+            <Button Classes="popup-close" Command="{Binding CloseAddMenuCommand}" Content="✕"
+                    HorizontalAlignment="Right"/>
+          </Grid>
           <Button Classes="menu-item menu-compact" Command="{Binding AddClipboardTextCommand}"
                   Content="{Binding AddClipboardLabel}"/>
           <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="image"
