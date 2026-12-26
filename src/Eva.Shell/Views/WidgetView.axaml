@@ -34,9 +34,10 @@
        keeps caret/selection (text input is never drag-hijacked). Placement: bottom-right
        of the primary work area at every startup (§16, no position persistence).
        Popups are a HYBRID (Wave 11 Path B): the ▾ actions menu is a DEDICATED
-       borderless Topmost window (ActionsMenuView) — it can grow LARGER than the
-       widget window (one column, ALL NINE actions §5.2 incl. "Speech to text", no
-       scrollbar, independent of the widget height) and closes via ▾ toggle /
+       borderless Topmost window (ActionsMenuView) — shown as a child of the widget,
+       so it stays above it, can grow LARGER than the widget window (one column,
+       ALL NINE actions §5.2 incl. "Speech to text", no scrollbar, independent of
+       the widget height) and closes via ▾ toggle /
        Escape / action click / outside-click / ring press. The remaining popups stay
        in-widget overlay cards (deterministic on this WM stack — click the dim layer
        to close). -->
@@ -126,7 +127,7 @@
               <TextBlock Text="📷" FontSize="13" LineHeight="15"
                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Button>
-            <Button Grid.Row="1" Grid.Column="0"
+            <Button x:Name="AttachmentsButton" Grid.Row="1" Grid.Column="0"
                     Classes="capture-btn" Command="{Binding ToggleAttachmentsCommand}"
                     ToolTip.Tip="{Binding TooltipAttachments}" Width="28" Height="28">
               <Grid>
@@ -140,7 +141,7 @@
                 </Border>
               </Grid>
             </Button>
-            <Button Grid.Row="1" Grid.Column="1"
+            <Button x:Name="AddButton" Grid.Row="1" Grid.Column="1"
                     Classes="capture-btn" Command="{Binding ToggleAddMenuCommand}"
                     ToolTip.Tip="{Binding TooltipAdd}" Width="28" Height="28">
               <TextBlock Text="+" FontSize="15" FontWeight="SemiBold" LineHeight="15"
@@ -185,7 +186,7 @@
               <TextBlock Text="{Binding MicLabel}" FontSize="11" LineHeight="13"
                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Button>
-            <Button Grid.Row="1" Grid.Column="1"
+            <Button x:Name="SettingsButton" Grid.Row="1" Grid.Column="1"
                     Classes="capture-btn" Command="{Binding ToggleSettingsCommand}"
                     ToolTip.Tip="{Binding SettingsTitle}" Width="28" Height="28">
               <TextBlock Text="⚙" FontSize="13" LineHeight="15"
@@ -231,9 +232,10 @@
 
       <!-- ============ ▾ actions menu ============
            Wave 11 Path B: a DEDICATED borderless Topmost window (ActionsMenuView,
-           owned by ActionsMenuController) — it can grow LARGER than the widget
-           window (ONE column, all NINE actions §5.2, no scrollbar, independent of
-           the widget height). It is deliberately NOT an Avalonia Popup: on this
+           owned by ActionsMenuController) — shown as a child of the widget, so it
+           stays above it and can grow LARGER than the widget window (ONE column,
+           all NINE actions §5.2, no scrollbar, independent of the widget height).
+           It is deliberately NOT an Avalonia Popup: on this
            X11/KWin stack the Popup's override-redirect surface never receives the
            pointer release of a click (verified with per-event logging), so menu
            clicks silently died. The controller positions the window right-aligned
@@ -248,60 +250,6 @@
            IsAnyPopupOpen, so no dim veil shows while it is open. -->
       <Grid IsVisible="{Binding IsAnyPopupOpen}">
         <Button Classes="popup-dim" Command="{Binding ClosePopupsCommand}"/>
-
-        <!-- 📎 attachments popup: metadata-only rows (kind/source/age/size + ⬇ download + remove).
-             No inline previews — metadata chips keep the §6.1 privacy discipline airtight;
-             the ⬇ is an explicit user download (the §6.1 user-action exception), served by
-             the backend into the browser's save dialog.
-             UNBOUNDED list → the scroll fallback is allowed here (§5.1 Wave 9: natural
-             height only for the bounded ▾ actions dropdown). -->
-        <Border Classes="popup-card" IsVisible="{Binding IsAttachmentsOpen}"
-                HorizontalAlignment="Left" VerticalAlignment="Center"
-                Margin="50,0,0,0" MaxWidth="300">
-          <StackPanel Spacing="4" MinWidth="230">
-            <Grid>
-              <TextBlock Text="{Binding AttachmentsTitle}" Classes="popup-title"/>
-              <Button Classes="popup-close" Command="{Binding CloseAttachmentsCommand}" Content="✕"
-                      HorizontalAlignment="Right"/>
-            </Grid>
-            <TextBlock Text="{Binding AttachmentsEmptyLabel}" Classes="popup-empty"
-                       IsVisible="{Binding HasNoAttachments}"/>
-            <ScrollViewer MaxHeight="168" HorizontalScrollBarVisibility="Disabled"
-                          VerticalScrollBarVisibility="Auto">
-              <ItemsControl ItemsSource="{Binding Attachments}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate DataType="vm:AttachmentItemViewModel">
-                    <Grid ColumnDefinitions="*,Auto,Auto" Height="22" ColumnSpacing="4">
-                      <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
-                                 TextTrimming="CharacterEllipsis"/>
-                      <Button Grid.Column="1" Classes="popup-download"
-                              Command="{Binding DownloadCommand}"
-                              ToolTip.Tip="{Binding DownloadTooltip}" Content="⬇"/>
-                      <Button Grid.Column="2" Classes="popup-remove"
-                              Command="{Binding RemoveCommand}"
-                              ToolTip.Tip="{Binding RemoveTooltip}" Content="✕"/>
-                    </Grid>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </ScrollViewer>
-          </StackPanel>
-        </Border>
-
-        <!-- + add menu (§5.2): clipboard text · cache screenshots · cache audio · prompts. -->
-        <Border Classes="popup-card" IsVisible="{Binding IsAddMenuOpen}"
-                HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="50,0,0,46">
-          <StackPanel Spacing="1" MinWidth="190">
-            <Button Classes="menu-item menu-compact" Command="{Binding AddClipboardTextCommand}"
-                    Content="{Binding AddClipboardLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="image"
-                    Content="{Binding AddScreenshotsLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="audio"
-                    Content="{Binding AddAudioLabel}"/>
-            <Button Classes="menu-item menu-compact" Command="{Binding OpenPromptsCommand}"
-                    Content="{Binding AddPromptsLabel}"/>
-          </StackPanel>
-        </Border>
 
         <!-- §5.3 fixed prompt list — inserted into the prompt area; user edits before
              send. BOUNDED (six fixed items) → no scroll fallback (§5.1 Wave 9); the
@@ -327,20 +275,6 @@
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
-          </StackPanel>
-        </Border>
-
-        <!-- ⚙ settings — minimal honest slice: backend state display. The LLM
-             provider-key editor is deliberately NOT built this wave (documented deferral). -->
-        <Border Classes="popup-card" IsVisible="{Binding IsSettingsOpen}"
-                HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
-          <StackPanel Spacing="6" MinWidth="270">
-            <Grid>
-              <TextBlock Text="{Binding SettingsTitle}" Classes="popup-title"/>
-              <Button Classes="popup-close" Command="{Binding CloseSettingsCommand}" Content="✕"
-                      HorizontalAlignment="Right"/>
-            </Grid>
-            <TextBlock Text="{Binding SettingsText}" TextWrapping="Wrap" FontSize="11"/>
           </StackPanel>
         </Border>
 

@@ -2602,7 +2602,7 @@ for w in walk(root):
             continue
     except Exception:
         continue
-    if 180 <= g.width <= 340 and 200 <= g.height <= 360:
+    if 180 <= g.width <= 360 and 80 <= g.height <= 360:
         state = "active" if active == w.id else "not-active"
         rows.append(f"{w.id:x} {g.width}x{g.height} {state}")
 
@@ -3358,13 +3358,14 @@ if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
 elif [[ "$lock_active" == "true" ]]; then
     add_check "widget-actions-dropdown" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
 else
-    dd_click() {
-        "$VENV_PY" - "$WID" "$WX" "$WY" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+    dd_click_at() {
+        "$VENV_PY" - "$WID" "$WX" "$WY" "$1" "$2" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
 import sys, time
 from Xlib import display, X
 from Xlib.ext import xtest
 
 wid, wx, wy = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3])
+dx, dy = int(sys.argv[4]), int(sys.argv[5])
 d = display.Display()
 w = d.create_resource_object('window', wid)
 try:
@@ -3388,9 +3389,29 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-# ▾ actions button — right controls 2×2, row 1 right cell (Wave 10 layout; measured
-# centre ≈ 378, 50 on a 400×156 widget — see qa/out/*/widget-screenshot.png).
-click(wx + 378, wy + 50)
+# Coordinates are widget-local; the caller supplies the button centre.
+click(wx + dx, wy + dy)
+PY
+    }
+    dd_click() { dd_click_at 378 50; } # ▾ actions button
+
+    dd_escape() {
+        "$VENV_PY" - "$WID" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys
+from Xlib import display, X
+from Xlib.ext import xtest
+
+wid = int(sys.argv[1], 16)
+d = display.Display()
+w = d.create_resource_object('window', wid)
+d.set_input_focus(w, X.RevertToParent, X.CurrentTime)
+d.sync()
+kc = d.keysym_to_keycode(0xff1b) # XK_Escape
+if kc:
+    xtest.fake_input(d, X.KeyPress, kc)
+    d.sync()
+    xtest.fake_input(d, X.KeyRelease, kc)
+    d.sync()
 PY
     }
 
@@ -3421,6 +3442,64 @@ PY
             add_check "widget-actions-dropdown" "true" "▾ menu window PRESENT next to the widget ($menu_state — geometric proof; NINE actions, ONE column, may extend beyond the widget, no scrollbar — visual proof $dims) → qa/out/$LABEL/widget-dropdown-screenshot.png"
         fi
     fi
+fi
+
+# -- 8g. Owner-child widget popups (📎 / + / ⚙) ----------------------------------------
+# The same top-level-window delivery path as ▾, but with the widget as owner.
+# Probe each trigger, verify a menu-shaped window exists, capture it, then press
+# Escape to prove the popup closes.
+OWNER_POPUP_SHOTS="$OUT_DIR/widget-owner-popup"
+rm -rf "$OWNER_POPUP_SHOTS"
+mkdir -p "$OWNER_POPUP_SHOTS"
+
+probe_owner_popup() {
+    local check_name="$1" local_x="$2" local_y="$3" shot_name="$4"
+    dd_click_at "$local_x" "$local_y"
+    sleep 0.8
+    local open_state
+    open_state=$(dd_menu_state "$SHELL_PID")
+    if [[ "$open_state" == "none" ]]; then
+        add_check "$check_name" "false" "trigger click produced no owner-child popup window"
+        return
+    fi
+
+    local shot="$OWNER_POPUP_SHOTS/$shot_name"
+    local shot_ok=false
+    if spectacle -b -n -a -e -o "$shot" >> "$RUNTIME_DIR/shell.log" 2>&1 && [[ -s "$shot" ]]; then
+        shot_ok=true
+    fi
+
+    dd_escape
+    sleep 0.8
+    local closed_state
+    closed_state=$(dd_menu_state "$SHELL_PID")
+    if [[ "$shot_ok" != "true" ]]; then
+        add_check "$check_name" "false" "popup PRESENT ($open_state) but active-window capture failed"
+    elif [[ "$closed_state" != "none" ]]; then
+        add_check "$check_name" "false" "popup PRESENT ($open_state) but Escape did not close it ($closed_state)"
+    else
+        local dims
+        dims=$(python3 -c "from PIL import Image;im=Image.open('$shot');print(f'{im.width}x{im.height}')" 2>/dev/null || echo "?")
+        add_check "$check_name" "true" "owner-child popup PRESENT ($open_state), captured $dims, and closed on Escape → qa/out/$LABEL/widget-owner-popup/$shot_name"
+    fi
+}
+
+if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+    add_check "widget-attachments-popup" "false" "widget not viewable or no DISPLAY — popup check skipped"
+    add_check "widget-add-popup" "false" "widget not viewable or no DISPLAY — popup check skipped"
+    add_check "widget-settings-popup" "false" "widget not viewable or no DISPLAY — popup check skipped"
+elif [[ "$lock_active" == "true" ]]; then
+    add_check "widget-attachments-popup" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
+    add_check "widget-add-popup" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
+    add_check "widget-settings-popup" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
+else
+    # Close the ▾ menu left open by the preceding check.
+    dd_click_at 378 50
+    sleep 0.8
+
+    probe_owner_popup "widget-attachments-popup" 22 88 "attachments.png"
+    probe_owner_popup "widget-add-popup" 54 88 "add.png"
+    probe_owner_popup "widget-settings-popup" 378 88 "settings.png"
 fi
 
 # -- 9. Report + exit code --------------------------------------------------------------

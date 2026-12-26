@@ -20,9 +20,10 @@
        a click (verified with per-event logging: the press is processed, the release
        never arrives; a synthetic capture-loss+release lands ~3 ms after the press and
        Avalonia's Button.OnPointerCaptureLost clears IsPressed — the click dies), while
-       normal top-level windows (widget, flyout) receive clicks correctly. As a window
-       it also satisfies §5.2's "menu may be LARGER than the widget window": ONE column,
-       all NINE actions, no scrollbar, independent of the widget height.
+       normal top-level windows (widget, flyout) receive clicks correctly. The controller
+       shows this window with the widget as owner, so it behaves like a dropdown above
+       the widget while still satisfying §5.2's "menu may be LARGER than the widget":
+       ONE column, all NINE actions, no scrollbar, independent of the widget height.
 
        Visual contract: the SAME popup-card card as the in-window popups — the
        popup-card / popup-title / menu-item / menu-compact styles live at APP level

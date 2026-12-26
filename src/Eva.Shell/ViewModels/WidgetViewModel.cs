@@ -335,14 +335,9 @@ public partial class WidgetViewModel : ObservableObject
 
     public bool ShowIdleHint => IsConnected && !HasHint;
 
-    /// <summary>True while any IN-WINDOW popup card is open (drives the dim layer). The
-    /// ▾ actions menu is deliberately NOT part of this: it is a dedicated Topmost window
-    /// (ActionsMenuView, owned by ActionsMenuController) that can exceed the widget
-    /// window — a visible dim veil on top of it is exactly what we removed.
-    /// <see cref="IsActionsOpen"/> still closes via <c>CloseAllPopups</c> when another popup
-    /// opens or an action runs.</summary>
-    public bool IsAnyPopupOpen => IsAttachmentsOpen || IsAddMenuOpen || IsPromptsOpen
-        || IsSettingsOpen || IsCacheOpen || IsWorklogConfirmOpen;
+    /// <summary>True while an IN-WINDOW popup card is open (drives the dim layer).
+    /// The dedicated owner-child windows (▾, 📎, +, ⚙) are deliberately excluded.</summary>
+    public bool IsAnyPopupOpen => IsPromptsOpen || IsCacheOpen || IsWorklogConfirmOpen;
 
     partial void OnHintTextChanged(string? value)
     {
@@ -357,10 +352,7 @@ public partial class WidgetViewModel : ObservableObject
         OnPropertyChanged(nameof(ShowIdleHint));
     }
 
-    partial void OnIsAttachmentsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
-    partial void OnIsAddMenuOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
     partial void OnIsPromptsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
-    partial void OnIsSettingsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
     partial void OnIsCacheOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
     partial void OnIsWorklogConfirmOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
 

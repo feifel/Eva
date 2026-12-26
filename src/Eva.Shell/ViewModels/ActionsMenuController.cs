@@ -116,7 +116,10 @@ public sealed class ActionsMenuController
     {
         var menu = EnsureMenu();
         PositionMenu();
-        menu.Show();
+        // Show the menu as a child of the widget. Two independent Topmost windows
+        // give KWin no stable ordering relationship; the owner relationship keeps
+        // the dropdown above its widget even when the widget is moved/reopened.
+        menu.Show(_anchor);
 
         // Wave 5 review A — re-assert stacking on EVERY open: a re-shown menu window
         // can come out BEHIND the (also Topmost) widget on KWin, hiding the title +

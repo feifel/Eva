@@ -101,6 +101,17 @@ public partial class App : Application
             // hide-to-tray / outside-click. Created lazily on first open.
             _ = new ActionsMenuController(viewModel, window, window.ActionsButton);
 
+            // -- 📎 / + / ⚙ owner-child popups ------------------------------------------
+            _ = new WidgetPopupController(viewModel, window, window.AttachmentsButton,
+                WidgetPopupKind.Attachments, nameof(WidgetViewModel.IsAttachmentsOpen),
+                () => viewModel.IsAttachmentsOpen, value => viewModel.IsAttachmentsOpen = value);
+            _ = new WidgetPopupController(viewModel, window, window.AddButton,
+                WidgetPopupKind.Add, nameof(WidgetViewModel.IsAddMenuOpen),
+                () => viewModel.IsAddMenuOpen, value => viewModel.IsAddMenuOpen = value);
+            _ = new WidgetPopupController(viewModel, window, window.SettingsButton,
+                WidgetPopupKind.Settings, nameof(WidgetViewModel.IsSettingsOpen),
+                () => viewModel.IsSettingsOpen, value => viewModel.IsSettingsOpen = value);
+
             ShowTokenDialogWhenAsked(_services.GetRequiredService<TokenPromptViewModel>());
 
             // -- State polling (GET /api/state, ~5 s; offline-safe) ----------------------

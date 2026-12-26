@@ -736,23 +736,28 @@ public sealed class WidgetViewModelTests
     // -- Wave 5 fix round: ▾ actions menu state contract (M-2 / E / J) -------------------------------
 
     [Fact]
-    public void ActionsMenu_IsNeverPartOfTheInWindowPopupSet()
+    public void OwnerChildMenus_AreNeverPartOfTheInWindowPopupSet()
     {
         Strings.Load("en");
         var vm = Build(new FakeFlyout());
 
-        // The ▾ menu is a DEDICATED Topmost window (ActionsMenuController) — it must
-        // never light up the in-window dim-veil set, or the veil would paint over it.
+        // Dedicated Topmost owner-child windows (▾, 📎, +, ⚙) must never light up
+        // the in-window dim-veil set, or the veil would paint over the dropdown.
         Assert.False(vm.IsAnyPopupOpen);
         vm.IsActionsOpen = true;
         Assert.True(vm.IsActionsOpen);
         Assert.False(vm.IsAnyPopupOpen);
 
-        // …and the two sets stay independent: an in-window popup open does not close
-        // the menu flag (the controller closes it via CloseAllPopups instead).
+        // The three widget popups are owner-child windows too.
         vm.IsAttachmentsOpen = true;
-        Assert.True(vm.IsAnyPopupOpen);
+        vm.IsAddMenuOpen = true;
+        vm.IsSettingsOpen = true;
+        Assert.False(vm.IsAnyPopupOpen);
         Assert.True(vm.IsActionsOpen);
+
+        // An actual in-window popup remains in the dim-veil set.
+        vm.IsPromptsOpen = true;
+        Assert.True(vm.IsAnyPopupOpen);
     }
 
     [Fact]

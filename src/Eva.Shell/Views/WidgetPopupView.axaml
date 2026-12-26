@@ -1,0 +1,74 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="clr-namespace:Eva.Shell.ViewModels"
+        x:Class="Eva.Shell.Views.WidgetPopupView"
+        x:DataType="vm:WidgetViewModel"
+        SizeToContent="WidthAndHeight"
+        Topmost="True"
+        ShowInTaskbar="False"
+        SystemDecorations="None"
+        Background="Transparent"
+        TransparencyLevelHint="Transparent"
+        Icon="/Assets/eva.png"
+        FontFamily="Inter"
+        FontSize="12">
+
+  <Border Background="Transparent" Padding="10" x:Name="MenuRing">
+    <Grid>
+      <Border x:Name="AttachmentsPanel" Classes="popup-card" MaxWidth="300">
+        <StackPanel Spacing="4" MinWidth="230">
+          <Grid>
+            <TextBlock Text="{Binding AttachmentsTitle}" Classes="popup-title"/>
+            <Button Classes="popup-close" Command="{Binding CloseAttachmentsCommand}" Content="✕"
+                    HorizontalAlignment="Right"/>
+          </Grid>
+          <TextBlock Text="{Binding AttachmentsEmptyLabel}" Classes="popup-empty"
+                     IsVisible="{Binding HasNoAttachments}"/>
+          <ScrollViewer MaxHeight="168" HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+            <ItemsControl ItemsSource="{Binding Attachments}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate DataType="vm:AttachmentItemViewModel">
+                  <Grid ColumnDefinitions="*,Auto,Auto" Height="22" ColumnSpacing="4">
+                    <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"/>
+                    <Button Grid.Column="1" Classes="popup-download"
+                            Command="{Binding DownloadCommand}"
+                            ToolTip.Tip="{Binding DownloadTooltip}" Content="⬇"/>
+                    <Button Grid.Column="2" Classes="popup-remove"
+                            Command="{Binding RemoveCommand}"
+                            ToolTip.Tip="{Binding RemoveTooltip}" Content="✕"/>
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </ScrollViewer>
+        </StackPanel>
+      </Border>
+
+      <Border x:Name="AddPanel" Classes="popup-card" MinWidth="190">
+        <StackPanel Spacing="1">
+          <Button Classes="menu-item menu-compact" Command="{Binding AddClipboardTextCommand}"
+                  Content="{Binding AddClipboardLabel}"/>
+          <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="image"
+                  Content="{Binding AddScreenshotsLabel}"/>
+          <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="audio"
+                  Content="{Binding AddAudioLabel}"/>
+          <Button Classes="menu-item menu-compact" Command="{Binding OpenPromptsCommand}"
+                  Content="{Binding AddPromptsLabel}"/>
+        </StackPanel>
+      </Border>
+
+      <Border x:Name="SettingsPanel" Classes="popup-card" MinWidth="270" MaxWidth="330">
+        <StackPanel Spacing="6">
+          <Grid>
+            <TextBlock Text="{Binding SettingsTitle}" Classes="popup-title"/>
+            <Button Classes="popup-close" Command="{Binding CloseSettingsCommand}" Content="✕"
+                    HorizontalAlignment="Right"/>
+          </Grid>
+          <TextBlock Text="{Binding SettingsText}" TextWrapping="Wrap" FontSize="11"/>
+        </StackPanel>
+      </Border>
+    </Grid>
+  </Border>
+</Window>
