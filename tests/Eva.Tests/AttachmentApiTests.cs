@@ -170,8 +170,10 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         var id = filed.GetProperty("id").GetString()!;
         Assert.Equal("image", filed.GetProperty("kind").GetString());
         Assert.Equal("screenshot", filed.GetProperty("source").GetString());
-        Assert.Equal(1024, filed.GetProperty("width").GetInt32()); // synthetic 1600x900 → long edge 1024
-        Assert.Equal(576, filed.GetProperty("height").GetInt32());
+        // User-facing endpoint passes NativeLongEdge (§16, 2026-12-26): the synthetic
+        // 1600x900 frame is filed at NATIVE resolution, not downscaled to 1024.
+        Assert.Equal(1600, filed.GetProperty("width").GetInt32());
+        Assert.Equal(900, filed.GetProperty("height").GetInt32());
 
         var list = await client.GetFromJsonAsync<JsonElement>("/api/attachments");
         Assert.Contains(list.EnumerateArray(), a => a.GetProperty("id").GetString() == id);

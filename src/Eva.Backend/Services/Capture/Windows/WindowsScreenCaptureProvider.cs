@@ -39,13 +39,13 @@ public sealed class WindowsScreenCaptureProvider : IScreenCaptureProvider
     public Task<CaptureResult> CaptureScreenAsync(bool allMonitors = false, int maxLongEdge = 1024, CancellationToken ct = default) =>
         Run(() => CaptureImage.Encode(GrabMonitors(allMonitors, ct), maxLongEdge, "screen"), ct);
 
-    public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default) =>
+    public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default, int maxLongEdge = 1024) =>
         Run(() =>
         {
             // Grab only the monitors the region touches.
             var frame = Grab(Win32Desktop.Monitors()
                 .Where(m => CaptureImage.Intersects(screenRegion, m.X, m.Y, m.Width, m.Height)), ct);
-            return CaptureImage.Encode(CaptureImage.Crop(frame, screenRegion), 1024, "region");
+            return CaptureImage.Encode(CaptureImage.Crop(frame, screenRegion), maxLongEdge, "region");
         }, ct);
 
     public ForegroundInfo GetForegroundInfo(CancellationToken ct = default)

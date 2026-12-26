@@ -706,7 +706,7 @@ public sealed class WorklogKindsTests
         public Task<CaptureResult> CaptureWindowAsync(nint window, int maxLongEdge = 1024, CancellationToken ct = default) =>
             throw new NotSupportedException();
 
-        public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default) =>
+        public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default, int maxLongEdge = 1024) =>
             throw new NotSupportedException();
 
         public ForegroundInfo GetForegroundInfo(CancellationToken ct = default) =>
@@ -725,7 +725,7 @@ public sealed class WorklogKindsTests
         public Task<CaptureResult> CaptureWindowAsync(nint window, int maxLongEdge = 1024, CancellationToken ct = default) =>
             throw new NotSupportedException();
 
-        public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default) =>
+        public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default, int maxLongEdge = 1024) =>
             throw new NotSupportedException();
 
         public ForegroundInfo GetForegroundInfo(CancellationToken ct = default) =>

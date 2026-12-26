@@ -188,12 +188,12 @@ public sealed class LinuxScreenCaptureProvider : IScreenCaptureProvider
     /// bounds (XGetImage rejects rectangles outside the screen); a region that lies
     /// entirely outside throws <see cref="RegionOutsideScreenException"/> (400).
     /// </summary>
-    public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default) =>
+    public Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default, int maxLongEdge = 1024) =>
         Run(ct, () =>
         {
             using var connection = OpenConnection();
             var frame = GrabClamped(connection, screenRegion);
-            return CaptureImage.Encode(frame, 1024, "region");
+            return CaptureImage.Encode(frame, maxLongEdge, "region");
         });
 
     /// <summary>

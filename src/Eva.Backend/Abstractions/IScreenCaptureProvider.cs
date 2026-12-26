@@ -40,8 +40,13 @@ public interface IScreenCaptureProvider
     /// <summary>Primary monitor, or all monitors stitched by their positions (§5.2 Screen button).</summary>
     Task<CaptureResult> CaptureScreenAsync(bool allMonitors = false, int maxLongEdge = 1024, CancellationToken ct = default);
 
-    /// <summary>Region capture (overlay rectangle comes from the Avalonia shell; backend crops).</summary>
-    Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default);
+    /// <summary>
+    /// Region capture (overlay rectangle comes from the Avalonia shell; backend crops).
+    /// <paramref name="maxLongEdge"/> default 1024 serves the VLM paths; the
+    /// user-facing endpoints pass <c>CaptureOptions.NativeLongEdge</c> so the pixels
+    /// a user downloads match the screen resolution (2026-12-26 decision, §16).
+    /// </summary>
+    Task<CaptureResult> CaptureRegionAsync(EvaRectangle screenRegion, CancellationToken ct = default, int maxLongEdge = 1024);
 
     /// <summary>Stage-0 info without snapshot: title, process, class, idle state.</summary>
     ForegroundInfo GetForegroundInfo(CancellationToken ct = default);

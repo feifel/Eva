@@ -612,7 +612,9 @@ yourself.
   process-wide X request-error handler (BadWindow race → 503, never `exit(1)`);
   32bpp alpha=255 stamp (server zero-fills the 4th byte — `Encode`'s premultiplied
   downscale would render transparent-black otherwise; found live, fixed). 📷 +
-  `/api/capture/*` work on this box now; Wayland portal still unimplemented;
+  `/api/capture/*` work on this box now, and 📷 files at **native** resolution
+  (1920×1080 live-verified; the VLM paths — idle capture, bullseye — keep their
+  ≤1024 bound, §16); Wayland portal still unimplemented;
   idle-capture (default-ON since the Wave 3a CR) activates on X11 — real screenshots
   to `<dataDir>/worklog-captures/`, 5-day retention, kill switch
   `worklog:idleCapture:enabled` (§16 caveat). xUnit **1605/0/22**; harness

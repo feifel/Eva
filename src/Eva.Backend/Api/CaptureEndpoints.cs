@@ -20,7 +20,9 @@ public static class CaptureEndpoints
             RamAttachmentStore store,
             ILoggerFactory loggers,
             CancellationToken ct) =>
-            CaptureAsync(() => screen.CaptureScreenAsync(options.AllMonitors, ct: ct), store, loggers));
+            // User-facing capture: native screen resolution (2026-12-26, §16).
+            CaptureAsync(() => screen.CaptureScreenAsync(options.AllMonitors,
+                maxLongEdge: CaptureOptions.NativeLongEdge, ct: ct), store, loggers));
 
         // §5.2 Partial: the shell's overlay sends physical virtual-desktop pixels; the crop happens here.
         app.MapPost("/api/capture/region", async (
@@ -32,7 +34,8 @@ public static class CaptureEndpoints
         {
             if (!IsValid(region))
                 return Results.BadRequest(new { error = "invalid region" });
-            return await CaptureAsync(() => screen.CaptureRegionAsync(region, ct), store, loggers);
+            return await CaptureAsync(() => screen.CaptureRegionAsync(region, ct,
+                CaptureOptions.NativeLongEdge), store, loggers);
         });
 
         app.MapDelete("/api/capture/{id}", (string id, RamAttachmentStore store) =>

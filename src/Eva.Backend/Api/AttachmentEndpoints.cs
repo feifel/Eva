@@ -170,7 +170,10 @@ public static class AttachmentEndpoints
         {
             try
             {
-                var shot = await screen.CaptureScreenAsync(options.AllMonitors, ct: ct).ConfigureAwait(false);
+                // User-facing capture: native screen resolution (2026-12-26, §16) — the
+                // VLM paths keep their own ≤1024 bound.
+                var shot = await screen.CaptureScreenAsync(options.AllMonitors,
+                    maxLongEdge: CaptureOptions.NativeLongEdge, ct: ct).ConfigureAwait(false);
                 loggers.CreateLogger("Eva.Capture").LogInformation(
                     "Screenshot attachment filed ({Width}x{Height}, RAM only)", shot.Width, shot.Height);
                 var item = store.Add(AttachmentKind.Image, shot.PngBytes, AttachmentSource.Screenshot);
