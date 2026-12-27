@@ -1281,7 +1281,24 @@ public partial class WidgetViewModel : ObservableObject
     }
 
     private IReadOnlyList<string>? AttachmentIdsOrNull() =>
-        Attachments.Count == 0 ? null : Attachments.Select(a => a.Item.Id).ToList();
+        SendableAttachmentIds(Attachments.Select(a => a.Item));
+
+    /// <summary>The attachment ids a send/refine may carry: everything except
+    /// AUDIO. The backend rejects untranscribed audio with an honest 400
+    /// (§5.2 — an on-demand STT flow for attachment audio is a later wave;
+    /// AttachmentResolution), and the server-truth refresh pulls EVERY RAM
+    /// attachment into the widget list — including ● recordings that were never
+    /// meant for this turn. Blindly carrying them 400s every send while any
+    /// recording exists (wave12 enter-check root cause). Talk's STT path
+    /// consumes audio separately; text/image ride on.</summary>
+    internal static IReadOnlyList<string>? SendableAttachmentIds(IEnumerable<AttachmentDto> items)
+    {
+        var ids = items
+            .Where(a => !string.Equals(a.Kind, "audio", StringComparison.Ordinal))
+            .Select(a => a.Id)
+            .ToList();
+        return ids.Count == 0 ? null : ids;
+    }
 
     // -- ▾ actions (§5.2) ----------------------------------------------------------------------------------
 
@@ -1346,8 +1363,9 @@ public partial class WidgetViewModel : ObservableObject
     }
 
     /// <summary>▾ "Add to Todo list": quick-add from prompt + attachment ids. Screenshot
-    /// attachments persist with the todo; audio is rejected (400) until a transcription
-    /// flow exists — the backend's honest wording surfaces verbatim.</summary>
+    /// attachments persist with the todo; audio is excluded from the id list (same
+    /// filter as sends — see <see cref="SendableAttachmentIds"/>); the backend's audio
+    /// 400 stays as defense-in-depth.</summary>
     [RelayCommand(AllowConcurrentExecutions = false)]
     private async Task AddToTodo()
     {

@@ -760,6 +760,46 @@ yourself.
   default OFF, §6.1: queries leave the machine) + tool-activity hint in the
   chat tab; ~1–2 engineer-days incl. review/QA. User will revisit on the
   Windows work machine.
+- **Wave 12 (2026-12-27): Requests UI unification** — the mixed Requests UI (horizontal
+  split + per-action file tabs + separate TodoPanel) is replaced by ONE shared request
+  workspace for every request type including ToDo (`plan01.md`, 11 phases). **Backend**
+  (commit `a348b2a`): `GET /api/requests/page` (filter-before-paginate, pageSize ≤ 100);
+  action `selected:` (default true) + `removed:` frontmatter, add-action = next FREE slot,
+  both 409 post-approval; `proposal.md` immutable + machine-readable action block;
+  `accepted-actions.jsonl` (one record per approval with the COMPLETE decision); skill
+  field schemas (`## Field schema` fenced YAML, vault schema wins) + `GET /api/skills`;
+  refine extends additively (`skill`/typed `fields`/`selected`; fields ⊕ payload → 400);
+  cache v11→v12. **Demo seeding:** fresh vaults get 2 demo requests × 8 UI types
+  (`[Demo] ` prefix, source kind `seed`, idempotent marker, `requests:seedDemoRequests`
+  default ON). **UI:** `RequestTypeWorkspace` (Overview + EXACTLY five detail tabs:
+  Metadata · Request · Proposal · Actions · Logs) for ALL types incl. ToDo; TodoPanel
+  deleted; `RequestActionCard`/`SkillFieldEditor`/`RequestAttachments`; single-click
+  approve (`.request-approve-btn`), two-step reject; overview/detail mutually exclusive;
+  i18n 346/346 parity. **Review:** FIX-THEN-SHIP (1 MAJOR + 4 MINOR + 6 NIT all fixed:
+  empty-optional drafts skip on the wire + server defense, overview Generation guard,
+  `@key` DOM recreation, quote-escape tracking, user-interaction gate, dead code,
+  crash-window §16 row). **Harness root-cause fix (the enter-check that failed six full
+  runs):** the widget 📎 list is rebuilt from the SERVER's RAM list ("server truth"), so
+  it carries leftover ● recordings; the backend rejects untranscribed audio on
+  `/api/chat/stream` with an honest 400 (§5.2) — every send 400'd while any recording
+  existed (wave12g evidence: typed text visible in the prompt + three 400s). Fix:
+  `WidgetViewModel.SendableAttachmentIds` (internal, unit-tested) excludes audio from
+  send/refine ids; §16 row. Also fixed: demo-seeder/collector startup race (initial
+  sweeps gated on `StartupRebuildSignal`), `ActionCardSync` no longer cancels a pending
+  remove-confirmation on an unchanged re-sync (signature-gated reset + 2 tests),
+  source-ref ellipsis for `todo:<hex>` ids, **detail re-render root cause** (the detail
+  workspace is a child component receiving the SAME tab instance — Blazor reference
+  parameter-equality skipped its re-render, so owner-assigned fresh `Tab.Detail` never
+  reached the DOM and a removed action stayed on the Actions tab forever; fix:
+  `DetailVersion` counter parameter), harness E1/E2 evidence shots + m365
+  counter poll + shift-probe case bug, new `requests-workspace-contract` check covering
+  acceptance items 8/10/19/22 (with a load-state guard before counting action cards —
+  reading the baseline mid-load made the check's own comparisons lie). xUnit
+  **1860/0/22**; harness wave12p **105/0/5 QA PASS** (browserErrors clean);
+  final round: qa **PASS** (no BLOCKER/CRITICAL/MAJOR; its one MINOR — a
+  pre-existing WorklogPanel teardown CTS guard — fixed here), ui-review
+  **SHIP 8.5/10** (source-ref ellipsis verified in shots; the "edge artifact"
+  NIT investigated = the active-tab underline + card accent border, by design).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

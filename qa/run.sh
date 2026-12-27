@@ -1630,10 +1630,19 @@ else
         # Enabled without tenant/client id: honest "not configured", no mock numbers, no Graph.
         m365_de=$(curl -s "$DE_URL/api/m365/status" | python3 -c 'import json,sys;s=json.load(sys.stdin);print(str(s["enabled"]).lower(),str(s["configured"]).lower())')
         m365_de_signin=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$DE_URL/api/m365/signin")
-        m365_de_mail=$(python3 -c 'import json,sys;c={x["id"]:x for x in json.load(open(sys.argv[1],encoding="utf-8"))["counters"]}["mail"];print(c["value"],str(c["stale"]).lower())' "$DE_RUNTIME/state.json")
         # Phase 10E-c: the mail tile is a PIPELINE BACKLOG count now (local vault,
         # independent of M365 configuration) — 0 requests filed → 0, never stale,
         # and still no mock numbers ("not configured" stays honest via configured=false).
+        # The backlog counter's STARTUP refresh is an async BackgroundService and can
+        # lag the health gate (wave12d caught value=None/stale=true) — poll until the
+        # tile materializes (value != null), up to ~15 s, before judging.
+        m365_de_mail="unreadable"
+        for _ in $(seq 1 15); do
+            curl -sf "$DE_URL/api/state" -o "$DE_RUNTIME/state.json" 2>/dev/null || true
+            m365_de_mail=$(python3 -c 'import json,sys;c={x["id"]:x for x in json.load(open(sys.argv[1],encoding="utf-8"))["counters"]}["mail"];print(c["value"],str(c["stale"]).lower())' "$DE_RUNTIME/state.json" 2>/dev/null) || m365_de_mail="unreadable"
+            [[ "${m365_de_mail%% *}" != "None" ]] && break
+            sleep 1
+        done
         if [[ "$m365_de" == "true false" && "$m365_de_signin" == "409" && "$m365_de_mail" == "0 false" ]]; then
             add_check "m365-not-configured" "true" "enabled without tenant/client id → configured=false, sign-in 409, mail counter = pipeline backlog (0, not stale — no mock numbers)"
         else
@@ -2574,9 +2583,9 @@ for c in convs[:5]:
             sys.exit(0)
 sys.exit(1)
 PY
-    wait_for_probe() { # $1 = probe text, $2 = exact(0/1)
-        local i
-        for i in $(seq 1 15); do
+    wait_for_probe() { # $1 = probe text, $2 = exact(0/1), $3 = max seconds (default 15)
+        local i max="${3:-15}"
+        for ((i = 0; i < max; i++)); do
             curl -sf "$BASE_URL/api/conversations" -o "$RUNTIME_DIR/convs.json" 2>/dev/null || true
             if PROBE="$1" EXACT="${2:-0}" BASE_URL="$BASE_URL" "$VENV_PY" "$RUNTIME_DIR/poll_msg.py" "$RUNTIME_DIR/convs.json" 2>/dev/null; then
                 return 0
@@ -2586,27 +2595,88 @@ PY
         return 1
     }
 
-    # XTEST probe: $1=wid $2=wx $3=wy $4=mode(enter|shift) $5=probe text
+    # XTEST probe: $1=wid $2=wx $3=wy $4=mode(enter|shift|button) $5=probe text
+    # $6=evidence screenshot path (optional). Forward ALL args — wave12f lost $6
+    # through a "$4" "$5"-only forward and captured no evidence.
     xtest_enter_probe() {
-        "$VENV_PY" - "$WID" "$WX" "$WY" "$4" "$5" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
-import sys, time
+        "$VENV_PY" - "$@" <<'PY' >> "$RUNTIME_DIR/shell.log" 2>&1 || true
+import sys, time, subprocess
 from Xlib import display, X
 from Xlib.ext import xtest
 from Xlib import XK
 
 wid, wx, wy, mode, probe = int(sys.argv[1], 16), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+shot = sys.argv[6] if len(sys.argv) > 6 else ""
 d = display.Display()
+root = d.screen().root
 w = d.create_resource_object('window', wid)
-try:
-    if w.get_attributes().map_state != X.IsViewable:
-        w.map()
-        d.sync()
-except Exception:
-    pass
-w.raise_window()
-w.set_input_focus(X.InputFocus, X.CurrentTime)
-d.sync()
-time.sleep(0.6)
+wm_name = d.intern_atom("_NET_WM_NAME"); utf8 = d.intern_atom("UTF8_STRING")
+wm_pid = d.intern_atom("_NET_WM_PID"); wm_active = d.intern_atom("_NET_ACTIVE_WINDOW")
+
+def abspos(win):
+    x = y = 0; cur = win
+    while cur is not None:
+        try: cg = cur.get_geometry()
+        except Exception: break
+        x += cg.x; y += cg.y
+        try: p = cur.query_tree().parent
+        except Exception: break
+        if p.id == root.id: break
+        cur = p
+    return x, y
+
+def dump_desktop(tag):
+    """Every viewable top-level window — reveals anything covering the widget
+    (a stray browser/flyout/overlay) that would swallow the probe's clicks."""
+    sys.stderr.write(f"=== DESKTOP {tag} ===\n")
+    try:
+        kids = root.query_tree().children
+    except Exception as e:
+        sys.stderr.write(f"  (root children failed: {e})\n"); return
+    for c in kids:
+        try:
+            at = c.get_attributes()
+            if at.map_state != X.IsViewable: continue
+            g = c.get_geometry(); x, y = abspos(c)
+            # AnyPropertyType (0) for every query — X.ATOM/X.WINDOW don't exist in
+            # python-Xlib and a wrong-type GetProperty raised, silently emptying the
+            # whole dump in wave12f.
+            try:
+                nm = c.get_full_property(wm_name, utf8)
+            except Exception:
+                nm = None
+            try:
+                pp = c.get_full_property(wm_pid, X.AnyPropertyType)
+            except Exception:
+                pp = None
+            sys.stderr.write(f"  0x{c.id:08x} pid={pp.value[0] if pp else -1:<7} "
+                             f"({x},{y}) {g.width}x{g.height} {(nm.value.decode() if nm else '')[:50]!r}\n")
+        except Exception:
+            pass
+    sys.stderr.flush()
+
+def focus_info(tag):
+    """X input focus + WM active window at a labelled moment — the flyout-vs-widget
+    focus question, answered with the Window.id fix (wave12e's format bug)."""
+    try:
+        fid = d.get_input_focus().focus.id
+        extra = " <== WIDGET"
+        if fid != wid:
+            extra = ""
+            try:
+                nm = d.create_resource_object('window', fid).get_full_property(wm_name, utf8)
+                extra = f" name={(nm.value.decode() if nm else '?')[:40]!r}"
+            except Exception:
+                pass
+        sys.stderr.write(f"FOCUS[{tag}]: 0x{fid:08x} (widget=0x{wid:08x}){extra}\n")
+    except Exception as e:
+        sys.stderr.write(f"FOCUS[{tag}]: query failed: {e}\n")
+    try:
+        aw = root.get_full_property(wm_active, X.AnyPropertyType)
+        sys.stderr.write(f"ACTIVE[{tag}]: 0x{aw.value[0]:08x}\n" if aw else f"ACTIVE[{tag}]: none\n")
+    except Exception as e:
+        sys.stderr.write(f"ACTIVE[{tag}]: failed: {e}\n")
+    sys.stderr.flush()
 
 def click(x, y):
     xtest.fake_input(d, X.MotionNotify, x=x, y=y)
@@ -2618,8 +2688,41 @@ def key(kc):
     xtest.fake_input(d, X.KeyPress, kc); time.sleep(0.06)
     xtest.fake_input(d, X.KeyRelease, kc); d.sync(); time.sleep(0.06)
 
+dump_desktop(f"enter-probe mode={mode}")
+# LIVE position vs. the coordinates the caller passed — a stale $WX/$WY (the widget
+# moved between the flyout query and this probe) would put every click off-target.
+_lx, _ly = abspos(w)
+sys.stderr.write(f"POS: live=({_lx},{_ly}) expected=({wx},{wy}) "
+                 f"{'OK' if (_lx, _ly) == (wx, wy) else 'STALE!'}\n")
+sys.stderr.flush()
+try:
+    if w.get_attributes().map_state != X.IsViewable:
+        w.map()
+        d.sync()
+except Exception:
+    pass
+w.raise_window()
+w.set_input_focus(X.InputFocus, X.CurrentTime)
+d.sync()
+time.sleep(0.6)
+focus_info("after-raise")
+
 click(wx + 200, wy + 80)  # prompt centre (Wave 10 400×156 layout)
 time.sleep(0.5)
+focus_info("after-click")
+# RECOVERY: if the widget lacks focus after the click (KWin may hold focus on the
+# Topmost flyout or elsewhere), re-assert focus and click once more.
+try:
+    if d.get_input_focus().focus.id != wid:
+        sys.stderr.write("RECOVERY: widget lacks focus after click — re-asserting + re-clicking\n")
+        w.set_input_focus(X.InputFocus, X.CurrentTime)
+        d.sync(); time.sleep(0.3)
+        click(wx + 200, wy + 80)
+        time.sleep(0.5)
+        focus_info("after-recovery")
+except Exception as e:
+    sys.stderr.write(f"RECOVERY check failed: {e}\n")
+
 if mode == "shift":
     for ch in probe.split("\n")[0]:
         key(d.keysym_to_keycode(ord(ch)))
@@ -2638,27 +2741,85 @@ else:
     for ch in probe:
         key(d.keysym_to_keycode(ord(ch)))
     time.sleep(0.4)
-# the send itself
-key(d.keysym_to_keycode(XK.XK_Return))
-time.sleep(1.0)
+focus_info("after-typing")
+
+# EVIDENCE: capture the widget (window under cursor — focus-independent) so the
+# prompt's state after typing is visible: text landed vs. keys went nowhere.
+if shot:
+    try:
+        root.warp_pointer(wx + 200, wy + 80); d.sync(); time.sleep(0.3)
+        subprocess.call(["spectacle", "-b", "-n", "-u", "-e", "-o", shot],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sys.stderr.write(f"EVIDENCE: widget capture -> {shot}\n")
+    except Exception as e:
+        sys.stderr.write(f"EVIDENCE capture failed: {e}\n")
+    sys.stderr.flush()
+
+# the send itself — Return (enter/shift modes) or the ▷ quick-chat button (button mode)
+if mode == "button":
+    click(wx + 346, wy + 50)   # ▷ quick-chat button (right 2×2 grid, top-left cell)
+    time.sleep(1.0)
+else:
+    key(d.keysym_to_keycode(XK.XK_Return))
+    time.sleep(1.0)
 PY
     }
 
     ENTER_PROBE="enterprobe$(date +%s)"
-    echo "== widget enter-send: XTEST probe '$ENTER_PROBE' + Return"
-    xtest_enter_probe "$WID" "$WX" "$WY" "enter" "$ENTER_PROBE"
-    if wait_for_probe "$ENTER_PROBE" 0; then
-        add_check "widget-enter-send" "true" "Return in the widget prompt sent — backend owns user message '$ENTER_PROBE'"
+    echo "== widget enter-send: XTEST probe '$ENTER_PROBE' + Return (up to 3 attempts)"
+    # Retry the WHOLE probe like the flyout check (the documented key-drop/focus race on
+    # this box loses keystrokes; a one-shot probe is one dropped key from flaking). The
+    # prompt may hold leftovers from a failed attempt — each attempt re-types the SAME
+    # probe, and the poller matches it as a substring, so a clean attempt still passes.
+    ENTER_OK=false
+    ENTER_ATTEMPTS=0
+    for attempt in 1 2 3; do
+        ENTER_ATTEMPTS=$attempt
+        xtest_enter_probe "$WID" "$WX" "$WY" "enter" "$ENTER_PROBE" "$OUT_DIR/widget-enter-evidence.png"
+        if wait_for_probe "$ENTER_PROBE" 0 6; then
+            ENTER_OK=true
+            echo "widget-enter-send: attempt $attempt SENT the probe" >> "$RUNTIME_DIR/shell.log"
+            break
+        fi
+        echo "widget-enter-send: attempt $attempt — no user message after Return" >> "$RUNTIME_DIR/shell.log"
+    done
+    if [[ "$ENTER_OK" == "true" ]]; then
+        add_check "widget-enter-send" "true" "Return in the widget prompt sent — backend owns user message '$ENTER_PROBE' (attempt $ENTER_ATTEMPTS/3)"
     else
-        add_check "widget-enter-send" "false" "no user message '$ENTER_PROBE' within 15 s of Return (see runtime/shell.log)"
+        # DIAGNOSTIC (root-cause probe): does the ▷ button path send? If yes, typing+focus
+        # are fine and the RETURN KEY specifically never reaches the widget prompt in the
+        # full-harness context; if no, typing/focus itself is not landing at all.
+        DIAG_PROBE="diagbtn$(date +%s)"
+        echo "== widget enter-send DIAGNOSTIC: ▷ button probe '$DIAG_PROBE'" >> "$RUNTIME_DIR/shell.log"
+        xtest_enter_probe "$WID" "$WX" "$WY" "button" "$DIAG_PROBE" "$OUT_DIR/widget-enter-evidence-btn.png"
+        if wait_for_probe "$DIAG_PROBE" 0 8; then
+            add_check "widget-enter-send" "false" "Return never sent '$ENTER_PROBE' in 3 attempts, but the ▷ button DID send '$DIAG_PROBE' — typing/focus work; the Enter KEY is not reaching the widget prompt in the full-harness context"
+        else
+            add_check "widget-enter-send" "false" "neither Return nor the ▷ button sent in 3+1 attempts — typing/focus itself is not landing on the widget prompt (see runtime/shell.log)"
+        fi
     fi
 
-    echo "== widget shift-enter: XTEST probe 'senterA\\nsenterB' (Shift+Return must NOT send)"
-    xtest_enter_probe "$WID" "$WX" "$WY" "shift" $'senterA\nsenterB'
-    if wait_for_probe $'senterA\nsenterB' 1; then
-        add_check "widget-shift-enter-newline" "true" "Shift+Return inserted a line break (no send); the following Return sent the combined 'senterA\\nsenterB'"
+    # LOWERCASE probe on purpose: keysym_to_keycode(ord('A')) resolves to the 'a'
+    # KEYCODE (X keysym 0x41 is the level-2 of that key), so uppercase letters type
+    # as lowercase without the Shift modifier — an exact-match poll on 'senterA'
+    # could then never pass (wave12f: the message was sent as 'sentera' and the
+    # poll missed it). The newline semantics under test are case-independent.
+    echo "== widget shift-enter: XTEST probe 'sentera\\nsenterb' (Shift+Return must NOT send)"
+    SENTER_OK=false
+    SENTER_ATTEMPTS=0
+    for attempt in 1 2 3; do
+        SENTER_ATTEMPTS=$attempt
+        xtest_enter_probe "$WID" "$WX" "$WY" "shift" $'sentera\nsenterb' "$OUT_DIR/widget-senter-evidence.png"
+        if wait_for_probe $'sentera\nsenterb' 1 6; then
+            SENTER_OK=true
+            break
+        fi
+        echo "widget-shift-enter-newline: attempt $attempt — no exact combined message" >> "$RUNTIME_DIR/shell.log"
+    done
+    if [[ "$SENTER_OK" == "true" ]]; then
+        add_check "widget-shift-enter-newline" "true" "Shift+Return inserted a line break (no send); the following Return sent the combined 'sentera\\nsenterb' (attempt $SENTER_ATTEMPTS/3)"
     else
-        add_check "widget-shift-enter-newline" "false" "no exact user message 'senterA\\nsenterB' within 15 s — Shift+Return either sent early or did not insert the newline (see runtime/shell.log)"
+        add_check "widget-shift-enter-newline" "false" "no exact user message 'sentera\\nsenterb' within 3 attempts — Shift+Return either sent early or did not insert the newline, or keys were dropped (see runtime/shell.log)"
     fi
     rm -f "$RUNTIME_DIR/poll_msg.py" "$RUNTIME_DIR/convs.json"
 fi

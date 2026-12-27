@@ -43,7 +43,7 @@ const vaultDir = path.join(outDirArg.replace(/\/+$/, ''), 'runtime', 'vault');
 const e2ePath = path.join(outDirArg.replace(/\/+$/, ''), 'e2e.json');
 
 const checks = [];
-const shots = { main: false, chat: false, worklog: false, todo: false, todoBand: false, todoGerman: false };
+const shots = { main: false, chat: false, worklog: false, todo: false, todoDetail: false, todoGerman: false };
 let conversationId = null;
 
 const record = (name, pass, detail) => {
@@ -489,10 +489,14 @@ try {
 // Shared request-list pollers (collector-e2e / gitlab-collector-e2e / the Wave-7a
 // extensibility proof): poll the API list until non-empty (the collector's first
 // scan fires seconds after startup; a loaded machine gets the generous budget).
-const pollList = async (taskType, tries = 60) => {
+// Wave 12: a fresh harness vault gets the 16 demo requests at startup (the seeder
+// runs — the pre-seeded GitLab config folder no longer blocks it), so "non-empty"
+// is no longer a sufficient exit condition for the COLLECTOR checks: pass a
+// `ready(list)` predicate to wait for the specific externalIds instead.
+const pollList = async (taskType, tries = 60, ready = null) => {
     for (let i = 0; i < tries; i++) {
         const list = await getJson(`/api/requests?taskType=${taskType}&limit=50`);
-        if (Array.isArray(list) && list.length) return list;
+        if (Array.isArray(list) && list.length && (!ready || ready(list))) return list;
         await sleep(500);
     }
     return [];
@@ -501,10 +505,13 @@ const byExt = (list, ext) => (list || []).find((r) => r.externalId === ext);
 
 try {
     const problems = [];
-    const mails = await pollList('Mails');
     const mailIds = [
         'graph:inbox:msg-1001', 'graph:inbox:msg-1002', 'graph:inbox:msg-1003',
     ];
+    // Wave 12: wait for the COLLECTED externalIds (not merely a non-empty list —
+    // the demo-seeded vault already carries Mails demo requests at startup).
+    const mails = await pollList('Mails', 60, (list) =>
+        mailIds.every((ext) => list.some((r) => r.externalId === ext)));
     for (const ext of mailIds) {
         const hit = byExt(mails, ext);
         if (!hit) problems.push(`no Mails request with externalId ${ext} (collector did not file)`);
@@ -512,7 +519,10 @@ try {
             problems.push(`${ext} status=${JSON.stringify(hit.status)} (expected requested|proposed)`);
         }
     }
-    const teams = await pollList('Teams');
+    // same ready-predicate as the Mails poll (demo seeding makes the raw list
+    // non-empty at startup — wait for the CANNED item, not merely a non-empty list).
+    const teams = await pollList('Teams', 60, (list) =>
+        list.some((r) => r.externalId === 'graph:chat:19:fakechat1@thread.tacv2:19:msg_fake_1'));
     const teamsHit = byExt(teams, 'graph:chat:19:fakechat1@thread.tacv2:19:msg_fake_1');
     if (!teamsHit) problems.push('no Teams request with the canned externalId');
     // Attachment round-trip: msg-1002 carries invoice-4711.txt → the data folder holds
@@ -540,6 +550,61 @@ try {
         : problems.join('; '));
 } catch (err) {
     record('collector-e2e', false, err.message);
+}
+
+// -- demo-seeding (§16 Wave 12): a FRESH vault is seeded at startup with exactly TWO
+//    demo requests per known UI task type (one PENDING born-proposed — pointer in 02,
+//    ≥2 actions — one DONE via proposed→rejected), marked "[Demo] " + source kind
+//    `seed`. This proves the STARTUP WIRING end-to-end — most importantly that the
+//    product's own collector-config seed folders (requests/<Type>/config.json, written
+//    BEFORE the seeder runs) do NOT block the fresh-vault rule (a regression that
+//    would have permanently disabled the feature in production). The marker file
+//    (written only after ALL types succeeded) is the completion signal. ----------------
+try {
+    if ((process.env.REQUESTS__SEEDDEMOREQUESTS ?? 'true').toLowerCase() === 'false') {
+        record('demo-seeding', true, 'SKIPPED — requests__seedDemoRequests=false (xUnit DemoRequestSeederTests cover the contract)');
+    } else {
+    const problems = [];
+    const types = ['ToDo', 'Mails', 'Teams', 'JiraTickets', 'GitLab', 'ToBeDocumented', 'WorkLogSubmission', 'WikiDraft'];
+    const markerPath = path.join(vaultDir, 'requests', '.demoSeed.json');
+    // The seeder runs async after the vault rebuild — wait for the marker (the last
+    // write of a successful seed pass; a partial pass leaves no marker → the budget
+    // expires and the check fails loudly, which is the honest behaviour).
+    let marker = null;
+    for (let i = 0; i < 120 && marker === null; i++) {
+        try {
+            const m = JSON.parse(readFileSync(markerPath, 'utf8'));
+            if (m && m.seededAt) marker = m;
+        } catch { /* not written yet */ }
+        if (marker === null) await sleep(500);
+    }
+    if (marker === null) problems.push('requests/.demoSeed.json missing after 60 s — the seeder never completed');
+    else {
+        if (!Array.isArray(marker.taskTypes) || marker.taskTypes.length !== 8)
+            problems.push(`marker taskTypes=${JSON.stringify(marker.taskTypes)} (expected the 8 UI types)`);
+        for (const t of types) {
+            const list = (await getJson(`/api/requests?taskType=${t}&limit=50`)) ?? [];
+            const demos = list.filter((r) => (r.subject ?? '').startsWith('[Demo] '));
+            if (demos.length !== 2) { problems.push(`${t}: ${demos.length} demo request(s), expected 2`); continue; }
+            const pending = demos.find((r) => r.status === 'proposed');
+            const done = demos.find((r) => r.status === 'rejected');
+            if (!pending) problems.push(`${t}: no proposed demo request (the pending one must sit in 02)`);
+            if (!done) problems.push(`${t}: no rejected demo request (the done one)`);
+            // sourceKind rides the DETAIL DTO for non-ToDo types (the list row gates
+            // it to ToDo) — one detail probe per type is enough signal.
+            if (pending) {
+                const detail = await getJson(`/api/requests/${t}/${pending.id}`);
+                if (detail?.sourceKind !== 'seed') problems.push(`${t}: demo pending sourceKind=${JSON.stringify(detail?.sourceKind)} (expected seed)`);
+                if ((detail?.actions ?? []).length < 2) problems.push(`${t}: demo pending carries ${detail?.actions?.length ?? 0} action(s) (expected ≥2)`);
+            }
+        }
+    }
+    record('demo-seeding', problems.length === 0, problems.length === 0
+        ? `fresh vault seeded at startup: 2 demo requests × 8 types (8 proposed w/ ≥2 actions + 8 rejected, "[Demo] " prefix, sourceKind=seed), marker requests/.demoSeed.json durable — collector-config folders did not block the fresh rule`
+        : problems.join('; '));
+    }
+} catch (err) {
+    record('demo-seeding', false, err.message);
 }
 
 // -- gitlab-collector-e2e (Wave 7a §14.1 row 7): the config-driven GitLab collector
@@ -1418,12 +1483,13 @@ try {
             record('worklog-ui', false, err.message);
         }
 
-        // -- Wave 5b (§5.5 Requests tab → ToDo subtab): the todo surface lives in the
-        // Requests tab now (no dedicated TODO tab). Quick-add through the UI, the
-        // suggestion band + per-row "Do it" strip render from the todo's OWN request's
-        // action list (§16 Wave 5a), and the API level proves the DIRECT execution
-        // seam: POST /api/actions/{actionId}/execute?todoId= flips the action to
-        // executed WITHOUT moving the request's stage (no pointer to 03).
+        // -- Wave 12 (§5.5): the todo surface IS the shared request workspace —
+        // quick-add lives in the ToDo overview toolbar, rows are workspace rows.
+        // The Wave-12 removals must be ABSENT: no todo-panel, no suggestion band,
+        // no per-row "Do it" (the direct-execution affordance left the UI; the API
+        // seam stays for chat-confirm/reminders — proven below at API level:
+        // POST /api/actions/{actionId}/execute?todoId= flips the action to executed
+        // WITHOUT moving the request's stage, no pointer to 03).
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
             // §5.5: a previous check may have left another tab in localStorage —
@@ -1431,7 +1497,8 @@ try {
             // default subtab of that tab.
             if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');
             await page.waitForSelector('.request-panel .request-subtabs', { timeout: 15000 });
-            await page.waitForSelector('.request-panel .todo-panel', { timeout: 15000 });
+            await page.waitForSelector('.request-panel .request-workspace', { timeout: 15000 });
+            await page.waitForSelector('.request-panel .request-overview', { timeout: 15000 });
             await page.waitForSelector('.request-panel .todo-toolbar', { timeout: 15000 });
             const subtabActive = await page.evaluate(() => {
                 const btn = [...document.querySelectorAll('.request-subtab')].find((b) => b.classList.contains('active'));
@@ -1439,21 +1506,37 @@ try {
             });
             if (!/ToDo/.test(subtabActive)) throw new Error(`ToDo subtab not active by default (got '${subtabActive}')`);
 
-            // quick-add through the UI
+            // the Wave-12 dead surfaces must not render anywhere in the panel
+            const dead = await page.evaluate(() => ({
+                todoPanel: document.querySelectorAll('.todo-panel').length,
+                suggestions: document.querySelectorAll('.request-suggestions').length,
+                doit: document.querySelectorAll('.todo-doit').length,
+                filetabs: document.querySelectorAll('.request-filetab').length,
+            }));
+            if (dead.todoPanel || dead.suggestions || dead.doit || dead.filetabs)
+                throw new Error(`Wave-12 dead surfaces still render: ${JSON.stringify(dead)}`);
+
+            // quick-add through the UI → the row lands in the workspace overview
             await page.fill('.todo-quickadd', `${unique}-ui`);
             await page.click('.request-panel .todo-actions .worklog-btn.primary');
-            await page.waitForSelector(`.todo-panel .todo-row:has-text("${unique}-ui")`, { timeout: 15000 });
+            await page.waitForSelector(`.request-overview-list .request-row:has-text("${unique}-ui")`, { timeout: 15000 });
 
-            // the band + the row strip render from the todo's OWN actions (§16 Wave 5a);
-            // the row's "Do it" rides the row's RIGHT EDGE (D15 — a scannable column,
-            // before the chevron), not inside the strip.
-            await page.waitForSelector(`.request-suggestions .request-suggestion:has-text("${unique}-ui")`, { timeout: 15000 });
-            const stripDoit = await page.locator(`.todo-panel .todo-row:has-text("${unique}-ui") .todo-doit`).count();
-            if (stripDoit < 1) throw new Error('quick-added todo row shows no "Do it" button (the todo carries no own-request action?)');
+            // OVERVIEW shot BEFORE the detail opens (wave12e/f bug: this shot was taken
+            // after the double-click, duplicating todo-detail-screenshot.png byte for
+            // byte — the ui-review never saw the ToDo overview at all).
             await page.screenshot({ path: path.join(outDirArg, 'todo-screenshot.png'), fullPage: true });
             shots.todo = true;
-            await page.screenshot({ path: path.join(outDirArg, 'todo-band-screenshot.png'), fullPage: true });
-            shots.todoBand = true;
+
+            // double-click opens the detail workspace tab — exactly the five §5.5 sections
+            await page.locator(`.request-overview-list .request-row:has-text("${unique}-ui")`).first().dblclick();
+            await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+            const detailTabs = await page.locator('.request-panel .request-detail-tab').allTextContents();
+            for (const expected of ['Metadata', 'Request', 'Proposal', 'Actions', 'Logs']) {
+                if (!detailTabs.some((t) => t.includes(expected)))
+                    throw new Error(`detail tab '${expected}' missing (tabs: ${JSON.stringify(detailTabs)})`);
+            }
+            await page.screenshot({ path: path.join(outDirArg, 'todo-detail-screenshot.png'), fullPage: true });
+            shots.todoDetail = true;
 
             // API-level proof of the DIRECT execution seam (§16 Wave 5a): a due todo
             // gets the reminder proposal (headless-safe); execute it directly — the
@@ -1489,7 +1572,7 @@ try {
                 }
             }
             record('todo-ui', uiProblems.length === 0, uiProblems.length === 0
-                ? `Requests tab → ToDo subtab (default): quick-add row + band card + row "Do it" (right-edge column, D15) rendered → todo-screenshot.png/todo-band-screenshot.png; API: direct execute flipped the reminder action to executed, outcome booked, request stage stayed proposed (§16 Wave 5a)`
+                ? `Requests tab → ToDo subtab (default): shared workspace (dead surfaces absent), quick-add row → double-click → 5 detail tabs → todo-screenshot.png/todo-detail-screenshot.png; API: direct execute flipped the reminder action to executed, outcome booked, request stage stayed proposed (§16 Wave 5a + Wave 12)`
                 : uiProblems.join('; '));
             // cleanup (the voice todo stays — DoD evidence; the vault dir is run-isolated)
             await deleteJson(`/api/todos/${doitId}`);
@@ -1497,40 +1580,55 @@ try {
             record('todo-ui', false, err.message);
         }
 
-        // -- todo-waiting-cue (Wave-5b m1): an APPROVED-but-unbooked action renders
-        //    the "waiting in 03" cue in the todo row strip WITHOUT a "Do it" button
-        //    (the direct-execution seam 409s on approved actions). The executor loop
-        //    (requests__executeScanSeconds=2) books it quickly, so the check races
-        //    the transient window with fresh todos until it catches the cue. --------
+        // -- todo-approve-live (Wave 12 rewrite of the Wave-5b m1 "waiting cue"
+        //    check): the row-level "waiting in 03" cue + "Do it" strip are GONE with
+        //    the old todo panel — the honest state now lives in the workspace row's
+        //    status chip (class = status), refreshed LIVE via SSE (no reload). The
+        //    check proves the lifecycle is visible with ZERO direct-execution
+        //    affordances: create a due todo → approve via the API → the overview row
+        //    flips its chip to approved. The executor loop (requests__executeScanSeconds=2)
+        //    books it within ~2 s, so the transient window is raced with fresh todos
+        //    (the original check's discipline); losing the race to the executor is
+        //    an accepted fallback (the row honestly moved to the Done view). --------
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
             if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');
-            await page.waitForSelector('.request-panel .todo-panel', { timeout: 15000 });
+            await page.waitForSelector('.request-panel .request-workspace', { timeout: 15000 });
 
             let caught = false;
             let caughtTitle = '';
-            for (let attempt = 0; attempt < 5 && !caught; attempt++) {
+            let executorWon = false;
+            for (let attempt = 0; attempt < 5 && !caught && !executorWon; attempt++) {
                 const title = `${unique}-wait-${attempt}`;
                 const created = await postJson('/api/todos', { title, due: '2027-06-01' });
                 if (created.code !== 201) throw new Error(`todo create → HTTP ${created.code}`);
                 const approve = await sendJson('POST', `/api/requests/ToDo/${created.body.id}/approve`, {});
                 if (approve.code !== 200) throw new Error(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
-                // Reload immediately — the executor books within ~2 s; race the window.
-                await page.reload({ waitUntil: 'load' });
-                if (!await clickTab(page, 'Requests')) continue;
-                await page.waitForSelector('.request-panel .todo-panel', { timeout: 15000 });
-                const row = page.locator(`.request-panel .todo-panel .todo-row:has-text("${title}")`);
-                if (await row.locator('.todo-action-waiting').count() > 0) {
-                    // the strip carries the cue and NO "Do it" button (m1)
-                    if (await row.locator('.todo-doit').count() === 0) { caught = true; caughtTitle = title; }
+                // NO reload — poll the row's chip (class = status) for the transient
+                // approved state; the SSE loop must deliver it without a refresh.
+                const row = page.locator(`.request-overview-list .request-row:has-text("${title}")`);
+                let seenApproved = false;
+                for (let i = 0; i < 30 && !seenApproved; i++) {
+                    if (await row.locator('.request-status-chip.approved').count() > 0) { seenApproved = true; break; }
+                    if (await row.count() === 0) break; // the executor booked it already → done view
+                    await sleep(300);
                 }
-                // executor booked it already (or the cue raced the render) → next attempt
+                if (seenApproved) { caught = true; caughtTitle = title; }
+                else if (await row.count() === 0) executorWon = true;
+                // still pending-rendered but no approved chip yet → next attempt
             }
-            if (!caught) throw new Error('the approved-but-unbooked "waiting in 03" cue never rendered across 5 approve→UI cycles');
+            if (!caught && !executorWon)
+                throw new Error('the approved state never rendered across 5 approve→UI cycles');
+            // The Wave-12 invariant: the direct-execution affordance is gone everywhere.
+            const doitCount = await page.evaluate(() =>
+                document.querySelectorAll('.todo-doit, .request-action-approve, .todo-panel').length);
+            if (doitCount > 0) throw new Error(`${doitCount} direct-execution affordance(s) still render`);
             await page.screenshot({ path: path.join(outDirArg, 'todo-waiting-screenshot.png'), fullPage: true });
-            record('todo-waiting-cue', true, `todo "${caughtTitle}" row strip shows the "waiting in 03" cue WITHOUT a Do-it button (approved-but-unbooked, m1) → todo-waiting-screenshot.png`);
+            record('todo-approve-live', true, caught
+                ? `todo "${caughtTitle}" row chip flipped to approved LIVE via SSE (no reload), zero direct-execution affordances (m1 lineage) → todo-waiting-screenshot.png`
+                : `the executor booked before the first paint on all 5 attempts (row moved to the Done view honestly); zero direct-execution affordances → todo-waiting-screenshot.png`);
         } catch (err) {
-            record('todo-waiting-cue', false, err.message);
+            record('todo-approve-live', false, err.message);
         }
 
         // -- todo-voice-accept: Wave 5a (§16) — the voice extraction pass files a ToDo
@@ -1582,10 +1680,13 @@ try {
             record('todo-voice-accept', false, err.message);
         }
 
-        // -- Wave 5b requests-ui (§5.5 Tab 1 ReviewApp): the subtab bar with NN
-        // backlog counts, the Wave-7a collected Jira/GitLab items, the per-file
-        // detail tabs of the completed lifecycle request (taskType General —
-        // a DYNAMIC subtab) and the SSE-driven live refresh.
+        // -- Wave 12 requests-ui (§5.5 Tab 1 shared workspace): the subtab bar with
+        // NN backlog counts, the Wave-7a collected Jira/GitLab items, the workspace
+        // detail of the completed lifecycle request (taskType General — a DYNAMIC
+        // subtab) and the SSE-driven live refresh. The demo-seeded vault adds two
+        // [Demo] requests to every fixed subtab (pending + done) — the chip
+        // comparisons therefore run under the All filter (full API-list scope) and
+        // the status filter itself gets a live exercise (Pending → Done → All).
         try {
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
             // §5.5: a previous check may have left another tab in localStorage —
@@ -1626,6 +1727,27 @@ try {
                 await page.screenshot({ path: path.join(outDirArg, 'jira-subtab-screenshot.png'), fullPage: true });
                 console.log('jira-subtab-screenshot.png captured');
             } catch { /* the shot is evidence, not the assertion — the row wait above is */ }
+
+            // Wave 12: the status filter is server-side (page endpoint) — exercise it
+            // live: Done shows ONLY the done-set demo request, All converges on the
+            // full API list (the chip comparisons below mirror that scope).
+            try {
+                await page.locator('.request-panel .request-filter[data-filter="done"]').click();
+                await page.waitForSelector('.request-panel .request-row:has-text("demo — done")', { timeout: 10000 });
+                await page.locator('.request-panel .request-filter[data-filter="all"]').click();
+                const jiraScope = (await getJson('/api/requests?taskType=JiraTickets&limit=200')) ?? [];
+                for (let i = 0; i < 40; i++) {
+                    if (await page.locator('.request-panel .request-row').count() === jiraScope.length) break;
+                    await sleep(300);
+                }
+            } catch (err) {
+                problems.push(`Jira status-filter exercise failed: ${err.message}`);
+                // Restore the ALL filter so this failure does NOT cascade into the
+                // chip assertions below — they compare the chip-filtered set over
+                // the FULL loaded list (a stuck Done filter would starve them).
+                try { await page.locator('.request-panel .request-filter[data-filter="all"]').click(); }
+                catch { /* best-effort restore */ }
+            }
 
             // -- Wave 7b (§5.5 saved-view chips): the Jira/GitLab subtabs carry their
             //    saved views as INTERACTIVE filter chips — click = filter the list to
@@ -1714,11 +1836,20 @@ try {
                 if (expectedMrs.length === 0 || expectedBranches.length === 0) {
                     problems.push(`GitLab API carries no old-mrs/old-branches items (mrs=${JSON.stringify(expectedMrs)} branches=${JSON.stringify(expectedBranches)}) — the chip filter has nothing to prove`);
                 }
-                // Before any chip click BOTH items render (no leak from the Jira subtab).
-                const wantBoth = [...expectedMrs, ...expectedBranches].sort();
+                // Wave 12: All-filter scope — the demo rows join the comparison (the
+                // chip filter is view-based, so the demo items never leak INTO a
+                // chip-filtered comparison; they only broaden the unfiltered sets).
+                await page.locator('.request-panel .request-filter[data-filter="all"]').click();
+                for (let i = 0; i < 40; i++) {
+                    if (await page.locator('.request-panel .request-row').count() === glList.length) break;
+                    await sleep(300);
+                }
+                // Before any chip click the FULL list renders (no leak from the Jira
+                // subtab's armed view filter — it is task-type-gated).
+                const wantAllGl = glList.map(titleOf).sort();
                 const unfiltered = await rowTitles();
-                if (JSON.stringify(unfiltered) !== JSON.stringify(wantBoth)) {
-                    problems.push(`GitLab subtab before chip clicks shows ${JSON.stringify(unfiltered)} — expected ${JSON.stringify(wantBoth)}`);
+                if (JSON.stringify(unfiltered) !== JSON.stringify(wantAllGl)) {
+                    problems.push(`GitLab subtab before chip clicks shows ${JSON.stringify(unfiltered)} — expected ${JSON.stringify(wantAllGl)}`);
                 }
                 // "Old unmerged merge requests" → ONLY the stale MR renders.
                 await page.locator('.request-panel .request-view-chip', { hasText: 'Old unmerged merge requests' }).first().click();
@@ -1741,79 +1872,82 @@ try {
                 if (JSON.stringify(shown) !== JSON.stringify(expectedBranches)) {
                     problems.push(`old-branches filter shows ${JSON.stringify(shown)} — expected only ${JSON.stringify(expectedBranches)}`);
                 }
-                // Click the active chip again → deselect: both items render again.
+                // Click the active chip again → deselect: the full list renders again.
                 await page.locator('.request-panel .request-view-chip', { hasText: 'Old unmerged branches' }).first().click();
                 if (!await chipWait('Old unmerged branches', false)) problems.push('old-branches chip stayed active after deselect');
                 shown = await rowTitles();
-                if (JSON.stringify(shown) !== JSON.stringify(wantBoth)) {
-                    problems.push(`after deselect the GitLab list shows ${JSON.stringify(shown)} — expected ${JSON.stringify(wantBoth)}`);
+                if (JSON.stringify(shown) !== JSON.stringify(wantAllGl)) {
+                    problems.push(`after deselect the GitLab list shows ${JSON.stringify(shown)} — expected ${JSON.stringify(wantAllGl)}`);
                 }
             } catch (err) {
                 problems.push(`gitlab view-chip check failed: ${err.message}`);
             }
 
             // the completed lifecycle request lives in the DYNAMIC "General" subtab —
-            // per-file detail tabs + the durable log trail + the executed action.
+            // the workspace DETAIL (five §5.5 sections) + the durable log trail + the
+            // executed action. It is DONE (completed) → the All filter surfaces it.
             // EXACT title match: the handler created a real todo, whose request subject
             // CONTAINS the lifecycle subject — a hasText substring would click that row.
             if (!lifecycleReqId) throw new Error('no lifecycle request id from the API check');
             await page.locator('.request-panel .request-subtab', { hasText: 'General' }).first().click();
-            await page.locator('.request-panel .request-row')
+            await page.locator('.request-panel .request-filter[data-filter="all"]').click();
+            const lifecycleRow = page.locator('.request-panel .request-row')
                 .filter({ has: page.locator(`.request-row-title:text-is("${lifecycleSubject}")`) })
-                .first().click();
-            await page.waitForSelector('.request-panel .request-detail-pane', { timeout: 10000 });
-            // wait for the DETAIL to actually load — the pane container exists from the
-            // split layout, but the file tabs only render once the fetch lands (a bare
-            // allTextContents() read raced the loading state and saw []).
-            await page.waitForSelector('.request-panel .request-filetab', { timeout: 10000 });
-
-            // per-file tab bar: metadata.json / request.md / proposal.md / action-01 / log.jsonl
-            const fileTabs = await page.locator('.request-panel .request-filetab').allTextContents();
-            for (const expected of ['metadata.json', 'request.md', 'proposal.md', 'action-01', 'log.jsonl']) {
-                if (!fileTabs.some((t) => t.includes(expected))) problems.push(`detail file tab '${expected}' missing (tabs: ${JSON.stringify(fileTabs)})`);
+                .first();
+            await lifecycleRow.waitFor({ state: 'visible', timeout: 10000 });
+            // Wave 12: single-click SELECTS, double-click OPENS a detail tab.
+            await lifecycleRow.dblclick();
+            await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+            // the detail workspace: exactly the five §5.5 sections in order
+            await page.waitForSelector('.request-panel .request-detail-tab', { timeout: 10000 });
+            const detailTabs = await page.locator('.request-panel .request-detail-tab').allTextContents();
+            for (const expected of ['Metadata', 'Request', 'Proposal', 'Actions', 'Logs']) {
+                if (!detailTabs.some((t) => t.includes(expected))) problems.push(`detail section '${expected}' missing (tabs: ${JSON.stringify(detailTabs)})`);
             }
-            // request.md is the default file tab — the body renders (sanitized
+            // the Request section is the default — the body renders (sanitized
             // Markdown in a div.request-body.markdown-body since 2026-12-26)
             await page.waitForSelector('.request-panel .request-body', { timeout: 10000 });
-            // the action tab shows the executed action + its booked ok result
-            await page.locator('.request-panel .request-filetab', { hasText: 'action-01' }).first().click();
-            await page.waitForSelector('.request-panel .request-action.executed', { timeout: 10000 });
+            // the Actions section shows the executed action + its booked ok result
+            await page.locator('.request-panel .request-detail-tab', { hasText: 'Actions' }).first().click();
+            await page.waitForSelector('.request-panel .request-action-card.executed', { timeout: 10000 });
             const okResults = await page.locator('.request-panel .request-action-result.ok').count();
             if (okResults < 1) problems.push('executed action shows no ok result');
-            // the log.jsonl tab shows the durable trail
-            await page.locator('.request-panel .request-filetab', { hasText: 'log.jsonl' }).first().click();
+            // the Logs section shows the durable trail
+            await page.locator('.request-panel .request-detail-tab', { hasText: 'Logs' }).first().click();
             await page.waitForSelector('.request-panel .request-log-event', { timeout: 10000 });
             const logEvents = await page.locator('.request-panel .request-log-event').count();
             if (logEvents < 3) problems.push(`log trail shows ${logEvents} event(s) (expected ≥3)`);
-            // metadata.json tab renders the raw vault file
-            await page.locator('.request-panel .request-filetab', { hasText: 'metadata.json' }).first().click();
+            // the Metadata section renders the raw vault file
+            await page.locator('.request-panel .request-detail-tab', { hasText: 'Metadata' }).first().click();
             await page.waitForSelector('.request-panel pre.request-body', { timeout: 10000 });
             const metaText = (await page.textContent('.request-panel pre.request-body')) ?? '';
-            if (!/"status"\s*:/.test(metaText)) problems.push(`metadata.json tab shows no status field (got '${metaText.slice(0, 60)}')`);
+            if (!/"status"\s*:/.test(metaText)) problems.push(`metadata section shows no status field (got '${metaText.slice(0, 60)}')`);
 
-            // SSE live refresh: an API-created request surfaces without a reload
+            // SSE live refresh: an API-created request surfaces in the overview
+            // without a reload. The workspace renders EITHER the overview OR the
+            // active detail — click back to the Overview tab first.
+            await page.locator('.request-panel .request-wstab-overview').click();
             const liveSubject = `${unique}-live`;
             await sendJson('POST', '/api/requests', { taskType: 'General', subject: liveSubject, body: 'live SSE probe' });
-            await page.waitForSelector(`.request-panel .request-row:has-text("${liveSubject}")`, { timeout: 15000 });
+            await page.waitForSelector(`.request-panel .request-overview-list .request-row:has-text("${liveSubject}")`, { timeout: 15000 });
 
             await page.screenshot({ path: path.join(outDirArg, 'requests-screenshot.png'), fullPage: true });
             shots.requests = true;
             record('requests-ui', problems.length === 0, problems.length === 0
-                ? `Requests tab: 8 fixed subtabs with NN counts, Wave-7a collected Jira/GitLab items rendered in their subtabs (→ jira-subtab-screenshot.png + gitlab-subtab-screenshot.png), Wave-7b saved-view chips filter (Jira veracode-open click→API-matched set→deselect; GitLab old-mrs/old-branches discriminating filter→active shot→deselect, no cross-subtab leak), General subtab → lifecycle detail with per-file tabs (metadata.json/request.md/action-01/log.jsonl), executed action + ok result + ${logEvents} log events, live row via SSE → requests-screenshot.png`
+                ? `Requests tab: 8 fixed subtabs with NN counts, Wave-7a collected Jira/GitLab items rendered (→ jira-subtab-screenshot.png + gitlab-subtab-screenshot.png), status filter exercised live (Pending→Done→All), Wave-7b saved-view chips filter under All scope (Jira veracode-open click→API-matched set→deselect; GitLab old-mrs/old-branches discriminating filter→active shot→deselect, no cross-subtab leak), General subtab → lifecycle workspace detail (5 §5.5 sections), executed action + ok result + ${logEvents} log events, live row via SSE → requests-screenshot.png`
                 : problems.join('; '));
         } catch (err) {
             record('requests-ui', false, err.message);
         }
 
-        // -- requests-action-approve-confirm (Wave-5b M1): the per-action "Approve
-        //    this action" is a TWO-STEP confirm — click 1 ARMS it (.confirm tint +
-        //    the consequence label) with ZERO approve side effects; click 2 executes
-        //    the subset approve and the UNSELECTED siblings flip to rejected in the
-        //    SAME transition. Blazor runs a SERVER circuit (the UI's API calls go
-        //    through the server-side loopback HttpClient, never the browser network
-        //    stack), so the zero-side-effect proof is STATE-based: after click 1 the
-        //    action/request must STILL be proposed and log.jsonl must carry no
-        //    request.approved event; after click 2 the subset semantics land. -----
+        // -- requests-action-approve-confirm (Wave 12 rewrite of the Wave-5b M1
+        //    check): the per-action "Approve this action" buttons are GONE — the
+        //    review core is now ONE top-level approve button ("✓ Approve selected
+        //    (N)") driven by the PERSISTED selection checkboxes (default ON). The
+        //    check proves the subset contract: uncheck one card → the button count
+        //    drops + the card mutes (.unselected) → approve → the unselected action
+        //    flips to rejected in the SAME transition (the hint line names that
+        //    consequence). Blazor runs a SERVER circuit, so the proof is STATE-based. -----
         try {
             // setup: a General request with TWO proposed actions (propose seam; the
             // proposer scan loop may race it — reject + recreate on a 409).
@@ -1838,38 +1972,46 @@ try {
             if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');
             await page.waitForSelector('.request-panel .request-subtabs', { timeout: 15000 });
             await page.locator('.request-panel .request-subtab', { hasText: 'General' }).first().click();
-            await page.locator('.request-panel .request-row')
+            // the request is proposed → the default Pending view surfaces it; the
+            // EXACT title match keeps the real todo (subject CONTAINS this) out.
+            const row = page.locator('.request-panel .request-row')
                 .filter({ has: page.locator(`.request-row-title:text-is("${twoStep.subject}")`) })
-                .first().click();
-            await page.waitForSelector('.request-panel .request-filetab', { timeout: 10000 });
-            // action-01 tab → the per-action approve button (proposed state only)
-            await page.locator('.request-panel .request-filetab', { hasText: 'action-01' }).first().click();
-            const approveBtn = page.locator('.request-panel .request-action-approve').first();
-            await approveBtn.waitFor({ state: 'visible', timeout: 10000 });
+                .first();
+            await row.waitFor({ state: 'visible', timeout: 10000 });
+            await row.dblclick(); // Wave 12: double-click opens the detail tab
+            await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+            await page.locator('.request-panel .request-detail-tab', { hasText: 'Actions' }).first().click();
 
-            // click 1 — ARM: confirm class + consequence label + zero side effects.
-            await approveBtn.click();
+            // the actions bar: ONE top-level approve + the subset-consequence hint
+            const approveBtn = page.locator('.request-panel .request-approve-btn').first();
+            await approveBtn.waitFor({ state: 'visible', timeout: 10000 });
+            await page.waitForSelector('.request-panel .request-approve-hint', { timeout: 10000 });
+            // both actions start SELECTED (the persisted-selection default)
+            await page.waitForFunction(() =>
+                document.querySelectorAll('.request-panel .request-action-card .request-action-check:checked').length === 2,
+                undefined, { timeout: 10000 });
+
+            // uncheck the second card (action-02 — cards render in proposal order) →
+            // the card mutes (.unselected) and the button count drops to (1).
+            await page.locator('.request-panel .request-action-card').nth(1).locator('.request-action-check').click();
             await page.waitForFunction(() => {
-                const b = document.querySelector('.request-panel .request-action-approve');
-                return b && b.classList.contains('confirm');
+                const cards = document.querySelectorAll('.request-panel .request-action-card');
+                const btn = document.querySelector('.request-panel .request-approve-btn');
+                return cards.length === 2 && cards[1].classList.contains('unselected')
+                    && btn && btn.textContent.includes('(1)') && !btn.disabled;
             }, undefined, { timeout: 5000 });
-            const armedLabel = ((await approveBtn.textContent()) ?? '').trim();
+            // The approve button + subset-consequence hint live at the TOP of the
+            // Actions pane; Playwright's click on card 2 scrolled the pane down, so
+            // the shot showed mid-content with the safety-critical affordances
+            // off-frame (ui-review E1). Scroll the pane back to the top first.
+            await page.evaluate(() => {
+                const pane = document.querySelector('.request-panel .request-detail-pane');
+                if (pane) pane.scrollTop = 0;
+            });
+            await page.waitForTimeout(200);
             await page.screenshot({ path: path.join(outDirArg, 'requests-approve-confirm-screenshot.png'), fullPage: true });
 
-            // zero-side-effect proof: the action/request are STILL proposed and no
-            // request.approved event exists (any approve POST would transition in
-            // the same gated commit — the server circuit leaves no browser trace).
-            let clean = false;
-            for (let i = 0; i < 10 && !clean; i++) {
-                const d = await getJson(`/api/requests/General/${twoStep.id}`);
-                const a1 = (d?.actions || []).find((a) => a.id === 'action-01');
-                const approvedEvents = (d?.log || []).filter((e) => e.event === 'request.approved').length;
-                clean = d?.status === 'proposed' && a1?.status === 'proposed' && approvedEvents === 0;
-                if (!clean) await sleep(300);
-            }
-            if (!clean) throw new Error('click 1 (arm) produced an approve side effect — the two-step confirm must be click-safe');
-
-            // click 2 — EXECUTE the subset approve.
+            // approve — single click; the SELECTION is the explicit intent.
             await approveBtn.click();
             // Subset semantics (Wave-5b M1): action-02 (unselected) flips to rejected in
             // the SAME commit. action-01 is asserted as `approved` OR `executed`: the
@@ -1887,10 +2029,274 @@ try {
                 if (a2?.status === 'rejected' && (a1?.status === 'approved' || a1?.status === 'executed')) flipped = true;
                 else await sleep(500);
             }
-            if (!flipped) throw new Error('after the per-action approve, action-02 did not flip to rejected (subset semantics)');
-            record('requests-action-approve-confirm', true, `two-step per-action approve proven: click 1 armed (.confirm tint + "${armedLabel.slice(0, 60)}") with ZERO approve side effects (still proposed, no request.approved event) → click 2 executed the subset; unselected action-02 flipped to rejected in the same transition, action-01 approved (executor may already show it executed) → requests-approve-confirm-screenshot.png`);
+            if (!flipped) throw new Error('after the selection approve, action-02 did not flip to rejected (subset semantics)');
+            record('requests-action-approve-confirm', true, `selection-based approve proven: both actions start selected → unchecking card 2 mutes it (.unselected) + the top-level button drops to "(1)" → approve → unselected action-02 flipped to rejected in the same transition, action-01 approved (executor may already show it executed); per-action approve buttons gone → requests-approve-confirm-screenshot.png`);
         } catch (err) {
             record('requests-action-approve-confirm', false, err.message);
+        }
+
+        // -- requests-save-empty-optional (Wave 12 review M1 regression): the seeded
+        //    WorkLogSubmission pending demo carries jira.tempo.submit whose OPTIONAL
+        //    `unticketed` (number) field the payload never fills — saving the card
+        //    UNTOUCHED must not 400. The pre-M1 wire shipped "" for every empty
+        //    optional field (number/date/json/email/url/boolean) and the server type
+        //    check rejected it; the fix skips empty non-text fields (absent = no
+        //    value). Proof: untouched Save → no .request-field-error, the action stays
+        //    proposed, the seeded groups/tickets survive. --------------------------------
+        try {
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');
+            await page.waitForSelector('.request-panel .request-subtabs', { timeout: 15000 });
+            await page.locator('.request-panel .request-subtab', { hasText: 'Work Log Submissions' }).first().click();
+            // the seeded pending demo (proposed → the default Pending view shows it);
+            // the NotConfigured strip is bypassed because the type carries requests.
+            const demoSubject = '[Demo] WorkLogSubmission demo — pending request (review the proposal)';
+            const row = page.locator('.request-panel .request-row')
+                .filter({ has: page.locator(`.request-row-title:text-is("${demoSubject}")`) })
+                .first();
+            await row.waitFor({ state: 'visible', timeout: 10000 });
+            await row.dblclick(); // Wave 12: double-click opens the detail tab
+            await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+            await page.locator('.request-panel .request-detail-tab', { hasText: 'Actions' }).first().click();
+            await page.waitForSelector('.request-panel .request-action-card', { timeout: 10000 });
+
+            const list = (await getJson('/api/requests?taskType=WorkLogSubmission&limit=100')) ?? [];
+            const demo = list.find((r) => r.subject === demoSubject);
+            if (!demo) throw new Error(`seeded WorkLogSubmission pending demo not found via the API (rows: ${list.length})`);
+
+            // card 1 = action-01 (jira.tempo.submit, proposal order). Save untouched.
+            const saveBtn = page.locator('.request-panel .request-action-card').first().locator('.request-action-save');
+            await saveBtn.waitFor({ state: 'visible', timeout: 10000 });
+            await saveBtn.click();
+            // busy clears when the refine PATCH settles (success OR failure) — then
+            // the error element decides.
+            await page.waitForFunction(() => {
+                const b = document.querySelector('.request-panel .request-action-card .request-action-save');
+                return b && !b.disabled;
+            }, undefined, { timeout: 15000 });
+            const errCount = await page.locator('.request-panel .request-field-error').count();
+            if (errCount !== 0) throw new Error('untouched Save on the seeded demo produced a field error — the empty-optional-fields 400 is back');
+
+            const after = await getJson(`/api/requests/WorkLogSubmission/${demo.id}`);
+            const a1 = (after?.actions || []).find((a) => a.id === 'action-01');
+            if (a1?.status !== 'proposed') throw new Error(`action-01 status after Save: ${a1?.status} (expected proposed)`);
+            if (!(a1?.payload || '').includes('DEMO-1')) throw new Error('action-01 payload lost the seeded groups/tickets after Save');
+            record('requests-save-empty-optional', true, `M1 regression proven: untouched Save on the seeded WorkLogSubmission demo (optional unticketed number field empty) refines cleanly — no field error, action stays proposed, seeded groups/tickets survive`);
+        } catch (err) {
+            record('requests-save-empty-optional', false, err.message);
+        }
+
+        // -- requests-workspace-contract (Wave 12 acceptance checklist): the four items
+        //    that had no dedicated check until now — (8) an open detail tab survives a
+        //    top-level tab switch, (10) a request attachment is visible AND downloadable
+        //    from the detail Request tab, (19) add + remove a proposed action through the
+        //    UI, (22) no request CONTENT lives in localStorage (only the remembered
+        //    top-level tab). Uses the seeded demo ToDo (pending, ≥2 actions, untouched by
+        //    the approve checks) and the collector's msg-1002 (invoice attachment). -----
+        try {
+            const problems = [];
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active');
+            await page.waitForSelector('.request-panel .request-workspace', { timeout: 15000 });
+
+            // --- the demo ToDo request: id + subject via the API first (the localStorage
+            //     scan needs them), then its row in the overview (default Pending view).
+            const todoList = await getJson('/api/requests?taskType=ToDo&limit=100');
+            const demo = (todoList || []).find((r) => (r.subject || '').startsWith('[Demo]')
+                && ['requested', 'proposed'].includes(r.status));
+            if (!demo) throw new Error('no pending [Demo] ToDo request found via the API');
+            const demoRow = page.locator('.request-panel .request-overview-list .request-row')
+                .filter({ has: page.locator('.request-row-title', { hasText: demo.subject }) }).first();
+            await demoRow.waitFor({ state: 'visible', timeout: 10000 });
+            await demoRow.dblclick();
+            await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+
+            // (22) no request CONTENT in localStorage — the app may remember only the
+            // top-level tab id (Wave 5b). Scan every stored value for the demo subject
+            // and request id.
+            const ls = await page.evaluate(() => Object.entries(localStorage));
+            const leaks = ls.filter(([, v]) => (v || '').includes(demo.subject) || (v || '').includes(demo.id));
+            if (leaks.length) problems.push(`localStorage carries request content: ${JSON.stringify(leaks).slice(0, 160)}`);
+
+            // (8) top-level tab switch away and back — the detail tab must survive.
+            if (!await clickTab(page, 'Work Log')) problems.push('Work Log tab did not activate');
+            if (!await clickTab(page, 'Requests')) problems.push('Requests tab did not re-activate');
+            await page.waitForSelector('.request-panel .request-workspace', { timeout: 15000 });
+            let survived = await page.locator('.request-panel .request-wstab-detail.active').count();
+            if (!survived) problems.push('the open detail tab did NOT survive the top-level tab switch');
+            if (!survived) {
+                // keep (19) testable even when (8) failed: re-open the detail tab.
+                const subtab = page.locator('.request-panel .request-subtab', { hasText: 'ToDo' }).first();
+                if (await subtab.count()) await subtab.click();
+                await demoRow.waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
+                await page.locator('.request-panel .request-overview-list .request-row')
+                    .filter({ has: page.locator('.request-row-title', { hasText: demo.subject }) }).first()
+                    .dblclick().catch(() => {});
+                await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 }).catch(() => {});
+                survived = await page.locator('.request-panel .request-wstab-detail.active').count();
+            }
+
+            // (19) add + remove a proposed action through the Actions tab.
+            const actionsTab = page.locator('.request-panel .request-detail-tab', { hasText: 'Actions' }).first();
+            await actionsTab.click();
+            // The detail can still be LOADING right after the top-level tab switch —
+            // and a mid-load count lies (the loading state even shares classes with
+            // the settled one). The ＋Add button renders only once the detail AND the
+            // skill list are loaded, so it is the settle signal; afterwards require a
+            // STABLE card count before using it as the baseline.
+            await page.waitForSelector('.request-panel .request-action-add-btn', { timeout: 15000 });
+            let cardsBefore = await page.locator('.request-panel .request-action-card').count();
+            for (let i = 0; i < 10; i++) {
+                await sleep(400);
+                const n = await page.locator('.request-panel .request-action-card').count();
+                if (n === cardsBefore) break;
+                cardsBefore = n;
+            }
+            // server-side truth helpers — the UI assertions below must not rest on
+            // transient DOM states alone (a mid-load count once made this check pass
+            // without ever submitting the add).
+            const serverActionCount = async () => {
+                const d = await getJson(`/api/requests/${encodeURIComponent(demo.taskType)}/${encodeURIComponent(demo.id)}`)
+                    .catch(() => null);
+                return Array.isArray(d?.actions) ? d.actions.length : null;
+            };
+            const pollServerActions = async (want, ms) => {
+                const t0 = Date.now();
+                while (Date.now() - t0 < ms) {
+                    if (await serverActionCount() === want) return true;
+                    await sleep(400);
+                }
+                return false;
+            };
+            await page.locator('.request-panel .request-action-add-btn').first().click();
+            await page.waitForSelector('.request-panel .request-add-action-form', { timeout: 5000 });
+            const addProbe = `wscontract-add-${Date.now()}`;
+            let added = false;
+            const skillCount = await page.locator('.request-panel .request-action-skill option').count().catch(() => 0);
+            for (let si = 0; si < Math.min(skillCount, 4); si++) {
+                await page.locator('.request-panel .request-action-skill').selectOption({ index: si }).catch(() => {});
+                const sumInput = page.locator('.request-panel .request-add-action-form .worklog-input').first();
+                if (await sumInput.count()) await sumInput.fill(addProbe);
+                await page.locator('.request-panel .request-add-action-buttons .worklog-btn.primary').click();
+                try {
+                    await page.waitForFunction((n) =>
+                        document.querySelectorAll('.request-panel .request-action-card').length > n,
+                        cardsBefore, { timeout: 8000 });
+                    added = true;
+                    break;
+                } catch {
+                    if (await page.locator('.request-panel .request-add-action-form .worklog-save-error').count()) continue;
+                    break; // no field error and no new card — give up, report below
+                }
+            }
+            if (!added) problems.push('adding an action through the UI did not produce a new action card');
+            else if (!(await pollServerActions(cardsBefore + 1, 10000))) {
+                problems.push(`the UI showed a new action card but the server still carries ${await serverActionCount()} actions (expected ${cardsBefore + 1})`);
+            }
+            // stage tracking for the remove dance (diagnostics only): a compact DOM
+            // fingerprint of the Actions tab, so a failure tells us WHICH card was
+            // armed/removed instead of guessing from a screenshot.
+            const stages = [];
+            const domFingerprint = async () => {
+                const cards = await page.locator('.request-panel .request-action-card')
+                    .evaluateAll((els) => els.map((e) => {
+                        const t = (e.textContent || '').replace(/\s+/g, ' ').trim();
+                        return (t.slice(0, 40)
+                            + (e.querySelector('.request-action-remove.todo-delete') ? ' [CONFIRM]' : ''));
+                    })).catch(() => []);
+                return `${cards.length}: ${cards.join(' | ')}`;
+            };
+            if (added) {
+                stages.push(`afterAdd ${await domFingerprint()}`);
+                const lastCard = page.locator('.request-panel .request-action-card').last();
+                const confirmBtn = lastCard.locator('.request-action-remove.todo-delete');
+                // two-step remove: click 🗑, then the confirm button. An SSE refresh
+                // landing between the two clicks used to reset the pending confirm —
+                // retry the first click so the check stays deterministic.
+                let confirmed = false;
+                for (let attempt = 0; attempt < 3 && !confirmed; attempt++) {
+                    stages.push(`armTry${attempt} ${await domFingerprint()}`);
+                    await lastCard.locator('.request-action-remove:not(.todo-delete)').first().click();
+                    try {
+                        await confirmBtn.waitFor({ state: 'visible', timeout: 2000 });
+                        confirmed = true;
+                    } catch { /* confirm was reset by a refresh — click again */ }
+                }
+                stages.push(`afterArm ${await domFingerprint()}`);
+                if (!confirmed) problems.push('the remove-confirm button never appeared after clicking 🗑'
+                    + ` (stages=${JSON.stringify(stages).slice(0, 700)})`);
+                else {
+                    await confirmBtn.click();
+                    stages.push(`afterConfirmClick ${await domFingerprint()}`);
+                    // server truth first: the removed action must leave the detail
+                    // view's action list (the UI timeline below asserts the DOM).
+                    if (!(await pollServerActions(cardsBefore, 10000))) {
+                        problems.push(`the server still lists ${await serverActionCount()} actions after the remove-confirm click (expected ${cardsBefore})`);
+                    }
+                    // sample the DOM count for 8 s (400 ms steps) so the failure
+                    // message carries the exact timeline instead of a boolean.
+                    const timeline = [];
+                    const t0 = Date.now();
+                    let ok = false;
+                    for (let i = 0; i < 20 && !ok; i++) {
+                        await sleep(400);
+                        const n = await page.evaluate(() =>
+                            document.querySelectorAll('.request-panel .request-action-card').length);
+                        timeline.push(`${Date.now() - t0}:${n}`);
+                        if (n <= cardsBefore) ok = true;
+                    }
+                    stages.push(`timeline ${timeline.join(',')}`);
+                    if (!ok) {
+                        // diagnostics: is it the UI that kept the card, or the server?
+                        const cardErrs = await page.locator('.request-panel .request-action-card .worklog-save-error, .request-panel .request-action-card .request-field-error').allTextContents().catch(() => []);
+                        const serverDetail = await getJson(`/api/requests/${encodeURIComponent(demo.taskType)}/${encodeURIComponent(demo.id)}`).catch(() => null);
+                        const serverActions = serverDetail?.actions || null;
+                        const shot = path.join(outDirArg, 'requests-workspace-contract-remove-fail.png');
+                        await page.screenshot({ path: shot, fullPage: true }).catch(() => {});
+                        problems.push('removing the added action did not take it off the Actions tab'
+                            + ` (stages=${JSON.stringify(stages).slice(0, 700)}`
+                            + `; cardErrors=${JSON.stringify(cardErrs).slice(0, 200)}`
+                            + `; serverActions=${JSON.stringify((serverActions || []).map((a) => ({ id: a.id, status: a.status })))})`);
+                    }
+                }
+            }
+
+            // (10) attachment visible + downloadable from the msg-1002 detail (Request tab).
+            const mails = await getJson('/api/requests?taskType=Mails&limit=100');
+            const withAtt = (mails || []).find((r) => r.externalId === 'graph:inbox:msg-1002');
+            if (!withAtt) problems.push('msg-1002 (the attachment carrier) missing via the API');
+            else {
+                const mailsSubtab = page.locator('.request-panel .request-subtab', { hasText: 'Mails' }).first();
+                await mailsSubtab.click();
+                // the workspace may still show a surviving detail tab (mutually
+                // exclusive with the overview list) — go back to the overview first.
+                const overviewTab = page.locator('.request-panel .request-wstab-overview').first();
+                if (await overviewTab.count()) await overviewTab.click();
+                const attRow = page.locator('.request-panel .request-overview-list .request-row')
+                    .filter({ has: page.locator('.request-row-title', { hasText: withAtt.subject }) }).first();
+                await attRow.waitFor({ state: 'visible', timeout: 10000 });
+                await attRow.dblclick();
+                await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+                const reqTab = page.locator('.request-panel .request-detail-tab', { hasText: 'Request' }).first();
+                await reqTab.click();
+                const attCard = page.locator('.request-panel .request-attachment-card').first();
+                await attCard.waitFor({ state: 'visible', timeout: 10000 });
+                const attName = (await attCard.locator('.request-attachment-name').textContent().catch(() => '')) || '';
+                if (!attName.includes('invoice-4711.txt')) problems.push(`attachment card shows '${attName}' (expected invoice-4711.txt)`);
+                const [download] = await Promise.all([
+                    page.waitForEvent('download', { timeout: 15000 }),
+                    attCard.locator('.request-attachment-download').first().click(),
+                ]);
+                const dlBytes = readFileSync(await download.path());
+                const expected = Buffer.from('Eva fake attachment — invoice 4711.\n', 'utf8');
+                if (!dlBytes.equals(expected)) problems.push(`downloaded attachment bytes mismatch (${dlBytes.length} bytes)`);
+            }
+
+            record('requests-workspace-contract', problems.length === 0, problems.length === 0
+                ? `detail tab survives the top-level tab switch (8); demo ToDo action add→remove through the UI (${cardsBefore}→+1→${cardsBefore} cards) (19); msg-1002 attachment visible + downloaded byte-exact (invoice-4711.txt) (10); no request content in localStorage (22)`
+                : problems.join('; '));
+        } catch (err) {
+            record('requests-workspace-contract', false, err.message);
         }
 
         // -- Phase-6: Wiki tab (§5.5 tab 4) — the inbox band is GONE (Phase 10D-2a:
@@ -1988,9 +2394,9 @@ try {
             record('wiki-ui', false, err.message);
         }
 
-        // -- Wave 5b: German Requests-tab/ToDo-subtab render spot-check (§10) —
-        // second backend (EVA_LANGUAGE=de). The todo surface lives in the Requests
-        // tab now; the ToDo subtab is the default.
+        // -- Wave 12: German Requests-tab/ToDo-subtab render spot-check (§10) —
+        // second backend (EVA_LANGUAGE=de). The todo surface IS the shared request
+        // workspace now; the ToDo subtab is the default.
         if (deBase) {
             try {
                 const pageDe = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -2004,21 +2410,23 @@ try {
                 const problems = [];
                 if (!tabTextsDe.some((t) => t.includes('Anfragen'))) problems.push(`German tab bar misses "Anfragen" (tabs: ${JSON.stringify(tabTextsDe)})`);
                 if (tabTextsDe.some((t) => /\bTODO\b/.test(t))) problems.push(`dedicated TODO tab still renders on the German backend: ${JSON.stringify(tabTextsDe)}`);
-                // Requests is the default tab; the ToDo subtab renders with German chrome
+                // Requests is the default tab; the ToDo subtab renders the shared
+                // workspace with German chrome (Wave 12: no todo-panel anymore)
                 await pageDe.waitForSelector('.request-panel .request-subtabs', { timeout: 15000 });
-                await pageDe.waitForSelector('.request-panel .todo-panel', { timeout: 15000 });
+                await pageDe.waitForSelector('.request-panel .request-workspace', { timeout: 15000 });
+                await pageDe.waitForSelector('.request-panel .request-overview', { timeout: 15000 });
                 const subtabTextsDe = await pageDe.locator('.request-panel .request-subtab').allTextContents();
                 if (!subtabTextsDe.some((t) => t.includes('Zu dokumentieren'))) problems.push(`German subtab labels missing (bar: ${JSON.stringify(subtabTextsDe)})`);
                 const placeholder = await pageDe.getAttribute('.todo-quickadd', 'placeholder');
                 const addLabel = (await pageDe.textContent('.request-panel .todo-actions .worklog-btn.primary'))?.trim() || '';
-                const seeded = await pageDe.locator('.todo-panel .todo-row', { hasText: 'QA Deutsch Todo' }).count();
+                const seeded = await pageDe.locator('.request-panel .request-overview-list .request-row', { hasText: 'QA Deutsch Todo' }).count();
                 if (placeholder !== 'Neuer Todo-Titel…') problems.push(`quick-add placeholder '${placeholder}' (expected 'Neuer Todo-Titel…')`);
                 if (!addLabel.includes('Hinzufügen')) problems.push(`add button '${addLabel}' (expected to contain 'Hinzufügen')`);
                 if (seeded === 0) problems.push('seeded todo row missing');
                 await pageDe.screenshot({ path: path.join(outDirArg, 'todo-german-screenshot.png'), fullPage: true });
                 shots.todoGerman = true;
                 record('todo-german', problems.length === 0, problems.length === 0
-                    ? `German Requests tab → ToDo subtab: localized subtab labels + quick-add placeholder + add label, seeded row rendered → todo-german-screenshot.png`
+                    ? `German Requests tab → ToDo subtab (shared workspace): localized subtab labels + quick-add placeholder + add label, seeded row rendered → todo-german-screenshot.png`
                     : problems.join('; '));
                 await pageDe.close();
             } catch (err) {

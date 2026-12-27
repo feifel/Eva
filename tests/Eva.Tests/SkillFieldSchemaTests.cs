@@ -66,6 +66,28 @@ public sealed class SkillFieldSchemaTests
     }
 
     [Fact]
+    public void RoundTrip_AllowedValueWithEmbeddedQuotes_SurvivesSerializeAndParse()
+    {
+        // Review m3: Frontmatter.Quote escapes a literal quote as \" — the inline
+        // list state machine must CONSUME the backslash escape inside a quoted
+        // run instead of flipping the quote state on the escaped character, or
+        // the real comma delimiter counts as "inside quotes" and the whole list
+        // collapses into one mangled entry.
+        var fields = new[]
+        {
+            new SkillFieldDefinition("target", "Target", "text",
+                Allowed: ["a \"b\"", "c, d"]),
+        };
+
+        var block = SkillFieldSchema.Serialize(fields);
+        var parsed = SkillFieldSchema.TryParse("## Field schema\n\n" + block, out var error);
+
+        Assert.Null(error);
+        Assert.NotNull(parsed);
+        Assert.Equal(["a \"b\"", "c, d"], parsed![0].Allowed);
+    }
+
+    [Fact]
     public void TryParse_SkillRecordRoundTrip_ViaSerializeAndParse()
     {
         var fields = new[]
@@ -226,6 +248,40 @@ public sealed class SkillFieldSchemaTests
     {
         var effective = SkillFieldValidator.Validate(Schema, Fields(("title", Json("\"t\""))));
         Assert.Equal("false", effective["flag"]); // the schema default
+    }
+
+    [Fact]
+    public void Validate_BlankOptionalNonText_TreatedAsAbsent_DefenseInDepth()
+    {
+        // Review M1 (the server-side half): the UI ships "" for untouched
+        // optional number/date/datetime/json/email/url fields (and a blank
+        // boolean rides as ""). The validator treats a blank NON-text value as
+        // ABSENT — no type 400 — and still applies the schema default (flag).
+        // Text fields keep the old behaviour: a blank optional text drops out,
+        // a blank REQUIRED text throws.
+        var effective = SkillFieldValidator.Validate(Schema, Fields(
+            ("title", Json("\"t\"")),
+            ("due", Json("\"\"")),
+            ("count", Json("\"  \"")),   // whitespace-only counts as blank
+            ("doc", Json("\"\"")),
+            ("email", Json("\"\"")),
+            ("url", Json("\"\"")),
+            ("flag", Json("\"\"")),
+            ("body", Json("\"\""))));    // textarea — old path, still drops out
+
+        Assert.Equal("t", effective["title"]);
+        Assert.False(effective.ContainsKey("due"));
+        Assert.False(effective.ContainsKey("count"));
+        Assert.False(effective.ContainsKey("doc"));
+        Assert.False(effective.ContainsKey("email"));
+        Assert.False(effective.ContainsKey("url"));
+        Assert.Equal("false", effective["flag"]); // blank → absent → schema default
+        Assert.False(effective.ContainsKey("body"));
+
+        // a blank REQUIRED text field still throws (unchanged)
+        var ex = Assert.Throws<ArgumentException>(() =>
+            SkillFieldValidator.Validate(Schema, Fields(("title", Json("\"\"")))));
+        Assert.Contains("is required", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

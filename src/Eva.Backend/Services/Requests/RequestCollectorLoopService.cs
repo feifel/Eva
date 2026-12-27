@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Eva.Backend.Services.Storage;
 
 namespace Eva.Backend.Services.Requests;
 
@@ -31,17 +32,20 @@ public sealed class RequestCollectorLoopService : BackgroundService
     private readonly RequestCollectorService _collector;
     private readonly TimeSpan _tick;
     private readonly bool _enabled;
+    private readonly StartupRebuildSignal? _startup;
     private readonly ILogger<RequestCollectorLoopService> _logger;
 
     public RequestCollectorLoopService(
         RequestCollectorService collector,
         int scanSeconds = DefaultScanSeconds,
         bool enabled = true,
+        StartupRebuildSignal? startup = null,
         ILogger<RequestCollectorLoopService>? logger = null)
     {
         _collector = collector;
         _tick = TimeSpan.FromSeconds(Math.Clamp(scanSeconds, 1, 3600));
         _enabled = enabled;
+        _startup = startup;
         _logger = logger ?? NullLogger<RequestCollectorLoopService>.Instance;
     }
 
@@ -69,6 +73,17 @@ public sealed class RequestCollectorLoopService : BackgroundService
 
         try
         {
+            // Wave 12 (demo-seeding race): the INITIAL sweep waits for the startup
+            // reconciliation signal — it completes only AFTER the fresh-vault demo
+            // seeder ran (Program.cs startup block), so the seeder's "vault already
+            // carries requests" freshness check can no longer be tripped by a
+            // collector item filed milliseconds earlier (observed: the seeder was
+            // permanently skipped on a fresh vault when the collector won the race).
+            // Periodic ticks need no gate (the signal completes in ~a second; the
+            // first tick is a full scan interval away).
+            if (_startup is not null)
+                await _startup.Completed;
+
             await ScanOnceAsync(stoppingToken); // initial sweep right after startup
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

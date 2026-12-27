@@ -1,34 +1,30 @@
 @implements IAsyncDisposable
 @using System.Globalization
 @inject NavigationManager NavigationManager
+@inject IJSRuntime JS
 
-@* §5.5 Tab 1 — Requests (ReviewApp, CR 2026-12-25): ONE SUBTAB PER TASK TYPE, each
-   labelled with its backlog NN (the 01-Requests pointer count, §5.6, from
-   GET /api/requests/counts — refreshed on load + every request-updated SSE event,
-   no polling storm §8): ToDo · E-Mails · Teams · Jira · GitLab · ToBeDocumented ·
-   WorkLogSubmissions + WikiDraft (its own subtab — nothing hidden). Task types that
-   are not in the fixed set but actually carry requests (Voice, TodoFollowUp, manual
-   intakes) append as dynamic subtabs so nothing hides.
+@* §5.5 Tab 1 — Requests (ReviewApp, Wave 12 "Requests UI unification"): ONE SUBTAB
+   PER TASK TYPE, each labelled with its backlog NN (§5.6, GET /api/requests/counts —
+   event-driven refresh, no polling). Every subtab is now the SHARED REQUEST WORKSPACE
+   (plan01.md / CHANGE_REQUESTS Wave 12): the Overview tab first (All / Pending(default)
+   / Done — server-side via GET /api/requests/page, 100 records per page) + dynamic
+   detail tabs opened by double-clicking a row (composite key taskType+id; the open-tab
+   state lives HERE so it survives subtab switches and top-level tab switches — the
+   panels stay mounted; no request content in localStorage).
 
-   The ToDo subtab renders the todo surface (TodoPanel — todos ARE ToDo requests,
-   §16 Wave 5a). Every OTHER subtab is the §5.5 horizontal split: top = filterable
-   list (All / open / done), bottom = the selected request's detail with ONE TAB PER
-   FILE — metadata.json / request.md / proposal.md (read-only), action-NN.md
-   (editable: refine + subset approve), log.jsonl (read-only). Phase-10 action
-   semantics unchanged: subset approve (unselected proposed actions flip to rejected
-   in the SAME transition — hinted), reject the whole request (two-step), retry failed.
+   The OLD horizontal split (list top / per-file detail bottom, one tab per action
+   file) and the separate TodoPanel surface are GONE — the ToDo subtab is the same
+   workspace plus its toolbar (quick-add via the /api/todos facade, source/project/
+   search filters, the §5.4 audio chips). Direct "Do it" left the overview — actions
+   are reviewed + approved in the shared Actions tab (§16 Wave 5a keeps the
+   direct-execution seam for chat confirmation + reminders).
 
-   Jira / GitLab landed in Wave 7a — their subtabs render the collector's filed
-   items and the §5.5 SAVED VIEWS as interactive filter chips (Wave 7b): click a
-   chip to filter the list to the items whose View marker carries that view key,
-   click the active chip (or again) to deselect. The View identity rides the list
-   DTO (RequestDto.View — the backend's first-line Views: marker projection), so
-   the filter is client-side — no API change, no business logic here.
-   ToBeDocumented / WorkLogSubmissions still render the honest "not configured"
-   state until their adapters land (no fake data, no saved-view chips there).
+   Jira / GitLab keep their saved-view chips (Wave 7b) as client-side overview
+   filters; ToBeDocumented / WorkLogSubmissions keep the honest "not configured"
+   state until an adapter lands.
 
    THIN CLIENT: every rendered value comes from the backend API; live updates ride
-   the shared SSE stream (request-updated) — no polling here. *@
+   the shared SSE stream (request-updated / todo-updated / audio-todo-state). *@
 
 <div class="request-panel">
 
@@ -42,306 +38,38 @@
                     aria-selected="@(id == _activeSubtab ? "true" : "false")"
                     @onclick="() => SelectSubtab(id)">
                 <span class="request-subtab-label">@sub.Label</span>
-                @* B10 (QA): the NN badge counts the 01-Requests BACKLOG only (§5.6) —
-                   "ToDo 0" next to a populated list reads as a bug, so the badge
-                   carries the clarification. *@
+                @* B10 (QA): the NN badge counts the 01-Requests BACKLOG only (§5.6). *@
                 <span class="request-subtab-count" title="@Strings.Get("request.subtabCountHint")">@CountFor(sub.TaskType)</span>
             </button>
         }
     </div>
 
-    @* n4 (ui-review): the ToDo surface stays MOUNTED and only toggles visibility (the
-       EvaShell top-tab pattern) — filters/collapse state survive a subtab switch and
-       its SSE loop never reconnects per visit. *@
-    <div class="request-subtab-page" style="display:@(_activeSubtab == "todo" ? "flex" : "none")">
-        @* §5.5 ToDo subtab — todos ARE ToDo requests (§16 Wave 5a): the todo surface
-           (quick-add, filters, the ≥1-proposal band + per-row Do-it on the todo's OWN
-           request's actions, direct execution) lives here. *@
-        <TodoPanel InitialProject="@InitialTodoProject" />
-    </div>
-    @if (_activeSubtab != "todo")
+    @if (IsNotConfigured(_activeTaskType))
     {
-        if (IsAdapterPending(_activeTaskType) && !HasRequestsOf(_activeTaskType))
-        {
-            @* Honest "not configured" state — the adapter lands with a later wave
-               (§14.1); no fake data, ever. The remaining pending types (ToBeDocumented
-               / WorkLogSubmissions) have no saved views — their chip blocks are gone
-               (Jira/GitLab landed in Wave 7a and render the interactive §5.5 chips
-               over the collected items in the list pane below). *@
-            <div class="request-notconfigured">
-                <span class="request-notconfigured-icon" aria-hidden="true">🔌</span>
-                <p class="request-notconfigured-text">@Strings.Get("request.notConfigured")</p>
-                @* The saved-view chips are NOT rendered here any more: Jira/GitLab
-                   landed in Wave 7a (their subtabs render the interactive §5.5 chips
-                   over the collected items), and the remaining pending types
-                   (ToBeDocumented / WorkLogSubmissions) have no saved views. *@
-                <p class="request-notconfigured-hint">@Strings.Get("request.viewHint")</p>
-            </div>
-        }
-        else
-        {
-        @* §5.5 horizontal split: top = filterable list, bottom = per-file detail. *@
-        <div class="request-split">
-            <div class="request-list-pane">
-                <div class="worklog-toolbar">
-                    <div class="todo-filters">
-                        <div class="worklog-group-toggle" role="group"
-                             aria-label="@Strings.Get("request.stateFilter")">
-                            @foreach (var state in new[] { "all", "open", "done" })
-                            {
-                                <button type="button" class="@(_stateFilter == state ? "active" : "")"
-                                        @onclick='() => SetStateFilter(state)'>@StateFilterLabel(state)</button>
-                            }
-                        </div>
-                    </div>
-
-                    <div class="todo-actions">
-                        <span class="request-count" aria-live="polite">
-                            @string.Format(CultureInfo.InvariantCulture, Strings.Get("request.count"),
-                                Visible.Count, _requests.Count(r => r.TaskType == _activeTaskType))
-                        </span>
-                    </div>
-                </div>
-
-                @* §5.5 saved-view chips (Wave 7b) — the Jira/GitLab subtabs carry their
-                   saved views as CLIENT-SIDE list filters: the chip keys ARE the
-                   collector's view identities (the four seeded JQL views of JiraTickets +
-                   the GitLab staleness views), the matched identity rides RequestDto.View
-                   (the backend's first-line Views: marker projection) — no API change.
-                   Honesty: the strip renders only once the subtab actually carries
-                   collected items (the client-evaluable half of "collected items OR the
-                   adapter is configured" — no config signal rides the API yet).
-                   Click = filter to the view's items; click the active chip again =
-                   deselect. *@
-                @if (ViewChipLabels is not null && HasRequestsOf(_activeTaskType))
-                {
-                    <div class="request-view-chips">
-                        @foreach (var (key, labelKey) in ViewChipLabels)
-                        {
-                            var active = IsViewFilterOn(key);
-                            <button type="button"
-                                    class="request-view-chip @(active ? "active" : "")"
-                                    aria-pressed="@(active ? "true" : "false")"
-                                    title="@Strings.Get("request.viewChipHint")"
-                                    @onclick="() => ToggleViewFilter(key)">
-                                ▸ @Strings.Get(labelKey)
-                            </button>
-                        }
-                    </div>
-                }
-
-                <div class="request-list-scroll">
-                    @if (_loadFailed)
-                    {
-                        <div class="worklog-error-block">
-                            <p>@Strings.Get("chat.offline")</p>
-                            <button type="button" @onclick="ReloadAsync">@Strings.Get("request.retry")</button>
-                        </div>
-                    }
-                    else if (Visible.Count == 0)
-                    {
-                        <p class="worklog-empty">@(_hasAnyFilter ? Strings.Get("request.emptyFiltered") : Strings.Get("request.empty"))</p>
-                    }
-                    else
-                    {
-                        @foreach (var request in Visible)
-                        {
-                            @RequestRow(request)
-                        }
-                    }
-                </div>
-            </div>
-
-            @* -- detail pane: ONE TAB PER FILE (§5.5) ---------------------------- *@
-            <div class="request-detail-pane">
-                <div class="worklog-detail-head">
-                    <span class="worklog-detail-caption">@Strings.Get("request.detail")</span>
-                    @if (_selected is not null || _detailLoading || _detailMissing)
-                    {
-                        <button type="button" class="worklog-detail-close"
-                                aria-label="@Strings.Get("common.close")"
-                                @onclick="CloseDetail">✕</button>
-                    }
-                </div>
-
-                @if (_selected is null)
-                {
-                    @if (_detailLoading)
-                    {
-                        <div class="todo-detail-empty">
-                            <span class="todo-detail-empty-icon" aria-hidden="true">🗂</span>
-                            <p class="worklog-detail-hint">@Strings.Get("request.loading")</p>
-                        </div>
-                    }
-                    else if (_detailMissing)
-                    {
-                        <div class="todo-detail-empty">
-                            <span class="todo-detail-empty-icon" aria-hidden="true">🗂</span>
-                            <p class="worklog-detail-hint">@Strings.Get("request.notFound")</p>
-                        </div>
-                    }
-                    else
-                    {
-                        <div class="todo-detail-empty">
-                            <span class="todo-detail-empty-icon" aria-hidden="true">🗂</span>
-                            <p class="worklog-detail-hint">@Strings.Get("request.detailHint")</p>
-                        </div>
-                    }
-                }
-                else
-                {
-                    <div class="request-detail-title">@(_selected.Subject ?? _selected.Id)</div>
-
-                    <dl class="worklog-detail-meta">
-                        <div><dt>@Strings.Get("request.created")</dt><dd>@FormatInstant(_selected.CreatedAt)</dd></div>
-                        <div><dt>@Strings.Get("request.status")</dt>
-                            <dd><span class="request-status-chip @_selected.Status">@StatusLabel(_selected.Status)</span></dd></div>
-                        @if (!string.IsNullOrWhiteSpace(_selected.Priority))
-                        {
-                            <div><dt>@Strings.Get("request.priority")</dt><dd>@PriorityLabel(_selected.Priority)</dd></div>
-                        }
-                        <div><dt>@Strings.Get("request.source")</dt>
-                            <dd class="request-source">
-                                <span class="worklog-badge">@_selected.SourceKind</span>
-                                @if (!string.IsNullOrWhiteSpace(_selected.SourceReference))
-                                {
-                                    <span class="request-source-ref" title="@_selected.SourceReference">@SourceRefDisplay(_selected)</span>
-                                }
-                            </dd></div>
-                        @if (_selected.Participants.Count > 0)
-                        {
-                            <div><dt>@Strings.Get("request.participants")</dt>
-                                <dd>@string.Join(", ", _selected.Participants)</dd></div>
-                        }
-                    </dl>
-
-                    @* -- the per-file tab bar (metadata.json / request.md / proposal.md /
-                       action-NN.md ×N / log.jsonl) -------------------------------- *@
-                    <div class="request-filetabs" role="tablist">
-                        @foreach (var file in FileTabs)
-                        {
-                            var fileId = file.Id;
-                            <button type="button" role="tab"
-                                    class="request-filetab @(fileId == _detailFile ? "active" : "")"
-                                    aria-selected="@(fileId == _detailFile ? "true" : "false")"
-                                    @onclick="() => SetDetailFile(fileId)">@file.Label</button>
-                        }
-                    </div>
-
-                    <div class="request-filepane">
-                        @if (_detailFile == "metadata")
-                        {
-                            @if (string.IsNullOrWhiteSpace(_selected.MetadataJson))
-                            {
-                                <p class="worklog-detail-hint">@Strings.Get("request.metadataEmpty")</p>
-                            }
-                            else
-                            {
-                                <pre class="request-body">@_selected.MetadataJson</pre>
-                            }
-                        }
-                        else if (_detailFile == "request")
-                        {
-                            @if (string.IsNullOrWhiteSpace(_selected.Body))
-                            {
-                                <p class="worklog-detail-hint">@Strings.Get("request.bodyEmpty")</p>
-                            }
-                            else
-                            {
-                                @* Markdown rendering (user decision 2026-12-26) —
-                                   sanitized HTML via the shared MarkdownRenderer. *@
-                                <div class="request-body markdown-body">@((MarkupString)MarkdownRenderer.ToHtml(_selected.Body))</div>
-                            }
-                        }
-                        else if (_detailFile == "proposal")
-                        {
-                            @if (string.IsNullOrWhiteSpace(_selected.ProposalMarkdown))
-                            {
-                                <p class="worklog-detail-hint">@Strings.Get("request.proposalEmpty")</p>
-                            }
-                            else
-                            {
-                                <div class="request-body markdown-body">@((MarkupString)MarkdownRenderer.ToHtml(_selected.ProposalMarkdown))</div>
-                            }
-                        }
-                        else if (_detailFile.StartsWith("action:", StringComparison.Ordinal))
-                        {
-                            var action = _selected.Actions.FirstOrDefault(a => "action:" + a.Id == _detailFile);
-                            @if (action is not null)
-                            {
-                                @ActionTab(action)
-                            }
-                        }
-                        else
-                        {
-                            @if (_selected.Log.Count == 0)
-                            {
-                                <p class="worklog-detail-hint">@Strings.Get("request.logEmpty")</p>
-                            }
-                            @foreach (var entry in _selected.Log)
-                            {
-                                @LogRow(entry)
-                            }
-                        }
-                    </div>
-
-                    @if (_detailError is not null)
-                    {
-                        <p class="worklog-save-error">@_detailError</p>
-                    }
-
-                    @* -- request-level transitions (Phase-10 semantics) -------------- *@
-                    <div class="worklog-detail-actions">
-                        @if (_selected.Status == "proposed")
-                        {
-                            <button type="button" class="worklog-btn primary request-approve"
-                                    disabled="@(_busyId is not null)"
-                                    @onclick="ApproveAsync">
-                                ✓ @(_checkedActions.Count > 0
-                                    ? Strings.Get("request.approveSelected")
-                                    : Strings.Get("request.approveAll"))
-                            </button>
-                            <button type="button" class="worklog-btn request-reject"
-                                    disabled="@(_busyId is not null)"
-                                    @onclick="RejectClickAsync">
-                                @(_confirmReject ? Strings.Get("request.rejectConfirm") : Strings.Get("request.reject"))
-                            </button>
-                        }
-                        @if (_selected.Status == "failed")
-                        {
-                            <button type="button" class="worklog-btn primary request-retry"
-                                    disabled="@(_busyId is not null)"
-                                    @onclick="RetryAsync">
-                                ↻ @Strings.Get("request.retryAction")
-                            </button>
-                        }
-                    </div>
-                    @* Subset semantics (review MAJOR + Wave-5b M1): the approve
-                       transition REJECTS every proposed action not approved in the
-                       SAME commit — on ANY approve path (checkbox subset, per-action
-                       approve, approve-all), so the hint renders for every request
-                       that still carries proposed actions. *@
-                    @if (_selected.Status == "proposed" && _selected.Actions.Any(a => a.Status == "proposed"))
-                    {
-                        <p class="worklog-detail-hint request-approve-hint">@Strings.Get("request.approveSubsetHint")</p>
-                    }
-                }
-            </div>
+        @* Honest "not configured" state — the adapter lands with a later wave (§14);
+           no fake data, ever. Only for the pending adapter types WITH no requests. *@
+        <div class="request-notconfigured">
+            <span class="request-notconfigured-icon" aria-hidden="true">🔌</span>
+            <p class="request-notconfigured-text">@Strings.Get("request.notConfigured")</p>
+            <p class="request-notconfigured-hint">@Strings.Get("request.viewHint")</p>
         </div>
-        }
+    }
+    else
+    {
+        @* -- the shared workspace for the active task type ---------------------- *@
+        <RequestTypeWorkspace
+            DetailTabs="TabsOf(_activeTaskType)"
+            ActiveDetailKey="@_activeDetail.GetValueOrDefault(_activeTaskType)"
+            ActiveDetailKeyChanged="key => SetActiveDetail(key)"
+            TabClosed="key => CloseTab(key)"
+            OverviewContent="@OverviewFragment()"
+            DetailContent="@DetailFragment()" />
     }
 </div>
+
 @code
 {
     // -- subtab model (§5.5: one subtab per task type, "Name NN") ---------------------
-    //    The fixed set follows §5.5's list verbatim. Wave 7a: the JIRA and GitLab
-    //    adapters LANDED (§14.1 row 7) — their subtabs render the collector's filed
-    //    items; ToBeDocumented/WorkLogSubmissions keep the honest "not configured"
-    //    placeholder until a request of that type actually exists (the flag is read
-    //    together with HasRequestsOf — a populated type always shows its list).
-    //    Task types outside the set that really carry requests (Voice, TodoFollowUp,
-    //    MyJiraView-style extensions, manual intakes) append as dynamic subtabs —
-    //    nothing hides.
     private static readonly (string Id, string TaskType, string LabelKey, bool NotConfigured)[] _subtabDefs =
     [
         ("todo", "ToDo", "request.subtabTodo", false),
@@ -364,16 +92,19 @@
             foreach (var def in _subtabDefs)
                 list.Add(new Subtab(def.Id, def.TaskType, Strings.Get(def.LabelKey), def.NotConfigured));
 
-            // Dynamic: every task type that actually carries requests (or backlog) but
-            // is not in the fixed set — plus the deep-linked type so /?taskType=General
-            // always has a home even before its first request lands.
+            // Dynamic: every task type that actually CARRIES a request (discovery
+            // list) but is not in the fixed set — plus the deep-linked type so
+            // /?taskType=General always has a home even before its first request
+            // lands, plus any type with an open detail tab (never orphan it).
+            // Count-only types (backlog 0, no requests) get NO subtab — the NN
+            // badge is a backlog signal, not a reason to exist.
             var known = new HashSet<string>(_subtabDefs.Select(d => d.TaskType), StringComparer.Ordinal);
             var dynamic = new SortedSet<string>(StringComparer.Ordinal);
             if (!string.IsNullOrEmpty(InitialTaskType) && !known.Contains(InitialTaskType))
                 dynamic.Add(InitialTaskType);
             foreach (var type in _requests.Select(r => r.TaskType))
                 if (!known.Contains(type)) dynamic.Add(type);
-            foreach (var type in _counts.Keys)
+            foreach (var type in _openTabs.Values.Select(t => t.TaskType))
                 if (!known.Contains(type)) dynamic.Add(type);
             foreach (var type in dynamic)
                 list.Add(new Subtab("dyn:" + type, type, type, false));
@@ -390,8 +121,10 @@
     private string _activeTaskType =>
         Subtabs.FirstOrDefault(s => s.Id == _activeSubtab)?.TaskType ?? "ToDo";
 
-    private bool HasRequestsOf(string? taskType) =>
-        _requests.Any(r => r.TaskType == taskType);
+    /// <summary>The honest not-configured state: a pending-adapter task type with no
+    /// requests of its own yet (a populated type always shows its workspace).</summary>
+    private bool IsNotConfigured(string taskType) =>
+        IsAdapterPending(taskType) && !_requests.Any(r => r.TaskType == taskType);
 
     // -- NN backlog counts (§5.6 — GET /api/requests/counts) ---------------------------
     private IReadOnlyDictionary<string, int> _counts =
@@ -402,33 +135,17 @@
             ? count.ToString(CultureInfo.InvariantCulture)
             : "0";
 
-    // -- §5.5 state filter (All / open / done) ------------------------------------------
-    private string _stateFilter = "all";
+    // -- overview state (per task type — subtab switches keep each type's place) --------
+    private readonly Dictionary<string, OverviewPageState> _overviewStates = new(StringComparer.Ordinal);
 
-    private static string StateFilterLabel(string state) => state switch
-    {
-        "open" => Strings.Get("todo.statusOpen"),
-        "done" => Strings.Get("todo.statusDone"),
-        _ => Strings.Get("todo.statusAll"),
-    };
+    /// <summary>The All / Pending / Done filter per task type — Pending is the
+    /// §5.5 Wave 12 default.</summary>
+    private readonly Dictionary<string, string> _statusFilters = new(StringComparer.Ordinal);
 
-    /// <summary>"open" = still in flight (requested/proposed/approved/failed — a failed
-    /// request waits for the manual retry); "done" = terminal (completed/rejected).</summary>
-    private static bool MatchesStateFilter(RequestDto request, string filter) => filter switch
-    {
-        "open" => request.Status is "requested" or "proposed" or "approved" or "failed",
-        "done" => request.Status is "completed" or "rejected",
-        _ => true,
-    };
+    private string StatusFilterOf(string taskType) =>
+        _statusFilters.GetValueOrDefault(taskType) ?? "pending";
 
-    // -- §5.5 saved-view chips (Wave 7b) — client-side filters over RequestDto.View -----
-    //    The chip keys ARE the collector's view identities: the four seeded JQL views of
-    //    JiraTickets (RequestCollectorConfigSeeder.JiraTicketsViews) and the GitLab
-    //    adapter's staleness views (the Views: markers it files). Pure presentation —
-    //    the View identity is a backend projection, the shell computes nothing.
-
-    /// <summary>The chip strip of the active subtab (null = the task type has no saved
-    /// views — §5.5 lists them for Jira + GitLab only).</summary>
+    // -- saved-view chips (Wave 7b, kept by Wave 12) — client-side filters --------------
     private (string Key, string LabelKey)[]? ViewChipLabels => _activeTaskType switch
     {
         "JiraTickets" => JiraViewChipLabels,
@@ -450,91 +167,57 @@
         ("old-branches", "request.gitlabViewOldBranches"),
     ];
 
-    /// <summary>The armed view filter: its key + the task type it belongs to. The chip
-    /// strip exists on exactly one subtab, so the filter never leaks across task types —
-    /// it stays armed when the user switches away and returns.</summary>
     private string? _viewFilterKey;
     private string? _viewFilterTaskType;
 
     private bool IsViewFilterActive =>
         _viewFilterKey is not null && _viewFilterTaskType == _activeTaskType;
 
-    private bool IsViewFilterOn(string key) =>
-        IsViewFilterActive && string.Equals(_viewFilterKey, key, StringComparison.Ordinal);
+    // -- the open detail tabs (Wave 12 Phase 3 state — HERE, so they survive subtab
+    //    switches AND top-level tab switches; composite key taskType|id) ---------------
+    private readonly Dictionary<string, RequestDetailTab> _openTabs = new(StringComparer.Ordinal);
 
-    /// <summary>Click a chip: arm it (filter the list to the items whose View marker
-    /// carries the key); click the ACTIVE chip again → deselect.</summary>
-    private void ToggleViewFilter(string key)
-    {
-        if (IsViewFilterOn(key))
-        {
-            _viewFilterKey = null;
-            _viewFilterTaskType = null;
-        }
-        else
-        {
-            _viewFilterKey = key;
-            _viewFilterTaskType = _activeTaskType;
-        }
-        StateHasChanged();
-    }
+    /// <summary>The active detail tab per task type — absent/null = the Overview tab.</summary>
+    private readonly Dictionary<string, string?> _activeDetail = new(StringComparer.Ordinal);
 
-    /// <summary>The View marker is a comma-joined key list ("veracode-open,
-    /// mp-unassigned" — the Jira collector MERGES the views an issue matched across its
-    /// JQL searches; GitLab files one key per item). A chip matches when ANY
-    /// comma-separated element equals the chip's key (Ordinal) — never a substring test
-    /// (one key contained in another would false-positive).</summary>
-    private static bool MatchesViewFilter(RequestDto request, string viewKey) =>
-        (request.View ?? string.Empty)
-            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Any(v => string.Equals(v, viewKey, StringComparison.Ordinal));
+    /// <summary>The single-click row selection per task type (composite key).</summary>
+    private readonly Dictionary<string, string> _selectedKeys = new(StringComparer.Ordinal);
 
-    private const int EventReconnectMs = 2000;
+    private IReadOnlyList<RequestDetailTab> TabsOf(string taskType) =>
+        [.. _openTabs.Values.Where(t => t.TaskType == taskType)
+            .OrderBy(t => t.OpenedAt)];
 
-    /// <summary>One page of the review surface — the pipeline volume of a personal
-    /// productivity tool fits comfortably; the state filter is client-side.
-    /// Pagination is a Phase-11+ concern if a vault ever outgrows this.</summary>
-    private const int PageLimit = 200;
+    // -- applicable skill definitions per task type (GET /api/skills?taskType=) ----------
+    private readonly Dictionary<string, IReadOnlyList<SkillDefinitionDto>> _skills = new(StringComparer.Ordinal);
+
+    // -- discovery list + shared services -----------------------------------------------
+    private const int DiscoveryLimit = 200;
 
     private EvaApiClient? _api;
     private readonly CancellationTokenSource _disposeCts = new();
 
+    /// <summary>The cross-type list (GET /api/requests) — used ONLY for subtab
+    /// discovery (dynamic task types) + the not-configured check; the overview pages
+    /// come from the paged endpoint.</summary>
     private List<RequestDto> _requests = [];
     private bool _loadFailed;
 
-    // -- UI state (filters / selection / transitions) ---------------------------------
-    private string? _selectedId;
-    /// <summary>The task type of the open selection — the row key is the COMPOSITE
-    /// (taskType, id): request ids are per-type-per-day sequences (§6.7), so three
-    /// rows of different types can share the same id (ui-review 10D-2b MUST-FIX).</summary>
-    private string? _selectedTaskType;
-    private RequestDetailDto? _selected;
-    private bool _detailLoading;
-    private bool _detailMissing;
-    /// <summary>Incremented on every open/close/switch of the detail selection —
-    /// in-flight fetches of an EARLIER generation are discarded (review MINOR).</summary>
-    private int _detailGeneration;
-    /// <summary>The open file tab (§5.5 per-file detail): metadata | request |
-    /// proposal | action:&lt;id&gt; | log.</summary>
-    private string _detailFile = "request";
-    private string? _detailError;
-    private string? _busyId;
-    private bool _confirmReject;
+    // -- ToDo toolbar state (quick-add / filters / audio chips) ----------------------------
+    private string _todoSourceFilter = "";
+    private string _todoProjectFilter = "";
+    private string _todoSearchQuery = "";
 
-    /// <summary>The action id whose per-action approve is ARMED (M1, two-step confirm
-    /// like <see cref="_confirmReject"/>): the first click arms it + names the
-    /// destructive consequence, the second click executes.</summary>
-    private string? _confirmApproveActionId;
+    private string _quickAddTitle = "";
+    private ElementReference _quickAddRef;
+    private bool _quickAddPending;
+    private string? _quickAddError;
 
-    /// <summary>The checked action ids of the open proposed request — the subset
-    /// approve (empty = approve ALL proposed actions).</summary>
-    private readonly HashSet<string> _checkedActions = [];
-
-    // -- per-action refine (edit → PATCH → re-approve) --------------------------------
-    private string? _refineActionId;
-    private string _refineSummary = "";
-    private string _refinePayload = "";
-    private bool _refinePending;
+    private bool _audioCapturing;
+    private bool _systemAudioOn;
+    private bool _systemAudioAvailable;
+    private string? _captureError;
+    private string? _systemAudioError;
+    private bool _systemAudioSaveFailed;
 
     private static bool _stringsLoaded;
 
@@ -543,894 +226,126 @@
     [Parameter]
     public string? InitialTaskType { get; set; }
 
-    /// <summary>Deep link <c>/?project=&lt;category&gt;</c> — forwarded to the ToDo
-    /// subtab's project filter (the todo surface lives in this tab now).</summary>
+    /// <summary>Deep link <c>/?project=&lt;category&gt;</c> — presets the ToDo
+    /// toolbar's project filter (the ToDo subtab is the workspace now).</summary>
     [Parameter]
     public string? InitialTodoProject { get; set; }
 
-    private IReadOnlyList<RequestDto> Visible =>
-        [.. _requests
-            .Where(r => r.TaskType == _activeTaskType)
-            .Where(r => MatchesStateFilter(r, _stateFilter))
-            .Where(r => !IsViewFilterActive || MatchesViewFilter(r, _viewFilterKey ?? string.Empty))
-            .OrderByDescending(r => ParseInstant(r.CreatedAt))];
+    // -- render fragments ------------------------------------------------------------------
 
-    private bool _hasAnyFilter => _stateFilter != "all" || IsViewFilterActive;
+    /// <summary>The overview tab content: filters + view chips + (ToDo) toolbar +
+    /// rows + pagination.</summary>
+    private RenderFragment OverviewFragment() => @<RequestOverview
+        Rows="VisibleRows()"
+        Page="_overviewStates.GetValueOrDefault(_activeTaskType)?.Data"
+        Loading="_overviewStates.GetValueOrDefault(_activeTaskType)?.Loading ?? false"
+        LoadFailed="_loadFailed"
+        StatusFilter="@StatusFilterOf(_activeTaskType)"
+        StatusFilterChanged="state => SetStatusFilter(state)"
+        ViewChips="ViewChipLabels"
+        ActiveViewKey="@(IsViewFilterActive ? _viewFilterKey : null)"
+        ViewToggled="key => ToggleViewFilter(key)"
+        Toolbar="ToolbarFragmentOrNull"
+        SelectedKey="@_selectedKeys.GetValueOrDefault(_activeTaskType)"
+        RowClicked="request => SelectRow(request)"
+        RowOpened="request => OpenTab(request)"
+        Reload="() => LoadOverviewAsync(_activeTaskType, true)"
+        GoToPage="page => GoToPage(page)" />;
 
-    protected override async Task OnInitializedAsync()
+    /// <summary>The active detail tab's content (null when the overview is active).</summary>
+    private RenderFragment? DetailFragment()
     {
-        if (!_stringsLoaded)
-        {
-            Strings.Load(Strings.ResolveLanguage());
-            _stringsLoaded = true;
-        }
+        var key = _activeDetail.GetValueOrDefault(_activeTaskType);
+        if (key is null || !_openTabs.TryGetValue(key, out var tab) || _api is null)
+            return null;
 
-        _api = new EvaApiClient(new Uri(NavigationManager.BaseUri));
-
-        // Deep link: /?taskType=<Type> selects the subtab (§5.6 tile click). Unknown
-        // types get a dynamic subtab (Subtabs adds InitialTaskType up front).
-        _activeSubtab = ResolveSubtabId(InitialTaskType);
-
-        await ReloadAsync();
+        return @<RequestDetailWorkspace Tab="tab" DetailVersion="tab.DetailVersion" Api="_api" Ct="_disposeCts.Token"
+                Skills="SkillsOf(tab.TaskType)"
+                OnMutated="() => OnTabMutatedAsync(tab)"
+                OnTodoDeleted="() => CloseTab(tab.Key)" />;
     }
 
-    private static string ResolveSubtabId(string? taskType)
-    {
-        if (string.IsNullOrWhiteSpace(taskType))
-            return "todo";
+    /// <summary>The ToDo toolbar slot (null for every other task type).</summary>
+    private RenderFragment? ToolbarFragmentOrNull =>
+        _activeTaskType == "ToDo" ? TodoToolbarFragment() : null;
 
-        var fixed_ = _subtabDefs.FirstOrDefault(d =>
-            string.Equals(d.TaskType, taskType, StringComparison.Ordinal));
-        return fixed_.Id ?? "dyn:" + taskType;
-    }
+    /// <summary>The ToDo toolbar (plan Phase 9 — the only task-type-specific
+    /// toolbar): source/project/search filters, the §5.4 audio chips and the
+    /// quick-add (creates a ToDo request via the /api/todos facade).</summary>
+    private RenderFragment TodoToolbarFragment() => @<div class="todo-toolbar">
+        <div class="todo-filters">
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.source")</span>
+                <select class="worklog-select" value="@_todoSourceFilter" @onchange="OnTodoSourceChanged">
+                    <option value="">@Strings.Get("todo.sourceAny")</option>
+                    @foreach (var source in TodoSources)
+                    {
+                        <option value="@source">@TodoSourceLabel(source)</option>
+                    }
+                </select>
+            </label>
 
-    private void SelectSubtab(string id)
-    {
-        if (_activeSubtab == id)
-            return;
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.project")</span>
+                <select class="worklog-select" value="@_todoProjectFilter" @onchange="OnTodoProjectChanged">
+                    <option value="">@Strings.Get("todo.projectAny")</option>
+                    @foreach (var project in TodoProjectOptions)
+                    {
+                        <option value="@project">@project</option>
+                    }
+                </select>
+            </label>
 
-        _activeSubtab = id;
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.search")</span>
+                <input class="worklog-input" type="search"
+                       placeholder="@Strings.Get("todo.searchPlaceholder")"
+                       value="@_todoSearchQuery" @oninput="OnTodoSearchInput" />
+            </label>
 
-        // The open detail belongs to a task type — switching away from it closes the
-        // detail (a stale other-type selection must never stay interactive).
-        if (_selected is not null && _selected.TaskType != _activeTaskType)
-            CloseDetail();
-
-        StateHasChanged();
-    }
-
-    private void SetStateFilter(string state)
-    {
-        if (_stateFilter == state)
-            return;
-
-        _stateFilter = state;
-        StateHasChanged();
-    }
-
-    protected override async Task OnAfterRenderAsync(bool firstRender)
-    {
-        if (firstRender)
-        {
-            // Shared SSE event stream (§5.5): request-updated refreshes list + counts
-            // and re-resolves the open detail. Same wiring as the other tabs — no polling.
-            _ = Task.Run(EventLoopAsync);
-        }
-    }
-
-    // -- data loading -------------------------------------------------------------------
-
-    private async Task ReloadAsync()
-    {
-        if (_api is null)
-            return;
-
-        try
-        {
-            // The list loads ACROSS task types (the subtab bar filters client-side and
-            // the dynamic subtabs need the full picture); the NN counts ride the
-            // dedicated counts endpoint (§5.6). Both refresh on request-updated SSE.
-            var listTask = _api.GetRequestsAsync(null, null, null, PageLimit, _disposeCts.Token);
-            var countsTask = _api.GetRequestCountsAsync(_disposeCts.Token);
-            await Task.WhenAll(listTask, countsTask);
-
-            _requests = [.. listTask.Result];
-            _counts = countsTask.Result;
-            _loadFailed = false;
-        }
-        catch (OperationCanceledException)
-        {
-            return; // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _loadFailed = true; // keep the last rendered data; the error block owns the view
-        }
-
-        StateHasChanged();
-    }
-
-    // -- shared SSE event stream (no polling) ---------------------------------------------
-
-    private async Task EventLoopAsync()
-    {
-        var ct = _disposeCts.Token;
-        while (!ct.IsCancellationRequested)
-        {
-            try
+            @* §5.4 Audio→TODO live chip — the same red "recording" vocabulary as the
+               Work Log toolbar chip and the widget's Rec/Talk chips. *@
+            @if (_audioCapturing)
             {
-                await foreach (var frame in _api!.OpenEventStreamAsync(ct))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    await InvokeAsync(async () => await HandleEventAsync(frame));
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (Exception)
-            {
-                // stream dropped — fall through to the reconnect delay
+                <span class="worklog-rec audio on" title="@Strings.Get("todo.audioTooltip")">
+                    🎙 @Strings.Get(_systemAudioOn && _systemAudioError is null ? "todo.audioOnSystem" : "todo.audioOn")
+                </span>
             }
 
-            if (ct.IsCancellationRequested)
-                break;
-
-            try
+            @* §5.4 opt-in, default off; other participants' consent may be required. *@
+            <label class="todo-system-audio"
+                   title="@Strings.Get(_systemAudioAvailable ? "todo.systemAudioHint" : "todo.systemAudioUnavailable")">
+                <input type="checkbox" id="include-system-audio" disabled="@(!_systemAudioAvailable)"
+                       @bind:get="_systemAudioOn" @bind:set="SetSystemAudioAsync" />
+                @Strings.Get("todo.systemAudio")
+            </label>
+            @if (_systemAudioSaveFailed)
             {
-                await Task.Delay(EventReconnectMs, ct);
+                <span class="todo-op-error">@Strings.Get("todo.systemAudioSaveFailed")</span>
             }
-            catch (OperationCanceledException)
+            @if (_captureError is not null)
             {
-                break;
+                <span class="todo-op-error">@Strings.Get("audio.error." + _captureError)</span>
             }
-        }
-    }
-
-    private async Task HandleEventAsync(ServerFrame frame)
-    {
-        if (frame.Type != "request-updated")
-            return;
-
-        // Payload: {kind, id, taskType} — kind ∈ created | proposed | approved |
-        // rejected | action_refined | action_executed | action_failed | failed |
-        // completed | retried. Every kind refreshes list + NN counts; the open detail
-        // re-resolves (its own request may have moved stages or gained a result).
-        await ReloadAsync();
-        if (_selectedId is not null)
-            await RefreshDetailAsync();
-
-        StateHasChanged();
-    }
-
-    // -- detail: open / close / refresh ---------------------------------------------------
-
-    /// <summary>The §5.5 per-file tab list: metadata.json / request.md / proposal.md /
-    /// one tab per action-NN / log.jsonl — in the file-contract order.</summary>
-    private IReadOnlyList<(string Id, string Label)> FileTabs
-    {
-        get
-        {
-            if (_selected is null)
-                return [];
-
-            var tabs = new List<(string Id, string Label)>
+            @if (_systemAudioError is not null)
             {
-                ("metadata", "metadata.json"),
-                ("request", "request.md"),
-                ("proposal", "proposal.md"),
-            };
-            tabs.AddRange(_selected.Actions.Select(a => ("action:" + a.Id, a.Id)));
-            tabs.Add(("log", "log.jsonl"));
-            return tabs;
-        }
-    }
-
-    private void SetDetailFile(string fileId)
-    {
-        if (_detailFile == fileId)
-            return;
-
-        _detailFile = fileId;
-        StateHasChanged();
-    }
-
-    private async Task OpenDetailAsync(RequestDto request)
-    {
-        if (_api is null)
-            return;
-
-        var generation = ++_detailGeneration;
-        _selectedId = request.Id;
-        _selectedTaskType = request.TaskType;
-        _selected = null; // loading state renders while fetching — never keep the
-                           // OLD (possibly different) detail interactive (review MINOR)
-        _detailMissing = false;
-        _detailLoading = true;
-        _detailError = null;
-        _detailFile = "request";
-        _confirmReject = false;
-        _confirmApproveActionId = null;
-        _checkedActions.Clear();
-        CancelRefine();
-        StateHasChanged();
-
-        RequestDetailDto? detail;
-        try
-        {
-            detail = await _api.GetRequestAsync(request.TaskType, request.Id, _disposeCts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-        catch (Exception)
-        {
-            detail = null;
-        }
-
-        if (generation != _detailGeneration)
-            return; // the selection moved on while fetching — a stale response must not clobber it
-
-        _detailLoading = false;
-        if (detail is null)
-        {
-            _selected = null;
-            _detailMissing = true;
-        }
-        else
-        {
-            _selected = detail;
-        }
-        StateHasChanged();
-    }
-
-    private void CloseDetail()
-    {
-        ++_detailGeneration; // discard any in-flight detail fetch
-        _selectedId = null;
-        _selectedTaskType = null;
-        _selected = null;
-        _detailLoading = false;
-        _detailMissing = false;
-        _detailError = null;
-        _confirmReject = false;
-        _confirmApproveActionId = null;
-        _checkedActions.Clear();
-        CancelRefine();
-        StateHasChanged();
-    }
-
-    /// <summary>Re-fetches the open detail after a transition or an SSE echo (a
-    /// rejected/completed request still serves its detail — the data folder is the
-    /// permanent audit record). A vanished request marks the missing state.</summary>
-    private async Task RefreshDetailAsync()
-    {
-        if (_api is null || _selected is null)
-            return;
-
-        var generation = _detailGeneration;
-        var (requestTaskType, requestId) = (_selected.TaskType, _selected.Id);
-        try
-        {
-            var detail = await _api.GetRequestAsync(requestTaskType, requestId, _disposeCts.Token);
-            if (generation != _detailGeneration || _selected?.Id != requestId
-                || _selected?.TaskType != requestTaskType)
-                return; // selection switched/closed mid-fetch — drop the stale response
-            if (detail is not null)
-            {
-                _selected = detail;
-                _detailMissing = false;
-                // The checked ids must keep pointing at a still-proposed action
-                // (approved elsewhere / declined / vanished → the server would reject
-                // unknown ids anyway, but the UI stays honest).
-                var liveProposed = new HashSet<string>(
-                    detail.Actions.Where(a => a.Status == "proposed").Select(a => a.Id),
-                    StringComparer.Ordinal);
-                _checkedActions.RemoveWhere(id => !liveProposed.Contains(id));
-                // The armed per-action confirm must keep pointing at a still-proposed
-                // action (consumed/declined elsewhere → the arm resets).
-                if (_confirmApproveActionId is not null &&
-                    !liveProposed.Contains(_confirmApproveActionId))
-                    _confirmApproveActionId = null;
-                // The open action tab must keep existing (an action can be consumed by
-                // a direct execution elsewhere between refreshes).
-                if (_detailFile.StartsWith("action:", StringComparison.Ordinal) &&
-                    !detail.Actions.Any(a => "action:" + a.Id == _detailFile))
-                    _detailFile = "request";
-            }
-            else
-            {
-                _selected = null;
-                _detailMissing = true;
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            // keep the last rendered detail — the panel stays usable
-        }
-    }
-
-    // -- transitions (§6.10 ReviewApp — Phase-10 semantics unchanged) ----------------------
-
-    private void ToggleActionCheck(string actionId)
-    {
-        if (!_checkedActions.Remove(actionId))
-            _checkedActions.Add(actionId);
-        StateHasChanged();
-    }
-
-    /// <summary>Approve — the WHOLE request when no checkbox is set, the CHECKED
-    /// SUBSET otherwise. Unselected proposed actions flip to rejected in the SAME
-    /// transition (hinted before the click). On success the request moves to stage 03
-    /// and the executor loop runs it.</summary>
-    private async Task ApproveAsync()
-    {
-        if (_selected is null || _busyId is not null || _api is null)
-            return;
-        if (_selected.Status != "proposed")
-            return;
-
-        _busyId = _selected.Id;
-        _detailError = null;
-        try
-        {
-            IReadOnlyList<string>? subset =
-                _checkedActions.Count > 0 ? [.. _checkedActions] : null;
-
-            var (approved, error) = await _api.ApproveRequestAsync(
-                _selected.TaskType, _selected.Id, subset, _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _detailError = error;
-            }
-            else if (approved)
-            {
-                _checkedActions.Clear();
-                await ReloadAsync();
-                await RefreshDetailAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _detailError = Strings.Get("request.opFailed");
-        }
-        finally
-        {
-            _busyId = null;
-            StateHasChanged();
-        }
-    }
-
-    /// <summary>Per-action approve (the action tab's "Approve this action"): the
-    /// subset {this action} through the SAME subset transition — the OTHER proposed
-    /// actions flip to rejected in the same commit (§6.10). Destructive and
-    /// unrecoverable from the UI, so it keeps the two-step confirm vocabulary of
-    /// <see cref="RejectClickAsync"/> (M1): the first click arms it + names the
-    /// consequence, the second click executes. A checked selection belongs to the
-    /// request-level subset path — arming clears it so nothing is silently
-    /// discarded.</summary>
-    private async Task ApproveOneActionAsync(RequestActionDto action)
-    {
-        if (_selected is null || _busyId is not null || _api is null)
-            return;
-        if (_selected.Status != "proposed" || action.Status != "proposed")
-            return;
-
-        if (_confirmApproveActionId != action.Id)
-        {
-            // ARM (first click): name the consequence, drop any checkbox selection
-            // (this path sends {this action} only — carrying the checkboxes forward
-            // would discard them silently).
-            _confirmApproveActionId = action.Id;
-            _checkedActions.Clear();
-            StateHasChanged();
-            return;
-        }
-
-        // CONFIRM (second click) — execute the subset {this action}.
-        _confirmApproveActionId = null;
-        _busyId = _selected.Id;
-        _detailError = null;
-        try
-        {
-            var (approved, error) = await _api.ApproveRequestAsync(
-                _selected.TaskType, _selected.Id, [action.Id], _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _detailError = error;
-            }
-            else if (approved)
-            {
-                _checkedActions.Clear();
-                await ReloadAsync();
-                await RefreshDetailAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _detailError = Strings.Get("request.opFailed");
-        }
-        finally
-        {
-            _busyId = null;
-            StateHasChanged();
-        }
-    }
-
-    /// <summary>Reject the whole request (pointer deleted, data kept) — destructive,
-    /// so two-step confirm like the todo/wiki deletes.</summary>
-    private async Task RejectClickAsync()
-    {
-        if (_selected is null || _busyId is not null || _api is null)
-            return;
-
-        if (!_confirmReject)
-        {
-            _confirmReject = true;
-            StateHasChanged();
-            return;
-        }
-
-        _busyId = _selected.Id;
-        _detailError = null;
-        try
-        {
-            var (rejected, error) = await _api.RejectRequestAsync(
-                _selected.TaskType, _selected.Id, _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _detailError = error;
-            }
-            else if (rejected)
-            {
-                _confirmReject = false;
-                await ReloadAsync();
-                await RefreshDetailAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _detailError = Strings.Get("request.opFailed");
-        }
-        finally
-        {
-            _busyId = null;
-            StateHasChanged();
-        }
-    }
-
-    /// <summary>Manual retry of a FAILED request (failed → approved, one commit;
-    /// the executor loop picks it up — §6.10 / SPECS2 §4).</summary>
-    private async Task RetryAsync()
-    {
-        if (_selected is null || _busyId is not null || _api is null)
-            return;
-        if (_selected.Status != "failed")
-            return;
-
-        _busyId = _selected.Id;
-        _detailError = null;
-        try
-        {
-            var (retried, error) = await _api.RetryRequestAsync(
-                _selected.TaskType, _selected.Id, _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _detailError = error;
-            }
-            else if (retried)
-            {
-                await ReloadAsync();
-                await RefreshDetailAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _detailError = Strings.Get("request.opFailed");
-        }
-        finally
-        {
-            _busyId = null;
-            StateHasChanged();
-        }
-    }
-
-    // -- refine (edit summary/payload → PATCH; the action-NN.md tab's editor) ---------------
-
-    private void BeginRefine(RequestActionDto action)
-    {
-        if (_refineActionId == action.Id)
-        {
-            CancelRefine();
-            return;
-        }
-
-        _refineActionId = action.Id;
-        _refineSummary = action.Summary ?? "";
-        _refinePayload = action.Payload ?? "";
-        _detailError = null;
-        StateHasChanged();
-    }
-
-    private void CancelRefine()
-    {
-        _refineActionId = null;
-        _refinePending = false;
-        StateHasChanged();
-    }
-
-    private async Task SaveRefineAsync(RequestActionDto action)
-    {
-        if (_refinePending || _busyId is not null || _api is null || _selected is null)
-            return;
-
-        _refinePending = true;
-        _detailError = null;
-        try
-        {
-            var (refined, error) = await _api.RefineRequestActionAsync(
-                _selected.TaskType, _selected.Id, action.Id,
-                new RequestActionRefineDto(
-                    Summary: _refineSummary.Trim(),
-                    Payload: _refinePayload),
-                _disposeCts.Token);
-
-            if (error is not null)
-            {
-                _detailError = error;
-            }
-            else if (refined)
-            {
-                CancelRefine();
-                await ReloadAsync();
-                await RefreshDetailAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // circuit shutting down
-        }
-        catch (Exception)
-        {
-            _detailError = Strings.Get("request.opFailed");
-        }
-        finally
-        {
-            _refinePending = false;
-            StateHasChanged();
-        }
-    }
-
-    // -- render helpers ------------------------------------------------------------------
-
-    /// <summary>One list row: stage badge (01/02/03/✗) + subject + task-type badge +
-    /// status chip + the proposed-action summary strip + time. Row selection is the
-    /// COMPOSITE key (taskType, id) — ids are per-type-per-day sequences (§6.7).</summary>
-    private RenderFragment RequestRow(RequestDto request) => @<div class="request-row @(request.Id == _selectedId
-             && request.TaskType == _selectedTaskType ? "active" : "")"
-         role="button" tabindex="0"
-         @onclick="() => OpenDetailAsync(request)">
-        <span class="request-stage-badge @StageTone(request.Status)"
-              title="@StageTooltip(request.Status)"
-              aria-label="@StageTooltip(request.Status)">@StageGlyph(request.Status)</span>
-        <span class="request-row-main">
-            <span class="request-row-title">@(string.IsNullOrWhiteSpace(request.Subject) ? request.Id : request.Subject)</span>
-            <span class="request-row-meta">
-                <span class="worklog-badge activity">@request.TaskType</span>
-                <span class="request-status-chip @request.Status">@StatusLabel(request.Status)</span>
-                @if (request.Actions.Count > 0)
-                {
-                    <span class="request-row-actions">@ActionSummary(request)</span>
-                }
-            </span>
-        </span>
-        <span class="request-time" title="@Strings.Get("request.created")">@FormatInstant(request.CreatedAt)</span>
-        <svg class="worklog-entry-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-            <path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-    </div>;
-
-    /// <summary>One action-NN.md tab: skill badge + status chip + summary, payload
-    /// preview, subset checkbox (drives the request-level "approve selected"), the
-    /// PER-ACTION approve (subset {this action} — the siblings flip to rejected, the
-    /// request-level hint says so), the Refine form (proposed only — decided files are
-    /// frozen server-side), timestamps and the executor Result.</summary>
-    private RenderFragment ActionTab(RequestActionDto action) => @<div class="request-action @action.Status">
-        <div class="request-action-head">
-            @if (action.Status == "proposed")
-            {
-                <input type="checkbox" class="request-action-check"
-                       aria-label="@SkillLabels.ForSkill(action.Skill)"
-                       checked="@_checkedActions.Contains(action.Id)"
-                       @onchange="() => ToggleActionCheck(action.Id)" />
-            }
-            <span class="worklog-badge activity">@SkillLabels.ForSkill(action.Skill)</span>
-            <span class="request-action-status @action.Status">@ActionStatusLabel(action.Status)</span>
-            @if (action.Status == "proposed" && _selected?.Status == "proposed")
-            {
-                // M1: two-step confirm — the first click arms it and names the
-                // destructive consequence (the OTHER proposed actions flip to
-                // rejected in the same transition); the second click executes.
-                var armed = _confirmApproveActionId == action.Id;
-                var otherProposed = _selected.Actions.Count(a => a.Status == "proposed") - 1;
-                <button type="button" class="worklog-btn primary request-action-approve @(armed ? "confirm" : "")"
-                        disabled="@(_busyId is not null)"
-                        @onclick="() => ApproveOneActionAsync(action)">
-                    @(armed
-                        ? ApproveActionConfirmLabel(otherProposed)
-                        : "✓ " + Strings.Get("request.approveAction"))
-                </button>
+                <span class="todo-op-error">@Strings.Get("todo.systemAudioFailed")</span>
             }
         </div>
-        @if (!string.IsNullOrWhiteSpace(action.Summary))
-        {
-            <div class="request-action-summary">@action.Summary</div>
-        }
-        @if (!string.IsNullOrWhiteSpace(action.Payload))
-        {
-            <details class="request-action-payload">
-                <summary>@Strings.Get("request.payload")</summary>
-                <pre>@action.Payload</pre>
-            </details>
-        }
-        @if (action.Status == "proposed")
-        {
-            <button type="button" class="worklog-btn request-refine"
-                    @onclick="() => BeginRefine(action)">
-                ✎ @Strings.Get("request.refine")
-            </button>
-            @if (_refineActionId == action.Id)
+
+        <div class="todo-actions">
+            @if (_quickAddError is not null)
             {
-                <div class="request-refine-form">
-                    <label class="worklog-field">
-                        <span>@Strings.Get("request.fieldSummary")</span>
-                        <input class="worklog-input" maxlength="2048" value="@_refineSummary"
-                               @oninput='e => _refineSummary = e.Value?.ToString() ?? ""' />
-                    </label>
-                    <label class="worklog-field">
-                        <span>@Strings.Get("request.fieldPayload")</span>
-                        <textarea class="worklog-textarea" rows="6" value="@_refinePayload"
-                                  @oninput='e => _refinePayload = e.Value?.ToString() ?? ""'></textarea>
-                    </label>
-                    <div class="request-refine-actions">
-                        <button type="button" class="worklog-btn primary" disabled="@_refinePending"
-                                @onclick="() => SaveRefineAsync(action)">
-                            @Strings.Get("request.save")
-                        </button>
-                        <button type="button" class="worklog-btn" @onclick="CancelRefine">
-                            @Strings.Get("request.cancel")
-                        </button>
-                    </div>
-                </div>
+                <span class="todo-op-error">@_quickAddError</span>
             }
-        }
-        @if (!string.IsNullOrWhiteSpace(action.ApprovedAt))
-        {
-            <div class="request-action-timestamp">
-                @Strings.Get("request.approvedAt"): @FormatInstant(action.ApprovedAt)
-            </div>
-        }
-        @if (!string.IsNullOrWhiteSpace(action.ExecutedAt))
-        {
-            <div class="request-action-timestamp">
-                @Strings.Get("request.executedAt"): @FormatInstant(action.ExecutedAt)
-            </div>
-        }
-        @if (!string.IsNullOrWhiteSpace(action.Result))
-        {
-            <div class="request-action-result @(action.Status == "failed" ? "bad" : "ok")">
-                @(action.Status == "failed" ? "✗" : "✓") @action.Result
-            </div>
-        }
+            <input class="worklog-input todo-quickadd" type="text" maxlength="2048"
+                   placeholder="@Strings.Get("todo.quickAddPlaceholder")"
+                   value="@_quickAddTitle"
+                   @ref="_quickAddRef"
+                   @oninput='e => _quickAddTitle = e.Value?.ToString() ?? ""'
+                   @onkeydown="OnQuickAddKeyDown" />
+            <button type="button" class="worklog-btn primary" disabled="@_quickAddPending"
+                    @onclick="QuickAddAsync">＋ @Strings.Get("todo.quickAdd")</button>
+        </div>
     </div>;
-
-    /// <summary>One log.jsonl event (append-only trail — actor + dotted event name +
-    /// the action ids / result / detail the event carries).</summary>
-    private RenderFragment LogRow(RequestLogEventDto entry) => @<div class="request-log-event">
-        <span class="request-log-at">@FormatInstant(entry.At)</span>
-        <span class="request-log-actor">@entry.Actor</span>
-        <span class="request-log-name">@entry.Event</span>
-        @if (entry.Actions is { Count: > 0 })
-        {
-            <span class="request-log-actions" title="@string.Join(", ", entry.Actions)">
-                @string.Format(CultureInfo.InvariantCulture, Strings.Get("request.logActions"), string.Join(", ", entry.Actions))
-            </span>
-        }
-        @if (!string.IsNullOrWhiteSpace(entry.Action))
-        {
-            <span class="request-log-action">@entry.Action</span>
-        }
-        @if (!string.IsNullOrWhiteSpace(entry.Result))
-        {
-            <span class="request-log-result">@entry.Result</span>
-        }
-        @if (!string.IsNullOrWhiteSpace(entry.Detail))
-        {
-            <span class="request-log-detail">@entry.Detail</span>
-        }
-    </div>;
-
-    // -- label + formatting helpers ----------------------------------------------------------
-
-    /// <summary>Request wire status → localized label (§6.10 vocabulary).</summary>
-    private static string StatusLabel(string status) => status switch
-    {
-        "requested" => Strings.Get("request.statusRequested"),
-        "proposed" => Strings.Get("request.statusProposed"),
-        "approved" => Strings.Get("request.statusApproved"),
-        "completed" => Strings.Get("request.statusCompleted"),
-        "failed" => Strings.Get("request.statusFailed"),
-        "rejected" => Strings.Get("request.statusRejected"),
-        _ => status, // unknown wire value — show it verbatim rather than blank
-    };
-
-    /// <summary>Action status chip label — shares the request vocabulary except
-    /// `executed` (actions have no `requested`/`completed` state).</summary>
-    private static string ActionStatusLabel(string status) => status switch
-    {
-        "proposed" => Strings.Get("request.statusProposed"),
-        "approved" => Strings.Get("request.statusApproved"),
-        "executed" => Strings.Get("request.actionExecuted"),
-        "failed" => Strings.Get("request.statusFailed"),
-        "rejected" => Strings.Get("request.statusRejected"),
-        _ => status,
-    };
-
-    /// <summary>Two-step confirm label of the per-action approve (M1): names the
-    /// destructive consequence — the OTHER proposed actions flip to rejected in the
-    /// same transition (the subset endpoint's semantics, §6.10). The zero case is the
-    /// dominant ToDo shape (quick-add attaches exactly one proposal) and must not read
-    /// "rejects the other 0" (re-review MINOR-1).</summary>
-    private static string ApproveActionConfirmLabel(int otherProposed) => otherProposed switch
-    {
-        0 => Strings.Get("request.approveActionConfirmNone"),
-        1 => Strings.Get("request.approveActionConfirmOne"),
-        _ => string.Format(CultureInfo.InvariantCulture,
-            Strings.Get("request.approveActionConfirmMany"), otherProposed),
-    };
-
-    /// <summary>The §6.10 folder stage a status maps to: 01 queue (requested),
-    /// 02 review (proposed), 03 executing (approved), terminal (completed/rejected);
-    /// failed keeps its review-stage position (it waits for the manual retry).</summary>
-    private static string StageOf(string status) => status switch
-    {
-        "requested" => "queue",
-        "proposed" => "review",
-        "approved" => "executing",
-        "failed" => "review",
-        "completed" or "rejected" => "terminal",
-        _ => "queue",
-    };
-
-    /// <summary>Stage badge glyph: the §6.10 folder number the status maps to.
-    /// Terminal splits by outcome (ui-review SHOULD-1): completed renders a neutral ✓
-    /// (archive/done), rejected keeps the red ✗ — a red ✗ beside the green "Completed"
-    /// chip read the same row as both "done" and "failed".</summary>
-    private static string StageGlyph(string status) => status switch
-    {
-        "completed" => "✓",
-        _ => StageOf(status) switch
-        {
-            "queue" => "01",
-            "review" => "02",
-            "executing" => "03",
-            "terminal" => "✗",
-            _ => "•",
-        },
-    };
-
-    /// <summary>CSS tone class of the stage badge, mirroring the glyph split:
-    /// completed → the neutral archive "done" tone, rejected → the danger-red
-    /// "terminal" tone (ui-review SHOULD-1).</summary>
-    private static string StageTone(string status) => status switch
-    {
-        "completed" => "done",
-        _ => StageOf(status),
-    };
-
-    private static string StageTooltip(string status) =>
-        $"{StageOf(status) switch { "queue" => Strings.Get("request.stageQueue"), "review" => Strings.Get("request.stageReview"), "executing" => Strings.Get("request.stageExecuting"), "terminal" => Strings.Get("request.stageTerminal"), _ => Strings.Get("request.stageAll") }} · {StatusLabel(status)}";
-
-    /// <summary>The action summary line of a list row: "skill · skill · …" of the
-    /// PROPOSED actions (decided ones are the audit trail, not the preview). With no
-    /// proposed action a LABELLED count renders instead of a bare "N×" glyph.</summary>
-    private string ActionSummary(RequestDto request)
-    {
-        var proposed = request.Actions
-            .Where(a => a.Status == "proposed")
-            .Select(a => SkillLabels.ForSkill(a.Skill));
-        var names = string.Join(" · ", proposed);
-        if (names.Length > 0)
-            return names;
-        return request.Actions.Count == 1
-            ? Strings.Get("request.actionsOne")
-            : string.Format(CultureInfo.InvariantCulture,
-                Strings.Get("request.actionsMany"), request.Actions.Count);
-    }
-
-    /// <summary>Reference display: strips the source-kind prefix when the kind badge
-    /// already states it, then snippets — the duplicated prefix just ate display
-    /// width. The title attribute keeps the full raw value.</summary>
-    private static string SourceRefDisplay(RequestDetailDto detail)
-    {
-        var reference = detail.SourceReference ?? string.Empty;
-        var kind = detail.SourceKind;
-        if (!string.IsNullOrWhiteSpace(kind) &&
-            reference.StartsWith(kind + ":", StringComparison.Ordinal))
-        {
-            reference = reference[(kind.Length + 1)..];
-        }
-        // A bare 32-hex externalId (manual intake, graph message ids, …) is display
-        // noise at full length — show the first 8 chars; the title tooltip (bound to
-        // the full SourceReference on the span) carries the complete value (NIT-4).
-        if (IsHexId(reference))
-        {
-            return reference[..8] + "…";
-        }
-        return Snippet(reference, 40);
-    }
-
-    /// <summary>True when <paramref name="value"/> is exactly a 32-character hex id.</summary>
-    private static bool IsHexId(string value) =>
-        value.Length == 32 && value.All(char.IsAsciiHexDigit);
-
-    /// <summary>Priority label: title-case of the wire value ("normal" → "Normal").</summary>
-    private static string PriorityLabel(string? priority) =>
-        string.IsNullOrEmpty(priority)
-            ? priority ?? string.Empty
-            : char.ToUpperInvariant(priority[0]) + priority[1..];
-
-    /// <summary>Formats an ISO-8601 wire timestamp; the raw value renders verbatim
-    /// when it does not parse.</summary>
-    private static string FormatInstant(string? instant) =>
-        DateTimeOffset.TryParse(instant, CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
-            ? value.ToLocalTime().ToString("d MMM yyyy, HH:mm", CultureInfo.CurrentCulture)
-            : instant ?? "";
-
-    private static DateTimeOffset ParseInstant(string? instant) =>
-        DateTimeOffset.TryParse(instant, CultureInfo.InvariantCulture, DateTimeStyles.None, out var value)
-            ? value
-            : DateTimeOffset.MinValue;
-
-    private static string Snippet(string text, int max)
-    {
-        var trimmed = text.Replace('\n', ' ').Trim();
-        return trimmed.Length <= max ? trimmed : trimmed[..(max - 1)] + "…";
-    }
-
-    // -- disposal ----------------------------------------------------------------------------------
-
-    public async ValueTask DisposeAsync()
-    {
-        _disposeCts.Cancel();
-        _disposeCts.Dispose();
-        _api?.Dispose();
-        await Task.CompletedTask;
-    }
 }

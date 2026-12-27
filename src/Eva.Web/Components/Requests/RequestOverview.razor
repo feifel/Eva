@@ -1,0 +1,282 @@
+@* Wave 12 (§5.5 Tab 1, plan Phase 2) — the OVERVIEW tab of a task type: the
+   All / Pending (default) / Done filter (server-side via GET /api/requests/page),
+   the optional saved-view chips (Jira/GitLab, client-side), the optional ToDo
+   toolbar slot, the scrollable row list (single-click selects, double-click opens
+   a detail tab) and the 100-record pagination.
+
+   THIN CLIENT: rows, counts and totals come from the backend API; the only local
+   computation is the pagination arithmetic + the client-side chip/ToDo filters
+   (the panel applies them and passes the visible rows in). *@
+
+@using System.Globalization
+
+<div class="request-overview">
+
+    @* -- filter bar: All / Pending / Done (§5.5 Wave 12 — server-side semantics) *@
+    <div class="worklog-toolbar request-overview-filters">
+        <div class="todo-filters">
+            <div class="worklog-group-toggle" role="group"
+                 aria-label="@Strings.Get("request.stateFilter")">
+                @foreach (var state in new[] { "all", "pending", "done" })
+                {
+                    <button type="button" class="request-filter @(StatusFilter == state ? "active" : "")"
+                            data-filter="@state"
+                            @onclick='() => SetStatusAsync(state)'>@StatusLabel(state)</button>
+                }
+            </div>
+        </div>
+
+        <div class="todo-actions">
+            @if (Page is not null)
+            {
+                @* "X of Y requests" — X = the rows on this page (after the
+                   client-side filters), Y = the FULL filtered set (the page's
+                   TotalCount counts filter-before-paginate). *@
+                <span class="request-count" aria-live="polite">
+                    @string.Format(CultureInfo.InvariantCulture, Strings.Get("request.count"),
+                        Rows.Count, Page.TotalCount)
+                </span>
+            }
+        </div>
+    </div>
+
+    @* -- saved-view chips (Wave 7b, kept by Wave 12) — client-side filters over
+       RequestDto.View; the panel owns the armed chip + the match logic. *@
+    @if (ViewChips is { Length: > 0 })
+    {
+        <div class="request-view-chips">
+            @foreach (var (key, labelKey) in ViewChips)
+            {
+                var active = key == ActiveViewKey;
+                <button type="button"
+                        class="request-view-chip @(active ? "active" : "")"
+                        aria-pressed="@(active ? "true" : "false")"
+                        title="@Strings.Get("request.viewChipHint")"
+                        @onclick="() => ToggleViewAsync(key)">
+                    ▸ @Strings.Get(labelKey)
+                </button>
+            }
+        </div>
+    }
+
+    @* -- task-type toolbar slot (ToDo: quick-add + source/project/search + the
+       §5.4 audio chips) — rendered by the owner panel. *@
+    @if (Toolbar is not null)
+    {
+        @Toolbar
+    }
+
+    @* -- the scrollable row list ----------------------------------------------- *@
+    <div class="request-overview-list">
+        @if (LoadFailed)
+        {
+            <div class="worklog-error-block">
+                <p>@Strings.Get("chat.offline")</p>
+                <button type="button" @onclick="ReloadAsync">@Strings.Get("request.retry")</button>
+            </div>
+        }
+        else if (Loading && Rows.Count == 0)
+        {
+            <p class="worklog-empty">@Strings.Get("request.loading")</p>
+        }
+        else if (Rows.Count == 0)
+        {
+            <p class="worklog-empty">@Strings.Get("request.emptyFiltered")</p>
+        }
+        else
+        {
+            @foreach (var request in Rows)
+            {
+                @Row(request)
+            }
+
+            @* -- pagination footer (100 records per page, §5.5 Wave 12) ------- *@
+            @if (Page is not null && TotalPages > 1)
+            {
+                <div class="request-pagination">
+                    <button type="button" class="worklog-btn request-page-prev" disabled="@(Page.Page <= 1)"
+                            @onclick="() => GoToPageAsync(Page.Page - 1)">
+                        ‹ @Strings.Get("request.pagePrev")
+                    </button>
+                    <span class="request-page-info" aria-live="polite">
+                        @string.Format(CultureInfo.InvariantCulture, Strings.Get("request.pageInfo"),
+                            FirstItemOnPage, LastItemOnPage, Page.TotalCount)
+                    </span>
+                    <button type="button" class="worklog-btn request-page-next" disabled="@(Page.Page >= TotalPages)"
+                            @onclick="() => GoToPageAsync(Page.Page + 1)">
+                        @Strings.Get("request.pageNext") ›
+                    </button>
+                </div>
+            }
+        }
+    </div>
+</div>
+
+@code
+{
+    /// <summary>The rows of the current page AFTER the owner's client-side filters
+    /// (saved-view chips / ToDo source-project-search) — newest first.</summary>
+    [Parameter]
+    public IReadOnlyList<RequestDto> Rows { get; set; } = [];
+
+    [Parameter]
+    public RequestPageDto? Page { get; set; }
+
+    [Parameter]
+    public bool Loading { get; set; }
+
+    [Parameter]
+    public bool LoadFailed { get; set; }
+
+    /// <summary>The active All / Pending / Done filter (§5.5 Wave 12).</summary>
+    [Parameter]
+    public string StatusFilter { get; set; } = "pending";
+
+    [Parameter]
+    public EventCallback<string> StatusFilterChanged { get; set; }
+
+    /// <summary>The saved-view chip strip of this task type (null = no views).</summary>
+    [Parameter]
+    public (string Key, string LabelKey)[]? ViewChips { get; set; }
+
+    /// <summary>The armed view-chip key (null = none).</summary>
+    [Parameter]
+    public string? ActiveViewKey { get; set; }
+
+    [Parameter]
+    public EventCallback<string> ViewToggled { get; set; }
+
+    /// <summary>The task-type toolbar (ToDo only) — rendered between the chips and
+    /// the list.</summary>
+    [Parameter]
+    public RenderFragment? Toolbar { get; set; }
+
+    /// <summary>The composite key (taskType|id) of the selected row, if any.</summary>
+    [Parameter]
+    public string? SelectedKey { get; set; }
+
+    [Parameter]
+    public EventCallback<RequestDto> RowClicked { get; set; }
+
+    /// <summary>Double-click (or Enter) — opens the row's detail tab.</summary>
+    [Parameter]
+    public EventCallback<RequestDto> RowOpened { get; set; }
+
+    [Parameter]
+    public EventCallback Reload { get; set; }
+
+    [Parameter]
+    public EventCallback<int> GoToPage { get; set; }
+
+    private int TotalPages => Page is null || Page.TotalCount == 0
+        ? 1
+        : (int)Math.Ceiling(Page.TotalCount / (double)Math.Max(1, Page.PageSize));
+
+    private int FirstItemOnPage => Page is null
+        ? 0
+        : (Page.Page - 1) * Page.PageSize + 1;
+
+    private int LastItemOnPage => Page is null
+        ? 0
+        : Math.Min(Page.TotalCount, Page.Page * Page.PageSize);
+
+    private static string StatusLabel(string state) => state switch
+    {
+        "pending" => Strings.Get("request.filterPending"),
+        "done" => Strings.Get("request.filterDone"),
+        _ => Strings.Get("request.filterAll"),
+    };
+
+    private Task SetStatusAsync(string state) =>
+        StatusFilterChanged.HasDelegate ? StatusFilterChanged.InvokeAsync(state) : Task.CompletedTask;
+
+    private Task ToggleViewAsync(string key) =>
+        ViewToggled.HasDelegate ? ViewToggled.InvokeAsync(key) : Task.CompletedTask;
+
+    private Task ReloadAsync() =>
+        Reload.HasDelegate ? Reload.InvokeAsync() : Task.CompletedTask;
+
+    private Task GoToPageAsync(int page) =>
+        GoToPage.HasDelegate ? GoToPage.InvokeAsync(page) : Task.CompletedTask;
+
+    private Task RowClickAsync(RequestDto request) =>
+        RowClicked.HasDelegate ? RowClicked.InvokeAsync(request) : Task.CompletedTask;
+
+    private Task RowOpenAsync(RequestDto request) =>
+        RowOpened.HasDelegate ? RowOpened.InvokeAsync(request) : Task.CompletedTask;
+
+    /// <summary>One overview row: stage badge (01/02/03/✓/✗) + subject + status
+    /// chip + the proposed-action summary strip + the ToDo badges (due/project/done)
+    /// + time. Single-click selects, double-click opens a detail tab (§5.5 Wave
+    /// 12); Enter opens for keyboard users. The composite (taskType, id) key
+    /// drives the active highlight — ids are per-type-per-day sequences (§6.7).</summary>
+    private RenderFragment Row(RequestDto request)
+    {
+        var key = request.TaskType + "|" + request.Id;
+        var done = request.TaskType == "ToDo" && request.TodoDone == true;
+
+        return @<div class="request-row @(key == SelectedKey ? "active" : "") @(done ? "done" : "")"
+             role="button" tabindex="0"
+             title="@Strings.Get("request.rowOpenHint")"
+             @onclick="() => RowClickAsync(request)"
+             @ondblclick="() => RowOpenAsync(request)"
+             @onkeydown="@(e => OnRowKeyDownAsync(e, request))">
+            <span class="request-stage-badge @RequestViewFormat.StageTone(request.Status)"
+                  title="@RequestViewFormat.StageTooltip(request.Status)"
+                  aria-label="@RequestViewFormat.StageTooltip(request.Status)">@RequestViewFormat.StageGlyph(request.Status)</span>
+            <span class="request-row-main">
+                <span class="request-row-title">@(string.IsNullOrWhiteSpace(request.Subject) ? request.Id : request.Subject)</span>
+                <span class="request-row-meta">
+                    <span class="request-status-chip @request.Status">@RequestViewFormat.StatusLabel(request.Status)</span>
+                    @if (request.Actions.Count > 0)
+                    {
+                        <span class="request-row-actions">@ActionSummary(request)</span>
+                    }
+                    @if (request.TaskType == "ToDo")
+                    {
+                        @ToDoBadges(request, done)
+                    }
+                </span>
+            </span>
+            @if (done)
+            {
+                <span class="todo-row-glyph done" title="@Strings.Get("todo.statusDone")" aria-hidden="true">✓</span>
+            }
+            <span class="request-time" title="@Strings.Get("request.created")">@RequestViewFormat.FormatInstant(request.CreatedAt)</span>
+            <svg class="worklog-entry-chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                <path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+        </div>;
+    }
+
+    private RenderFragment ToDoBadges(RequestDto request, bool done) => @<text>
+        @if (!string.IsNullOrEmpty(request.TodoProject))
+        {
+            <span class="worklog-badge project">@request.TodoProject</span>
+        }
+        @if (RequestViewFormat.FormatDue(request.TodoDue) is { } due)
+        {
+            <span class="todo-badge due @(RequestViewFormat.IsOverdue(request.TodoDue, done) ? "overdue" : "")">📅 @due</span>
+        }
+    </text>;
+
+    private Task OnRowKeyDownAsync(KeyboardEventArgs e, RequestDto request) =>
+        e.Key is "Enter" or " " ? RowOpenAsync(request) : Task.CompletedTask;
+
+    /// <summary>The action summary line of a list row: "skill · skill · …" of the
+    /// PROPOSED actions (decided ones are the audit trail, not the preview). With no
+    /// proposed action a LABELLED count renders instead of a bare "N×" glyph.</summary>
+    private string ActionSummary(RequestDto request)
+    {
+        var proposed = request.Actions
+            .Where(a => a.Status == "proposed")
+            .Select(a => SkillLabels.ForSkill(a.Skill));
+        var names = string.Join(" · ", proposed);
+        if (names.Length > 0)
+            return names;
+        return request.Actions.Count == 1
+            ? Strings.Get("request.actionsOne")
+            : string.Format(CultureInfo.InvariantCulture,
+                Strings.Get("request.actionsMany"), request.Actions.Count);
+    }
+}

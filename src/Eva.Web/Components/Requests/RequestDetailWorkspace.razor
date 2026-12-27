@@ -1,0 +1,821 @@
+@* Wave 12 (§5.5 Tab 1 / plan Phase 4+9) — the shared DETAIL workspace of one
+   request: the header (subject, type, status, priority, created/updated, source
+   kind/reference, participants + the ToDo extension badges) followed by EXACTLY
+   FIVE tabs — Metadata · Request · Proposal · Actions · Logs. The per-action file
+   tabs are gone; attachments render inside the Request tab; the request-level
+   approve (selected subset) / reject (two-step) / retry (failed) controls live in
+   the Actions tab; the ToDo extension edit form lives in the Request tab (the
+   /api/todos facade is the ToDo edit contract — Wave 12 Phase 9).
+
+   The component is stateless apart from the add-action form — the open detail's
+   state (detail, drafts, busy/error) rides the shared <see cref="RequestDetailTab"/>
+   so the owner panel can refresh it from SSE. *@
+
+@using System.Globalization
+
+@if (Tab.Loading)
+{
+    <div class="todo-detail-empty">
+        <span class="todo-detail-empty-icon" aria-hidden="true">🗂</span>
+        <p class="worklog-detail-hint">@Strings.Get("request.loading")</p>
+    </div>
+}
+else if (Tab.Missing || Tab.Detail is null)
+{
+    <div class="todo-detail-empty">
+        <span class="todo-detail-empty-icon" aria-hidden="true">🗂</span>
+        <p class="worklog-detail-hint">@Strings.Get("request.notFound")</p>
+    </div>
+}
+else
+{
+    var detail = Tab.Detail;
+
+    <div class="request-detail">
+
+        @* -- header (plan Phase 4) ------------------------------------------------ *@
+        <div class="request-detail-head">
+            <div class="request-detail-title-row">
+                <span class="request-detail-title">@(string.IsNullOrWhiteSpace(detail.Subject) ? detail.Id : detail.Subject)</span>
+                <span class="request-status-chip @detail.Status">@RequestViewFormat.StatusLabel(detail.Status)</span>
+                <span class="worklog-badge activity">@detail.TaskType</span>
+            </div>
+
+            <dl class="worklog-detail-meta">
+                <div><dt>@Strings.Get("request.created")</dt><dd>@RequestViewFormat.FormatInstant(detail.CreatedAt)</dd></div>
+                @if (!string.IsNullOrWhiteSpace(detail.UpdatedAt))
+                {
+                    <div><dt>@Strings.Get("todo.updated")</dt><dd>@RequestViewFormat.FormatInstant(detail.UpdatedAt)</dd></div>
+                }
+                @if (!string.IsNullOrWhiteSpace(detail.Priority))
+                {
+                    <div><dt>@Strings.Get("request.priority")</dt><dd>@RequestViewFormat.PriorityLabel(detail.Priority)</dd></div>
+                }
+                <div><dt>@Strings.Get("request.source")</dt>
+                    <dd class="request-source">
+                        <span class="worklog-badge">@detail.SourceKind</span>
+                        @if (!string.IsNullOrWhiteSpace(detail.SourceReference))
+                        {
+                            <span class="request-source-ref" title="@detail.SourceReference">@RequestViewFormat.SourceRefDisplay(detail.SourceKind, detail.SourceReference)</span>
+                        }
+                    </dd></div>
+                @if (detail.Participants.Count > 0)
+                {
+                    <div><dt>@Strings.Get("request.participants")</dt>
+                        <dd>@string.Join(", ", detail.Participants)</dd></div>
+                }
+                @if (detail.Todo is { } todo)
+                {
+                    @* -- the ToDo extension (plan Phase 9): due/project/attachment
+                       metadata — the EDIT form lives in the Request tab. *@
+                    @if (RequestViewFormat.FormatDue(todo.Due) is { } due)
+                    {
+                        <div><dt>@Strings.Get("todo.due")</dt>
+                            <dd><span class="todo-badge due @(RequestViewFormat.IsOverdue(todo.Due, todo.Done == true) ? "overdue" : "")">📅 @due</span></dd></div>
+                    }
+                    @if (!string.IsNullOrEmpty(todo.Project))
+                    {
+                        <div><dt>@Strings.Get("todo.project")</dt>
+                            <dd><span class="worklog-badge project">@todo.Project</span></dd></div>
+                    }
+                    @if (!string.IsNullOrEmpty(todo.AttachmentName) || !string.IsNullOrEmpty(todo.AttachmentKind))
+                    {
+                        @* §6.1: METADATA ONLY — kind/name/size, never bytes. *@
+                        <div><dt>@Strings.Get("todo.attachment")</dt>
+                            <dd>📎 @(string.IsNullOrWhiteSpace(todo.AttachmentName) ? todo.AttachmentKind ?? Strings.Get("todo.attachmentKindImage") : todo.AttachmentName)</dd></div>
+                    }
+                }
+            </dl>
+        </div>
+
+        @* -- the five detail tabs (exactly, in §5.5 order) ------------------------ *@
+        <div class="request-detail-tabs" role="tablist" aria-label="@Strings.Get("request.detailSections")">
+            @foreach (var tab in DetailTabs)
+            {
+                var fileId = tab.Id;
+                <button type="button" role="tab"
+                        class="request-detail-tab @(fileId == Tab.DetailFile ? "active" : "")"
+                        aria-selected="@(fileId == Tab.DetailFile ? "true" : "false")"
+                        @onclick="() => SetDetailFile(fileId)">@Strings.Get(tab.LabelKey)</button>
+            }
+        </div>
+
+        <div class="request-detail-pane">
+            @switch (Tab.DetailFile)
+            {
+                case "metadata":
+                    @if (string.IsNullOrWhiteSpace(detail.MetadataJson))
+                    {
+                        <p class="worklog-detail-hint">@Strings.Get("request.metadataEmpty")</p>
+                    }
+                    else
+                    {
+                        <pre class="request-body">@detail.MetadataJson</pre>
+                    }
+                    break;
+
+                case "request":
+                    @if (string.IsNullOrWhiteSpace(detail.Body))
+                    {
+                        <p class="worklog-detail-hint">@Strings.Get("request.bodyEmpty")</p>
+                    }
+                    else
+                    {
+                        @* Markdown rendering (user decision 2026-12-26) —
+                           sanitized HTML via the shared MarkdownRenderer. *@
+                        <div class="request-body markdown-body">@((MarkupString)MarkdownRenderer.ToHtml(detail.Body))</div>
+                    }
+
+                    @* -- attachments (plan Phase 8) ---------------------------- *@
+                    <RequestAttachments TaskType="@detail.TaskType" RequestId="@detail.Id"
+                                        Attachments="detail.Attachments" />
+
+                    @* -- the ToDo extension edit form (plan Phase 9) ------------ *@
+                    @if (detail.Todo is not null)
+                    {
+                        @TodoEditForm()
+                    }
+                    break;
+
+                case "proposal":
+                    @if (string.IsNullOrWhiteSpace(detail.ProposalMarkdown))
+                    {
+                        <p class="worklog-detail-hint">@Strings.Get("request.proposalEmpty")</p>
+                    }
+                    else
+                    {
+                        @* Immutable original AI proposal (plan Phase 5A) — the
+                           machine-readable action block renders as a fenced YAML
+                           code block; review edits never rewrite this file. *@
+                        <div class="request-body markdown-body">@((MarkupString)MarkdownRenderer.ToHtml(detail.ProposalMarkdown))</div>
+                    }
+                    break;
+
+                case "actions":
+                    @ActionsPane()
+                    break;
+
+                default: @* "logs" *@
+                    @if (detail.Log.Count == 0)
+                    {
+                        <p class="worklog-detail-hint">@Strings.Get("request.logEmpty")</p>
+                    }
+                    @foreach (var entry in detail.Log)
+                    {
+                        @LogRow(entry)
+                    }
+                    break;
+            }
+        </div>
+
+        @if (Tab.Error is not null)
+        {
+            <p class="worklog-save-error">@Tab.Error</p>
+        }
+    </div>
+}
+
+@code
+{
+    /// <summary>The open detail tab — shared state (detail, drafts, busy/error).</summary>
+    [Parameter]
+    public required RequestDetailTab Tab { get; set; }
+
+    /// <summary>Value parameter mirroring <see cref="RequestDetailTab.DetailVersion"/>:
+    /// the owner passes the SAME tab instance every render, so reference equality
+    /// alone would skip this component's re-render when the owner swaps
+    /// <c>Tab.Detail</c> — the counter forces it (see the property docs).</summary>
+    [Parameter]
+    public int DetailVersion { get; set; }
+
+    [Parameter]
+    public required EvaApiClient Api { get; set; }
+
+    [Parameter]
+    public required CancellationToken Ct { get; set; }
+
+    /// <summary>The applicable skill definitions of the task type (the add form's
+    /// dropdown source).</summary>
+    [Parameter]
+    public IReadOnlyList<SkillDefinitionDto> Skills { get; set; } = [];
+
+    /// <summary>Fires after a successful mutation — the owner reloads counts, the
+    /// overview and this tab's detail.</summary>
+    [Parameter]
+    public EventCallback OnMutated { get; set; }
+
+    /// <summary>Fires when the ToDo delete succeeded — the owner closes the tab
+    /// (the todo left the surface for good).</summary>
+    [Parameter]
+    public EventCallback OnTodoDeleted { get; set; }
+
+    private static readonly (string Id, string LabelKey)[] DetailTabs =
+    [
+        ("metadata", "request.tabMetadata"),
+        ("request", "request.tabRequest"),
+        ("proposal", "request.tabProposal"),
+        ("actions", "request.tabActions"),
+        ("logs", "request.tabLogs"),
+    ];
+
+    private IReadOnlyList<string> SelectedProposedIds =>
+        Tab.Detail?.Actions
+            .Where(a => a.Status == "proposed" && a.Selected)
+            .Select(a => a.Id)
+            .ToList() ?? [];
+
+    protected override void OnParametersSet()
+    {
+        // The ToDo edit drafts load lazily the first time a ToDo detail renders
+        // (GET /api/todos/{id} — the facade is the ToDo read/edit contract).
+        if (Tab.Detail?.Todo is not null && Tab.TodoEdit is null)
+            _ = InitializeTodoEditAsync();
+    }
+
+    private void SetDetailFile(string fileId)
+    {
+        if (Tab.DetailFile == fileId)
+            return;
+
+        Tab.DetailFile = fileId;
+        StateHasChanged();
+    }
+
+    // -- request-level transitions (Actions tab) --------------------------------------
+
+    /// <summary>Approve the SELECTED proposed actions — unselected proposed actions
+    /// flip to rejected in the SAME transition (existing pipeline semantics, hinted
+    /// before the click). The executor moves the request to completed afterwards —
+    /// the UI never pretends approval is execution.</summary>
+    private async Task ApproveAsync()
+    {
+        if (Tab.Detail is null || Tab.Busy)
+            return;
+        if (Tab.Detail.Status != "proposed")
+            return;
+
+        var selected = SelectedProposedIds;
+        if (selected.Count == 0)
+            return; // the disabled button + hint keep this honest
+
+        Tab.Busy = true;
+        Tab.Error = null;
+        StateHasChanged();
+        try
+        {
+            var (approved, error) = await Api.ApproveRequestAsync(
+                Tab.TaskType, Tab.Id, selected, Ct);
+
+            if (error is not null)
+                Tab.Error = error;
+            else if (approved)
+                await MutatedAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            Tab.Error = Strings.Get("request.opFailed");
+        }
+        finally
+        {
+            Tab.Busy = false;
+            StateHasChanged();
+        }
+    }
+
+    /// <summary>Reject the whole request (pointer deleted, data kept) — destructive,
+    /// two-step confirm like the todo/wiki deletes.</summary>
+    private async Task RejectClickAsync()
+    {
+        if (Tab.Detail is null || Tab.Busy)
+            return;
+
+        if (!Tab.ConfirmReject)
+        {
+            Tab.ConfirmReject = true;
+            StateHasChanged();
+            return;
+        }
+
+        Tab.Busy = true;
+        Tab.Error = null;
+        StateHasChanged();
+        try
+        {
+            var (rejected, error) = await Api.RejectRequestAsync(Tab.TaskType, Tab.Id, Ct);
+
+            if (error is not null)
+                Tab.Error = error;
+            else if (rejected)
+            {
+                Tab.ConfirmReject = false;
+                await MutatedAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            Tab.Error = Strings.Get("request.opFailed");
+        }
+        finally
+        {
+            Tab.Busy = false;
+            StateHasChanged();
+        }
+    }
+
+    /// <summary>Manual retry of a FAILED request (failed → approved, one commit;
+    /// the executor loop picks it up).</summary>
+    private async Task RetryAsync()
+    {
+        if (Tab.Detail is null || Tab.Busy)
+            return;
+        if (Tab.Detail.Status != "failed")
+            return;
+
+        Tab.Busy = true;
+        Tab.Error = null;
+        StateHasChanged();
+        try
+        {
+            var (retried, error) = await Api.RetryRequestAsync(Tab.TaskType, Tab.Id, Ct);
+
+            if (error is not null)
+                Tab.Error = error;
+            else if (retried)
+                await MutatedAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            Tab.Error = Strings.Get("request.opFailed");
+        }
+        finally
+        {
+            Tab.Busy = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- add action (plan Phase 6A) -----------------------------------------------------
+
+    private bool _addOpen;
+    private string _addSkill = "";
+    private string _addSummary = "";
+    private string _addRawPayload = "";
+    private readonly Dictionary<string, string> _addFieldDrafts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _addFieldMarkdown = new(StringComparer.Ordinal);
+    private bool _addBusy;
+    private string? _addError;
+
+    private IReadOnlyList<SkillFieldDefinitionDto>? _addSchema =>
+        Skills.FirstOrDefault(s => s.Name == _addSkill)?.Fields;
+
+    private void ToggleAddForm()
+    {
+        _addOpen = !_addOpen;
+        if (_addOpen && _addSkill.Length == 0 && Skills.Count > 0)
+        {
+            _addSkill = Skills[0].Name;
+            PrefillAddFieldDrafts(); // first open: schema DEFAULTS, not empty fields (review M1)
+        }
+        _addError = null;
+        StateHasChanged();
+    }
+
+    /// <summary>(Re)builds the add form's field drafts from the CURRENT skill's
+    /// schema defaults — shared by the first form open and the skill dropdown, so
+    /// both render the schema defaults instead of empty fields.</summary>
+    private void PrefillAddFieldDrafts()
+    {
+        _addFieldDrafts.Clear();
+        _addFieldMarkdown.Clear();
+        var schema = _addSchema;
+        if (schema is { Count: > 0 })
+        {
+            foreach (var field in schema)
+                _addFieldDrafts[field.Key] = field.Default ?? "";
+        }
+    }
+
+    private void OnAddSkillChanged(ChangeEventArgs e)
+    {
+        _addSkill = e.Value?.ToString() ?? "";
+        PrefillAddFieldDrafts();
+        _addError = null;
+        StateHasChanged();
+    }
+
+    private async Task AddActionAsync()
+    {
+        if (_addBusy || _addSkill.Length == 0 || Tab.Detail is null)
+            return;
+
+        _addBusy = true;
+        _addError = null;
+        StateHasChanged();
+        try
+        {
+            RequestActionCreateDto dto;
+            if (_addSchema is { Count: > 0 })
+            {
+                // Typed mode — EMPTY optional non-text fields are skipped entirely
+                // (absent = no value — review M1), exactly like the card Save path.
+                var fields = ActionCardSync.BuildFields(_addSchema, _addFieldDrafts);
+
+                dto = new RequestActionCreateDto(
+                    Skill: _addSkill,
+                    Summary: string.IsNullOrWhiteSpace(_addSummary) ? null : _addSummary.Trim(),
+                    Payload: null,
+                    Fields: fields);
+            }
+            else
+            {
+                dto = new RequestActionCreateDto(
+                    Skill: _addSkill,
+                    Summary: string.IsNullOrWhiteSpace(_addSummary) ? null : _addSummary.Trim(),
+                    Payload: string.IsNullOrWhiteSpace(_addRawPayload) ? null : _addRawPayload,
+                    Fields: null);
+            }
+
+            var (action, error) = await Api.CreateRequestActionAsync(Tab.TaskType, Tab.Id, dto, Ct);
+
+            if (error is not null)
+            {
+                _addError = error;
+            }
+            else if (action is not null)
+            {
+                _addOpen = false;
+                _addSkill = "";
+                _addSummary = "";
+                _addRawPayload = "";
+                _addFieldDrafts.Clear();
+                _addFieldMarkdown.Clear();
+                await MutatedAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            _addError = Strings.Get("request.opFailed");
+        }
+        finally
+        {
+            _addBusy = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- ToDo extension edit (plan Phase 9 — the /api/todos facade) ----------------------
+
+    private async Task InitializeTodoEditAsync()
+    {
+        if (Tab.TodoEdit is not null || Tab.Detail is null)
+            return;
+
+        var state = new TodoEditState();
+        Tab.TodoEdit = state; // claim it — a second render must not double-fetch
+
+        var todo = await SafeGetTodoAsync();
+        if (todo is not null)
+        {
+            state.Title = todo.Title;
+            state.Body = todo.Body ?? "";
+            state.Due = todo.Due ?? "";
+            state.Project = todo.Project ?? "";
+            state.Status = todo.Status == "done" ? "done" : "open";
+        }
+        else
+        {
+            // The facade read failed (or the request is no longer a live todo) —
+            // fall back to the detail projection so the form still renders.
+            var detail = Tab.Detail;
+            state.Title = detail.Subject ?? "";
+            state.Body = detail.Body ?? "";
+            state.Due = detail.Todo?.Due ?? "";
+            state.Project = detail.Todo?.Project ?? "";
+            state.Status = detail.Todo?.Done == true ? "done" : "open";
+        }
+
+        state.Loaded = true;
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task<TodoDto?> SafeGetTodoAsync()
+    {
+        try
+        {
+            return await Api.GetTodoAsync(Tab.Id, Ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private async Task SaveTodoAsync()
+    {
+        var state = Tab.TodoEdit;
+        if (state is null || state.SavePending || Tab.Detail is null)
+            return;
+
+        state.SavePending = true;
+        state.Error = null;
+        StateHasChanged();
+        try
+        {
+            // Empty strings CLEAR a field (null would keep the old value
+            // server-side) — the facade's PATCH semantics.
+            var (todo, error) = await Api.PatchTodoAsync(
+                Tab.Id,
+                new TodoPatchDto(
+                    Title: state.Title.Trim(),
+                    Body: state.Body,
+                    Due: state.Due.Trim(),
+                    Status: state.Status,
+                    Project: state.Project.Trim()),
+                Ct);
+
+            if (error is not null)
+                state.Error = error;
+            else if (todo is not null)
+                await MutatedAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            state.Error = Strings.Get("todo.saveFailed");
+        }
+        finally
+        {
+            state.SavePending = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task DeleteTodoAsync()
+    {
+        var state = Tab.TodoEdit;
+        if (state is null || state.DeletePending || Tab.Detail is null)
+            return;
+
+        if (!state.ConfirmDelete)
+        {
+            state.ConfirmDelete = true;
+            StateHasChanged();
+            return;
+        }
+
+        state.DeletePending = true;
+        state.Error = null;
+        StateHasChanged();
+        try
+        {
+            var (deleted, error) = await Api.DeleteTodoAsync(Tab.Id, Ct);
+
+            if (error is not null)
+                state.Error = error;
+            else if (deleted && OnTodoDeleted.HasDelegate)
+                await OnTodoDeleted.InvokeAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            state.Error = Strings.Get("todo.saveFailed");
+        }
+        finally
+        {
+            state.DeletePending = false;
+            StateHasChanged();
+        }
+    }
+
+    // -- pane fragments ------------------------------------------------------------------
+
+    private RenderFragment ActionsPane() => @<text>
+        <div class="request-actions-pane">
+        @if (Tab.Detail!.Status == "proposed")
+        {
+            var selectedCount = SelectedProposedIds.Count;
+            <div class="request-actions-bar">
+                <button type="button" class="worklog-btn primary request-approve-btn"
+                        disabled="@(Tab.Busy || selectedCount == 0)"
+                        @onclick="ApproveAsync">
+                    ✓ @Strings.Get("request.approveSelected")@(selectedCount > 0 ? $" ({selectedCount})" : "")
+                </button>
+                <button type="button" class="worklog-btn request-reject @(Tab.ConfirmReject ? "confirm" : "")"
+                        disabled="@Tab.Busy"
+                        @onclick="RejectClickAsync">
+                    @(Tab.ConfirmReject ? Strings.Get("request.rejectConfirm") : Strings.Get("request.reject"))
+                </button>
+                @if (selectedCount == 0)
+                {
+                    <span class="request-actions-hint">@Strings.Get("request.approveNeedsSelection")</span>
+                }
+            </div>
+            <p class="worklog-detail-hint request-approve-hint">@Strings.Get("request.approveSubsetHint")</p>
+        }
+        @if (Tab.Detail.Status == "failed")
+        {
+            <div class="request-actions-bar">
+                <button type="button" class="worklog-btn primary request-retry"
+                        disabled="@Tab.Busy"
+                        @onclick="RetryAsync">
+                    ↻ @Strings.Get("request.retryAction")
+                </button>
+            </div>
+        }
+
+        @if (Tab.Detail.Actions.Count == 0)
+        {
+            <p class="worklog-detail-hint">@Strings.Get("request.noActions")</p>
+        }
+        @foreach (var action in Tab.Detail.Actions)
+        {
+            <RequestActionCard Tab="Tab" Action="action" Skills="Skills"
+                               Api="Api" Ct="Ct" OnMutated="OnMutated" />
+        }
+
+        @if (Tab.Detail.Status == "proposed" && Skills.Count > 0)
+        {
+            @AddActionForm()
+        }
+        </div>
+    </text>;
+
+    private RenderFragment AddActionForm() => @<text>
+        <div class="request-add-action">
+            <button type="button" class="worklog-btn request-action-add-btn" aria-expanded="@(_addOpen ? "true" : "false")"
+                    @onclick="ToggleAddForm">
+                ＋ @Strings.Get("request.addAction")
+            </button>
+            @if (_addOpen)
+            {
+                <div class="request-add-action-form">
+                    <label class="worklog-field">
+                        <span>@Strings.Get("request.skill")</span>
+                        <select class="worklog-select request-action-skill" value="@_addSkill"
+                                @onchange="OnAddSkillChanged">
+                            @foreach (var skill in Skills)
+                            {
+                                <option value="@skill.Name" title="@skill.Purpose">@SkillLabels.ForSkill(skill.Name)</option>
+                            }
+                        </select>
+                    </label>
+                    <label class="worklog-field">
+                        <span>@Strings.Get("request.fieldSummary")</span>
+                        <input class="worklog-input" maxlength="2048" value="@_addSummary"
+                               @oninput='e => _addSummary = e.Value?.ToString() ?? ""' />
+                    </label>
+                    @if (_addSchema is { Count: > 0 })
+                    {
+                        <SkillFieldEditor Fields="_addSchema" Values="_addFieldDrafts"
+                                          MarkdownState="_addFieldMarkdown" Disabled="_addBusy"
+                                          OnChanged="() => { _addError = null; StateHasChanged(); }" />
+                    }
+                    else
+                    {
+                        <label class="worklog-field">
+                            <span>@Strings.Get("request.fieldPayload")</span>
+                            <textarea class="worklog-textarea" rows="5" value="@_addRawPayload"
+                                      @oninput='e => _addRawPayload = e.Value?.ToString() ?? ""'></textarea>
+                        </label>
+                    }
+                    <div class="request-add-action-buttons">
+                        <button type="button" class="worklog-btn primary" disabled="@_addBusy"
+                                @onclick="AddActionAsync">@Strings.Get("request.addAction")</button>
+                        <button type="button" class="worklog-btn" @onclick="ToggleAddForm">
+                            @Strings.Get("request.cancel")
+                        </button>
+                    </div>
+                    @if (_addError is not null)
+                    {
+                        <p class="worklog-save-error">@_addError</p>
+                    }
+                </div>
+            }
+        </div>
+    </text>;
+
+    private RenderFragment TodoEditForm()
+    {
+        var state = Tab.TodoEdit;
+        if (state is null)
+        {
+            return @<p class="worklog-detail-hint">@Strings.Get("request.loading")</p>;
+        }
+
+        return @<div class="request-todo-edit">
+            <h4 class="request-todo-edit-title">📋 @Strings.Get("todo.detail")</h4>
+
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.fieldTitle")</span>
+                <input class="worklog-input" maxlength="2048" value="@state.Title"
+                       disabled="@state.SavePending"
+                       @oninput='e => { state.Title = e.Value?.ToString() ?? ""; state.Error = null; }' />
+            </label>
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.fieldBody")</span>
+                <textarea class="worklog-textarea" rows="3" maxlength="8192" value="@state.Body"
+                          disabled="@state.SavePending"
+                          @oninput='e => { state.Body = e.Value?.ToString() ?? ""; state.Error = null; }'></textarea>
+            </label>
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.fieldDue")</span>
+                <input class="worklog-input" type="date" value="@state.Due"
+                       disabled="@state.SavePending"
+                       @onchange='e => { state.Due = e.Value?.ToString() ?? ""; state.Error = null; }' />
+            </label>
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.project")</span>
+                <input class="worklog-input" maxlength="1024" value="@state.Project"
+                       disabled="@state.SavePending"
+                       @oninput='e => { state.Project = e.Value?.ToString() ?? ""; state.Error = null; }' />
+            </label>
+            <label class="worklog-field">
+                <span>@Strings.Get("todo.status")</span>
+                <select class="worklog-select" value="@state.Status"
+                        disabled="@state.SavePending"
+                        @onchange='e => { state.Status = e.Value?.ToString() ?? "open"; state.Error = null; }'>
+                    <option value="open">@Strings.Get("todo.statusOpen")</option>
+                    <option value="done">@Strings.Get("todo.statusDone")</option>
+                </select>
+            </label>
+
+            @if (state.Error is not null)
+            {
+                <p class="worklog-save-error">@state.Error</p>
+            }
+
+            <div class="worklog-detail-actions">
+                <button type="button" class="worklog-btn primary" disabled="@state.SavePending"
+                        @onclick="SaveTodoAsync">@Strings.Get("todo.save")</button>
+                @if (state.ConfirmDelete)
+                {
+                    <button type="button" class="worklog-btn todo-delete" disabled="@state.DeletePending"
+                            @onclick="DeleteTodoAsync">@Strings.Get("todo.deleteConfirm")</button>
+                }
+                else
+                {
+                    <button type="button" class="worklog-btn todo-delete" disabled="@state.DeletePending"
+                            @onclick="DeleteTodoAsync">@Strings.Get("todo.delete")</button>
+                }
+            </div>
+        </div>;
+    }
+
+    /// <summary>One log.jsonl event (append-only trail — actor + dotted event name +
+    /// the action ids / result / detail the event carries).</summary>
+    private RenderFragment LogRow(RequestLogEventDto entry) => @<div class="request-log-event">
+        <span class="request-log-at">@RequestViewFormat.FormatInstant(entry.At)</span>
+        <span class="request-log-actor">@entry.Actor</span>
+        <span class="request-log-name">@entry.Event</span>
+        @if (entry.Actions is { Count: > 0 })
+        {
+            <span class="request-log-actions" title="@string.Join(", ", entry.Actions)">
+                @string.Format(CultureInfo.InvariantCulture, Strings.Get("request.logActions"), string.Join(", ", entry.Actions))
+            </span>
+        }
+        @if (!string.IsNullOrWhiteSpace(entry.Action))
+        {
+            <span class="request-log-action">@entry.Action</span>
+        }
+        @if (!string.IsNullOrWhiteSpace(entry.Result))
+        {
+            <span class="request-log-result">@entry.Result</span>
+        }
+        @if (!string.IsNullOrWhiteSpace(entry.Detail))
+        {
+            <span class="request-log-detail">@entry.Detail</span>
+        }
+    </div>;
+
+    private async Task MutatedAsync()
+    {
+        if (OnMutated.HasDelegate)
+            await OnMutated.InvokeAsync();
+    }
+}

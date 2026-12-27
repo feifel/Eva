@@ -481,6 +481,32 @@ public sealed class RequestStateMachineTests : IDisposable
         }
     }
 
+    // -- interaction kinds (§6.1, review m4) ------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("approved")]
+    [InlineData("rejected")]
+    [InlineData("action_refined")]
+    [InlineData("retried")]
+    [InlineData("action_added")]     // Wave 12: attach-action is a user decision
+    [InlineData("action_removed")]   // Wave 12: remove-action is a user decision
+    [InlineData("action_selected")]  // Wave 12: selection toggle is a user decision
+    public void UserDrivenKinds_AreLoggedAsWorklogInteractions(string kind)
+    {
+        Assert.True(RequestPipelineService.IsUserDrivenInteractionKind(kind));
+    }
+
+    [Theory]
+    [InlineData("created")]
+    [InlineData("proposed")]
+    [InlineData("completed")]
+    [InlineData("failed")]
+    [InlineData("updated")]
+    public void MachineKinds_AreNotLoggedAsInteractions(string kind)
+    {
+        Assert.False(RequestPipelineService.IsUserDrivenInteractionKind(kind));
+    }
+
     // -- helpers ----------------------------------------------------------------------------------------------------------
 
     private static string DataPathOf(RequestRecord record) => record.DataPath;

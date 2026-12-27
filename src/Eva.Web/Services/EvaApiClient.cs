@@ -380,6 +380,131 @@ public sealed class EvaApiClient : IDisposable
         return (true, null);
     }
 
+    // -- Wave 12 (Requests UI unification) — the shared workspace surface -----------------
+
+    /// <summary>GET /api/requests/page — the PAGED overview contract (Wave 12 Phase 2):
+    /// <paramref name="status"/> ∈ all | pending | done (server-side filter semantics —
+    /// pending = requested|proposed|approved|failed, done = completed|rejected), page is
+    /// 1-based, pageSize clamps to ≤ 100 server-side, newest-first, filter-before-paginate
+    /// (<see cref="RequestPageDto.TotalCount"/> counts the FULL filtered set).</summary>
+    public async Task<RequestPageDto?> GetRequestPageAsync(
+        string taskType,
+        string status,
+        int page,
+        int pageSize = 100,
+        string? sourceRef = null,
+        CancellationToken ct = default)
+    {
+        var url = "/api/requests/page?" + BuildQuery(
+            ("taskType", taskType), ("status", status), ("sourceRef", sourceRef)) +
+            $"&page={page}&pageSize={pageSize}";
+        return await _rest.GetFromJsonAsync<RequestPageDto>(url, Json, ct);
+    }
+
+    /// <summary>GET /api/skills?taskType=&lt;Type&gt; — the APPLICABLE skill definitions
+    /// (machine-readable field schemas included; Wave 12 Phase 5). The Actions tab's
+    /// skill dropdown + typed fields render from this — only applicable definitions.</summary>
+    public async Task<IReadOnlyList<SkillDefinitionDto>> GetSkillsAsync(
+        string? taskType = null,
+        CancellationToken ct = default)
+    {
+        var url = "/api/skills?" + BuildQuery(("taskType", taskType));
+        var result = await _rest.GetFromJsonAsync<List<SkillDefinitionDto>>(url, Json, ct);
+        return result ?? [];
+    }
+
+    /// <summary>GET /api/skills/{name} — one skill definition; null when unknown (404).</summary>
+    public async Task<SkillDefinitionDto?> GetSkillAsync(
+        string name,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.GetAsync(
+            $"/api/skills/{Uri.EscapeDataString(name)}", ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<SkillDefinitionDto>(Json, ct);
+    }
+
+    /// <summary>POST /api/requests/{taskType}/{id}/actions — ADD a proposed action
+    /// (Wave 12 Phase 6A): skill + summary + typed fields (or raw payload). 201 carries
+    /// the new action; unknown/inapplicable skill → 400; post-approval → 409.</summary>
+    public async Task<(RequestActionDto? Action, string? Error)> CreateRequestActionAsync(
+        string taskType,
+        string id,
+        RequestActionCreateDto dto,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PostAsync(
+            $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(id)}/actions",
+            JsonContent.Create(dto, options: Json), ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (null, await ReadErrorAsync(response, ct));
+
+        var action = await response.Content.ReadFromJsonAsync<RequestActionDto>(Json, ct);
+        return (action, null);
+    }
+
+    /// <summary>PATCH .../actions/{actionId}/selection — persist the checkbox state
+    /// (Wave 12 Phase 7; proposed actions only, idempotent). The SERVER is the truth:
+    /// the UI re-reads the detail after the toggle (the SSE echo arrives too).</summary>
+    public async Task<(bool Ok, string? Error)> SetActionSelectionAsync(
+        string taskType,
+        string id,
+        string actionId,
+        bool selected,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.PatchAsync(
+            $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(id)}/actions/{Uri.EscapeDataString(actionId)}/selection",
+            JsonContent.Create(new RequestActionSelectionDto(selected), options: Json), ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (false, await ReadErrorAsync(response, ct));
+
+        return (true, null);
+    }
+
+    /// <summary>DELETE .../actions/{actionId} — REMOVE a proposed action from the live
+    /// set (Wave 12 Phase 6A; audit-preserving: the removed action keeps its file +
+    /// log record, it just leaves the Actions tab + approval subset).</summary>
+    public async Task<(bool Removed, string? Error)> RemoveRequestActionAsync(
+        string taskType,
+        string id,
+        string actionId,
+        CancellationToken ct = default)
+    {
+        using var response = await _rest.DeleteAsync(
+            $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(id)}/actions/{Uri.EscapeDataString(actionId)}", ct);
+
+        if (!response.IsSuccessStatusCode)
+            return (false, await ReadErrorAsync(response, ct));
+
+        return (true, null);
+    }
+
+    /// <summary>The guarded attachment download route (Wave 12 Phase 8): file bytes +
+    /// Content-Disposition; the name is validated server-side (hostile name → 400,
+    /// missing → 404). Never an absolute vault path.</summary>
+    public static string AttachmentDownloadUrl(string taskType, string requestId, string name) =>
+        $"/api/requests/{Uri.EscapeDataString(taskType)}/{Uri.EscapeDataString(requestId)}" +
+        $"/attachments/{Uri.EscapeDataString(name)}";
+
+    /// <summary>GET /api/todos/{id} — one todo on the /api/todos facade (the ToDo
+    /// DETAIL edit contract, Wave 12 Phase 9: title/body/due/project/status editing +
+    /// delete stay on the facade — it IS the request API for ToDo). Null when unknown.</summary>
+    public async Task<TodoDto?> GetTodoAsync(string id, CancellationToken ct = default)
+    {
+        using var response = await _rest.GetAsync($"/api/todos/{Uri.EscapeDataString(id)}", ct);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<TodoDto>(Json, ct);
+    }
+
     // -- Wiki (§5.5 tab 4, Phase 6) ------------------------------------------------------
 
     /// <summary>GET /api/wiki — accepted entries, filtered (empty filters omitted).

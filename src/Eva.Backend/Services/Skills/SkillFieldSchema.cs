@@ -279,13 +279,32 @@ public static class SkillFieldSchema
     }
 
     /// <summary>Splits a comma list, never inside a double-quoted run (an allowed
-    /// value may legitimately contain a comma).</summary>
+    /// value may legitimately contain a comma). Backslash escapes inside the quoted
+    /// run are consumed verbatim — <see cref="Frontmatter.Quote"/> writes <c>\"</c>
+    /// for a literal quote, and flipping the quote state on the escaped character
+    /// would desync the state machine (the whole inline list would collapse into one
+    /// mangled entry — review m3).</summary>
     private static IEnumerable<string> SplitRespectingQuotes(string text)
     {
         var sb = new StringBuilder();
         var inQuotes = false;
+        var escaped = false;
         foreach (var ch in text)
         {
+            if (escaped)
+            {
+                // the character right after a backslash inside a quoted run — keep
+                // both verbatim; Unquote resolves the pair later.
+                sb.Append('\\');
+                sb.Append(ch);
+                escaped = false;
+                continue;
+            }
+            if (inQuotes && ch == '\\')
+            {
+                escaped = true;
+                continue;
+            }
             if (ch == '"')
                 inQuotes = !inQuotes;
             if (ch == ',' && !inQuotes)
@@ -296,6 +315,7 @@ public static class SkillFieldSchema
             }
             sb.Append(ch);
         }
+        if (escaped) sb.Append('\\'); // truncated escape at end of input — keep honest
         yield return sb.ToString();
     }
 
@@ -407,12 +427,22 @@ public static class SkillFieldValidator
         foreach (var field in schema)
         {
             string? value = null;
-            if (fields.TryGetValue(field.Key, out var element) &&
-                element.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+            var hasElement = fields.TryGetValue(field.Key, out var element) &&
+                             element.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined);
+            // Wave 12 (review M1, defense-in-depth): an empty/whitespace-only string
+            // for a NON-text field means "no value" — the UI sends "" for untouched
+            // optional fields (number/date/datetime/json/email/url). Treat it as
+            // absent instead of failing the type check. Text types keep "" as a
+            // legitimate value (Build drops blanks anyway).
+            var blankNonText = hasElement &&
+                               element.ValueKind == JsonValueKind.String &&
+                               string.IsNullOrWhiteSpace(element.GetString()) &&
+                               field.Type is not ("text" or "textarea" or "markdown");
+            if (hasElement && !blankNonText)
             {
                 value = ValidateOne(field, element);
             }
-            else if (field.Default is { Length: > 0 } defaultValue)
+            if (value is null && field.Default is { Length: > 0 } defaultValue)
             {
                 value = defaultValue;
             }

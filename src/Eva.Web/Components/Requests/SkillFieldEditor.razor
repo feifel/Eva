@@ -1,0 +1,151 @@
+@* Wave 12 (§5.5 Tab 1 / plan Phase 5+6) — the typed-field renderer of a skill's
+   machine-readable field schema, shared by the action cards (refine) and the
+   add-action form so both validate/render identically.
+
+   Field types: text/textarea/email/url/date/datetime/number/boolean/markdown/json.
+   Markdown fields carry the raw/rendered toggle (plan Phase 6); `allowed` values
+   render as a dropdown; required fields carry the asterisk + the server validates
+   everything again on save (the UI never trusts itself). *@
+
+@using System.Globalization
+
+<div class="request-field-editor">
+    @foreach (var field in Fields)
+    {
+        Values.TryGetValue(field.Key, out var value);
+        value ??= "";
+        var hint = string.IsNullOrWhiteSpace(field.Hint) ? null : field.Hint;
+
+        <label class="worklog-field request-action-field">
+            <span>@field.Label@(field.Required ? " *" : "")@if (hint is not null)
+            {
+                <em class="request-action-field-hint">@hint</em>
+            }</span>
+            @if (field.Allowed is { Count: > 0 })
+            {
+                <select class="worklog-select" value="@value" disabled="@Disabled"
+                        @onchange='e => Raise(field, e.Value?.ToString() ?? "")'>
+                    @foreach (var allowed in field.Allowed)
+                    {
+                        <option value="@allowed">@allowed</option>
+                    }
+                </select>
+            }
+            else if (field.Type == "boolean")
+            {
+                <label class="request-action-bool">
+                    <input type="checkbox"
+                           checked="@string.Equals(value, "true", StringComparison.OrdinalIgnoreCase)"
+                           disabled="@Disabled"
+                           @onchange='e => Raise(field, IsChecked(e) ? "true" : "false")' />
+                </label>
+            }
+            else if (field.Type is "textarea" or "markdown" or "json")
+            {
+                <textarea class="worklog-textarea request-action-textarea" rows="@(field.Type == "json" ? 4 : 3)"
+                          maxlength="@(field.MaxLength?.ToString() ?? "")"
+                          value="@value" disabled="@Disabled"
+                          @oninput='e => Raise(field, e.Value?.ToString() ?? "")'></textarea>
+                @if (field.Type == "markdown")
+                {
+                    @MarkdownToggle(field)
+                }
+            }
+            else if (field.Type == "number")
+            {
+                <input class="worklog-input request-action-input" type="number" step="any" value="@value"
+                       maxlength="@(field.MaxLength?.ToString() ?? "")" disabled="@Disabled"
+                       @oninput='e => Raise(field, e.Value?.ToString() ?? "")' />
+            }
+            else if (field.Type == "date")
+            {
+                <input class="worklog-input request-action-input" type="date" value="@ShortDate(value)"
+                       disabled="@Disabled"
+                       @onchange='e => Raise(field, e.Value?.ToString() ?? "")' />
+            }
+            else if (field.Type == "datetime")
+            {
+                <input class="worklog-input request-action-input" type="datetime-local" value="@LocalDateTime(value)"
+                       disabled="@Disabled"
+                       @onchange='e => Raise(field, e.Value?.ToString() ?? "")' />
+            }
+            else
+            {
+                <input class="worklog-input request-action-input" type="@(field.Type == "email" ? "email" : field.Type == "url" ? "url" : "text")"
+                       maxlength="@(field.MaxLength?.ToString() ?? "")" value="@value"
+                       disabled="@Disabled"
+                       @oninput='e => Raise(field, e.Value?.ToString() ?? "")' />
+            }
+        </label>
+    }
+</div>
+
+@code
+{
+    /// <summary>The field schema to render (empty/null → nothing).</summary>
+    [Parameter]
+    public IReadOnlyList<SkillFieldDefinitionDto> Fields { get; set; } = [];
+
+    /// <summary>The draft values keyed by field key (the caller's state — the
+    /// editor mutates it through <see cref="Raise"/>).</summary>
+    [Parameter]
+    public required Dictionary<string, string> Values { get; set; }
+
+    /// <summary>Per-markdown-field raw/rendered toggle state (caller's state).</summary>
+    [Parameter]
+    public required Dictionary<string, bool> MarkdownState { get; set; }
+
+    [Parameter]
+    public bool Disabled { get; set; }
+
+    /// <summary>Fires after every value change — the caller marks its drafts dirty.</summary>
+    [Parameter]
+    public EventCallback OnChanged { get; set; }
+
+    private Task Raise(SkillFieldDefinitionDto field, string value)
+    {
+        Values[field.Key] = value;
+        return OnChanged.HasDelegate ? OnChanged.InvokeAsync() : Task.CompletedTask;
+    }
+
+    private void ToggleMarkdown(string key, bool rendered)
+    {
+        MarkdownState[key] = rendered;
+    }
+
+    private RenderFragment MarkdownToggle(SkillFieldDefinitionDto field)
+    {
+        var rendered = MarkdownState.TryGetValue(field.Key, out var on) && on;
+        Values.TryGetValue(field.Key, out var value);
+
+        return @<span class="request-md-toggle">
+            <button type="button" class="request-md-btn @(rendered ? "" : "active")"
+                    @onclick="() => { ToggleMarkdown(field.Key, false); StateHasChanged(); }">@Strings.Get("request.mdRaw")</button>
+            <button type="button" class="request-md-btn @(rendered ? "active" : "")"
+                    @onclick="() => { ToggleMarkdown(field.Key, true); StateHasChanged(); }">@Strings.Get("request.mdRendered")</button>
+            @if (rendered)
+            {
+                <div class="request-md-preview markdown-body">
+                    @((MarkupString)MarkdownRenderer.ToHtml(value ?? ""))
+                </div>
+            }
+        </span>;
+    }
+
+    private static bool IsChecked(ChangeEventArgs e) =>
+        e.Value is true || string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>An ISO date rides the date input as yyyy-MM-dd.</summary>
+    private static string ShortDate(string value) =>
+        DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out var parsed)
+            ? parsed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+            : value;
+
+    /// <summary>An ISO datetime rides the datetime-local input as yyyy-MM-ddTHH:mm.</summary>
+    private static string LocalDateTime(string value) =>
+        DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out var parsed)
+            ? parsed.ToString("yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture)
+            : value;
+}

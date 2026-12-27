@@ -650,6 +650,7 @@ try
         sp.GetRequiredService<RequestCollectorService>(),
         sp.GetRequiredService<RequestOptions>().CollectorsScanSeconds,
         enabled: sp.GetRequiredService<RequestOptions>().CollectorsEnabled,
+        startup: sp.GetRequiredService<StartupRebuildSignal>(),
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestCollectorLoopService>()));
     builder.Services.AddSingleton(sp => new RequestCollectorConfigSeeder(
         sp.GetRequiredService<VaultStore>(),
@@ -676,6 +677,7 @@ try
         sp.GetRequiredService<WorkLogSubmissionCollectorService>(),
         sp.GetRequiredService<RequestOptions>().WorkLogSubmissionScanSeconds,
         enabled: sp.GetRequiredService<RequestOptions>().WorkLogSubmissionLoopEnabled,
+        startup: sp.GetRequiredService<StartupRebuildSignal>(),
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<WorkLogSubmissionLoopService>()));
 
     // -- Legacy proposal migration + freeze (§6.10, Phase 10D-2a) ---------------------------------

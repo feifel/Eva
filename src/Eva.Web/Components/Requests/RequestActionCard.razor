@@ -1,0 +1,445 @@
+@* Wave 12 (§5.5 Tab 1 Actions tab / plan Phase 6 + 6A + 7) — ONE vertically stacked
+   card per action:
+
+   - PROPOSED action of a PROPOSED request: fully editable — persisted selection
+     checkbox (PATCH .../selection, default true), SKILL dropdown (applicable skill
+     definitions only — the dropdown CHANGES the action's skill, id/file slot stay
+     stable), summary, TYPED fields rendered from the skill's machine-readable field
+     schema (markdown fields carry a raw/rendered toggle), Save through the refine
+     PATCH (fields and payload are mutually exclusive — typed mode sends fields,
+     schema-less skills keep the raw-payload compatibility path), and Remove (two-step
+     confirm — the `removed:` flag keeps the file + audit record).
+   - Decided action / approved request: read-only (skill badge, status chip, summary,
+     payload disclosure, timestamps, the executor result).
+
+   Draft discipline (plan Phase 6): <see cref="ActionCardSync"/> keeps user edits
+   across SSE refreshes (dirty cards win, untouched cards follow the server). *@
+
+<div class="request-action-card @Action.Status @(Editable ? "" : "decided") @(Editable && !Action.Selected ? "unselected" : "")">
+
+    <div class="request-action-card-head">
+        @if (Editable)
+        {
+            @* @key = the DOM-reconciliation counter (review m2): a failed selection
+               PATCH must flip the checkbox back to the server value — see
+               ReconcileSelectionDom. *@
+            <input type="checkbox" class="request-action-check" @key="_selectionReconcileKey"
+                   aria-label="@SkillLabels.ForSkill(Action.Skill)"
+                   checked="@Action.Selected"
+                   disabled="@Card.Busy"
+                   @onchange="e => OnSelectionChangedAsync(e, Action.Selected)" />
+        }
+        <span class="worklog-badge activity">@SkillLabels.ForSkill(Action.Skill)</span>
+        <span class="request-action-status @Action.Status">@RequestViewFormat.ActionStatusLabel(Action.Status)</span>
+        <span class="request-action-slot">@Action.Id</span>
+    </div>
+
+    @if (Editable)
+    {
+        @* -- skill dropdown: applicable definitions only (§5.5 Wave 12) -------- *@
+        <label class="worklog-field">
+            <span>@Strings.Get("request.skill")</span>
+            <select class="worklog-select request-action-skill" value="@Card.Skill"
+                    disabled="@Card.Busy"
+                    @onchange="OnSkillChanged">
+                @foreach (var skill in Skills)
+                {
+                    <option value="@skill.Name" title="@skill.Purpose">@SkillLabels.ForSkill(skill.Name)</option>
+                }
+                @if (!Skills.Any(s => s.Name == Card.Skill))
+                {
+                    @* The action carries a skill the applicable list does not know
+                       (e.g. a user skill removed since) — keep it selectable so the
+                       card never renders an empty dropdown. *@
+                    <option value="@Card.Skill" selected>@Card.Skill</option>
+                }
+            </select>
+        </label>
+
+        <label class="worklog-field">
+            <span>@Strings.Get("request.fieldSummary")</span>
+            <input class="worklog-input request-action-input" maxlength="2048" value="@Card.Summary"
+                   disabled="@Card.Busy"
+                   @oninput='e => { Card.Summary = e.Value?.ToString() ?? ""; Card.Dirty = true; }' />
+        </label>
+
+        @if (CurrentSchema is { Count: > 0 })
+        {
+            @* -- typed fields (machine-readable schema) ------------------------ *@
+            <SkillFieldEditor Fields="CurrentSchema" Values="Card.Fields"
+                              MarkdownState="Card.MarkdownRendered" Disabled="Card.Busy"
+                              OnChanged="OnFieldChanged" />
+        }
+        else
+        {
+            @* -- schema-less skill: the raw-payload compatibility path --------- *@
+            <label class="worklog-field">
+                <span>@Strings.Get("request.fieldPayload")</span>
+                <textarea class="worklog-textarea request-action-textarea" rows="6" value="@Card.RawPayloadText"
+                          disabled="@Card.Busy"
+                          @oninput='e => { Card.RawPayloadText = e.Value?.ToString() ?? ""; Card.Dirty = true; }'></textarea>
+            </label>
+        }
+
+        <div class="request-action-card-actions">
+            <button type="button" class="worklog-btn primary request-action-save" disabled="@Card.Busy"
+                    @onclick="SaveAsync">@Strings.Get("request.save")</button>
+            <button type="button" class="worklog-btn request-refine" disabled="@Card.Busy"
+                    @onclick="CancelAsync">@Strings.Get("request.cancel")</button>
+            @if (Card.ConfirmRemove)
+            {
+                <button type="button" class="worklog-btn todo-delete request-action-remove" disabled="@Card.Busy"
+                        @onclick="RemoveAsync">@Strings.Get("request.removeActionConfirm")</button>
+            }
+            else
+            {
+                <button type="button" class="worklog-btn request-action-remove" disabled="@Card.Busy"
+                        @onclick="() => { Card.ConfirmRemove = true; StateHasChanged(); }">
+                    🗑 @Strings.Get("request.removeAction")
+                </button>
+            }
+        </div>
+
+        @if (Card.Error is not null)
+        {
+            <p class="worklog-save-error request-field-error">@Card.Error</p>
+        }
+    }
+    else
+    {
+        @* -- decided / read-only rendering ------------------------------------- *@
+        @if (!string.IsNullOrWhiteSpace(Action.Summary))
+        {
+            <div class="request-action-summary">@Action.Summary</div>
+        }
+        @if (!string.IsNullOrWhiteSpace(Action.Payload))
+        {
+            <details class="request-action-payload">
+                <summary>@Strings.Get("request.payload")</summary>
+                <pre>@Action.Payload</pre>
+            </details>
+        }
+        @if (!string.IsNullOrWhiteSpace(Action.ApprovedAt))
+        {
+            <div class="request-action-timestamp">
+                @Strings.Get("request.approvedAt"): @RequestViewFormat.FormatInstant(Action.ApprovedAt)
+            </div>
+        }
+        @if (!string.IsNullOrWhiteSpace(Action.ExecutedAt))
+        {
+            <div class="request-action-timestamp">
+                @Strings.Get("request.executedAt"): @RequestViewFormat.FormatInstant(Action.ExecutedAt)
+            </div>
+        }
+    }
+
+    @if (!string.IsNullOrWhiteSpace(Action.Result))
+    {
+        <div class="request-action-result @(Action.Status == "failed" ? "bad" : "ok")">
+            @(Action.Status == "failed" ? "✗" : "✓") @Action.Result
+        </div>
+    }
+</div>
+
+@code
+{
+    /// <summary>The owning detail tab — carries the per-action draft state
+    /// (<see cref="RequestDetailTab.Cards"/>) and the request status.</summary>
+    [Parameter]
+    public required RequestDetailTab Tab { get; set; }
+
+    /// <summary>The action this card renders.</summary>
+    [Parameter]
+    public required RequestActionDto Action { get; set; }
+
+    /// <summary>The applicable skill definitions of the task type (GET
+    /// /api/skills?taskType=) — the dropdown source.</summary>
+    [Parameter]
+    public IReadOnlyList<SkillDefinitionDto> Skills { get; set; } = [];
+
+    [Parameter]
+    public required EvaApiClient Api { get; set; }
+
+    [Parameter]
+    public required CancellationToken Ct { get; set; }
+
+    /// <summary>Fires after a successful mutation — the owner reloads counts, the
+    /// overview and this tab's detail.</summary>
+    [Parameter]
+    public EventCallback OnMutated { get; set; }
+
+    private ActionCardState Card =>
+        Tab.Cards.TryGetValue(Action.Id, out var card) ? card : EnsureCard();
+
+    /// <summary>DOM-reconciliation counter for the selection checkbox (review m2) —
+    /// bumped on every FAILED selection PATCH; see <see cref="ReconcileSelectionDom"/>.</summary>
+    private int _selectionReconcileKey;
+
+    private ActionCardState EnsureCard()
+    {
+        var card = ActionCardSync.Sync(Tab, Action, CurrentSchema);
+        Tab.Cards[Action.Id] = card;
+        return card;
+    }
+
+    /// <summary>Editable = proposed action of a proposed request (post-approval
+    /// mutations are 409s server-side — the UI never offers them).</summary>
+    private bool Editable =>
+        Action.Status == "proposed" && Tab.Detail?.Status == "proposed";
+
+    /// <summary>The field schema of the CURRENTLY SELECTED skill (the dropdown may
+    /// have diverged from the server value before Save). NOTE: reads the draft
+    /// skill straight from the dictionary — NEVER through the <see cref="Card"/>
+    /// getter, which lazily Ensures a card (EnsureCard → Sync → this property →
+    /// the cycle would be an infinite recursion → stack overflow).</summary>
+    private IReadOnlyList<SkillFieldDefinitionDto>? CurrentSchema
+    {
+        get
+        {
+            var name = Editable && Tab.Cards.TryGetValue(Action.Id, out var existing)
+                ? existing.Skill
+                : Action.Skill;
+            return Skills.FirstOrDefault(s => s.Name == name)?.Fields;
+        }
+    }
+
+    protected override void OnParametersSet()
+    {
+        // Draft sync: untouched cards follow the server across SSE refreshes,
+        // dirty cards keep the user's edits (plan Phase 6).
+        if (Editable)
+            ActionCardSync.Sync(Tab, Action, CurrentSchema);
+    }
+
+    // -- selection (persisted, PATCH .../selection) ---------------------------------
+
+    private async Task OnSelectionChangedAsync(ChangeEventArgs e, bool current)
+    {
+        var selected = e.Value is true || string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        if (selected == current)
+            return;
+
+        Card.Error = null;
+        Card.Busy = true;
+        StateHasChanged();
+        try
+        {
+            var (ok, error) = await Api.SetActionSelectionAsync(
+                Tab.TaskType, Tab.Id, Action.Id, selected, Ct);
+
+            if (!ok)
+            {
+                Card.Error = error;
+                ReconcileSelectionDom();
+            }
+            else
+            {
+                // Optimistic local mirror so the approve bar reflects the check
+                // immediately; the SSE echo (action_selected) reconciles too.
+                ReplaceAction(Action with { Selected = selected });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            Card.Error = Strings.Get("request.opFailed");
+            ReconcileSelectionDom();
+        }
+        finally
+        {
+            Card.Busy = false;
+            StateHasChanged();
+        }
+    }
+
+    /// <summary>Restores the checkbox to the SERVER value after a failed selection
+    /// PATCH (review m2). The browser already flipped the DOM on click while the
+    /// render tree keeps the server value — a plain re-render diffs equal values and
+    /// never touches the DOM, so the checkbox would keep LYING (and an SSE echo with
+    /// the unchanged server value would not correct it either). Bumping the element
+    /// key makes Blazor destroy + recreate the input, which renders the server value
+    /// — the one-way <c>checked="@Action.Selected"</c> binding stays untouched.</summary>
+    private void ReconcileSelectionDom() => _selectionReconcileKey++;
+
+    private void ReplaceAction(RequestActionDto updated)
+    {
+        if (Tab.Detail is null)
+            return;
+
+        var actions = Tab.Detail.Actions
+            .Select(a => a.Id == updated.Id ? updated : a)
+            .ToList();
+        Tab.Detail = Tab.Detail with { Actions = actions };
+    }
+
+    // -- skill change -------------------------------------------------------------------
+
+    private void OnSkillChanged(ChangeEventArgs e)
+    {
+        var skill = e.Value?.ToString() ?? "";
+        if (string.IsNullOrEmpty(skill) || skill == Card.Skill)
+            return;
+
+        Card.Skill = skill;
+        Card.Error = null;
+
+        // The new skill's schema drives the fields — empty/absent drafts pre-fill
+        // from the parsed payload (same-key values carry over) + the schema
+        // defaults; a card whose skill has no schema keeps the raw payload text.
+        var schema = Skills.FirstOrDefault(s => s.Name == skill)?.Fields;
+        if (schema is { Count: > 0 })
+        {
+            Card.RawPayload = false;
+            var parsed = ActionPayloadFields.Parse(Action.Payload);
+            foreach (var field in schema)
+            {
+                Card.Fields.TryGetValue(field.Key, out var existing);
+                if (string.IsNullOrEmpty(existing))
+                {
+                    Card.Fields[field.Key] = parsed.TryGetValue(field.Key, out var fromPayload)
+                        ? fromPayload
+                        : field.Default ?? "";
+                }
+            }
+        }
+        else
+        {
+            Card.RawPayload = true;
+        }
+
+        Card.Dirty = true;
+        StateHasChanged();
+    }
+
+    // -- save (refine PATCH — skill + summary + typed fields OR raw payload) -----------
+
+    private async Task SaveAsync()
+    {
+        if (Card.Busy || Api is null)
+            return;
+
+        Card.Busy = true;
+        Card.Error = null;
+        StateHasChanged();
+
+        try
+        {
+            var schema = CurrentSchema;
+            RequestActionRefineDto patch;
+            if (schema is { Count: > 0 })
+            {
+                // Typed mode — fields are validated server-side against the schema;
+                // unknown keys never ride (fields ⊕ payload is exclusive → 400).
+                // EMPTY optional non-text fields are skipped entirely (absent = no
+                // value — review M1): an untouched optional date/number/… would
+                // otherwise ship "" and fail the server type check with a 400.
+                var fields = ActionCardSync.BuildFields(schema, Card.Fields);
+
+                patch = new RequestActionRefineDto(
+                    Summary: Card.Summary.Trim(),
+                    Payload: null,
+                    Skill: Card.Skill,
+                    Fields: fields);
+            }
+            else
+            {
+                // Raw-payload compatibility mode (schema-less skill).
+                patch = new RequestActionRefineDto(
+                    Summary: Card.Summary.Trim(),
+                    Payload: Card.RawPayloadText,
+                    Skill: Card.Skill,
+                    Fields: null);
+            }
+
+            var (refined, error) = await Api.RefineRequestActionAsync(
+                Tab.TaskType, Tab.Id, Action.Id, patch, Ct);
+
+            if (error is not null)
+            {
+                Card.Error = error;
+            }
+            else if (refined)
+            {
+                Card.Dirty = false; // the refresh below re-syncs from the server echo
+                await MutatedAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            Card.Error = Strings.Get("request.opFailed");
+        }
+        finally
+        {
+            Card.Busy = false;
+            StateHasChanged();
+        }
+    }
+
+    private void CancelAsync()
+    {
+        // Discard the drafts — the next sync rebuilds from the server state.
+        Tab.Cards.Remove(Action.Id);
+        StateHasChanged();
+    }
+
+    // -- remove (two-step; the removed: flag keeps file + audit record) ------------------
+
+    private async Task RemoveAsync()
+    {
+        if (Card.Busy || Api is null)
+            return;
+
+        Card.Busy = true;
+        Card.Error = null;
+        StateHasChanged();
+
+        try
+        {
+            var (removed, error) = await Api.RemoveRequestActionAsync(
+                Tab.TaskType, Tab.Id, Action.Id, Ct);
+
+            if (error is not null)
+            {
+                Card.Error = error;
+            }
+            else if (removed)
+            {
+                Tab.Cards.Remove(Action.Id);
+                await MutatedAsync();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // circuit shutting down
+        }
+        catch (Exception)
+        {
+            Card.Error = Strings.Get("request.opFailed");
+        }
+        finally
+        {
+            Card.Busy = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task MutatedAsync()
+    {
+        if (OnMutated.HasDelegate)
+            await OnMutated.InvokeAsync();
+    }
+
+    private void OnFieldChanged()
+    {
+        Card.Dirty = true;
+        Card.Error = null;
+        StateHasChanged();
+    }
+}

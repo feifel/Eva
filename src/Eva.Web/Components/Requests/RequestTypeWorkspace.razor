@@ -1,0 +1,96 @@
+@* Wave 12 (§5.5 Tab 1 shared workspace, plan Phase 1/3) — the per-task-type workspace
+   shell: the Overview tab (always first) + one dynamic detail tab per opened request.
+
+   The OPEN-TAB STATE lives in RequestsPanel (composite key taskType+id, per-type
+   active tab — plan Phase 3); this component renders the two-level tab strip and
+   routes between the overview and the active detail. Open tabs survive task-type
+   subtab switches AND top-level tab switches (EvaShell keeps the panels mounted);
+   reload persistence is NOT required and no request content is stored in
+   localStorage. *@
+
+<div class="request-workspace">
+
+    @* -- tab strip: Overview first, then the open detail tabs ---------------- *@
+    <div class="request-wstabbar" role="tablist" aria-label="@Strings.Get("request.workspace")">
+        <button type="button" role="tab"
+                class="request-wstab request-wstab-overview @(ActiveDetailKey is null ? "active" : "")"
+                aria-selected="@(ActiveDetailKey is null ? "true" : "false")"
+                @onclick="() => ActivateOverviewAsync()">
+            🗂 @Strings.Get("request.overview")
+        </button>
+
+        @foreach (var tab in DetailTabs)
+        {
+            var key = tab.Key;
+            <button type="button" role="tab"
+                    class="request-wstab request-wstab-detail @(key == ActiveDetailKey ? "active" : "")"
+                    aria-selected="@(key == ActiveDetailKey ? "true" : "false")"
+                    title="@tab.Label"
+                    @onclick="() => ActivateAsync(key)"
+                    @onkeydown="@(e => OnTabKeyDownAsync(e, key))">
+                <span class="request-wstab-label">@RequestViewFormat.Snippet(tab.Label, 42)</span>
+                <span class="request-wstab-close" role="button" tabindex="0"
+                      aria-label="@Strings.Get("request.closeTab")"
+                      title="@Strings.Get("request.closeTab")"
+                      @onclick:stopPropagation="true"
+                      @onclick="() => CloseAsync(key)"
+                      @onkeydown="@(e => OnCloseKeyDownAsync(e, key))">✕</span>
+            </button>
+        }
+    </div>
+
+    @* -- content: overview OR the active detail ------------------------------- *@
+    <div class="request-workspace-body">
+        @if (ActiveDetailKey is null)
+        {
+            @OverviewContent
+        }
+        else
+        {
+            @DetailContent
+        }
+    </div>
+</div>
+
+@code
+{
+    /// <summary>The open detail tabs of THIS task type (ordered by open time).</summary>
+    [Parameter]
+    public IReadOnlyList<RequestDetailTab> DetailTabs { get; set; } = [];
+
+    /// <summary>The active detail tab key — null renders the Overview tab.</summary>
+    [Parameter]
+    public string? ActiveDetailKey { get; set; }
+
+    [Parameter]
+    public EventCallback<string?> ActiveDetailKeyChanged { get; set; }
+
+    /// <summary>Asks the owner to close the tab with this key.</summary>
+    [Parameter]
+    public EventCallback<string> TabClosed { get; set; }
+
+    /// <summary>The overview content (filters + toolbar + rows + pagination).</summary>
+    [Parameter]
+    public RenderFragment? OverviewContent { get; set; }
+
+    /// <summary>The content of the active detail tab.</summary>
+    [Parameter]
+    public RenderFragment? DetailContent { get; set; }
+
+    private Task ActivateAsync(string key) =>
+        ActiveDetailKeyChanged.HasDelegate ? ActiveDetailKeyChanged.InvokeAsync(key) : Task.CompletedTask;
+
+    private Task ActivateOverviewAsync() =>
+        ActiveDetailKeyChanged.HasDelegate ? ActiveDetailKeyChanged.InvokeAsync(null) : Task.CompletedTask;
+
+    private Task CloseAsync(string key) =>
+        TabClosed.HasDelegate ? TabClosed.InvokeAsync(key) : Task.CompletedTask;
+
+    /// <summary>Keyboard navigation (plan Phase 10): Escape on a detail tab closes
+    /// it (the overview is always one click away); Delete does the same.</summary>
+    private Task OnTabKeyDownAsync(KeyboardEventArgs e, string key) =>
+        e.Key is "Escape" or "Delete" ? CloseAsync(key) : Task.CompletedTask;
+
+    private Task OnCloseKeyDownAsync(KeyboardEventArgs e, string key) =>
+        e.Key is "Enter" or " " or "Escape" or "Delete" ? CloseAsync(key) : Task.CompletedTask;
+}

@@ -833,7 +833,7 @@ public sealed class RequestPipelineService
             // mapping), carried by the transition commit (the 02-pointer deletion
             // below). Append-only; separate from proposal.md and the action files;
             // future-learning record only (no model consumes it in this wave, §16).
-            await WriteAcceptedSnapshotAsync(record, dataPath, now, proposed, approved, declined, ct);
+            await WriteAcceptedSnapshotAsync(record, dataPath, now, proposed, approved, ct);
 
             await UpdateStatusAsync(record, dataPath, RequestStatus.Approved,
                 commit: false, ct: ct);
@@ -883,11 +883,9 @@ public sealed class RequestPipelineService
         RequestRecord record, string dataPath, DateTimeOffset now,
         IReadOnlyList<RequestActionRecord> proposed,
         IReadOnlyList<RequestActionRecord> approved,
-        IReadOnlyList<RequestActionRecord> declined,
         CancellationToken ct)
     {
         var approvedIds = approved.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
-        var declinedIds = declined.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
 
         HashSet<string>? proposalIds = null;
         var proposalMarkdown = await _store.ReadDataFileAsync(dataPath, "proposal.md", ct);
@@ -1163,7 +1161,10 @@ public sealed class RequestPipelineService
             await _store.CommitAsync($"requests: attach action to {requestId}", ct);
 
             await MirrorActionsAsync(record, [written], ct);
-            Publish("updated", record);
+            // Wave 12 (review m4): a distinct kind — the UI refreshes on every
+            // request-updated regardless, and the interaction logger picks the
+            // structural review decisions up from here.
+            Publish("action_added", record);
             _logger.LogInformation("action {Action} attached to request {Id}", written.Id, requestId);
             return written;
         }
@@ -2261,16 +2262,26 @@ public sealed class RequestPipelineService
                 kind, record.Id);
         }
 
-        // §6.1 Wave 3a: ReviewApp transitions are user interactions. The four kinds
-        // below are user-driven (approve / reject / refine / retry — the retry is a
-        // manual ReviewApp action too). Executor-driven kinds (created/proposed/
-        // completed/failed via the proposer/executor loops) are deliberately NOT
-        // logged as interactions — they are machine transitions, documented in the
-        // Wave-3a report. LogAsync never throws and never blocks (bounded queue).
-        if (_interaction is not null && kind is "approved" or "rejected" or "action_refined" or "retried")
+        // §6.1 Wave 3a + Wave 12 (review m4): ReviewApp transitions are user
+        // interactions — see <see cref="IsUserDrivenInteractionKind"/>. LogAsync
+        // never throws and never blocks (bounded queue).
+        if (_interaction is not null && IsUserDrivenInteractionKind(kind))
             _ = _interaction.LogAsync(WorklogEntryRecord.KindInteraction,
                 $"request {kind}: {record.TaskType} {record.Id}");
     }
+
+    /// <summary>
+    /// §6.1 Wave 3a + Wave 12 (review m4): the user-driven request kinds that are
+    /// logged as worklog interactions. The Wave-12 structural review decisions
+    /// (attach / remove / selection toggle) join the original four (approve /
+    /// reject / refine / retry — the retry is a manual ReviewApp action too).
+    /// Executor-driven kinds (created / proposed / completed / failed via the
+    /// proposer / executor loops) are deliberately NOT logged — they are machine
+    /// transitions (Wave-3a report).
+    /// </summary>
+    internal static bool IsUserDrivenInteractionKind(string kind) =>
+        kind is "approved" or "rejected" or "action_refined" or "retried"
+               or "action_added" or "action_removed" or "action_selected";
 
     private static IReadOnlyList<string> NormalizeParticipants(IReadOnlyList<string>? participants)
     {

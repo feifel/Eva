@@ -1168,10 +1168,14 @@
 
     public async ValueTask DisposeAsync()
     {
-        _worklogReloadCts?.Cancel();
-        _worklogReloadCts?.Dispose();
-        _disposeCts.Cancel();
-        _disposeCts.Dispose();
+        // The debounce task disposes its own CTS in `finally`, so the field can hold
+        // a DISPOSED instance by teardown time — Cancel() on it throws
+        // ObjectDisposedException and would skip the cleanup below (pre-existing,
+        // found by the Wave-12 final QA; ×12-18 ERR logs per harness run).
+        try { _worklogReloadCts?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _worklogReloadCts?.Dispose(); } catch (ObjectDisposedException) { }
+        try { _disposeCts.Cancel(); } catch (ObjectDisposedException) { }
+        try { _disposeCts.Dispose(); } catch (ObjectDisposedException) { }
         _api?.Dispose();
         await Task.CompletedTask;
     }

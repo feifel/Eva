@@ -1,0 +1,71 @@
+@* Wave 12 (§5.5 Tab 1 / plan Phase 8) — the attachment cards of a request, rendered
+   inside the Request tab: name, type (MIME), size, the skipped/placeholder state of
+   oversized writes and a download link through the GUARDED route
+   GET /api/requests/{taskType}/{id}/attachments/{name} — the route resolves only
+   inside the request's attachments/ folder and never exposes an absolute vault path
+   (§9). Skipped placeholders carry metadata only — there is nothing to download. *@
+
+@using Eva.Web.Services
+
+@if (Attachments is { Count: > 0 })
+{
+    <section class="request-attachments">
+        <h4 class="request-attachments-title">📎 @Strings.Get("request.attachments") (@Attachments.Count)</h4>
+        <div class="request-attachments-list">
+            @foreach (var attachment in Attachments)
+            {
+                @Card(attachment)
+            }
+        </div>
+    </section>
+}
+else
+{
+    <p class="worklog-detail-hint request-attachments-none">@Strings.Get("request.attachmentNone")</p>
+}
+
+@code
+{
+    /// <summary>The task type of the owning request — part of the download route.</summary>
+    [Parameter]
+    public string TaskType { get; set; } = "";
+
+    /// <summary>The request id — part of the download route.</summary>
+    [Parameter]
+    public string RequestId { get; set; } = "";
+
+    /// <summary>The attachment inventory of the detail view (null/empty = none).</summary>
+    [Parameter]
+    public IReadOnlyList<RequestAttachmentDto>? Attachments { get; set; }
+
+    private RenderFragment Card(RequestAttachmentDto attachment)
+    {
+        var skipped = attachment.Skipped || attachment.Kind == "skipped";
+
+        return @<div class="request-attachment-card @(skipped ? "skipped" : "")">
+            <span class="request-attachment-icon" aria-hidden="true">@(attachment.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ? "🖼" : "📄")</span>
+            <span class="request-attachment-main">
+                <span class="request-attachment-name" title="@attachment.Name">@attachment.Name</span>
+                <span class="request-attachment-meta">
+                    @if (!string.IsNullOrEmpty(attachment.MimeType))
+                    {
+                        <span>@attachment.MimeType</span>
+                    }
+                    <span>@RequestViewFormat.FormatSize(attachment.SizeBytes)</span>
+                    @if (skipped)
+                    {
+                        <span class="request-attachment-skipped">@Strings.Get("request.attachmentSkipped")</span>
+                    }
+                </span>
+            </span>
+            @if (!skipped)
+            {
+                <a class="worklog-btn request-attachment-download"
+                   href="@EvaApiClient.AttachmentDownloadUrl(TaskType, RequestId, attachment.Name)"
+                   download="@attachment.Name">
+                    ↓ @Strings.Get("request.attachmentDownload")
+                </a>
+            }
+        </div>;
+    }
+}

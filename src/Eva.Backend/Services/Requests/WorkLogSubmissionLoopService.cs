@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Eva.Backend.Services.Storage;
 
 namespace Eva.Backend.Services.Requests;
 
@@ -29,17 +30,20 @@ public sealed class WorkLogSubmissionLoopService : BackgroundService
     private readonly WorkLogSubmissionCollectorService _collector;
     private readonly TimeSpan _tick;
     private readonly bool _enabled;
+    private readonly StartupRebuildSignal? _startup;
     private readonly ILogger<WorkLogSubmissionLoopService> _logger;
 
     public WorkLogSubmissionLoopService(
         WorkLogSubmissionCollectorService collector,
         int scanSeconds = DefaultScanSeconds,
         bool enabled = true,
+        StartupRebuildSignal? startup = null,
         ILogger<WorkLogSubmissionLoopService>? logger = null)
     {
         _collector = collector;
         _tick = TimeSpan.FromSeconds(Math.Clamp(scanSeconds, 1, 3600));
         _enabled = enabled;
+        _startup = startup;
         _logger = logger ?? NullLogger<WorkLogSubmissionLoopService>.Instance;
     }
 
@@ -66,6 +70,12 @@ public sealed class WorkLogSubmissionLoopService : BackgroundService
 
         try
         {
+            // Wave 12 (demo-seeding race): the INITIAL sweep waits for the startup
+            // reconciliation signal (completes only after the fresh-vault demo seeder
+            // ran) — same ordering contract as RequestCollectorLoopService.
+            if (_startup is not null)
+                await _startup.Completed;
+
             await CollectOnceAsync(stoppingToken); // initial sweep right after startup
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
