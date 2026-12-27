@@ -48,7 +48,11 @@ public sealed record RequestActionRow(
     string? ExecutedAt,
     string? Outcome,
     // -- Wave 5a v11: chat-confirm binding (payload conversationId key, §5.5) -----------
-    string? ConversationId = null);
+    string? ConversationId = null,
+    // -- Wave 12 v12: the persisted ReviewApp review fields (mirrors of the
+    //    action-NN.md frontmatter — NULL cache columns read as the defaults). ----------
+    bool Selected = true,
+    bool Removed = false);
 
 /// <summary>A cached vault skill contract (<c>skills</c>, §6.7 schema v7 — mirror of
 /// <c>skills/&lt;Name&gt;/Skill.md</c> frontmatter).</summary>
@@ -75,6 +79,17 @@ public sealed class RequestRepository : CacheRepositoryBase
         """;
 
     public RequestRepository(EvaCache cache) : base(cache) { }
+
+    /// <summary>Wave 12 (v12): the shared request_actions SELECT shape — the two
+    /// review columns (selected/removed) ride every mirror read so the list/detail
+    /// projections can exclude removed actions without a vault round-trip.
+    /// NOTE: raw string literals drop the newline before the closing delimiter —
+    /// every consumer appends an explicit separator (" WHERE …").</summary>
+    private const string ActionSelectColumns = """
+        SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
+               conversation_id, selected, removed
+        FROM request_actions
+        """;
 
     // -- requests ------------------------------------------------------------------------------
 
@@ -134,6 +149,85 @@ public sealed class RequestRepository : CacheRepositoryBase
         while (await reader.ReadAsync(ct))
             rows.Add(ReadRequest(reader));
         return rows;
+    }
+
+    /// <summary>
+    /// Wave 12 (Phase 2 — the paged contract): the SAME filter shape as
+    /// <see cref="QueryAsync"/> but with a STATUS SET instead of a single status
+    /// (the <c>all|pending|done</c> filter maps to pending = requested|proposed|
+    /// approved|failed, done = completed|rejected) — plus the matching COUNT query
+    /// (<see cref="CountAsync"/>). Filter-before-paginate is the caller's contract:
+    /// LIMIT/OFFSET ride the filtered result. Null statuses = no status filter.
+    /// </summary>
+    public async Task<IReadOnlyList<RequestRow>> QueryPagedAsync(
+        string? taskType,
+        IReadOnlyList<string>? statuses,
+        string? sourceRef,
+        int offset,
+        int limit,
+        CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        var sql = new System.Text.StringBuilder(RequestSelectColumns + " WHERE 1 = 1");
+        AppendPagedFilters(sql, cmd, taskType, statuses, sourceRef);
+        sql.Append(" ORDER BY created_at DESC, id DESC LIMIT $limit OFFSET $offset;");
+        cmd.Parameters.AddWithValue("$limit", limit);
+        cmd.Parameters.AddWithValue("$offset", offset);
+
+        cmd.CommandText = sql.ToString();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var rows = new List<RequestRow>();
+        while (await reader.ReadAsync(ct))
+            rows.Add(ReadRequest(reader));
+        return rows;
+    }
+
+    /// <summary>The filtered TOTAL count (the <c>totalCount</c> of the paged contract —
+    /// counted BEFORE pagination, the caller paginates the filtered set).</summary>
+    public async Task<int> CountAsync(
+        string? taskType,
+        IReadOnlyList<string>? statuses,
+        string? sourceRef,
+        CancellationToken ct = default)
+    {
+        await using var conn = Open();
+        await using var cmd = conn.CreateCommand();
+        var sql = new System.Text.StringBuilder("SELECT COUNT(*) FROM requests WHERE 1 = 1");
+        AppendPagedFilters(sql, cmd, taskType, statuses, sourceRef);
+        cmd.CommandText = sql.ToString();
+        var result = await cmd.ExecuteScalarAsync(ct);
+        return result is long count ? (int)Math.Min(count, int.MaxValue) : 0;
+    }
+
+    private static void AppendPagedFilters(
+        System.Text.StringBuilder sql,
+        Microsoft.Data.Sqlite.SqliteCommand cmd,
+        string? taskType,
+        IReadOnlyList<string>? statuses,
+        string? sourceRef)
+    {
+        if (taskType is not null)
+        {
+            sql.Append(" AND task_type = $taskType");
+            cmd.Parameters.AddWithValue("$taskType", taskType);
+        }
+        if (statuses is { Count: > 0 })
+        {
+            sql.Append(" AND status IN (");
+            for (var i = 0; i < statuses.Count; i++)
+            {
+                if (i > 0) sql.Append(", ");
+                sql.Append($"$status{i}");
+                cmd.Parameters.AddWithValue($"$status{i}", statuses[i]);
+            }
+            sql.Append(')');
+        }
+        if (sourceRef is not null)
+        {
+            sql.Append(" AND source_ref = $sourceRef");
+            cmd.Parameters.AddWithValue("$sourceRef", sourceRef);
+        }
     }
 
     /// <summary>
@@ -304,22 +398,14 @@ public sealed class RequestRepository : CacheRepositoryBase
     {
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
-                   conversation_id
-            FROM request_actions WHERE task_type = $taskType AND request_id = $requestId
-            ORDER BY id;
-            """;
+        cmd.CommandText = ActionSelectColumns +
+            " WHERE task_type = $taskType AND request_id = $requestId ORDER BY id;";
         cmd.Parameters.AddWithValue("$taskType", taskType);
         cmd.Parameters.AddWithValue("$requestId", requestId);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var rows = new List<RequestActionRow>();
         while (await reader.ReadAsync(ct))
-            rows.Add(new RequestActionRow(
-                reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-                reader.GetString(4),
-                Nullable(reader, 5), Nullable(reader, 6), Nullable(reader, 7), Nullable(reader, 8),
-                Nullable(reader, 9)));
+            rows.Add(ReadAction(reader));
         return rows;
     }
 
@@ -335,9 +421,7 @@ public sealed class RequestRepository : CacheRepositoryBase
             return [];
 
         await using var conn = Open();
-        var sql = new System.Text.StringBuilder(
-            "SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome, " +
-            "conversation_id FROM request_actions WHERE ");
+        var sql = new System.Text.StringBuilder(ActionSelectColumns + " WHERE ");
         for (var i = 0; i < keys.Count; i++)
         {
             if (i > 0) sql.Append(" OR ");
@@ -355,11 +439,7 @@ public sealed class RequestRepository : CacheRepositoryBase
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         var rows = new List<RequestActionRow>();
         while (await reader.ReadAsync(ct))
-            rows.Add(new RequestActionRow(
-                reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-                reader.GetString(4),
-                Nullable(reader, 5), Nullable(reader, 6), Nullable(reader, 7), Nullable(reader, 8),
-                Nullable(reader, 9)));
+            rows.Add(ReadAction(reader));
         return rows;
     }
 
@@ -369,14 +449,15 @@ public sealed class RequestRepository : CacheRepositoryBase
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO request_actions(id, task_type, request_id, skill, status, summary,
-                approved_at, executed_at, outcome, conversation_id)
+                approved_at, executed_at, outcome, conversation_id, selected, removed)
             VALUES ($id, $taskType, $requestId, $skill, $status, $summary,
-                    $approvedAt, $executedAt, $outcome, $conversationId)
+                    $approvedAt, $executedAt, $outcome, $conversationId, $selected, $removed)
             ON CONFLICT(task_type, request_id, id) DO UPDATE SET
               skill = excluded.skill, status = excluded.status,
               summary = excluded.summary, approved_at = excluded.approved_at,
               executed_at = excluded.executed_at, outcome = excluded.outcome,
-              conversation_id = excluded.conversation_id;
+              conversation_id = excluded.conversation_id,
+              selected = excluded.selected, removed = excluded.removed;
             """;
         cmd.Parameters.AddWithValue("$id", row.Id);
         cmd.Parameters.AddWithValue("$taskType", row.TaskType);
@@ -388,6 +469,8 @@ public sealed class RequestRepository : CacheRepositoryBase
         AddParam(cmd, "$executedAt", row.ExecutedAt);
         AddParam(cmd, "$outcome", row.Outcome);
         AddParam(cmd, "$conversationId", row.ConversationId);
+        cmd.Parameters.AddWithValue("$selected", row.Selected ? 1L : 0L);
+        cmd.Parameters.AddWithValue("$removed", row.Removed ? 1L : 0L);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -407,10 +490,7 @@ public sealed class RequestRepository : CacheRepositoryBase
 
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
-                   conversation_id
-            FROM request_actions
+        cmd.CommandText = ActionSelectColumns + " " + """
             WHERE task_type = $taskType AND conversation_id = $conversationId AND status = 'proposed'
             ORDER BY request_id DESC LIMIT 1;
             """;
@@ -431,10 +511,7 @@ public sealed class RequestRepository : CacheRepositoryBase
     {
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
-        var sql = """
-            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
-                   conversation_id
-            FROM request_actions
+        var sql = ActionSelectColumns + " " + """
             WHERE task_type = $taskType AND id = $actionId
             """;
         if (status is not null)
@@ -451,7 +528,11 @@ public sealed class RequestRepository : CacheRepositoryBase
 
     private static RequestActionRow ReadAction(SqliteDataReader r) => new(
         r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
-        Nullable(r, 5), Nullable(r, 6), Nullable(r, 7), Nullable(r, 8), Nullable(r, 9));
+        Nullable(r, 5), Nullable(r, 6), Nullable(r, 7), Nullable(r, 8), Nullable(r, 9),
+        // Wave 12 (v12): NULL selected/removed read as the defaults (true / false) —
+        // a pre-v12 mirror row is indistinguishable from "selected, not removed".
+        r.IsDBNull(10) || r.GetInt64(10) != 0,
+        !r.IsDBNull(11) && r.GetInt64(11) != 0);
 
     /// <summary>
     /// Proposed actions of <paramref name="taskType"/> carrying <paramref name="skill"/>
@@ -463,10 +544,7 @@ public sealed class RequestRepository : CacheRepositoryBase
     {
         await using var conn = Open();
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT id, task_type, request_id, skill, status, summary, approved_at, executed_at, outcome,
-                   conversation_id
-            FROM request_actions
+        cmd.CommandText = ActionSelectColumns + " " + """
             WHERE task_type = $taskType AND skill = $skill AND status = 'proposed'
             ORDER BY request_id DESC, id DESC LIMIT $limit;
             """;

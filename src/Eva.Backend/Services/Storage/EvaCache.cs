@@ -60,7 +60,13 @@ public sealed class EvaCache : IDisposable
     ///     <c>request_actions</c> gains <c>conversation_id</c> (the chat-confirm
     ///     binding lookup). All ADDITIVE columns — a pre-existing database keeps its
     ///     rows (NULL todo fields read as "not done, no due/project").
-    public const int SchemaVersion = 11;
+    /// 12 = Wave 12 (CR 2026-12-27, Requests UI unification): <c>request_actions</c>
+    ///     gains the persisted ReviewApp review fields <c>selected</c> (the checkbox
+    ///     state, default true) and <c>removed</c> (add/remove audit flag, default
+    ///     false) — the mirrors of the <c>action-NN.md</c> frontmatter fields. Both
+    ///     ADDITIVE (a pre-existing database keeps its rows; NULL reads as the
+    ///     defaults).
+    public const int SchemaVersion = 12;
 
     public string ConnectionString { get; }
 
@@ -233,6 +239,28 @@ public sealed class EvaCache : IDisposable
                     "CREATE INDEX IF NOT EXISTS idx_request_actions_conversation " +
                     "ON request_actions(task_type, conversation_id);";
                 await addConvIndex.ExecuteNonQueryAsync(ct);
+            }
+
+            // v12 (Wave 12): request_actions gains the persisted ReviewApp review
+            // fields (selected/removed — mirrors of the action-NN.md frontmatter).
+            // ADDITIVE only: a pre-existing v11 database keeps its rows (NULL reads
+            // as the defaults — selected true / removed false, the tolerant read the
+            // repository applies).
+            if (current < 12)
+            {
+                var v12Columns = new (string Table, string Column, string Type)[]
+                {
+                    ("request_actions", "selected", "INTEGER"),
+                    ("request_actions", "removed", "INTEGER"),
+                };
+                foreach (var (table, column, type) in v12Columns)
+                {
+                    if (await ColumnExistsAsync(conn, table, column, ct))
+                        continue;
+                    await using var add = conn.CreateCommand();
+                    add.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {type};";
+                    await add.ExecuteNonQueryAsync(ct);
+                }
             }
 
             await using var set = conn.CreateCommand();
@@ -700,6 +728,7 @@ public sealed class EvaCache : IDisposable
           skill TEXT NOT NULL, status TEXT NOT NULL,
           summary TEXT, approved_at TEXT, executed_at TEXT, outcome TEXT,
           conversation_id TEXT,
+          selected INTEGER, removed INTEGER,
           PRIMARY KEY (task_type, request_id, id),
           FOREIGN KEY (task_type, request_id) REFERENCES requests(task_type, id)
         );

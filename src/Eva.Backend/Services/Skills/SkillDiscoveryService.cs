@@ -120,7 +120,7 @@ public sealed class SkillDiscoveryService
                 return cached.Record;
         }
 
-        var record = SkillFiles.Parse(text, folderName, relativePath);
+        var record = SkillFiles.Parse(text, folderName, relativePath, _logger);
         if (record is null)
         {
             // Corrupt/hostile contract — skip it, never sink the pass. Drop any stale

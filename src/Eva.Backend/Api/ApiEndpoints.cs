@@ -298,6 +298,10 @@ public static class ApiEndpoints
         // Phase 10B). The legacy proposal stores stay untouched until the 10D switch-over.
         api.MapRequestEndpoints();
 
+        // Skills: machine-readable skill definitions for the ReviewApp's action
+        // dropdown + typed fields (Wave 12, SPECS §6.10) — read-only discovery surface.
+        api.MapSkillEndpoints();
+
         return app;
     }
 

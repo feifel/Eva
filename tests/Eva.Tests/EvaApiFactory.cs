@@ -81,6 +81,11 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         // is covered at the service level (WorkLogSubmissionCollectorTests) and through
         // the E2E-gated /requests/worklog-submission/collect endpoint.
         Environment.SetEnvironmentVariable("REQUESTS__WORKLOGSUBMISSION__ENABLED", "false");
+        // §16 Wave 12: the fresh-vault demo request seeding (requests:seedDemoRequests,
+        // default ON) would plant 16 [Demo] requests into the shared API-test vault at
+        // startup — unfiltered list/counter assertions would see them. The seeder itself
+        // is covered at the service level (DemoRequestSeederTests); the API host skips it.
+        Environment.SetEnvironmentVariable("REQUESTS__SEEDDEMOREQUESTS", "false");
         // Wave 3a (§6.1 idle capture): the capture service scans on a timer and files
         // idle-capture entries into the shared vault — a background write that must
         // never race worklog-state assertions (and whose PNG writes belong to the
@@ -127,6 +132,7 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
                                      "REQUESTS__TODOMIGRATION__ENABLED",
                                      "REQUESTS__COLLECTORS__ENABLED",
                                      "REQUESTS__WORKLOGSUBMISSION__ENABLED",
+                                     "REQUESTS__SEEDDEMOREQUESTS",
                                      "WORKLOG__IDLECAPTURE__ENABLED" })
             Environment.SetEnvironmentVariable(key, null);
         TestDirectory.Delete(Root);

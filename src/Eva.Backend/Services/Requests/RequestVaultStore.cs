@@ -114,6 +114,11 @@ public sealed class RequestVaultStore
 
     public string RootPath => _vault.RootPath;
 
+    /// <summary>The underlying vault store (Wave 12 Phase 8: the attachment download
+    /// route reuses <see cref="RequestAttachments.ValidateAttachmentPath"/> — the
+    /// same containment gate the executor-side validator uses, §6.10/§9).</summary>
+    public VaultStore Vault => _vault;
+
     // -- path helpers (pure — no IO) ----------------------------------------------------------
 
     /// <summary>Vault-relative path of a workflow folder's pointer file.</summary>
@@ -466,10 +471,14 @@ public sealed class RequestVaultStore
     }
 
     /// <summary>
-    /// Renders <c>proposal.md</c> (§3.5): frontmatter + the proposed action list.
+    /// Renders <c>proposal.md</c> (§3.5): frontmatter + the proposed action list + the
+    /// Wave-12 MACHINE-READABLE action block (the proposal-time action list — id/skill/
+    /// summary/payload per action in a fenced <c>yaml</c> block, payload values escaped
+    /// via <see cref="Frontmatter.Quote"/> so multi-line payloads round-trip exactly).
     /// Shared by <see cref="RequestPipelineService.ProposeAsync"/> (requested → proposed
     /// transition) and <see cref="CreateProposedRequestAsync"/> (born-proposed) — one
-    /// format, one place.
+    /// format, one place. <c>proposal.md</c> is IMMUTABLE after creation: no review
+    /// path (refine/add/remove/approve) ever rewrites it.
     /// </summary>
     public static string SerializeProposal(
         DateTimeOffset proposedAt, IReadOnlyList<RequestActionRecord> actions, string? model)
@@ -491,7 +500,149 @@ public sealed class RequestVaultStore
             sb.Append("- **skill:** ").Append(action.Skill).Append('\n');
             sb.Append("- **summary:** ").Append(action.Summary ?? "(none)").Append('\n');
         }
+
+        // Wave 12 (§6.10): the machine-readable action block — the proposal-time action
+        // list the Proposal tab renders/compar
+        if (actions.Count > 0)
+        {
+            sb.Append('\n').Append("## Proposal Actions (machine)").Append('\n').Append('\n');
+            sb.Append("```yaml").Append('\n');
+            sb.Append("proposalActions:").Append('\n');
+            foreach (var action in actions)
+            {
+                sb.Append("- id: ").Append(Frontmatter.Quote(action.Id)).Append('\n');
+                sb.Append("  skill: ").Append(Frontmatter.Quote(action.Skill)).Append('\n');
+                sb.Append("  summary: ").Append(Frontmatter.Quote(action.Summary ?? string.Empty)).Append('\n');
+                if (action.Payload is { Length: > 0 } payload)
+                    sb.Append("  payload: ").Append(Frontmatter.Quote(payload)).Append('\n');
+            }
+            sb.Append("```").Append('\n');
+        }
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Parses the Wave-12 machine-readable action block of a <c>proposal.md</c> — the
+    /// PROPOSAL-TIME action list (id/skill/summary/payload). Tolerant (the 10B-m3
+    /// discipline): <c>null</c> when the block is absent (a legacy proposal predating
+    /// Wave 12) or unparseable; a malformed block yields an EMPTY list (no ids — the
+    /// caller's proposal-time mapping then degrades to "unknown", never a wrong guess).
+    /// </summary>
+    public static IReadOnlyList<ProposalActionEntry>? ParseProposalActions(string? proposalMarkdown)
+    {
+        if (string.IsNullOrWhiteSpace(proposalMarkdown))
+            return null;
+
+        // Locate the machine section, then its fenced yaml block.
+        var lines = proposalMarkdown.Replace("\r\n", "\n").Split('\n');
+        var sectionStart = -1;
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (lines[i].Trim() == "## Proposal Actions (machine)")
+            {
+                sectionStart = i;
+                break;
+            }
+        }
+        if (sectionStart < 0)
+            return null; // legacy proposal — no machine block
+
+        var fenceStart = -1;
+        for (var i = sectionStart + 1; i < lines.Length; i++)
+        {
+            if (lines[i].StartsWith("## ", StringComparison.Ordinal))
+                return []; // section present but no fence before the next heading
+            if (lines[i].TrimStart().StartsWith("```", StringComparison.Ordinal))
+            {
+                fenceStart = i;
+                break;
+            }
+        }
+        if (fenceStart < 0)
+            return [];
+
+        var fenceEnd = -1;
+        for (var i = fenceStart + 1; i < lines.Length; i++)
+        {
+            if (lines[i].Trim() == "```")
+            {
+                fenceEnd = i;
+                break;
+            }
+        }
+        if (fenceEnd < 0)
+            return []; // unterminated fence — malformed
+
+        return ParseProposalBlock(string.Join("\n", lines[(fenceStart + 1)..fenceEnd]));
+    }
+
+    /// <summary>Parses the <c>proposalActions:</c> list block (list of flat maps — the
+    /// same tolerant reader as the field schema). Malformed → empty list.</summary>
+    private static IReadOnlyList<ProposalActionEntry>? ParseProposalBlock(string block)
+    {
+        var entries = new List<ProposalActionEntry>();
+        List<Dictionary<string, string>>? items = null;
+        Dictionary<string, string>? current = null;
+        var sawKey = false;
+
+        foreach (var rawLine in block.Replace("\r\n", "\n").Split('\n'))
+        {
+            var line = rawLine.TrimEnd('\r');
+            if (line.Trim().Length == 0)
+                continue;
+
+            if (line.Trim() == "proposalActions:")
+            {
+                sawKey = true;
+                continue;
+            }
+
+            if (line.StartsWith("- ", StringComparison.Ordinal) || line == "-")
+            {
+                current = new Dictionary<string, string>(StringComparer.Ordinal);
+                items ??= [];
+                items.Add(current);
+                var rest = line[2..].Trim();
+                if (rest.Length > 0 && TrySplitEntry(rest, out var k, out var v))
+                {
+                    if (k is not null)
+                        current[k] = v!;
+                }
+                continue;
+            }
+
+            if (current is not null && TrySplitEntry(line.Trim(), out var key, out var value) && key is not null)
+                current[key] = value!;
+        }
+
+        if (!sawKey || items is null || items.Count == 0)
+            return []; // malformed or empty — degrade to "no proposal-time ids"
+
+        foreach (var item in items)
+        {
+            if (!item.TryGetValue("id", out var id) || string.IsNullOrWhiteSpace(id))
+                return []; // an entry without id — the block is not trustworthy
+            item.TryGetValue("skill", out var skill);
+            item.TryGetValue("summary", out var summary);
+            item.TryGetValue("payload", out var payload);
+            entries.Add(new ProposalActionEntry(
+                id, skill ?? string.Empty,
+                string.IsNullOrEmpty(summary) ? null : summary,
+                string.IsNullOrEmpty(payload) ? null : payload));
+        }
+        return entries;
+    }
+
+    private static bool TrySplitEntry(string text, out string? key, out string? value)
+    {
+        key = null;
+        value = null;
+        var colon = text.IndexOf(':');
+        if (colon <= 0)
+            return false;
+        key = text[..colon].Trim();
+        value = Frontmatter.Unquote(text[(colon + 1)..].Trim());
+        return true;
     }
 
     // -- metadata (conflict-checked RMW) ------------------------------------------------------------
@@ -706,6 +857,51 @@ public sealed class RequestVaultStore
             }
 
             return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Appends one JSONL line to <c>accepted-actions.jsonl</c> (Wave 12 §6.10 — the
+    /// approval snapshot, append-only by contract). UNCOMMITTED: the caller's approve
+    /// transition boundary (the 02-pointer deletion) carries it. Conflict-checked
+    /// against the file's read-time hash — an external change surfaces as a conflict,
+    /// never a clobber. No half-line repair here (unlike <c>log.jsonl</c>): the file
+    /// is written only by this gated path, one line per approval.
+    /// </summary>
+    public async Task AppendAcceptedActionsAsync(
+        string dataPath, string line, CancellationToken ct = default)
+    {
+        EnsureDataPath(dataPath);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var relative = $"{dataPath}/{AcceptedActionsFile.FileName}";
+            var full = _vault.Resolve(relative);
+
+            // ABSENT file → expectedHash null (no expectation — WriteRecordAsync compares
+            // currentHash=null against it); an EXISTING file rides its read-time hash,
+            // so an external change in between surfaces as a conflict, never a clobber.
+            var existing = File.Exists(full) ? await File.ReadAllTextAsync(full, ct) : null;
+            var expectedHash = existing is null ? null : RecordHashing.Compute(existing);
+
+            if (_beforeDurableWrite is not null)
+                await _beforeDurableWrite(full, ct);
+
+            var content = existing is null || existing.EndsWith('\n')
+                ? (existing ?? string.Empty) + line + "\n"
+                : existing + "\n" + line + "\n";
+
+            var result = await _vault.WriteRecordAsync(
+                relative, content, commitMessage: string.Empty,
+                expectedHash: expectedHash, commit: false, ct: ct);
+
+            if (result.Status == VaultWriteStatus.Conflict)
+                throw new RequestConflictException(
+                    $"'{relative}' changed externally during the approval snapshot — retry the operation");
         }
         finally
         {

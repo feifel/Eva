@@ -83,6 +83,11 @@ public sealed record RequestRecord(
 /// One proposed/executed action of a request (§6.10 <c>action-NN.md</c>).
 /// <paramref name="Payload"/> is the raw YAML payload block, <paramref name="Result"/>
 /// the executor-filled Result section text.
+/// <paramref name="Selected"/> is the persisted ReviewApp checkbox state (Wave 12 —
+/// <c>selected:</c> frontmatter, default true; the approve button approves the selected
+/// subset), <paramref name="Removed"/> the Wave-12 add/remove flag (<c>removed:</c>
+/// frontmatter — a removed action keeps its file and audit record but is excluded from
+/// the Actions tab, the approval subset and every live-action view).
 /// </summary>
 public sealed record RequestActionRecord(
     string Id,
@@ -93,7 +98,9 @@ public sealed record RequestActionRecord(
     DateTimeOffset? ApprovedAt,
     DateTimeOffset? ExecutedAt,
     string? Result,
-    string? Hash = null);
+    string? Hash = null,
+    bool Selected = true,
+    bool Removed = false);
 
 /// <summary>
 /// One <c>log.jsonl</c> line (§6.10/SPECS2 §3.7) — the append-only event trail, the
@@ -138,6 +145,19 @@ public sealed record RequestLogEvent(
 
     public static RequestLogEvent ActionRefined(DateTimeOffset at, string action) =>
         new(at, ActorUser, "action.refined", Action: action);
+
+    /// <summary>Wave 12 (ReviewApp add/remove): a NEW action was attached to a proposed
+    /// request — the next free <c>action-NN</c> slot (ids are never renumbered or reused).
+    /// Actor <c>user</c>: a human review decision.</summary>
+    public static RequestLogEvent ActionAdded(DateTimeOffset at, string action) =>
+        new(at, ActorUser, "action.added", Action: action);
+
+    /// <summary>Wave 12 (ReviewApp add/remove): a proposed action was REMOVED from the
+    /// live action set — the <c>action-NN.md</c> file and its audit record survive (the
+    /// <c>removed:</c> frontmatter flag excludes it from every live view), post-approval
+    /// removals are rejected.</summary>
+    public static RequestLogEvent ActionRemoved(DateTimeOffset at, string action) =>
+        new(at, ActorUser, "action.removed", Action: action);
 
     public static RequestLogEvent ActionExecuted(DateTimeOffset at, string action, string result, string? detail = null) =>
         new(at, ActorExecutor, "action.executed", Action: action, Result: result, Detail: detail);
@@ -234,6 +254,81 @@ public sealed record RequestLogEvent(
     /// </summary>
     public static RequestLogEvent Retried(DateTimeOffset at, IReadOnlyList<string> actions) =>
         new(at, ActorUser, "request.retried", Actions: actions);
+}
+
+/// <summary>One PROPOSAL-TIME action of the Wave-12 machine-readable block in
+/// <c>proposal.md</c> (§6.10: "machine-readable action block = the proposal-time action
+/// list"). <see cref="Payload"/> round-trips exactly (Frontmatter.Quote escaping).</summary>
+public sealed record ProposalActionEntry(
+    string Id,
+    string Skill,
+    string? Summary,
+    string? Payload);
+
+/// <summary>
+/// The Wave-12 accepted-actions snapshot (§6.10 <c>accepted-actions.jsonl</c>): ONE
+/// JSONL record per APPROVAL decision, covering the COMPLETE final decision — the
+/// approved actions AND the declined/unselected ones. Append-only, separate from
+/// <c>proposal.md</c> and the executable <c>action-NN.md</c> files, OUT of the normal
+/// detail UI: a decision record for FUTURE LEARNING only (no training, no model call
+/// consumes it in this wave, §16).
+/// </summary>
+public sealed record AcceptedActionsSnapshot(
+    DateTimeOffset At,
+    string RequestId,
+    string TaskType,
+    DateTimeOffset ApprovedAt,
+    IReadOnlyList<AcceptedActionSnapshotEntry> Actions);
+
+/// <summary>One action of an approval decision. <see cref="ProposalActionId"/> is the
+/// proposal-time id when the action existed at proposal time (null for an action added
+/// post-proposal); <see cref="Selected"/> mirrors the decision (true = approved,
+/// false = declined/unselected).</summary>
+public sealed record AcceptedActionSnapshotEntry(
+    string FinalActionId,
+    string? ProposalActionId,
+    string Skill,
+    string? Summary,
+    string? Payload,
+    bool Selected,
+    string Decision);
+
+/// <summary>
+/// Serialization for <c>accepted-actions.jsonl</c> — one compact JSON object per line,
+/// camelCase (the worklog JSONL policy), null fields omitted. Tolerant parse (a
+/// half-written last line fails and is skipped; the snapshot file is append-only and
+/// never rewritten, so no truncation path exists).
+/// </summary>
+public static class AcceptedActionsFile
+{
+    public const string FileName = "accepted-actions.jsonl";
+
+    private static readonly System.Text.Json.JsonSerializerOptions Options = new(System.Text.Json.JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    public static string Serialize(AcceptedActionsSnapshot snapshot) =>
+        System.Text.Json.JsonSerializer.Serialize(snapshot, Options);
+
+    /// <summary>Parses one line (null when unusable — a half-written line fails here).</summary>
+    public static AcceptedActionsSnapshot? Parse(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+            return null;
+        try
+        {
+            var snapshot = System.Text.Json.JsonSerializer.Deserialize<AcceptedActionsSnapshot>(line, Options);
+            return snapshot is null || string.IsNullOrWhiteSpace(snapshot.RequestId) ||
+                   snapshot.ApprovedAt == default
+                ? null
+                : snapshot;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
 }
 
 /// <summary>
@@ -975,6 +1070,14 @@ public static class RequestActionFile
         sb.Append("status: ").Append(RequestVocabulary.ToWire(action.Status)).Append('\n');
         sb.Append("approvedAt: ").Append(FormatTimestamp(action.ApprovedAt)).Append('\n');
         sb.Append("executedAt: ").Append(FormatTimestamp(action.ExecutedAt)).Append('\n');
+        // Wave 12 review fields — written ONLY when non-default (the files of a plain
+        // proposal stay byte-identical to the pre-Wave-12 shape):
+        //   selected: false  (the persisted checkbox; missing reads as true)
+        //   removed: true    (removed from the live set; the file stays as audit record)
+        if (!action.Selected)
+            sb.Append("selected: false").Append('\n');
+        if (action.Removed)
+            sb.Append("removed: true").Append('\n');
         sb.Append("---\n");
         sb.Append('\n').Append("## Summary").Append('\n');
         sb.Append(string.IsNullOrWhiteSpace(action.Summary) ? "_(no summary)_" : action.Summary.Trim()).Append('\n');
@@ -1027,6 +1130,13 @@ public static class RequestActionFile
         try { status = RequestVocabulary.ParseActionStatus(Frontmatter.Get(fields, "status")); }
         catch (ArgumentException) { status = RequestActionStatus.Proposed; }
 
+        // Wave 12 review fields — tolerant: missing/garbage falls back to the defaults
+        // (selected: true, removed: false), so a legacy action-NN.md reads exactly as
+        // before and a hand-edited file can never wedge the pipeline.
+        var selected = !bool.TryParse(Frontmatter.Get(fields, "selected"), out var parsedSelected)
+            || parsedSelected;
+        var removed = bool.TryParse(Frontmatter.Get(fields, "removed"), out var parsedRemoved) && parsedRemoved;
+
         return new RequestActionRecord(
             id,
             Frontmatter.Get(fields, "skill") ?? "unknown",
@@ -1035,7 +1145,9 @@ public static class RequestActionFile
             ExtractPayload(body),
             ParseTimestamp(Frontmatter.Get(fields, "approvedAt")),
             ParseTimestamp(Frontmatter.Get(fields, "executedAt")),
-            ExtractSection(body, "Result"));
+            ExtractSection(body, "Result"),
+            Selected: selected,
+            Removed: removed);
     }
 
     /// <summary>True when <paramref name="id"/> is a canonical <c>action-NN</c> (NN = 01..99).</summary>
@@ -1304,6 +1416,19 @@ public sealed record RequestOptions
     /// </summary>
     public bool WorkLogSubmissionLoopEnabled { get; init; } = true;
 
+    /// <summary>
+    /// Kill-switch for the fresh-vault demo request seeding (§16 Wave 12,
+    /// <c>requests:seedDemoRequests</c>, DEFAULT TRUE — a freshly created vault gets
+    /// exactly TWO demo requests per known UI task type so every request-type UI state
+    /// is exercisable immediately). FRESH-ONLY: the seeder checks BOTH a vault-level
+    /// marker (<c>requests/.demoSeed.json</c>) AND the absence of any existing request —
+    /// an existing vault is never touched. An explicit <c>false</c> skips the seeding
+    /// entirely (and writes NO marker, so flipping the flag on later still seeds a fresh
+    /// vault) — the API test factory uses it so the demo data never pollutes API
+    /// assertions; the QA harness can set <c>requests__seedDemoRequests=false</c>.
+    /// </summary>
+    public bool SeedDemoRequests { get; init; } = true;
+
     public static RequestOptions Bind(IConfiguration configuration)
     {
         var options = new RequestOptions();
@@ -1373,6 +1498,11 @@ public sealed record RequestOptions
         // Only an explicit "false" disables the worklog-submission loop — absent/invalid stays live.
         if (bool.TryParse(configuration["requests:worklogSubmission:enabled"], out var wlLoop) && !wlLoop)
             options = options with { WorkLogSubmissionLoopEnabled = false };
+
+        // §16 Wave 12: only an explicit "false" disables the fresh-vault demo seeding —
+        // absent/invalid stays ON (the default test/dev vault behavior).
+        if (bool.TryParse(configuration["requests:seedDemoRequests"], out var seedDemo) && !seedDemo)
+            options = options with { SeedDemoRequests = false };
         return options;
     }
 }

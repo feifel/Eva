@@ -28,7 +28,18 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.TodoCreate,
             InputContract: "YAML payload with: title (required), body, project, due (ISO-8601 date, optional).",
             ValidationRules: "title must not be empty; due, when present, must be a valid ISO-8601 date.",
-            Safety: "Creates a NEW todo only — never modifies, completes or deletes an existing one."),
+            Safety: "Creates a NEW todo only — never modifies, completes or deletes an existing one.",
+            Fields:
+            [
+                new("title", "Title", "text", Required: true, MaxLength: 2048,
+                    Hint: "One-line todo title."),
+                new("body", "Body", "textarea",
+                    Hint: "Optional details."),
+                new("project", "Project", "text", MaxLength: 1024,
+                    Hint: "Optional project filter name."),
+                new("due", "Due", "date",
+                    Hint: "Optional ISO-8601 date (yyyy-MM-dd)."),
+            ]),
 
         new(
             Name: "todo.schedule_reminder",
@@ -38,7 +49,14 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.TodoScheduleReminder,
             InputContract: "YAML payload with: title (required), dueAt (ISO-8601 timestamp, required).",
             ValidationRules: "dueAt is required and must parse as an ISO-8601 timestamp; title must not be empty.",
-            Safety: "Reminders only notify — they never auto-complete a todo or send anything externally."),
+            Safety: "Reminders only notify — they never auto-complete a todo or send anything externally.",
+            Fields:
+            [
+                new("title", "Title", "text", Required: true,
+                    Hint: "The todo the reminder is attached to."),
+                new("dueAt", "Due at", "datetime", Required: true,
+                    Hint: "ISO-8601 timestamp — the scheduler notifies at 09:00 UTC on that date."),
+            ]),
 
         new(
             Name: "wiki.create_entry",
@@ -48,7 +66,15 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.WikiCreateEntry,
             InputContract: "YAML payload with: title (required), body (markdown, required), tags (optional, comma-separated).",
             ValidationRules: "title and body must not be empty.",
-            Safety: "Writes to the wiki INBOX only — the entry stays unaccepted until the user approves it."),
+            Safety: "Writes to the wiki INBOX only — the entry stays unaccepted until the user approves it.",
+            Fields:
+            [
+                new("title", "Title", "text", Required: true),
+                new("body", "Body", "markdown", Required: true,
+                    Hint: "Markdown — the entry content."),
+                new("tags", "Tags", "text",
+                    Hint: "Optional comma-separated tags."),
+            ]),
 
         new(
             Name: "text.copy",
@@ -58,7 +84,12 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.TextCopy,
             InputContract: "YAML payload with: text (required).",
             ValidationRules: "text must not be empty.",
-            Safety: "Clipboard only — no network access, no file writes."),
+            Safety: "Clipboard only — no network access, no file writes.",
+            Fields:
+            [
+                new("text", "Text", "textarea", Required: true,
+                    Hint: "The text placed on the clipboard."),
+            ]),
 
         new(
             Name: "url.open",
@@ -68,7 +99,12 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.UrlOpen,
             InputContract: "YAML payload with: url (required, http/https).",
             ValidationRules: "url must start with http:// or https:// and must not embed credentials.",
-            Safety: "http/https URLs only — never file:// paths or executables; the user confirms in the UI."),
+            Safety: "http/https URLs only — never file:// paths or executables; the user confirms in the UI.",
+            Fields:
+            [
+                new("url", "URL", "url", Required: true,
+                    Hint: "http(s) URL — never file:// paths."),
+            ]),
 
         new(
             Name: "mail.draft",
@@ -78,7 +114,14 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.MailDraft,
             InputContract: "YAML payload with: to (required), subject (required), body (required).",
             ValidationRules: "to must be a valid e-mail address; subject and body must not be empty.",
-            Safety: "Drafts only — never send. Never propose mailing an external domain without an explicit approval flag (Agents.md)."),
+            Safety: "Drafts only — never send. Never propose mailing an external domain without an explicit approval flag (Agents.md).",
+            Fields:
+            [
+                new("to", "To", "email", Required: true),
+                new("subject", "Subject", "text", Required: true),
+                new("body", "Body", "markdown", Required: true,
+                    Hint: "Markdown — the draft content."),
+            ]),
 
         new(
             Name: "teams.draft",
@@ -88,7 +131,14 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.TeamsDraft,
             InputContract: "YAML payload with: to (required), text (required, max 1000 characters).",
             ValidationRules: "to must not be empty; text must not be empty and must stay within 1000 characters.",
-            Safety: "Deep link only — Eva never posts a message; the text rides in the URL (visible in browser history), so keep it free of secrets."),
+            Safety: "Deep link only — Eva never posts a message; the text rides in the URL (visible in browser history), so keep it free of secrets.",
+            Fields:
+            [
+                new("to", "To", "text", Required: true,
+                    Hint: "Teams recipient (name or chat id)."),
+                new("text", "Text", "textarea", Required: true, MaxLength: 1000,
+                    Hint: "Prefilled message text (max 1000 characters)."),
+            ]),
 
         new(
             Name: "jira.tempo.submit",
@@ -98,7 +148,20 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.JiraTempoSubmit,
             InputContract: "YAML payload with: day (required, yyyy-MM-dd), groups (required — per-ticket submission JSON [{ticket, entries:[{startedAt, endedAt, seconds}]}], the authoritative submission input), entries (optional, human-readable audit trail), tickets (optional, comma-joined), unticketed (optional count).",
             ValidationRules: "day and groups must not be empty; groups must parse as a JSON array of ticket groups; entries is optional (audit trail only); zero-duration tickets are skipped honestly (named in the outcome).",
-            Safety: "REAL Tempo submission since Wave 7a: one worklog per ticket with summed duration; idempotent via the action-id marker (a re-run detects it and skips). Jira credentials resolve through ISecretStore, never the config (§6.9); not-configured/auth-failed books a FAILED outcome naming what is missing — never a fake success."),
+            Safety: "REAL Tempo submission since Wave 7a: one worklog per ticket with summed duration; idempotent via the action-id marker (a re-run detects it and skips). Jira credentials resolve through ISecretStore, never the config (§6.9); not-configured/auth-failed books a FAILED outcome naming what is missing — never a fake success.",
+            Fields:
+            [
+                new("day", "Day", "date", Required: true,
+                    Hint: "ISO-8601 date (yyyy-MM-dd) of the worklog."),
+                new("groups", "Groups", "json", Required: true,
+                    Hint: "Per-ticket submission JSON: [{ticket, entries:[{startedAt, endedAt, seconds}]}]."),
+                new("entries", "Entries", "textarea",
+                    Hint: "Optional human-readable audit trail."),
+                new("tickets", "Tickets", "text",
+                    Hint: "Optional comma-joined ticket numbers."),
+                new("unticketed", "Unticketed", "number",
+                    Hint: "Optional count of unticketed entries."),
+            ]),
 
         new(
             Name: "jira.create_issue",
@@ -108,7 +171,19 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.JiraCreateIssue,
             InputContract: "YAML payload with: title (required), body (optional), issuetype (optional, default Task), labels (optional, comma-separated), project (optional override — the jira:defaultProject config default applies).",
             ValidationRules: "title must not be empty (capped at 255 chars); a project must resolve (payload override or config default).",
-            Safety: "Creates a REAL JIRA issue — the user reviews the proposal in Tab 5 before execution; credentials resolve through ISecretStore, never the config (§6.9); not-configured/auth-failed books a FAILED outcome, never a fake success. The issue description carries the eva-action:<requestId>/<actionId> marker, so an executor-retry duplicate is findable and mergeable by hand (documented double-create window — a create whose response was lost can create twice on retry)."),
+            Safety: "Creates a REAL JIRA issue — the user reviews the proposal in Tab 5 before execution; credentials resolve through ISecretStore, never the config (§6.9); not-configured/auth-failed books a FAILED outcome, never a fake success. The issue description carries the eva-action:<requestId>/<actionId> marker, so an executor-retry duplicate is findable and mergeable by hand (documented double-create window — a create whose response was lost can create twice on retry).",
+            Fields:
+            [
+                new("title", "Title", "text", Required: true, MaxLength: 255),
+                new("body", "Body", "markdown",
+                    Hint: "Markdown — the issue description."),
+                new("issuetype", "Issue type", "text",
+                    Hint: "Optional (default Task)."),
+                new("labels", "Labels", "text",
+                    Hint: "Optional comma-separated labels."),
+                new("project", "Project", "text",
+                    Hint: "Optional project override — the jira:defaultProject config applies."),
+            ]),
 
         new(
             Name: "worklog.report",
@@ -118,7 +193,19 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.WorkLogReport,
             InputContract: "YAML payload with: day (required), target (required, wiki | easystep), title (optional), entries (required, the worklog markdown).",
             ValidationRules: "day, target and entries must not be empty; target must be one of wiki, easystep.",
-            Safety: "Target wiki writes an ACCEPTED wiki entry (the request approval IS the review gate — no second inbox gate, lead decision 10D-2a-1). Target easystep is an honest stub (failed outcome) until the adapter lands — never a fake success."),
+            Safety: "Target wiki writes an ACCEPTED wiki entry (the request approval IS the review gate — no second inbox gate, lead decision 10D-2a-1). Target easystep is an honest stub (failed outcome) until the adapter lands — never a fake success.",
+            Fields:
+            [
+                new("day", "Day", "date", Required: true,
+                    Hint: "ISO-8601 date (yyyy-MM-dd) of the worklog."),
+                new("target", "Target", "text", Required: true,
+                    Allowed: ["wiki", "easystep"],
+                    Hint: "Where the report lands (easystep is an honest stub until its adapter lands)."),
+                new("title", "Title", "text",
+                    Hint: "Optional report title."),
+                new("entries", "Entries", "markdown", Required: true,
+                    Hint: "Markdown — the worklog content."),
+            ]),
 
         new(
             Name: "todo.document",
@@ -128,7 +215,14 @@ public static class SkillDefaults
             ImplementedBy: ActionHandlerIds.TodoCreate,
             InputContract: "YAML payload with: title (required, the topic to document), body (optional notes).",
             ValidationRules: "title must not be empty.",
-            Safety: "Creates a NEW todo only — never modifies, completes or deletes an existing one."),
+            Safety: "Creates a NEW todo only — never modifies, completes or deletes an existing one.",
+            Fields:
+            [
+                new("title", "Topic", "text", Required: true,
+                    Hint: "The topic that needs documentation."),
+                new("body", "Notes", "textarea",
+                    Hint: "Optional notes."),
+            ]),
 
         new(
             Name: SkillRecord.NoActionName,
@@ -138,7 +232,8 @@ public static class SkillDefaults
             ImplementedBy: SkillRecord.NoActionImplementedBy,
             InputContract: "No payload — the skill carries the proposal only.",
             ValidationRules: "None.",
-            Safety: "No side effects by definition — prefer this skill when unsure (Agents.md)."),
+            Safety: "No side effects by definition — prefer this skill when unsure (Agents.md).",
+            Fields: []), // explicit "no fields" schema (Wave 12)
     ];
 }
 

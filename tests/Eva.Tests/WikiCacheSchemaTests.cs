@@ -128,8 +128,10 @@ public sealed class WikiCacheSchemaTests : IDisposable
         // 10 = Wave 3a: worklog_entries kind/jira_ticket/capture_path + FTS reshape (§6.1).
         // 11 = Wave 5a: the requests mirror gains the todo projection + request_actions
         //     gains conversation_id (all ADDITIVE columns, §16).
+        // 12 = Wave 12: request_actions gains the persisted ReviewApp review fields
+        //     selected/removed (ADDITIVE columns, the action-NN.md frontmatter mirrors).
         // (7 was the Phase 10B request pipeline; the v8 ALTER adds the column + index.)
-        Assert.Equal(11, EvaCache.SchemaVersion);
+        Assert.Equal(12, EvaCache.SchemaVersion);
 
         // The migrated table works end-to-end: a fresh write is FTS-searchable immediately.
         var repo = new WikiRepository(cache);
@@ -263,10 +265,10 @@ public sealed class WikiCacheSchemaTests : IDisposable
             // The table (and its row) are gone …
             Assert.False(await TableExistsAsync(conn, "templates"));
 
-            // … and the version bumped to the current schema (11, Wave 5a). Idempotent re-run.
+            // … and the version bumped to the current schema (12, Wave 12). Idempotent re-run.
             await using var version = conn.CreateCommand();
             version.CommandText = "PRAGMA user_version;";
-            Assert.Equal(11L, (long)(await version.ExecuteScalarAsync() ?? 0L));
+            Assert.Equal(12L, (long)(await version.ExecuteScalarAsync() ?? 0L));
 
             await cache.InitializeAsync();
             Assert.False(await TableExistsAsync(conn, "templates"));

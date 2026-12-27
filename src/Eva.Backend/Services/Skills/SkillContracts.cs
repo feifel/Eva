@@ -21,7 +21,12 @@ public sealed record SkillRecord(
     string ValidationRules,
     string Safety,
     string Path = "",
-    string? Hash = null)
+    string? Hash = null,
+    // -- Wave 12: the machine-readable field schema (SPECS §6.10 "## Field schema").
+    //    NULL = no schema (the action payload stays free-form/raw — the tolerant
+    //    degrade); an EMPTY list = an explicit "no fields" schema (e.g. NoAction).
+    //    Last position: existing positional constructors stay valid.
+    IReadOnlyList<SkillFieldDefinition>? Fields = null)
 {
     /// <summary>The <c>taskTypes</c> wildcard — a skill carrying it applies to every task type (§6.10).</summary>
     public const string AllTaskTypesMarker = "*";
@@ -130,6 +135,14 @@ public static class SkillFiles
         sb.Append(OrPlaceholder(skill.ValidationRules)).Append('\n');
         sb.Append('\n').Append("## Safety").Append('\n');
         sb.Append(OrPlaceholder(skill.Safety)).Append('\n');
+        // Wave 12: the machine-readable field schema (SPECS §6.10) — written only when
+        // the skill carries one (null = no schema; an empty list is also "none" here:
+        // an empty form adds nothing a typed UI could render).
+        if (skill.Fields is { Count: > 0 } fields)
+        {
+            sb.Append('\n').Append("## ").Append(SkillFieldSchema.SectionName).Append('\n');
+            sb.Append('\n').Append(SkillFieldSchema.Serialize(fields)).Append('\n');
+        }
         return sb.ToString();
     }
 
@@ -140,8 +153,13 @@ public static class SkillFiles
     /// unparseable document returns null — the caller skips the file, never throws.
     /// Accepts the snake_case aliases <c>task_types</c>/<c>implemented_by</c> (the cache
     /// rebuild has always tolerated them).
+    /// <paramref name="logger"/> receives the WARNING when a <c>## Field schema</c>
+    /// section exists but is malformed (Wave 12 — the schema then degrades to NONE and
+    /// the skill keeps working with a raw payload; the skill itself still parses).
     /// </summary>
-    public static SkillRecord? Parse(string content, string folderName, string vaultRelativePath)
+    public static SkillRecord? Parse(
+        string content, string folderName, string vaultRelativePath,
+        Microsoft.Extensions.Logging.ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(content) || !SkillNames.IsValid(folderName))
             return null;
@@ -157,6 +175,17 @@ public static class SkillFiles
         if (string.IsNullOrWhiteSpace(implementedBy))
             return null; // the skills cache requires implemented_by NOT NULL (§6.7)
 
+        // Wave 12: the machine-readable field schema — TOLERANT (the 10B-m3
+        // discipline): a malformed section logs a warning and yields NO schema (the
+        // skill still works with a raw payload); an absent section yields null too
+        // (the caller resolves the code defaults for built-ins by name).
+        var fieldSchema = SkillFieldSchema.TryParse(body, out var schemaProblem);
+        if (fieldSchema is null && schemaProblem is not null)
+            logger?.LogWarning(
+                "skills: '{Path}' has a malformed '{Section}' section ({Error}) — " +
+                "the skill works without a typed schema",
+                vaultRelativePath, SkillFieldSchema.SectionName, schemaProblem);
+
         return new SkillRecord(
             folderName,
             Frontmatter.Get(fields, "purpose") ?? string.Empty,
@@ -166,7 +195,8 @@ public static class SkillFiles
             ExtractSection(body, "Input contract") ?? string.Empty,
             ExtractSection(body, "Validation rules") ?? string.Empty,
             ExtractSection(body, "Safety") ?? string.Empty,
-            vaultRelativePath);
+            vaultRelativePath,
+            Fields: fieldSchema);
     }
 
     /// <summary>Renders the <c>taskTypes</c> frontmatter value: <c>[*]</c> or <c>[A, B]</c>.</summary>

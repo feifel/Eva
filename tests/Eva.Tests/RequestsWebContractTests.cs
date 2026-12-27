@@ -14,6 +14,8 @@ using WebRequestDetailDto = Eva.Web.Services.RequestDetailDto;
 using WebRequestActionDto = Eva.Web.Services.RequestActionDto;
 using WebRequestApproveDto = Eva.Web.Services.RequestApproveDto;
 using WebRequestRefineDto = Eva.Web.Services.RequestActionRefineDto;
+using WebRequestPageDto = Eva.Web.Services.RequestPageDto;
+using WebSkillDefinitionDto = Eva.Web.Services.SkillDefinitionDto;
 
 namespace Eva.Tests;
 
@@ -258,6 +260,44 @@ public sealed class RequestsWebContractTests
         Assert.Equal("veracode-open, mp-unassigned", row.View); // the mirror carries it
     }
 
+    [Fact]
+    public async Task ListProjection_TodoBadges_DeserializeIntoTheWebMirror()
+    {
+        // Wave 12 (UI round): the ToDo row badges (due/project/source) + the todo
+        // project/source filters ride the LIST row — created through the REAL facade
+        // (POST /api/todos with due + project), deserialized into the Web mirror.
+        var response = await _client.PostAsJsonAsync("/api/todos", new
+        {
+            title = "wave12 list badge check",
+            due = "2027-01-15",
+            project = "Eva",
+        });
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var todoId = doc.RootElement.GetProperty("id").GetString()!;
+
+        var list = await _client.GetFromJsonAsync<List<WebRequestDto>>(
+            "/api/requests?taskType=ToDo&limit=200");
+        Assert.NotNull(list);
+        var row = list!.FirstOrDefault(r => r.Id == todoId);
+        Assert.NotNull(row);
+        Assert.Equal("manual", row!.SourceKind); // the source-kind badge
+        Assert.Equal("2027-01-15", row.TodoDue);
+        Assert.Equal(false, row.TodoDone);       // a fresh todo is open
+        Assert.Equal("Eva", row.TodoProject);
+
+        // A non-ToDo request leaves all four fields null (the cache columns are
+        // ToDo-only by construction — the projection gate keeps the contract honest).
+        await CreateViaApiAsync(new { taskType = "WebTodoBadgesNull", subject = "not a todo" });
+        var otherList = await _client.GetFromJsonAsync<List<WebRequestDto>>(
+            "/api/requests?taskType=WebTodoBadgesNull&limit=10");
+        var otherRow = Assert.Single(otherList!);
+        Assert.Null(otherRow.SourceKind);
+        Assert.Null(otherRow.TodoDue);
+        Assert.Null(otherRow.TodoDone);
+        Assert.Null(otherRow.TodoProject);
+    }
+
     private async Task<Eva.Backend.Api.RequestDto> CreateViaApiAsync(object payload)
     {
         var response = await _client.PostAsJsonAsync("/api/requests", payload);
@@ -265,5 +305,72 @@ public sealed class RequestsWebContractTests
         var dto = await response.Content.ReadFromJsonAsync<Eva.Backend.Api.RequestDto>();
         Assert.NotNull(dto);
         return dto!;
+    }
+
+    // -- Wave 12: the new contract shapes — paged list, skills, attachments, ToDo projection -------------------
+
+    [Fact]
+    public async Task WebPage_PagedContract_DeserializesIntoTheWebMirror()
+    {
+        // The Tab 5 stage views ride GET /api/requests/page — the browser deserializes
+        // the SAME JSON into the Eva.Web mirror; a missing property would drop SILENTLY.
+        var created1 = await CreateViaApiAsync(new { taskType = "WebPageContract", subject = "page one" });
+        var created2 = await CreateViaApiAsync(new { taskType = "WebPageContract", subject = "page two" });
+
+        var page = await _client.GetFromJsonAsync<WebRequestPageDto>(
+            "/api/requests/page?taskType=WebPageContract&pageSize=1&page=1");
+        Assert.NotNull(page);
+        Assert.Equal(2, page.TotalCount);   // the FULL filtered set
+        Assert.Equal(1, page.Page);
+        Assert.Equal(1, page.PageSize);
+        // Ordering is created_at DESC (newest first) — page 1 carries the later request.
+        Assert.Equal(created2.Id, Assert.Single(page.Items).Id);
+
+        var page2 = await _client.GetFromJsonAsync<WebRequestPageDto>(
+            "/api/requests/page?taskType=WebPageContract&pageSize=1&page=2");
+        Assert.Equal(2, page2!.TotalCount); // the count is stable across windows
+        Assert.Equal(created1.Id, Assert.Single(page2.Items).Id);
+
+        // The action-summary mirror carries the persisted Selected flag (default true).
+        Assert.All(page.Items[0].Actions, a => Assert.True(a.Selected));
+        Assert.All(page2.Items[0].Actions, a => Assert.True(a.Selected));
+    }
+
+    [Fact]
+    public async Task WebSkills_DeserializeIntoTheWebMirror()
+    {
+        await _factory.Services.GetRequiredService<Eva.Backend.Services.Skills.SkillVaultSeeder>()
+            .SeedDefaultsAsync();
+
+        var skills = await _client.GetFromJsonAsync<List<WebSkillDefinitionDto>>("/api/skills");
+        Assert.NotNull(skills);
+        var todoCreate = Assert.Single(skills!, s => s.Name == "todo.create");
+        Assert.NotNull(todoCreate.Fields); // the typed-fields form the ReviewApp renders
+        var title = Assert.Single(todoCreate.Fields!, f => f.Key == "title");
+        Assert.True(title.Required);
+        Assert.Equal("text", title.Type);
+
+        var one = await _client.GetFromJsonAsync<WebSkillDefinitionDto>("/api/skills/todo.create");
+        Assert.NotNull(one);
+        Assert.Equal("todo.create", one!.Name);
+    }
+
+    [Fact]
+    public async Task WebDetail_AttachmentsAndTodoProjection_DeserializeIntoTheWebMirror()
+    {
+        // A ToDo request carries the projection; the attachment folder projects into
+        // request-relative paths (the download route consumes them).
+        var todoId = await SeedTodoAsync("wave12 detail mirror");
+        var detail = await _client.GetFromJsonAsync<WebRequestDetailDto>(
+            $"/api/requests/ToDo/{todoId}");
+        Assert.NotNull(detail);
+        Assert.NotNull(detail!.Todo); // populated for taskType ToDo
+        Assert.NotNull(detail.Attachments); // an empty list (no folder) — never null-crashing
+
+        // A non-ToDo request: the projection is null (the UI must not render a todo form).
+        var other = await CreateViaApiAsync(new { taskType = "WebTodoNull", subject = "not a todo" });
+        var otherDetail = await _client.GetFromJsonAsync<WebRequestDetailDto>(
+            $"/api/requests/WebTodoNull/{other.Id}");
+        Assert.Null(otherDetail!.Todo);
     }
 }

@@ -471,7 +471,21 @@ try
         sp.GetRequiredService<EvaEventHub>(),
         sp.GetRequiredService<RequestOptions>(),
         logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<RequestPipelineService>(),
-        interaction: sp.GetRequiredService<WorklogInteractionLogger>()));
+        interaction: sp.GetRequiredService<WorklogInteractionLogger>(),
+        // Wave 12 (Phase 6): the typed refine/add paths validate skills against the
+        // task type + their machine-readable field schema through discovery.
+        skills: sp.GetRequiredService<Eva.Backend.Services.Skills.SkillDiscoveryService>()));
+
+    // §16 Wave 12: fresh-vault demo request seeding — TWO demo requests per known UI
+    // task type (one pending, one done) so every request-type UI state is exercisable
+    // on a fresh vault. FRESH-ONLY (marker + zero-existing-requests rule) + idempotent;
+    // the startup wiring wraps it in a never-throw guard. Kill-switch:
+    // requests:seedDemoRequests (default true).
+    builder.Services.AddSingleton(sp => new DemoRequestSeeder(
+        sp.GetRequiredService<RequestPipelineService>(),
+        sp.GetRequiredService<VaultStore>(),
+        sp.GetRequiredService<RequestOptions>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger<DemoRequestSeeder>()));
 
     // -- Skills + Proposer (§6.10, Phase 10C) -----------------------------------------------------------
     //    Skill contracts live in the vault (skills/<Name>/Skill.md + Agents.md policy —
@@ -1106,6 +1120,30 @@ try
                     Log.Warning(ex,
                         "Todo migration failed — todos/ stays in place, will retry on the next startup");
                 }
+            }
+
+            // §16 Wave 12: fresh-vault demo request seeding — exactly TWO demo requests
+            // per known UI task type (one pending in 02-AiActionProposals, one done/
+            // rejected) so every request-type UI state is exercisable immediately.
+            // FRESH-ONLY: the seeder checks BOTH the vault-level marker
+            // (requests/.demoSeed.json) AND the absence of any existing request — the
+            // user's production vault is never touched. Idempotent (marker present →
+            // skip). NON-FATAL: a demo seed must never brick the app. Kill-switch:
+            // requests:seedDemoRequests (default true; the API test factory disables it
+            // so demo data never pollutes API assertions).
+            try
+            {
+                var demoSeeder = app.Services.GetRequiredService<DemoRequestSeeder>();
+                var seeded = await demoSeeder.SeedIfFreshAsync();
+                if (seeded > 0)
+                    Log.Information(
+                        "Demo request seeding: {Count} demo request(s) in the fresh vault — marked with the '[Demo] ' subject prefix",
+                        seeded);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex,
+                    "Demo request seeding failed — continuing (the vault keeps its real content)");
             }
         }
         catch (Exception ex)

@@ -82,9 +82,11 @@ internal sealed class RequestTestRig : IDisposable
         Store = new RequestVaultStore(Vault, beforeDurableWrite: beforeDurableWrite);
         Repository = new RequestRepository(Cache);
         var requestOptions = options ?? new RequestOptions();
-        Service = new RequestPipelineService(Store, Repository, Hub,
-            requestOptions, clock: () => Now);
+        // Wave 12 (Phase 6): discovery must exist BEFORE the pipeline service — the
+        // typed refine/add paths validate skills through it (production DI parity).
         Discovery = new SkillDiscoveryService(Vault);
+        Service = new RequestPipelineService(Store, Repository, Hub,
+            requestOptions, clock: () => Now, skills: Discovery);
         Seeder = new SkillVaultSeeder(Vault);
         Llm = llm ?? new MockLlmProvider();
         Proposer = new RequestProposerService(Store, Service, Discovery, Llm,

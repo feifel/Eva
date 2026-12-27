@@ -43,14 +43,29 @@ public sealed record ProposeActionInput(string Skill, string? Summary, string? P
 /// <summary>Full request view (GET /api/requests/{id}): state + actions + the durable
 /// event trail + the human-readable description. Wave 5b (§5.5 per-file detail tabs):
 /// the RAW <c>metadata.json</c> and <c>proposal.md</c> contents ride along (null when
-/// the file does not exist yet — a requested-only request has no proposal.md).</summary>
+/// the file does not exist yet — a requested-only request has no proposal.md).
+/// Wave 12 (Phase 8): <see cref="Attachments"/> projects the request's attachment
+/// folder (name/size/MIME/kind — request-RELATIVE paths only, §9).</summary>
 public sealed record RequestDetailView(
     RequestRecord Request,
     IReadOnlyList<RequestActionRecord> Actions,
     IReadOnlyList<RequestLogEvent> Log,
     string? RequestMarkdown,
     string? MetadataJson = null,
-    string? ProposalMarkdown = null);
+    string? ProposalMarkdown = null,
+    IReadOnlyList<RequestAttachmentInfo>? Attachments = null);
+
+/// <summary>One attachment of a request's data folder (Wave 12 Phase 8 projection).
+/// <see cref="Path"/> is REQUEST-relative (<c>attachments/&lt;name&gt;</c>) — never an
+/// absolute vault path (§9). <see cref="Kind"/> is <c>file</c> or <c>skipped</c>
+/// (the oversized-write placeholder note).</summary>
+public sealed record RequestAttachmentInfo(
+    string Name,
+    string Path,
+    long SizeBytes,
+    string MimeType,
+    string Kind,
+    bool Skipped);
 
 /// <summary>
 /// Request pipeline state machine (§6.10/SPECS2 §4) — the in-process heart of the
@@ -97,6 +112,12 @@ public sealed class RequestPipelineService
     private readonly ILogger<RequestPipelineService> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    /// <summary>Wave 12 (Phase 6): skill discovery — the typed refine/add paths validate
+    /// a skill against the task type and its machine-readable field schema
+    /// (<see cref="Services.Skills.SkillSchemaResolver"/>). NULL (test rigs that never
+    /// touch typed editing) degrades to free-form: skill names pass through unvalidated.</summary>
+    private readonly Services.Skills.SkillDiscoveryService? _skills;
+
     /// <summary>§6.1 Wave 3a: ReviewApp transitions (approve/reject/refine/retry)
     /// are user interactions — each logs an `interaction` entry (optional test seam).</summary>
     private readonly WorklogInteractionLogger? _interaction;
@@ -119,7 +140,8 @@ public sealed class RequestPipelineService
         RequestOptions? options = null,
         Func<DateTimeOffset>? clock = null,
         ILogger<RequestPipelineService>? logger = null,
-        WorklogInteractionLogger? interaction = null)
+        WorklogInteractionLogger? interaction = null,
+        Services.Skills.SkillDiscoveryService? skills = null)
     {
         _store = store;
         _repository = repository;
@@ -128,6 +150,7 @@ public sealed class RequestPipelineService
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _logger = logger ?? NullLogger<RequestPipelineService>.Instance;
         _interaction = interaction;
+        _skills = skills;
     }
 
     /// <summary>Payload of the <c>request-updated</c> SSE event.</summary>
@@ -388,8 +411,51 @@ public sealed class RequestPipelineService
         var actions = await _repository.GetActionsByKeysAsync(
             rows.Select(r => (r.TaskType, r.Id)).ToList(), ct);
         return actions
+            // Wave 12 (Phase 6A): removed actions stay audit records but leave EVERY
+            // live view — the list row strips must not show them either.
+            .Where(a => !a.Removed)
             .GroupBy(a => (a.TaskType, a.RequestId))
             .ToDictionary(g => g.Key, g => (IReadOnlyList<RequestActionRow>)g.ToList());
+    }
+
+    /// <summary>
+    /// Wave 12 (Phase 2 — the paged contract): <c>GET /api/requests/page</c>.
+    /// <paramref name="statusFilter"/> is <c>all</c> (no status filter), <c>pending</c>
+    /// (requested|proposed|approved|failed) or <c>done</c> (completed|rejected).
+    /// <paramref name="pageSize"/> defaults to 100 and is clamped to [1, 100];
+    /// <paramref name="page"/> is 1-based (clamped to ≥ 1). FILTER-BEFORE-PAGINATE:
+    /// the count reflects the full filtered set, the rows the requested window.
+    /// </summary>
+    public async Task<(IReadOnlyList<RequestRow> Rows, int TotalCount)> PageAsync(
+        string? taskType,
+        string? statusFilter,
+        int page,
+        int pageSize,
+        string? sourceRef = null,
+        CancellationToken ct = default)
+    {
+        var normalizedTaskType = string.IsNullOrWhiteSpace(taskType) ? null : taskType.Trim();
+        if (normalizedTaskType is not null)
+            normalizedTaskType = TaskTypeNames.EnsureValid(normalizedTaskType);
+
+        IReadOnlyList<string>? statuses = (statusFilter ?? "all").Trim().ToLowerInvariant() switch
+        {
+            "" or "all" => null,
+            "pending" => ["requested", "proposed", "approved", "failed"],
+            "done" => ["completed", "rejected"],
+            _ => throw new ArgumentException(
+                $"unknown page status filter '{statusFilter}' (expected all, pending or done)"),
+        };
+
+        var normalizedSourceRef = string.IsNullOrWhiteSpace(sourceRef) ? null : sourceRef.Trim();
+        var size = Math.Clamp(pageSize <= 0 ? 100 : pageSize, 1, 100);
+        var pageNumber = Math.Max(1, page);
+
+        var totalCount = await _repository.CountAsync(normalizedTaskType, statuses, normalizedSourceRef, ct);
+        var rows = await _repository.QueryPagedAsync(
+            normalizedTaskType, statuses, normalizedSourceRef,
+            (pageNumber - 1) * size, size, ct);
+        return (rows, totalCount);
     }
 
     /// <summary>
@@ -445,10 +511,128 @@ public sealed class RequestPipelineService
         var metadataJson = await _store.ReadDataFileAsync(row.Path, "metadata.json", ct);
         var proposalMarkdown = await _store.ReadDataFileAsync(row.Path, "proposal.md", ct);
 
+        // Wave 12 (Phase 6A): removed actions leave the live Actions tab — the
+        // action-NN.md file + the log.jsonl trail stay as the audit record.
+        // Wave 12 (Phase 8): the attachment folder is projected alongside.
+        var attachments = await ProjectAttachmentsAsync(row.Path, ct);
+
         var record = await LoadRecordAsync(row, ct);
         return record is null
             ? null
-            : new RequestDetailView(record, actions, log, markdown, metadataJson, proposalMarkdown);
+            : new RequestDetailView(record, actions.Where(a => !a.Removed).ToList(),
+                log, markdown, metadataJson, proposalMarkdown, attachments);
+    }
+
+    /// <summary>
+    /// Wave 12 (Phase 8): projects the request's <c>attachments/</c> folder — one
+    /// entry per file (name, size, MIME guess, <c>file</c>/<c>skipped</c> kind).
+    /// Paths are REQUEST-relative (<c>attachments/&lt;name&gt;</c>), never absolute
+    /// (§9). A missing/unreadable folder degrades to an EMPTY list (attachments are
+    /// optional; the detail view must not fail over them).
+    /// </summary>
+    private async Task<IReadOnlyList<RequestAttachmentInfo>> ProjectAttachmentsAsync(
+        string dataPath, CancellationToken ct)
+    {
+        var attachmentsDir = Path.Combine(_store.RootPath,
+            dataPath.Replace('/', Path.DirectorySeparatorChar),
+            Services.Requests.RequestAttachments.FolderName);
+        try
+        {
+            if (!Directory.Exists(attachmentsDir))
+                return [];
+
+            var entries = new List<RequestAttachmentInfo>();
+            foreach (var filePath in Directory.EnumerateFiles(attachmentsDir)
+                         .OrderBy(f => Path.GetFileName(f), StringComparer.Ordinal))
+            {
+                var name = Path.GetFileName(filePath);
+                var skipped = name.EndsWith(RequestAttachments.SkippedExtension, StringComparison.Ordinal);
+                long size;
+                try { size = new FileInfo(filePath).Length; }
+                catch (IOException) { continue; }
+
+                entries.Add(new RequestAttachmentInfo(
+                    name,
+                    $"{RequestAttachments.FolderName}/{name}",
+                    size,
+                    GuessMimeType(skipped
+                        ? name[..(name.Length - RequestAttachments.SkippedExtension.Length)]
+                        : name),
+                    skipped ? "skipped" : "file",
+                    skipped));
+            }
+            return entries;
+        }
+        catch (IOException)
+        {
+            return []; // degrade — the vault stays authoritative
+        }
+    }
+
+    /// <summary>Small extension→MIME table for the attachment projection (unknown
+    /// extensions ride application/octet-stream — the download route sends the same
+    /// guess as Content-Type).</summary>
+    internal static string GuessMimeType(string fileName)
+    {
+        var ext = Path.GetExtension(fileName).ToLowerInvariant();
+        return ext switch
+        {
+            ".txt" or ".md" or ".markdown" => "text/plain",
+            ".json" or ".jsonl" => "application/json",
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".pdf" => "application/pdf",
+            ".csv" => "text/csv",
+            _ => "application/octet-stream",
+        };
+    }
+
+    /// <summary>
+    /// Wave 12 (Phase 8): resolves an attachment DOWNLOAD target — validates the task
+    /// type, the request id and the attachment NAME (flat file only: no traversal
+    /// segments, no absolute paths, no subfolders, no leading dots — the collector's
+    /// sanitizer guarantees the on-disk shape), then resolves strictly inside the
+    /// request's <c>attachments/</c> folder through the shared executor-side validator
+    /// (<see cref="RequestAttachments.ValidateAttachmentPath"/> — no traversal, no
+    /// absolute paths, resolved-target containment; §6.10/§9). Null when the request
+    /// or the file does not exist (the endpoint maps it to 404);
+    /// <see cref="ArgumentException"/> on a hostile name (400). The returned path is
+    /// for the file stream ONLY — the API never exposes an absolute vault path.
+    /// </summary>
+    public async Task<string?> ResolveAttachmentPathAsync(
+        string taskType, string requestId, string name, CancellationToken ct)
+    {
+        taskType = TaskTypeNames.EnsureValid(taskType);
+        if (!RequestIds.IsValid(requestId))
+            return null;
+
+        if (string.IsNullOrWhiteSpace(name) ||
+            name is "." or ".." ||
+            name[0] == '.' ||
+            name.Contains('/') || name.Contains('\\') || name.Contains(':') ||
+            Path.IsPathRooted(name))
+            throw new ArgumentException($"'{name}' is not a valid attachment name");
+
+        var detail = await GetAsync(taskType, requestId, ct);
+        if (detail is null)
+            return null;
+
+        var relative = $"{RequestAttachments.FolderName}/{name}";
+        string vaultRelative;
+        try
+        {
+            vaultRelative = RequestAttachments.ValidateAttachmentPath(_store.Vault, detail.Request.DataPath, relative);
+        }
+        catch (Services.Storage.Vault.VaultException)
+        {
+            return null; // anything escaping the attachments folder is a 404, never a 500
+        }
+
+        var full = Path.Combine(_store.RootPath,
+            vaultRelative.Replace('/', Path.DirectorySeparatorChar));
+        return File.Exists(full) ? full : null;
     }
 
     // -- transitions: requested → proposed -------------------------------------------------------------
@@ -571,23 +755,40 @@ public sealed class RequestPipelineService
             EnsureStatus(record, RequestStatus.Proposed, "approve");
 
             var existing = await LoadActionsAsync(dataPath, ct);
-            var proposed = existing.Where(a => a.Status == RequestActionStatus.Proposed).ToList();
+            // Wave 12 (Phase 6A): removed actions leave the approval subset — their
+            // audit record (file + log trail) survives, the decision does not include them.
+            var proposed = existing
+                .Where(a => a.Status == RequestActionStatus.Proposed && !a.Removed)
+                .ToList();
             if (proposed.Count == 0)
                 throw new RequestConflictException(
                     $"request '{requestId}' has no proposed actions to approve");
 
-            var selected = actionIds is { Count: > 0 }
-                ? proposed.Where(a => actionIds.Contains(a.Id, StringComparer.Ordinal)).ToList()
-                : proposed;
-            if (selected.Count == 0)
-                throw new RequestConflictException(
-                    $"none of the requested action ids ({string.Join(", ", actionIds!)}) " +
-                    "is a proposed action of this request");
-            var unknown = actionIds?.Where(id => !proposed.Any(p =>
-                    string.Equals(p.Id, id, StringComparison.Ordinal))).ToList();
-            if (unknown is { Count: > 0 })
-                throw new ArgumentException(
-                    $"unknown action ids: {string.Join(", ", unknown)} (expected proposed actions of this request)");
+            List<RequestActionRecord> selected;
+            if (actionIds is { Count: > 0 })
+            {
+                selected = proposed.Where(a => actionIds.Contains(a.Id, StringComparer.Ordinal)).ToList();
+                if (selected.Count == 0)
+                    throw new RequestConflictException(
+                        $"none of the requested action ids ({string.Join(", ", actionIds!)}) " +
+                        "is a proposed action of this request");
+                var unknown = actionIds.Where(id => !proposed.Any(p =>
+                        string.Equals(p.Id, id, StringComparison.Ordinal))).ToList();
+                if (unknown.Count > 0)
+                    throw new ArgumentException(
+                        $"unknown action ids: {string.Join(", ", unknown)} (expected proposed actions of this request)");
+            }
+            else
+            {
+                // Wave 12 (Phase 7): no explicit subset → the PERSISTED selection
+                // (selected: frontmatter, default true). Unselected proposed actions
+                // are declined in the SAME transition below.
+                selected = proposed.Where(a => a.Selected).ToList();
+                if (selected.Count == 0)
+                    throw new RequestConflictException(
+                        $"request '{requestId}' has no SELECTED proposed actions to approve " +
+                        "(select at least one action, or approve with an explicit subset)");
+            }
 
             var now = _clock();
             var approved = new List<RequestActionRecord>(selected.Count);
@@ -607,28 +808,32 @@ public sealed class RequestPipelineService
                 RequestLogEvent.Approved(now, approved.Select(a => a.Id).ToList()),
                 commitMessage: string.Empty, commit: false, ct: ct);
 
-            // Subset approve (review MAJOR): the remaining proposed actions flip to
-            // rejected in this SAME transition — they would otherwise stay orphaned
-            // forever (request → approved→completed; per-action transitions require
-            // proposed). Whole-request approve (null/empty ids) leaves no remainder.
-            if (actionIds is { Count: > 0 })
+            // Subset/selection approve (review MAJOR + Wave 12 Phase 7): EVERY still-
+            // proposed action outside the approved set flips to rejected in this SAME
+            // transition — they would otherwise stay orphaned forever (request →
+            // approved→completed; per-action transitions require proposed). This now
+            // covers both paths: an explicit actionIds subset AND the persisted-
+            // selection default (whole-request approve of all selected actions).
+            var declined = proposed.Where(p => !selected.Any(s => s.Id == p.Id)).ToList();
+            if (declined.Count > 0)
             {
-                var declined = proposed
-                    .Where(p => !selected.Any(s => s.Id == p.Id))
-                    .ToList();
-                if (declined.Count > 0)
+                foreach (var action in declined)
                 {
-                    foreach (var action in declined)
-                    {
-                        await _store.WriteActionAsync(dataPath,
-                            action with { Status = RequestActionStatus.Rejected },
-                            commitMessage: string.Empty, commit: false, ct: ct);
-                    }
-                    await _store.AppendLogEventAsync(dataPath,
-                        RequestLogEvent.ActionDeclined(now, declined.Select(a => a.Id).ToList()),
+                    await _store.WriteActionAsync(dataPath,
+                        action with { Status = RequestActionStatus.Rejected },
                         commitMessage: string.Empty, commit: false, ct: ct);
                 }
+                await _store.AppendLogEventAsync(dataPath,
+                    RequestLogEvent.ActionDeclined(now, declined.Select(a => a.Id).ToList()),
+                    commitMessage: string.Empty, commit: false, ct: ct);
             }
+
+            // Wave 12 (Phase 5A): the accepted-actions snapshot — ONE JSONL line for
+            // the COMPLETE final decision (approved + declined, proposal-time id
+            // mapping), carried by the transition commit (the 02-pointer deletion
+            // below). Append-only; separate from proposal.md and the action files;
+            // future-learning record only (no model consumes it in this wave, §16).
+            await WriteAcceptedSnapshotAsync(record, dataPath, now, proposed, approved, declined, ct);
 
             await UpdateStatusAsync(record, dataPath, RequestStatus.Approved,
                 commit: false, ct: ct);
@@ -662,6 +867,63 @@ public sealed class RequestPipelineService
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// Wave 12 (Phase 5A): writes ONE <c>accepted-actions.jsonl</c> line for a
+    /// completed approval decision — the COMPLETE final decision (approved + declined),
+    /// one entry per proposed action in proposal order. The proposal-time id mapping
+    /// comes from the proposal.md machine block (<see cref="RequestVaultStore.ParseProposalActions"/>);
+    /// a legacy proposal without the block falls back to the first <c>proposed</c>
+    /// log event (the proposal-time action list). An action matching neither is
+    /// honestly recorded with a null <c>ProposalActionId</c> — never a wrong guess.
+    /// UNCOMMITTED: the approve transition's 02-pointer deletion carries the commit.
+    /// </summary>
+    private async Task WriteAcceptedSnapshotAsync(
+        RequestRecord record, string dataPath, DateTimeOffset now,
+        IReadOnlyList<RequestActionRecord> proposed,
+        IReadOnlyList<RequestActionRecord> approved,
+        IReadOnlyList<RequestActionRecord> declined,
+        CancellationToken ct)
+    {
+        var approvedIds = approved.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+        var declinedIds = declined.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+
+        HashSet<string>? proposalIds = null;
+        var proposalMarkdown = await _store.ReadDataFileAsync(dataPath, "proposal.md", ct);
+        var proposalEntries = RequestVaultStore.ParseProposalActions(proposalMarkdown);
+        if (proposalEntries is { Count: > 0 })
+        {
+            proposalIds = proposalEntries.Select(e => e.Id).ToHashSet(StringComparer.Ordinal);
+        }
+        else
+        {
+            // Legacy fallback: the first `proposal.created` log event names the
+            // proposal-time ids (RequestLogEvent.Proposed).
+            try
+            {
+                var log = await _store.ReadLogAsync(dataPath, ct);
+                var first = log.FirstOrDefault(l =>
+                    l.Event == "proposal.created" && l.Actions is { Count: > 0 });
+                if (first is not null)
+                    proposalIds = first.Actions!.ToHashSet(StringComparer.Ordinal);
+            }
+            catch (IOException) { /* degrade — no proposal-time mapping */ }
+        }
+
+        var snapshot = new AcceptedActionsSnapshot(
+            now, record.Id, record.TaskType, now,
+            proposed.Select(a => new AcceptedActionSnapshotEntry(
+                a.Id,
+                proposalIds is not null && proposalIds.Contains(a.Id) ? a.Id : null,
+                a.Skill,
+                a.Summary,
+                a.Payload,
+                approvedIds.Contains(a.Id),
+                approvedIds.Contains(a.Id) ? "approved" : "declined")).ToList());
+
+        await _store.AppendAcceptedActionsAsync(dataPath,
+            AcceptedActionsFile.Serialize(snapshot), ct);
     }
 
     /// <summary>
@@ -820,15 +1082,24 @@ public sealed class RequestPipelineService
     /// free <c>action-NN</c> slot, <c>proposal.created</c> is logged, ONE commit,
     /// <c>request-updated</c> kind <c>updated</c>. (The proposal GUARANTEE of a fresh
     /// todo rides the born-proposed/propose paths — this seam adds to an existing one.)
+    /// Wave 12 (Phase 6A): the HTTP add-action route passes <paramref name="fields"/>
+    /// (typed — validated against the skill schema, serialized into the flat-YAML
+    /// payload) and <paramref name="logActionAdded"/> (<c>action.added</c> instead of
+    /// <c>proposed</c> — a human review decision, §6.10 actor user).
     /// </summary>
     public async Task<RequestActionRecord> AttachActionAsync(
         string taskType,
         string requestId,
         ProposeActionInput action,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyDictionary<string, System.Text.Json.JsonElement>? fields = null,
+        bool logActionAdded = false)
     {
         if (string.IsNullOrWhiteSpace(action.Skill))
             throw new ArgumentException("an action needs a skill");
+        if (fields is not null && action.Payload is not null)
+            throw new ArgumentException(
+                "provide either 'fields' (typed) or 'payload' (raw compatibility), not both");
         if (action.Summary is { Length: > RequestLimits.MaxSummaryLength })
             throw new ArgumentException($"action summary exceeds {RequestLimits.MaxSummaryLength} characters");
         if (action.Payload is { Length: > RequestLimits.MaxPayloadLength })
@@ -842,6 +1113,27 @@ public sealed class RequestPipelineService
                 throw new RequestConflictException(
                     $"request '{requestId}' is {RequestVocabulary.ToWire(record.Status)} — " +
                     "actions can only be attached to requested/proposed requests");
+
+            // Wave 12 (Phase 6A): the skill must exist and apply to the task type
+            // (400-shaped ArgumentException); discovery-null rigs degrade to
+            // pass-through (documented above). Typed fields validate against the
+            // resolved skill's effective field schema.
+            var skillName = action.Skill.Trim();
+            Services.Skills.SkillRecord? skillRecord = null;
+            if (_skills is not null)
+                skillRecord = await FindSkillForValidationAsync(skillName, taskType, ct);
+
+            string? payload = action.Payload;
+            if (fields is not null)
+            {
+                var schema = skillRecord is null
+                    ? null
+                    : Services.Skills.SkillSchemaResolver.Resolve(skillRecord);
+                var effective = schema is not null
+                    ? Services.Skills.SkillFieldValidator.Validate(schema, fields)
+                    : Services.Skills.SkillFieldValidator.StringifyFreeForm(fields);
+                payload = BuildValidatedPayload(effective);
+            }
 
             var existing = await LoadActionsAsync(dataPath, ct);
             if (existing.Count >= RequestLimits.MaxActions)
@@ -859,12 +1151,14 @@ public sealed class RequestPipelineService
 
             var now = _clock();
             var written = new RequestActionRecord(
-                RequestActionFile.BuildId(next), action.Skill.Trim(), RequestActionStatus.Proposed,
-                action.Summary?.Trim(), action.Payload, null, null, null);
+                RequestActionFile.BuildId(next), skillName, RequestActionStatus.Proposed,
+                action.Summary?.Trim(), payload, null, null, null);
             await _store.WriteActionAsync(dataPath, written,
                 commitMessage: string.Empty, commit: false, ct: ct);
             await _store.AppendLogEventAsync(dataPath,
-                RequestLogEvent.Proposed(now, [written.Id]),
+                logActionAdded
+                    ? RequestLogEvent.ActionAdded(now, written.Id)
+                    : RequestLogEvent.Proposed(now, [written.Id]),
                 commitMessage: string.Empty, commit: false, ct: ct);
             await _store.CommitAsync($"requests: attach action to {requestId}", ct);
 
@@ -1070,10 +1364,16 @@ public sealed class RequestPipelineService
         string actionId,
         string? summary,
         string? payload,
+        string? skill = null,
+        IReadOnlyDictionary<string, System.Text.Json.JsonElement>? fields = null,
         CancellationToken ct = default)
     {
-        if (summary is null && payload is null)
-            throw new ArgumentException("summary or payload is required");
+        if (summary is null && payload is null && fields is null && skill is null)
+            throw new ArgumentException("summary, fields, payload or skill is required");
+        if (fields is not null && payload is not null)
+            throw new ArgumentException(
+                "provide either 'fields' (typed — validated against the skill schema) " +
+                "or 'payload' (raw compatibility), not both");
         if (summary is { Length: > RequestLimits.MaxSummaryLength })
             throw new ArgumentException($"summary exceeds {RequestLimits.MaxSummaryLength} characters");
         if (payload is { Length: > RequestLimits.MaxPayloadLength })
@@ -1091,13 +1391,20 @@ public sealed class RequestPipelineService
                     $"action '{actionId}' is {RequestVocabulary.ToWire(action.Status)} — " +
                     "only proposed actions can be refined");
 
+            // Wave 12 (Phase 6): the skill change validates against the task type, the
+            // typed fields validate against the skill's machine-readable field schema
+            // and serialize into the existing flat-YAML payload format.
+            var (newSkill, newPayload) = await ResolveRefinedPayloadAsync(
+                taskType, action, skill, fields, payload, ct);
+
             var updated = action with
             {
                 // One-line normalization (review 10C-MINOR-2, same defect class as
                 // the proposal parser): a refined multi-line summary would inject
                 // real sections into action-NN.md on re-parse — collapse to spaces.
                 Summary = summary is null ? action.Summary : RequestText.OneLine(summary),
-                Payload = payload ?? action.Payload,
+                Payload = newPayload ?? action.Payload,
+                Skill = newSkill,
             };
 
             var now = _clock();
@@ -1116,6 +1423,194 @@ public sealed class RequestPipelineService
         catch
         {
             await AbortTransitionAsync("refine", $"{requestId}/{actionId}");
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Wave 12 (Phase 6): resolves the refined skill + payload. Skill change →
+    /// resolved against discovery and validated against the task type (unknown skill /
+    /// not applicable → <see cref="ArgumentException"/> → 400; a skill change on an
+    /// approved/executed action never reaches here — the caller's proposed-only gate
+    /// rejects it first). Typed <paramref name="fields"/> → validated against the
+    /// skill's effective field schema (<see cref="Services.Skills.SkillSchemaResolver"/>)
+    /// and serialized through <see cref="RequestActionPayload.Build"/>; a skill
+    /// WITHOUT a schema degrades to free-form stringification. Raw
+    /// <paramref name="payload"/> rides through unchanged (compatibility mode).
+    /// Null <paramref name="skills"/> discovery (test rigs) degrades to pass-through.
+    /// </summary>
+    private async Task<(string NewSkill, string? NewPayload)> ResolveRefinedPayloadAsync(
+        string taskType,
+        RequestActionRecord action,
+        string? skill,
+        IReadOnlyDictionary<string, System.Text.Json.JsonElement>? fields,
+        string? payload,
+        CancellationToken ct)
+    {
+        var newSkill = action.Skill;
+        Services.Skills.SkillRecord? skillRecord = null;
+
+        if (skill is not null)
+        {
+            newSkill = skill.Trim();
+            if (newSkill.Length == 0)
+                throw new ArgumentException("skill must not be empty");
+            skillRecord = await FindSkillForValidationAsync(newSkill, taskType, ct);
+        }
+
+        if (fields is not null)
+        {
+            // The fields validate against the EFFECTIVE skill (the new one when the
+            // refine changes it, otherwise the action's current skill).
+            if (skillRecord is null && (skill is not null || _skills is not null))
+                skillRecord = await FindSkillForValidationAsync(newSkill, taskType, ct);
+
+            var schema = skillRecord is null
+                ? null
+                : Services.Skills.SkillSchemaResolver.Resolve(skillRecord);
+            var effective = schema is not null
+                ? Services.Skills.SkillFieldValidator.Validate(schema, fields)
+                : Services.Skills.SkillFieldValidator.StringifyFreeForm(fields);
+            return (newSkill, BuildValidatedPayload(effective));
+        }
+
+        return (newSkill, payload);
+    }
+
+    /// <summary>Serializes a validated typed-field set into the flat-YAML payload
+    /// (nullability adapter — the validator produces string values, the payload
+    /// builder accepts nullable pairs).</summary>
+    private static string? BuildValidatedPayload(IReadOnlyDictionary<string, string> values) =>
+        RequestActionPayload.Build(values.Select(p =>
+            new KeyValuePair<string, string?>(p.Key, p.Value)));
+
+    /// <summary>Resolves + validates a skill name for a task-type-bound refine/add:
+    /// unknown skill → <see cref="ArgumentException"/>; a skill that does not apply to
+    /// the task type (no exact match, no <c>[*]</c> wildcard — <see cref="Services.Skills.SkillRecord.AppliesTo"/>)
+    /// → <see cref="ArgumentException"/>. Null when discovery is not configured
+    /// (the test-rig degrade path — production DI always registers it).</summary>
+    private async Task<Services.Skills.SkillRecord?> FindSkillForValidationAsync(
+        string name, string taskType, CancellationToken ct)
+    {
+        if (_skills is null)
+            return null;
+
+        var skill = await _skills.FindAsync(name, ct)
+            ?? throw new ArgumentException($"unknown skill '{name}'");
+        if (!skill.AppliesTo(taskType))
+            throw new ArgumentException(
+                $"skill '{name}' does not apply to task type '{taskType}' " +
+                $"(declared task types: {string.Join(", ", skill.TaskTypes)})");
+        return skill;
+    }
+
+    // -- Wave 12 (Phase 6A/7): the ReviewApp selection + remove transitions ---------------------------------
+
+    /// <summary>
+    /// Wave 12 (Phase 7): persists the ReviewApp checkbox state (<c>selected:</c>
+    /// frontmatter of the action-NN.md — default true, missing/legacy reads as true).
+    /// PROPOSED actions only (the selection steers the next approval; an approved/
+    /// executed action can no longer be unselected — <see cref="RequestConflictException"/>).
+    /// One commit; no log event (selection is review state, not an audit decision);
+    /// mirrors the cache + emits <c>request-updated</c> (kind <c>action_selected</c>).
+    /// </summary>
+    public async Task<RequestActionRecord> SetActionSelectedAsync(
+        string taskType,
+        string requestId,
+        string actionId,
+        bool selected,
+        CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var (record, dataPath) = await LoadTransitionContextAsync(taskType, requestId, ct);
+            var action = await _store.ReadActionAsync(dataPath, actionId, ct)
+                         ?? throw new RequestConflictException(
+                             $"action '{actionId}' does not exist in request '{requestId}'");
+            if (action.Status != RequestActionStatus.Proposed)
+                throw new RequestConflictException(
+                    $"action '{actionId}' is {RequestVocabulary.ToWire(action.Status)} — " +
+                    "only proposed actions carry a selection");
+            if (action.Removed)
+                throw new RequestConflictException(
+                    $"action '{actionId}' was removed — it carries no selection anymore");
+
+            if (action.Selected == selected)
+                return action; // idempotent — nothing to write
+
+            var updated = action with { Selected = selected };
+            // The action rewrite is the transition boundary (one commit).
+            var written = await _store.WriteActionAsync(dataPath, updated,
+                $"requests: select {record.Id}/{actionId}", commit: true, ct: ct);
+
+            _logger.LogInformation("request {Id} action {Action} selected={Selected}",
+                record.Id, actionId, selected);
+            await MirrorActionsAsync(record, [written], ct);
+            Publish("action_selected", record);
+            return written;
+        }
+        catch
+        {
+            await AbortTransitionAsync("select-action", $"{requestId}/{actionId}");
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Wave 12 (Phase 6A): removes a PROPOSED action from the live set — the
+    /// <c>removed:</c> frontmatter flag flips (the action-NN.md file STAYS as the
+    /// audit record; no history rewrite, no renumbering). The removed action leaves
+    /// the Actions tab, the approval subset and every live-action view.
+    /// <c>action.removed</c> is logged (actor user); one commit; SSE kind
+    /// <c>action_removed</c>. Removing after approval/execution → conflict.
+    /// </summary>
+    public async Task<RequestActionRecord> RemoveActionAsync(
+        string taskType,
+        string requestId,
+        string actionId,
+        CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var (record, dataPath) = await LoadTransitionContextAsync(taskType, requestId, ct);
+            var action = await _store.ReadActionAsync(dataPath, actionId, ct)
+                         ?? throw new RequestConflictException(
+                             $"action '{actionId}' does not exist in request '{requestId}'");
+            if (action.Status != RequestActionStatus.Proposed)
+                throw new RequestConflictException(
+                    $"action '{actionId}' is {RequestVocabulary.ToWire(action.Status)} — " +
+                    "only proposed actions can be removed");
+            if (action.Removed)
+                return action; // idempotent — already removed
+
+            var updated = action with { Removed = true };
+            var now = _clock();
+            await _store.AppendLogEventAsync(dataPath,
+                RequestLogEvent.ActionRemoved(now, actionId),
+                commitMessage: string.Empty, commit: false, ct: ct);
+            // The action rewrite is the transition boundary (one commit).
+            var written = await _store.WriteActionAsync(dataPath, updated,
+                $"requests: remove action {record.Id}/{actionId}", commit: true, ct: ct);
+
+            _logger.LogInformation("request {Id} action {Action} removed from the live set",
+                record.Id, actionId);
+            await MirrorActionsAsync(record, [written], ct);
+            Publish("action_removed", record);
+            return written;
+        }
+        catch
+        {
+            await AbortTransitionAsync("remove-action", $"{requestId}/{actionId}");
             throw;
         }
         finally
@@ -1737,7 +2232,9 @@ public sealed class RequestPipelineService
                     // Wave 5a: the chat-confirm binding (payload conversationId key).
                     RequestActionPayload.TryGetContextValue(action.Payload, "conversationId", out var convId)
                         ? convId
-                        : null), ct);
+                        : null,
+                    // Wave 12 (v12): the persisted review fields ride the mirror.
+                    action.Selected, action.Removed), ct);
             }
         }
         catch (Exception ex)

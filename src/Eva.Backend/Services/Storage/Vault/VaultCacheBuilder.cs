@@ -638,9 +638,11 @@ public sealed class VaultCacheBuilder
                             actionCmd.Transaction = tx;
                             actionCmd.CommandText = """
                                 INSERT OR REPLACE INTO request_actions(id, task_type, request_id, skill, status,
-                                    summary, approved_at, executed_at, outcome, conversation_id)
+                                    summary, approved_at, executed_at, outcome, conversation_id,
+                                    selected, removed)
                                 VALUES ($id, $taskType, $requestId, $skill, $status,
-                                        $summary, $approvedAt, $executedAt, $outcome, $conversationId);
+                                        $summary, $approvedAt, $executedAt, $outcome, $conversationId,
+                                        $selected, $removed);
                                 """;
                             actionCmd.Parameters.AddWithValue("$id", action.Id);
                             actionCmd.Parameters.AddWithValue("$taskType", taskType);
@@ -660,6 +662,11 @@ public sealed class VaultCacheBuilder
                                     .TryGetContextValue(action.Payload, "conversationId", out var convId)
                                     ? convId
                                     : null);
+                            // Wave 12 (v12): the persisted review fields ride the rebuild
+                            // too — the cache mirror stays a faithful projection of the
+                            // action-NN.md frontmatter (selected/removed).
+                            actionCmd.Parameters.AddWithValue("$selected", action.Selected ? 1L : 0L);
+                            actionCmd.Parameters.AddWithValue("$removed", action.Removed ? 1L : 0L);
                             await actionCmd.ExecuteNonQueryAsync(ct);
                             requestActions++;
 
