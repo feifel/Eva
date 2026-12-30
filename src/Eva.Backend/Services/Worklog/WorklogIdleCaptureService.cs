@@ -411,7 +411,7 @@ public sealed class WorklogIdleCaptureService : BackgroundService
                 full = Path.Combine(_capturesDir, $"{stamp}-{suffix}.png");
 
             await File.WriteAllBytesAsync(full, pngBytes, ct);
-            return Path.Join(CapturesDirName, Path.GetFileName(full));
+            return CapturesDirName + "/" + Path.GetFileName(full);
         }
         catch (IOException ex)
         {
