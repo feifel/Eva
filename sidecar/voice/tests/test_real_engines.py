@@ -18,6 +18,7 @@ import io
 import time
 import wave
 
+import numpy as np
 import pytest
 
 from conftest import make_wav  # noqa: F401  (pytest collects this module too)
@@ -161,3 +162,62 @@ def test_real_german(real_client):
                                "voice": "omar", "language": "de"})
     assert r.status_code == 200, r.text
     assert len(r.content) > 44  # non-trivial WAV
+
+# --- TTS backend comparison (2026-12-30): cuda vs onnx RTF ----------------------
+
+def _rtf(backend: str, text: str, voice: str, lang: str):
+    import time
+    from tts import LibraTtsEngine
+    eng = LibraTtsEngine(threads=8, backend=backend)
+    t0 = time.perf_counter()
+    eng.load()
+    load_s = time.perf_counter() - t0
+    eng.synthesize("Warm up.", voice, lang, None)
+    t0 = time.perf_counter()
+    audio = eng.synthesize(text, voice, lang, None)
+    synth_s = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    first = next(eng.stream(text, voice, lang, None))
+    ttfa = time.perf_counter() - t0
+    active = eng.active_backend
+    eng.release()
+    return active, load_s, synth_s / (audio.size / 24000), ttfa, audio.size, first.size
+
+
+def test_real_tts_cuda_vs_onnx_rtf(capsys):
+    """Prints RTF/TTFA per backend; asserts only plausibility. Needs the CUDA
+    deps (requirements-cuda.txt) + a GPU, else the cuda leg is skipped."""
+    text = ("Kannst du Deutsch sprechen? Ich möchte testen, wie schnell die "
+            "Sprachausgabe auf diesem Computer wirklich ist.")
+    rows = []
+    for backend in ("cuda", "onnx"):
+        active, load_s, rtf, ttfa, n, nfirst = _rtf(backend, text, "omar", "de")
+        if backend == "cuda" and active != "cuda":
+            pytest.skip("cuda backend unavailable here (fell back to onnx)")
+        assert n > 24000 and nfirst > 0
+        rows.append((backend, active, load_s, rtf, ttfa))
+    with capsys.disabled():
+        for r in rows:
+            print("TTS %s(active=%s): load %.1fs RTF %.2f TTFA %.2fs" % r)
+
+
+@pytest.mark.parametrize("backend", ["cuda", "onnx"])
+def test_real_stream_matches_synthesize(backend):
+    """Review M2: concatenated stream() == synthesize() for a single utterance
+    (length within 3 %, RMS within 5 %, correlation > 0.99) - guards the private
+    libra_tts internals libra_stream re-drives."""
+    from tts import LibraTtsEngine
+    eng = LibraTtsEngine(threads=8, backend=backend)
+    text = "Kannst du Deutsch sprechen und wie schnell ist die Sprachausgabe?"
+    try:
+        eng.load()
+        if backend == "cuda" and eng.active_backend != "cuda":
+            pytest.skip("cuda backend unavailable here")
+        full = eng.synthesize(text, "omar", "de", None).astype(np.float64)
+        streamed = np.concatenate(list(eng.stream(text, "omar", "de", None))).astype(np.float64)
+    finally:
+        eng.release()
+    assert abs(len(streamed) - len(full)) <= 0.03 * len(full)
+    n = min(len(streamed), len(full))
+    assert 0.95 <= streamed[:n].std() / full[:n].std() <= 1.05
+    assert np.corrcoef(streamed[:n], full[:n])[0, 1] > 0.99

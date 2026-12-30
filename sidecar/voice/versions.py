@@ -134,4 +134,24 @@ SUPPORTED_TTS_LANGUAGES = ("en", "de")  # contract subset; Libra supports 16
 ENV_TTS_THREADS = "EVA_TTS_THREADS"
 TTS_DEFAULT_THREADS = 8
 
+# --- TTS backend selection (2026-12-30: GPU via Libra's PyTorch CUDA backend) ---
+#
+# `voice:sidecar:ttsBackend` (VoiceSidecarOptions.TtsBackend) is forwarded as
+# EVA_TTS_BACKEND. Values:
+#   auto (default) — cuda when torch (CUDA build) imports, a CUDA device exists
+#       AND free VRAM >= TTS_MIN_CUDA_FREE_VRAM_MIB, else onnx (CPU) with the
+#       reason logged. A cuda LOAD failure (missing safetensors, OOM) also falls
+#       back to onnx — the sidecar never crashes on backend choice.
+#   cuda — same attempt, but the VRAM floor is not enforced (operator insists);
+#       load failure still falls back to onnx (logged WARNING).
+#   onnx — always the ONNX Runtime CPU path (Linux default behavior: the
+#       default requirements.txt does not install torch).
+# Measured (RTX PRO 2000 Blackwell 8 GB, Win11): cuda RTF 0.19-0.2, load 6-8 s,
+# ~1.6 GB VRAM (1.7 GB reserved) vs onnx/CPU RTF 1.7. The floor leaves headroom
+# for the CUDA context + graphs.
+TTS_BACKENDS = ("auto", "cuda", "onnx")
+TTS_DEFAULT_BACKEND = "auto"
+ENV_TTS_BACKEND = "EVA_TTS_BACKEND"
+TTS_MIN_CUDA_FREE_VRAM_MIB = 2048
+
 SIDECAR_VERSION = "0.1.0"

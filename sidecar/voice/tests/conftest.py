@@ -20,6 +20,17 @@ from stt import FakeSttEngine  # noqa: E402
 from tts import FakeTtsEngine  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_tts_backend(monkeypatch, request):
+    """Tests never pick the GPU just because torch happens to be installed in
+    the venv: backend selection defaults to onnx unless a test overrides it."""
+    if request.node.get_closest_marker("real"):
+        return  # real-engine tests use the real selection
+    import tts as tts_module
+    monkeypatch.setattr(tts_module, "select_tts_backend",
+                        lambda requested, **kw: ("onnx", "test: hermetic"))
+
+
 @pytest.fixture
 def engines():
     stt, tts = FakeSttEngine(), FakeTtsEngine()

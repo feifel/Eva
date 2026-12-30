@@ -129,6 +129,43 @@ user-managed Strata server (~15.8 of 16 GB VRAM used, §8) — far below the
 free-VRAM floor. Real cuda runs are verified on the Windows work machine
 (§14.1 Wave 1; never benchmark on the dev GPU).
 
+## TTS backend: GPU (CUDA) with ONNX fallback (2026-12-30)
+
+`EVA_TTS_BACKEND` (backend config `voice:sidecar:ttsBackend`, or `--tts-backend`)
+= `auto` (default) | `cuda` | `onnx`.
+
+* `auto` (**Windows only** — Linux stays CPU/ONNX, SPECS §8): Libra's PyTorch CUDA
+  backend when CUDA-enabled `torch` + `safetensors` import, a CUDA device exists
+  **and** free VRAM on GPU 0 (the device torch loads on) >= 2 GiB
+  (`versions.TTS_MIN_CUDA_FREE_VRAM_MIB`); otherwise ONNX/CPU with the reason
+  logged. Explicit `cuda` works on any platform and skips the VRAM floor; without
+  CUDA torch it falls back to ONNX with the reason logged (never an error).
+* Failure handling: load is followed by a **warm-up** (one block of "Hi": builds the
+  frame state/KV cache/CUDA graph and exercises the private-internals guard), so
+  OOM/API drift at load time takes the ONNX fallback. A CUDA error at runtime
+  **before the first block** downgrades one-way to ONNX and retries once (WARNING +
+  `backend_reason` in `/health`); an error mid-stream aborts and downgrades on the
+  next call. Missing weights fall back to ONNX as well.
+* VRAM: the per-(batch, cache-length) frame-state cache is capped at 2 entries
+  (`torch_backend.GRAPHS`); measured plateau after short/mid/long texts: 1.26 GB
+  allocated / 1.33 GB reserved (model 1.18 GB + a 768-frame state) — no growth.
+* `compile=False` on Windows / without Triton (CUDA-graph frame step is used either way).
+* Active backend is logged (`tts backend=cuda device=... bfloat16`) and reported in
+  `/health` (`models.tts.{backend,device,dtype,requested_backend,backend_reason}`;
+  null until the first request loads the model) and `/v1/models`.
+* Frame-level streaming (4 frames = 320 ms) works on **both** backends
+  (`libra_stream.py` re-drives the TorchBackend per utterance; output matches the
+  non-streaming path, corr 0.9999996).
+* Memory: lazy load; `release()` (shutdown / backend idle-stop) drops the model, `gc`,
+  `torch.cuda.empty_cache()`. Whole process footprint ~2.3 GB VRAM incl. CUDA context.
+* Install the optional deps (CAVEAT: default PyPI torch is CPU-only on Windows) — see
+  `requirements-cuda.txt` (`--index-url https://download.pytorch.org/whl/cu130
+  --extra-index-url https://pypi.org/simple -c <freeze of the venv>`). Weights must be
+  in the local HF cache (corporate network blocks Python downloads).
+* Measured (RTX PRO 2000 Blackwell 8 GB, DE `omar`, 7 s audio, via HTTP): cuda RTF 0.18-0.19
+  (stream ~0.25), first block 0.10-0.13 s, load 4-9 s; ONNX/CPU RTF 1.7-2.6, first block ~0.9 s.
+  Compare yourself: `pytest -m real -k cuda_vs_onnx -s`.
+
 ## Streaming TTS protocol (§6.5, CR 2026-12-25)
 
 `POST /v1/audio/speech` with header `X-Eva-Stream: 1`:

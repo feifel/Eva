@@ -95,6 +95,9 @@ public sealed class VoiceSidecarHost : IVoiceSidecarHost
                 ["EVA_STT_ENGINE"] = sttOptions.Engine,
                 ["EVA_TTS_THREADS"] = options.TtsThreads.ToString(
                     System.Globalization.CultureInfo.InvariantCulture),
+                // 2026-12-30: EVA_TTS_BACKEND = auto|cuda|onnx (Libra PyTorch CUDA
+                // backend with automatic ONNX fallback) — same env channel.
+                ["EVA_TTS_BACKEND"] = options.TtsBackend,
             },
             HealthPath = "/health",
             UseApiKey = false, // loopback + dynamic port is the §6.5 baseline (see class docs)

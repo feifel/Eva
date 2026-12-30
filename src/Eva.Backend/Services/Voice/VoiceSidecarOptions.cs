@@ -71,6 +71,15 @@ public sealed record VoiceSidecarOptions
     public int TtsThreads { get; init; } = 8;
 
     /// <summary>
+    /// TTS engine backend (2026-12-30, SPECS §8/§16). Forwarded to the sidecar as
+    /// <c>EVA_TTS_BACKEND</c>: <c>auto</c> (default; Libra's PyTorch CUDA backend when
+    /// torch+CUDA are installed and enough VRAM is free, else ONNX/CPU), <c>cuda</c>
+    /// (try the GPU regardless of the free-VRAM floor) or <c>onnx</c> (always CPU).
+    /// The sidecar falls back to ONNX on any CUDA failure — it never crashes on this.
+    /// </summary>
+    public string TtsBackend { get; init; } = "auto";
+
+    /// <summary>
     /// Per-request HTTP timeout. Generous on purpose: the FIRST transcription/speech
     /// call pays lazy model load (~2–6 s warm cache; much more if the weights are
     /// not cached yet — see sidecar README "Latency").
@@ -137,6 +146,7 @@ public sealed record VoiceSidecarOptions
             TtsThreads = section.GetValue<int?>("ttsThreads") is { } threads and > 0
                 ? Math.Min(threads, Environment.ProcessorCount)
                 : Math.Min(8, Environment.ProcessorCount),
+            TtsBackend = NormalizeTtsBackend(section["ttsBackend"]),
             RequestTimeout = section.GetValue<double?>("requestTimeoutSeconds") is { } secs and > 0
                 ? TimeSpan.FromSeconds(secs)
                 : TimeSpan.FromSeconds(600),
@@ -176,5 +186,13 @@ public sealed record VoiceSidecarOptions
     {
         var normalized = value?.Trim().ToLowerInvariant();
         return normalized is "en" or "de" ? normalized : "de";
+    }
+
+    /// <summary>auto|cuda|onnx (case-insensitive); anything else → <c>auto</c> (lenient —
+    /// the sidecar also degrades junk to auto).</summary>
+    private static string NormalizeTtsBackend(string? value)
+    {
+        var normalized = value?.Trim().ToLowerInvariant();
+        return normalized is "auto" or "cuda" or "onnx" ? normalized : "auto";
     }
 }

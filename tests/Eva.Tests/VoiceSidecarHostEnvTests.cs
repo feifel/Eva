@@ -76,6 +76,46 @@ public sealed class VoiceSidecarHostEnvTests
         Assert.Equal("6", options.EnvironmentVariables!["EVA_TTS_THREADS"]);
     }
 
+    [Theory]
+    [InlineData("cuda")]
+    [InlineData("onnx")]
+    public void BuildManagedOptions_ForwardsTtsBackend(string backend)
+    {
+        var options = VoiceSidecarHost.BuildManagedOptions(
+            new VoiceSidecarOptions
+            {
+                PythonPath = "/usr/bin/python3",
+                AppPath = "/repo/sidecar/voice/app.py",
+                TtsBackend = backend,
+            },
+            BindStt());
+
+        Assert.Equal(backend, options.EnvironmentVariables!["EVA_TTS_BACKEND"]);
+    }
+
+    [Theory]
+    [InlineData("CUDA", "cuda")]
+    [InlineData(" onnx ", "onnx")]
+    [InlineData("auto", "auto")]
+    [InlineData("directml", "auto")]
+    [InlineData("", "auto")]
+    [InlineData(null, "auto")]
+    public void Bind_NormalizesTtsBackend(string? configured, string expected)
+    {
+        var pairs = new List<KeyValuePair<string, string?>>();
+        if (configured is not null)
+            pairs.Add(new("voice:sidecar:ttsBackend", configured));
+        var config = new ConfigurationBuilder().AddInMemoryCollection(pairs).Build();
+
+        var options = VoiceSidecarOptions.Bind(config, AppContext.BaseDirectory);
+
+        Assert.Equal(expected, options.TtsBackend);
+        Assert.Equal("auto", new VoiceSidecarOptions
+        {
+            PythonPath = "p", AppPath = "a",
+        }.TtsBackend);
+    }
+
     [Fact]
     public void RecordDefaults_MatchAppsettingsJson()
     {

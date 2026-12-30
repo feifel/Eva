@@ -49,10 +49,13 @@ from starlette.formparsers import MultiPartParser
 
 import wavutil
 from stt import FakeSttEngine, NemotronSttEngine, SttEngine, WhisperSttEngine
-from tts import FakeTtsEngine, LibraTtsEngine, TtsEngine, split_sentences
+from tts import (FakeTtsEngine, LibraTtsEngine, TtsEngine, normalize_tts_backend,
+                 split_sentences)
 from versions import (
     ENV_STT_ENGINE,
+    ENV_TTS_BACKEND,
     ENV_TTS_THREADS,
+    TTS_BACKENDS,
     LIBRA_TTS_SAMPLE_RATE,
     SIDECAR_VERSION,
     STT_DEFAULT_ENGINE,
@@ -160,7 +163,13 @@ def _default_tts_engine() -> LibraTtsEngine:
                 threads,
                 "default" if os.environ.get(ENV_TTS_THREADS) is None
                 else ENV_TTS_THREADS)
-    return LibraTtsEngine(threads=threads)
+    return LibraTtsEngine(threads=threads, backend=resolve_tts_backend_setting())
+
+
+def resolve_tts_backend_setting(cli_value: Optional[str] = None) -> str:
+    """TTS backend config (2026-12-30): ``--tts-backend`` > EVA_TTS_BACKEND >
+    auto. Junk values fall back to auto with a warning (never crash)."""
+    return normalize_tts_backend(cli_value if cli_value else os.environ.get(ENV_TTS_BACKEND))
 
 
 class SpeechRequest(BaseModel):
@@ -271,6 +280,13 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                     "name": engines["tts"].name,
                     "loaded": engines["tts"].loaded,
                     "threads": getattr(engines["tts"], "threads", None),
+                    # 2026-12-30: ACTIVE backend/device after load (null before:
+                    # resolving it imports torch, too slow for a polled endpoint).
+                    "backend": getattr(engines["tts"], "active_backend", None),
+                    "device": getattr(engines["tts"], "active_device", None),
+                    "dtype": getattr(engines["tts"], "active_dtype", None),
+                    "requested_backend": getattr(engines["tts"], "requested_backend", None),
+                    "backend_reason": getattr(engines["tts"], "backend_reason", None),
                 },
             },
         }
@@ -308,6 +324,9 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                 # (one complete WAV chunk per ≥ 320 ms audio block).
                 "streaming": True,
                 "loaded": engines["tts"].loaded,
+                "backend": getattr(engines["tts"], "active_backend", None),
+                "device": getattr(engines["tts"], "active_device", None),
+                "requested_backend": getattr(engines["tts"], "requested_backend", None),
             },
         }
 
@@ -491,6 +510,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--threads", type=int, default=None,
                         help="CPU threads for inference (STT + TTS). TTS: "
                              "overrides the EVA_TTS_THREADS pin (default 8)")
+    parser.add_argument("--tts-backend", choices=TTS_BACKENDS, default=None,
+                        help="TTS backend: auto (cuda if usable, else onnx), cuda, onnx; "
+                             f"overrides {ENV_TTS_BACKEND}")
     parser.add_argument("--engines", choices=("real", "fake"), default="real",
                         help="'fake' runs the HTTP contract with stub engines (smoke)")
     parser.add_argument("--stt-engine", choices=STT_ENGINES, default=None,
@@ -513,7 +535,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         # Wave 2: TTS threads = --threads flag > EVA_TTS_THREADS (backend pin,
         # default 8) — the previous None meant the ORT default of 16.
         app = create_app(stt=stt_engine,
-                         tts=LibraTtsEngine(threads=resolve_tts_threads(args.threads)))
+                         tts=LibraTtsEngine(threads=resolve_tts_threads(args.threads),
+                                            backend=resolve_tts_backend_setting(args.tts_backend)))
 
     import uvicorn
 

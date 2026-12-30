@@ -1,0 +1,19 @@
+# OPTIONAL: Libra-TTS on the NVIDIA GPU via its PyTorch CUDA backend (Windows
+# laptop path, SPECS.md §8). NOT part of requirements.txt — Linux/default keeps
+# the ONNX/CPU TTS; without these packages the sidecar logs the reason and
+# falls back to onnx automatically (EVA_TTS_BACKEND=auto).
+#
+# CAVEAT: default PyPI serves a CPU-ONLY torch wheel on Windows. Install from
+# the CUDA index (cu130 = CUDA 13.0 runtime, Blackwell-capable; needs a
+# driver >= 580), with PyPI as the extra index for the pure-python deps, and
+# constrain against the existing pins so nothing in requirements.txt moves:
+#
+#   .venv\Scripts\python -m pip freeze > constraints.txt
+#   .venv\Scripts\python -m pip install -r requirements-cuda.txt \
+#       --index-url https://download.pytorch.org/whl/cu130 \
+#       --extra-index-url https://pypi.org/simple -c constraints.txt
+#
+# Also needs the HF weights model.safetensors + codec.safetensors of
+# Ekam/Libra-TTS in the local HF cache (the ONNX path uses onnx/*.onnx).
+torch==2.14.1
+safetensors==0.8.0
