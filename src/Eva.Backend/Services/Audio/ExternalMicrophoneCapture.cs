@@ -332,6 +332,8 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
                 session.UpdatePeak(chunk.Span);
                 var copy = chunk.ToArray();
                 session.Sink.Add(copy);
+                if (!session.Sink.IsStream)
+                    TapBlock(session.Options, copy);
             }
 
             session.FinalElapsed = session.Stopwatch.Elapsed;
@@ -345,6 +347,15 @@ public sealed class ExternalMicrophoneCapture : IMicrophoneCapture, IAudioCaptur
             session.Sink.Complete();
             _log.LogWarning(ex, "Capture reader ended unexpectedly");
         }
+    }
+
+    /// <summary>Live tap (PcmBlockSink): a throwing consumer must never break capture.</summary>
+    private void TapBlock(MicrophoneCaptureOptions options, byte[] block)
+    {
+        if (options.PcmBlockSink is not { } sink)
+            return;
+        try { sink(block); }
+        catch (Exception ex) { _log.LogDebug(ex, "PcmBlockSink threw — ignored"); }
     }
 
     private async Task WatchMaxDurationAsync(RecordingSession session, TimeSpan max)

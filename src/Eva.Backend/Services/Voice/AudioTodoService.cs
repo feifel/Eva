@@ -114,8 +114,10 @@ public sealed class AudioTodoService : BackgroundService
         EvaStateService state,
         EvaEventHub events,
         ILogger<AudioTodoService>? logger = null,
-        SystemAudioOptIn? optIn = null)
+        SystemAudioOptIn? optIn = null,
+        VoiceLanguageSetting? languageSetting = null)
     {
+        _languageSetting = languageSetting;
         _optIn = optIn;
         _includeSystemAudio = capture.SupportsSystemAudio && optIn?.Load() == true;
         _capture = capture;
@@ -130,6 +132,7 @@ public sealed class AudioTodoService : BackgroundService
         _logger = logger ?? NullLogger<AudioTodoService>.Instance;
     }
 
+    private readonly VoiceLanguageSetting? _languageSetting;
     private readonly SystemAudioOptIn? _optIn;
     private volatile bool _includeSystemAudio;
     private volatile string? _captureError;
@@ -192,12 +195,12 @@ public sealed class AudioTodoService : BackgroundService
     public bool? SttAvailable { get { lock (_chunkStateLock) return _sttAvailable; } }
 
     /// <summary>
-    /// STT language in use — the STT default (Wave 1 addendum, 2026-12-25:
-    /// <c>auto</c> detection unless configured to en/de), NOT the shared TTS
-    /// default. With <c>auto</c>, a chunk's persisted language is the language
+    /// STT language in use — the shared voice language (2026-12-31; legacy
+    /// <c>voice:stt:defaultLanguage</c> only without a shared setting). With <c>auto</c>
+    /// (nemotron/whisper only), a chunk's persisted language is the language
     /// the sidecar DETECTED (its response language), falling back to this.
     /// </summary>
-    public string Language => _sttOptions.DefaultLanguage;
+    public string Language => VoiceLanguageSetting.ResolveStt(null, _sttOptions, _languageSetting);
 
     /// <summary>Current snapshot (GET /api/state audioTodo block + toggle responses).</summary>
     public AudioTodoStateSnapshot Snapshot()

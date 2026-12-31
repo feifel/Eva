@@ -24,7 +24,7 @@ public sealed class VoiceServiceTests
         return new VoiceService(capture, host, client,
             playback ?? new NoAudioPlayback(),
             options ?? DefaultOptions(),
-            sttOptions ?? new VoiceSttOptions(), // default: auto detection (Wave 1 addendum)
+            sttOptions ?? new VoiceSttOptions { Engine = "nemotron" }, // legacy engine: keeps auto detection (no live relay)
             Microsoft.Extensions.Logging.Abstractions.NullLogger<VoiceService>.Instance);
     }
 

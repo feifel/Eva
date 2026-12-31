@@ -49,6 +49,16 @@ public sealed record MicrophoneCaptureOptions
 
     /// <summary>System audio is back after a <see cref="SystemAudioFailed"/>.</summary>
     public Action? SystemAudioRestored { get; init; }
+
+    /// <summary>
+    /// Live tap (2026-12-31 live STT): invoked for every captured block of raw
+    /// 16-bit LE mono PCM in the options' sample rate, in order, in addition to the
+    /// normal buffering. Called on the capture thread — MUST be non-blocking and must
+    /// copy the memory if it keeps it. Only the buffered Talk recorder
+    /// (<see cref="IMicrophoneCapture"/>) honours it; the rolling stream has its own
+    /// consumer. Audio stays in RAM (§6.1) — the tap adds no persistence.
+    /// </summary>
+    public Action<ReadOnlyMemory<byte>>? PcmBlockSink { get; init; }
 }
 
 public enum AudioErrorKind { Failed, NoDevice, AccessDenied, DeviceLost }

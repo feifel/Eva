@@ -93,6 +93,9 @@ public sealed class VoiceSidecarHost : IVoiceSidecarHost
                 ["EVA_STT_DEVICE"] = sttOptions.Device,
                 ["EVA_STT_COMPUTE_TYPE"] = sttOptions.ComputeType,
                 ["EVA_STT_ENGINE"] = sttOptions.Engine,
+                // 2026-12-31 (tinyasr): optional model cache dir + offline flag.
+                ["EVA_STT_CACHE_DIR"] = sttOptions.CacheDir,
+                ["EVA_STT_OFFLINE"] = sttOptions.Offline ? "1" : null,
                 ["EVA_TTS_THREADS"] = options.TtsThreads.ToString(
                     System.Globalization.CultureInfo.InvariantCulture),
                 // 2026-12-30: EVA_TTS_BACKEND = auto|cuda|onnx (Libra PyTorch CUDA

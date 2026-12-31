@@ -133,7 +133,7 @@ All logic (capture, audio, worklog, LLM, storage, scheduler) lives in a **cross-
 | Logging | Serilog (file sink, rolling) | `%LOCALAPPDATA%\Eva\logs`, no telemetry |
 | Secrets | Windows Credential Manager / DPAPI (`ProtectedData`) | tokens/keys never in plaintext config |
 | Installer | Inno Setup (v1) | code signing recommended |
-| Python (dev/sidecar build only) | Python 3.11+ | PyInstaller for distribution |
+| Python (dev/sidecar build only) | Python 3.12+ (tinyasr wheels) | PyInstaller for distribution |
 
 ---
 
@@ -374,6 +374,8 @@ Four implementations, selected by configuration (and platform):
 ### 6.5 Voice
 
 **Capture (.NET backend):** NAudio/WASAPI microphone capture (plus optional system-audio loopback, §5.4). Sessions: ● record (manual start/stop → attachment), ◎ bullseye rolling ring buffer (10 min), on-demand transcription of audio attachments. WAV sent to the sidecar via HTTP. Behind `IAudioCaptureProvider` so the Linux port swaps in PipeWire capture without core changes.
+
+**TinyASR engine, live streaming and the shared voice language (2026-12-31):** `EVA_STT_ENGINE = tinyasr | nemotron | whisper`, default **tinyasr** (CPU only, ~46 MB RAM per loaded pack, no VRAM, batch RTF ~0.02, models downloaded on first use into the platformdirs cache, override `EVA_STT_CACHE_DIR`, `EVA_STT_OFFLINE=1` forbids downloads). tinyasr recognises ONE concrete language per request (no `auto`; `auto` -> honest 400, the backend maps `auto` to the shared language): `de` -> pack `fr-de`, `en` -> `en-es-it-pt`. **Live streaming contract:** `WS /v1/audio/transcriptions/stream` (loopback, browser `Origin` rejected). Client: text `{"type":"start","language":"de","sample_rate":16000}`, then binary frames of raw 16 kHz mono s16le PCM (~160-320 ms, server slices at 1 s), then text `{"type":"finish"}`. Server JSON messages: `ready`, `partial` `{committed, draft}` (draft REPLACES the old one), `commit` `{committed, draft:""}`, `final` `{text, language, duration_s}`, `error` `{code, message}` (`streaming_unsupported` for nemotron/whisper -> client uses the batch endpoint). `/health` and `/v1/models` report `streaming`. Backend: `voice:stt:streaming` (default on) relays mic blocks (`MicrophoneCaptureOptions.PcmBlockSink`, RAM only) while recording; live text via `GET /api/voice/state` (`liveCommitted`, `liveDraft`, `liveVersion`) and SSE `voice-partial`; stop = `finish` -> `final`; any failure or <90 % relayed audio -> batch upload of the buffered WAV. **Shared language:** `voice:language` (`en|de`, default **`en`**; runtime key `voiceLanguage` via `PUT /api/settings`, widget settings popup English/Deutsch) feeds STT and TTS when a request names none (explicit per-request values win). **Voice rule (simple):** an explicit request voice wins, else the user's runtime setting `voiceName` (widget settings popup; any of the 8 Libra voices, e.g. Nina or the German Omar; blank = unset), else `voice:sidecar:defaultVoice`, else `nina` - the voice never changes implicitly with the language. It is independent of the UI language (§10, config `language`).
 
 **Sidecar (Python, stateless):**
 
@@ -818,6 +820,7 @@ Sidecar contract: see §6.5. VLM JSON schema: see §6.1.
 | Component | System RAM | VRAM | Policy |
 |---|---|---|---|
 | Windows baseline | ~3–4 GB | — | |
+| STT tinyasr (default engine, 2026-12-31) | ~46 MB per loaded language pack | none (CPU only) | lazy per language; Python >= 3.12 for the sidecar |
 | Eva (Avalonia shell + core) | ~300 MB | — | |
 | llama-server (VisionPsy2 Q4) | ~1 GB | **~1.5–2 GB** | **resident by default** (no cold start on the 60 s tick) |
 | Nemotron embedding server | ~1 GB | — (CPU default) | resident or lazy; optional GPU offload must be measured |
@@ -1010,6 +1013,10 @@ Phase 11 (JIRA) of the original table is superseded by Wave 7; Phase 12 (Polish 
 
 | Decision | Rationale |
 |---|---|
+| **tinyasr = default STT engine (2026-12-31)** | User decision: tiny CPU-only engine (RTF ~0.02, ~46 MB RAM, no VRAM), perfect German sample, built-in punctuation, true streaming. nemotron/whisper stay selectable fallbacks (batch only). en pack `en-es-it-pt` chosen over `en-ru-uk`: smaller, WER 0 on both in a 3-sentence TTS check |
+| **tinyasr licence flag** | The PyPI wrapper `tinyasr` (yshalsager) is GPL-3.0-or-later; engine + models are Apache-2.0. Used only as a pip dependency of the separate sidecar process (HTTP/WebSocket boundary, no linking into the .NET core); lead decision, user informed. Revisit before any distribution (Phase 12) |
+| **Live STT over WebSocket** | Chosen over chunked HTTP: `ClientWebSocket` on the .NET side, uvicorn+`websockets` on the Python side, full duplex. Batch endpoint stays as fallback and for non-streaming engines |
+| **One shared voice language `voice:language`** | STT + TTS follow one en/de setting (default **en**, user decision 2026-12-31; Deutsch selectable in the widget; runtime-changeable, no restart); the TTS voice is a separate setting `voiceName` (default nina, Omar selectable) - no automatic language->voice mapping; replaces `voice:stt:defaultLanguage` / `voice:sidecar:defaultLanguage` (legacy keys only used without the shared setting). Not coupled to the UI language |
 | **Windows-first, Linux-ready** | Windows is the target; all logic in a cross-platform .NET 10 backend; the Avalonia shell is cross-platform too (same widget code on Windows and Linux) |
 | **Minimal Avalonia shell + Blazor browser UI** | Avalonia only for tray icon + always-on-top widget; the maximized view (4 tabs) is Blazor served by the backend — written once, reused unchanged on Linux |
 | **Server renders, shell displays (thin-client widget)** | The widget contains no business logic: the backend renders state via REST/SSE, the Avalonia shell displays it and sends commands — the same API the Blazor UI uses, so widget and maximized view can never drift apart |

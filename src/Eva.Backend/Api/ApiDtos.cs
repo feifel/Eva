@@ -129,7 +129,10 @@ public sealed record VoiceStateDto(
     double ElapsedSeconds,
     float PeakLevel,
     string DefaultVoice,
-    string DefaultLanguage);
+    string DefaultLanguage,
+    string LiveCommitted = "",
+    string LiveDraft = "",
+    long LiveVersion = 0);
 
 /// <summary>
 /// POST /api/voice/speak — Read-aloud (§5.3; Wave 2b: standalone endpoint — the

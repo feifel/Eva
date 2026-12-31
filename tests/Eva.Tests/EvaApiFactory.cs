@@ -106,7 +106,10 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         {
             services.AddSingleton<IVoiceSidecarHost>(SidecarHost);
             services.AddSingleton<VoiceSidecarClient>(_ => new VoiceSidecarClient(
-                _ => Task.FromResult(StubVoiceSidecarHost.FixedUrl), SidecarStub));
+                _ => Task.FromResult(StubVoiceSidecarHost.FixedUrl), SidecarStub,
+                // Live STT (2026-12-31): the stub sidecar has no WebSocket - the relay
+                // sees "streaming unsupported" and every Talk test takes the batch path.
+                liveSocketFactory: (_, _) => throw new VoiceSidecarException(501, "stub sidecar: no live STT")));
             services.AddSingleton<IAudioPlayback>(new NoAudioPlayback());
             services.AddSingleton<ISecretStore>(new NullSecretStore());
             services.AddSingleton<IClipboardProvider>(new FakeClipboardProvider());

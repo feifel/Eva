@@ -106,6 +106,151 @@ public sealed class WidgetVoiceTests
         Assert.Equal("0:09", vm.MicLabel);
     }
 
+    // -- live STT text (2026-12-31) -------------------------------------------------------
+
+    [Fact]
+    public async Task Mic_LiveText_CommittedStaysDraftIsReplaced_FinalLandsInPrompt()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi();
+        voice.StopTranscripts.Enqueue(new VoiceTranscriptDto("Hallo Welt wie geht es", "de", 3.0));
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+        vm.PromptText = "existing note";
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+        Assert.False(vm.HasLiveText); // nothing said yet -> the normal prompt stays visible
+
+        voice.Recording = true;
+        voice.LiveCommitted = "Hallo Welt";
+        voice.LiveDraft = "wie ge";
+        await vm.PollMicStateOnceAsync();
+        Assert.True(vm.HasLiveText);
+        Assert.Equal("existing note\n\nHallo Welt", vm.LiveCommittedDisplay); // normal weight
+        Assert.Equal(" wie ge", vm.LiveDraftDisplay);                          // dim/italic run
+
+        voice.LiveDraft = "wie geht es"; // the draft is REPLACED, never appended
+        await vm.PollMicStateOnceAsync();
+        Assert.Equal("Hallo Welt", vm.LiveCommitted);
+        Assert.Equal(" wie geht es", vm.LiveDraftDisplay);
+
+        voice.LiveCommitted = "Hallo Welt wie geht es"; // commit consumed the draft
+        voice.LiveDraft = "";
+        await vm.PollMicStateOnceAsync();
+        Assert.Equal("", vm.LiveDraftDisplay);
+
+        await vm.ToggleMicCommand.ExecuteAsync(null); // stop -> final text becomes the prompt
+        Assert.False(vm.HasLiveText);
+        Assert.Equal("", vm.LiveCommitted);
+        Assert.Equal("existing note\n\nHallo Welt wie geht es", vm.PromptText);
+    }
+
+    [Fact]
+    public async Task Mic_LiveText_ClearedWhenAFreshRecordingStarts()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi();
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+        vm.ApplyLiveText("stale", "leftover");
+
+        await vm.ToggleMicCommand.ExecuteAsync(null);
+
+        Assert.Equal("", vm.LiveCommitted);
+        Assert.Equal("", vm.LiveDraft);
+    }
+
+    // -- shared voice language (2026-12-31) ------------------------------------------------
+
+    [Fact]
+    public async Task Settings_OpeningShowsTheBackendLanguage_SelectionIsPushed()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi { BackendLanguage = "de" };
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.ToggleSettingsCommand.ExecuteAsync(null);
+        Assert.True(vm.IsVoiceLanguageGerman);
+        Assert.Empty(voice.LanguagePuts); // reading the backend value never writes it back
+
+        vm.IsVoiceLanguageEnglish = true; // user picks English
+        await Task.Delay(30);
+        Assert.Equal(["en"], voice.LanguagePuts);
+        Assert.True(vm.IsVoiceLanguageEnglish);
+        Assert.False(vm.IsVoiceLanguageGerman);
+    }
+
+    [Fact]
+    public async Task Settings_LanguagePushFailure_RollsBackToTheBackendTruth()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi { BackendLanguage = "de", LanguagePutFails = true };
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+        await vm.ToggleSettingsCommand.ExecuteAsync(null);
+
+        await vm.SetVoiceLanguageAsync("en");
+
+        Assert.Equal("de", vm.VoiceLanguage);
+        Assert.False(string.IsNullOrWhiteSpace(vm.HintText));
+    }
+
+    [Fact]
+    public async Task Settings_VoiceSelector_ListsKnownVoices_ShowsEffectiveVoice_PushesChoice()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi { BackendVoice = "nina" };
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+
+        await vm.ToggleSettingsCommand.ExecuteAsync(null);
+
+        Assert.Equal(8, vm.VoiceOptions.Count);
+        var nina = vm.VoiceOptions.Single(o => o.Id == "nina");
+        var omar = vm.VoiceOptions.Single(o => o.Id == "omar");
+        Assert.True(nina.IsSelected);
+        Assert.Equal("Omar (German)", omar.Label); // native language is shown
+        Assert.Empty(voice.VoicePuts);            // showing the backend value never writes it back
+
+        omar.IsSelected = true; // user picks Omar
+        await Task.Delay(30);
+        Assert.Equal(["omar"], voice.VoicePuts);
+        Assert.Equal("omar", vm.VoiceName);
+        Assert.False(nina.IsSelected);
+
+        // choosing Deutsch afterwards keeps the chosen voice
+        await vm.SetVoiceLanguageAsync("de");
+        Assert.Equal("omar", vm.VoiceName);
+    }
+
+    [Fact]
+    public async Task Settings_VoicePushFailure_RollsBack()
+    {
+        Strings.Load("en");
+        var voice = new FakeVoiceApi { BackendVoice = "nina", VoicePutFails = true };
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi(), voice: voice);
+        await vm.ToggleSettingsCommand.ExecuteAsync(null);
+
+        await vm.SetVoiceNameAsync("omar");
+
+        Assert.Equal("nina", vm.VoiceName);
+        Assert.True(vm.VoiceOptions.Single(o => o.Id == "nina").IsSelected);
+        Assert.False(string.IsNullOrWhiteSpace(vm.HintText));
+    }
+
+    [Fact]
+    public void Settings_LanguageLabelsExistInBothLanguages()
+    {
+        foreach (var lang in new[] { "en", "de" })
+        {
+            Strings.Load(lang);
+            var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi());
+            Assert.False(string.IsNullOrWhiteSpace(vm.VoiceLanguageLabel));
+            Assert.NotEqual("settings.voiceLanguage", vm.VoiceLanguageLabel);
+            Assert.NotEqual("settings.voiceLanguage.hint", vm.VoiceLanguageHint);
+            Assert.NotEqual("settings.voice", vm.VoiceNameLabel);
+            Assert.NotEqual("settings.voice.hint", vm.VoiceNameHint);
+            Assert.NotEqual("settings.voice.option", Strings.Get("settings.voice.option"));
+        }
+        Strings.Load("en");
+    }
+
     [Fact]
     public async Task Mic_Stop_AppendsTheTranscriptToThePrompt_Editable()
     {
@@ -729,8 +874,40 @@ public sealed class WidgetVoiceTests
             return Task.FromResult(transcript);
         }
 
+        /// <summary>Live STT text the backend would report while recording.</summary>
+        public string LiveCommitted { get; set; } = "";
+        public string LiveDraft { get; set; } = "";
+
+        /// <summary>Shared voice language the backend reports / last PUT value.</summary>
+        public string BackendLanguage { get; set; } = "en";
+        public List<string> LanguagePuts { get; } = [];
+        public bool LanguagePutFails { get; set; }
+
         public Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default) =>
-            Task.FromResult(new VoiceStateDto(Recording, false, Elapsed, 0, "", "en"));
+            Task.FromResult(new VoiceStateDto(Recording, false, Elapsed, 0, BackendVoice, BackendLanguage,
+                LiveCommitted, LiveDraft, 1));
+
+        public string BackendVoice { get; set; } = "nina";
+        public List<string> VoicePuts { get; } = [];
+        public bool VoicePutFails { get; set; }
+
+        public Task SetVoiceNameAsync(string voice, CancellationToken ct = default)
+        {
+            if (VoicePutFails)
+                throw new ApiException(400, "unsupported voiceName");
+            VoicePuts.Add(voice);
+            BackendVoice = voice;
+            return Task.CompletedTask;
+        }
+
+        public Task SetVoiceLanguageAsync(string language, CancellationToken ct = default)
+        {
+            if (LanguagePutFails)
+                throw new ApiException(503, "backend down");
+            LanguagePuts.Add(language);
+            BackendLanguage = language;
+            return Task.CompletedTask;
+        }
 
         public Task<VoiceTranscriptDto> TranscribeAttachmentAsync(
             string attachmentId, CancellationToken ct = default)

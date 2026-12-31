@@ -41,6 +41,7 @@ import logging
 import os
 import threading
 import time
+import types
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -48,8 +49,12 @@ import numpy as np
 
 import deviceprobe
 from versions import (
+    ENV_STT_CACHE_DIR,
     ENV_STT_COMPUTE_TYPE,
     ENV_STT_DEVICE,
+    ENV_STT_OFFLINE,
+    TINYASR_MODEL_LABEL,
+    TINYASR_PACKS,
     NEMOTRON_CHUNK_MS,
     NEMOTRON_HF_ALLOW_PATTERNS,
     NEMOTRON_HF_REPO,
@@ -80,6 +85,61 @@ class SttResult:
 
     text: str
     detected_language: str | None = None
+
+
+class UnsupportedLanguageError(ValueError):
+    """The engine cannot recognise the requested language (mapped to HTTP 400 /
+    a WebSocket ``error`` event — an honest 4xx, never a silent fallback)."""
+
+
+@dataclass(frozen=True)
+class SttStreamEvent:
+    """One live-streaming event (2026-12-31 streaming contract, §6.5).
+
+    ``partial`` — ``text`` is the whole current DRAFT; it REPLACES the previous
+    draft. ``commit`` — ``text`` is the newly FINAL words (APPEND to the
+    committed text; the draft is cleared).
+    """
+
+    kind: str  # "partial" | "commit"
+    text: str
+    # True when the first word of ``text`` attaches to the previous word
+    # without a space (tinyasr ``Word.join``).
+    join: bool = False
+
+
+class SttStreamSession(Protocol):
+    """Live recognition session created by ``engine.open_stream(language)``.
+
+    ``push`` takes raw 16 kHz mono s16le PCM (<= 1 s per call, engine limit)
+    and returns the events it produced; ``finish`` flushes the remainder;
+    ``close`` cancels without flushing. Use from one caller at a time.
+    """
+
+    def push(self, pcm: bytes) -> list[SttStreamEvent]: ...
+
+    def finish(self) -> list[SttStreamEvent]: ...
+
+    def close(self) -> None: ...
+
+
+def words_text(words) -> str:
+    """tinyasr words -> text (``Word.join`` = attach without a space)."""
+    out: list[str] = []
+    for i, word in enumerate(words):
+        if i and not word.join:
+            out.append(" ")
+        out.append(word.text)
+    return "".join(out)
+
+
+def append_committed(committed: str, text: str, join: bool = False) -> str:
+    """Append newly committed words to the running committed text."""
+    if not text:
+        return committed
+    if not committed or join:
+        return committed + text
+    return committed + " " + text
 
 
 @runtime_checkable
@@ -508,6 +568,222 @@ class NemotronSttEngine:
             self._engine = None
 
 
+class _NativeWords(list):
+    """Native word tuples ``(text, start, end, join)`` as attribute objects."""
+
+    def __init__(self, words) -> None:
+        items = []
+        for w in words:
+            if len(w) < 4:
+                raise ValueError(f"unexpected native word tuple of length {len(w)}")
+            items.append(types.SimpleNamespace(text=w[0], join=bool(w[3])))
+        super().__init__(items)
+
+
+class _TinyAsrStream:
+    """Adapts a tinyasr ``Stream`` to :class:`SttStreamSession`."""
+
+    def __init__(self, native, infer_lock: threading.Lock) -> None:
+        self._native = native
+        self._lock = infer_lock
+
+    @staticmethod
+    def _convert(events) -> list[SttStreamEvent]:
+        out: list[SttStreamEvent] = []
+        for event in events:
+            kind = type(event).__name__
+            if kind == "Partial":
+                words = tuple(event.open) + tuple(event.tail)
+                out.append(SttStreamEvent("partial", words_text(words)))
+            elif kind == "Commit":
+                words = tuple(event.words)
+                out.append(SttStreamEvent(
+                    "commit", words_text(words),
+                    join=bool(words and words[0].join)))
+            # Language events: the language is fixed per session — ignored.
+        return out
+
+    def push(self, pcm: bytes) -> list[SttStreamEvent]:
+        with self._lock:
+            return self._convert(self._native.push(bytes(pcm)))
+
+    def finish(self) -> list[SttStreamEvent]:
+        with self._lock:
+            return self._convert(self._native.finish())
+
+    def close(self) -> None:
+        with self._lock:
+            self._native.close()
+
+
+class TinyAsrSttEngine:
+    """TinyASR (DEFAULT since 2026-12-31) — CPU-only streaming recogniser.
+
+    * One language per recognition: ``de`` -> pack ``fr-de``, ``en`` ->
+      ``en-es-it-pt`` (``versions.TINYASR_PACKS``). ``auto`` is NOT supported
+      (no engine-side guess without the 4 MB tinylid model and a 2-6 s delay)
+      -> :class:`UnsupportedLanguageError` (honest 4xx).
+    * Packs load lazily per language (first request / first stream) and stay
+      resident (~46 MB RAM each, no VRAM, §8). Models + silero VAD are
+      downloaded by the library on first use from raw.githubusercontent.com
+      (SHA-256 verified; the sidecar's second permitted outbound call, §9) into
+      the platformdirs cache, overridable with ``EVA_STT_CACHE_DIR``;
+      ``EVA_STT_OFFLINE=1`` forbids downloads. A failed download raises with a
+      clear message (-> 503) and is logged.
+    * Batch (`transcribe`) runs the RAM buffer through the streaming API in
+      <= 1 s slices — the library's own ``transcribe`` only reads files, and a
+      temp file would violate §6.1 (RAM-only audio).
+    * Live streaming: `open_stream(language)` (partial/commit events).
+    """
+
+    name = "tinyasr"
+    model = TINYASR_MODEL_LABEL
+    supports_streaming = True
+    active_device = "cpu"          # CPU by design (§8)
+    active_compute_type = "int8"   # engine-internal quantisation (reported only)
+
+    def __init__(self, cpu_threads: int | None = None,
+                 download_root: str | None = None,
+                 offline: bool | None = None) -> None:
+        self._models: dict[str, object] = {}
+        self._load_lock = threading.Lock()
+        # tinyasr's native model is not documented thread-safe across streams:
+        # serialise every native call (push/finish/batch slice).
+        self._infer_lock = threading.Lock()
+        self._threads = max(1, min(cpu_threads or min(4, os.cpu_count() or 1), 64))
+        self._cache_dir = download_root or os.environ.get(ENV_STT_CACHE_DIR) or None
+        if offline is None:
+            offline = os.environ.get(ENV_STT_OFFLINE, "").strip().lower() in ("1", "true", "yes")
+        self._offline = offline
+
+    @property
+    def loaded(self) -> bool:
+        return bool(self._models)
+
+    @property
+    def languages(self) -> tuple[str, ...]:
+        return tuple(sorted(TINYASR_PACKS))
+
+    @staticmethod
+    def pack_for(language: str) -> str:
+        pack = TINYASR_PACKS.get(language)
+        if pack is None:
+            raise UnsupportedLanguageError(
+                f"tinyasr cannot recognise language '{language}' "
+                f"(it needs ONE concrete language, supported: "
+                f"{', '.join(sorted(TINYASR_PACKS))}; 'auto' is not available)")
+        return pack
+
+    def _apply_cache_override(self) -> None:
+        if not self._cache_dir:
+            return
+        import pathlib
+
+        import tinyasr._models as models  # lazy import
+
+        root = pathlib.Path(self._cache_dir)
+        # The wrapper hard-codes platformdirs.user_cache_path('tinyasr'); there
+        # is no parameter — the version is pinned, so patch the single lookup.
+        models.user_cache_path = lambda _name: root
+
+    def load(self) -> None:
+        """Eagerly load the English pack (idempotent; the app's lazy-load hook —
+        real requests load the pack of THEIR language on demand)."""
+        self._model_for("en")
+
+    def _model_for(self, language: str):
+        pack = self.pack_for(language)
+        model = self._models.get(pack)
+        if model is not None:
+            return model
+        with self._load_lock:
+            model = self._models.get(pack)
+            if model is not None:
+                return model
+            import tinyasr  # lazy: keeps import cheap
+
+            self._apply_cache_override()
+            t0 = time.perf_counter()
+            logger.info("loading tinyasr pack '%s' (cpu, %d threads, offline=%s) …",
+                        pack, self._threads, self._offline)
+            try:
+                model = tinyasr.Model(pack, threads=self._threads, offline=self._offline)
+            except Exception as exc:
+                logger.exception("tinyasr pack '%s' failed to load", pack)
+                hint = (" (offline mode: the model is not cached)" if self._offline
+                        else " (model download failed? needs https access to "
+                             "raw.githubusercontent.com — corporate proxy?)")
+                raise RuntimeError(f"tinyasr pack '{pack}' unavailable: {exc}{hint}") from exc
+            self._models[pack] = model
+            logger.info("tinyasr pack '%s' loaded in %.2fs", pack, time.perf_counter() - t0)
+            return model
+
+    def open_stream(self, language: str) -> SttStreamSession:
+        model = self._model_for(language)
+        with self._infer_lock:
+            native = model.stream(language=language)
+        return _TinyAsrStream(native, self._infer_lock)
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int,
+                   language: str) -> SttResult:
+        if language == "auto":
+            raise UnsupportedLanguageError(
+                "tinyasr needs a concrete language (en|de) — 'auto' is not supported "
+                "by this engine; use EVA_STT_ENGINE=nemotron for language detection")
+        duration_s = len(audio) / sample_rate if sample_rate else 0.0
+        model = self._model_for(language)
+        samples = np.ascontiguousarray(np.clip(np.asarray(audio, dtype=np.float32), -1.0, 1.0))
+        t0 = time.perf_counter()
+        text = ""
+        try:
+            # FAST PATH: the library's offline decoder (RTF ~0.02) accepts an
+            # iterator of float32 PCM chunks — the public `Model.transcribe`
+            # only reads FILES, and a temp file would break §6.1 (RAM-only).
+            # `_native` is private, but the version is pinned (==0.3.0); any
+            # signature drift falls through to the streaming path below.
+            step = 16000 * 4  # 4 s of float32 samples per chunk
+            chunks = (samples[i:i + step].tobytes() for i in range(0, len(samples), step))
+            # NOTE: the infer lock is held for the whole native decode (~0.02 x audio
+            # length, e.g. 0.2 s for 10 s); the native call consumes the iterator itself,
+            # so per-chunk lock slicing is not possible. A live push waits at most that.
+            with self._infer_lock:
+                pieces = model._native.transcribe(chunks, [language], None)
+            for _code, words in pieces:
+                text = append_committed(text, words_text(_NativeWords(words)), False)
+        except Exception as exc:  # noqa: BLE001 - any failure of the private path -> stream path
+            logger.warning("tinyasr offline path unavailable (%s: %s) — using the streaming path",
+                           type(exc).__name__, exc)
+            text = self._transcribe_via_stream(samples, language)
+        elapsed = time.perf_counter() - t0
+        logger.info("STT tinyasr: %.2fs audio (%s) -> %d chars in %.2fs (wall RTF %.3f)",
+                    duration_s, language, len(text), elapsed,
+                    (elapsed / duration_s) if duration_s else 0.0)
+        return SttResult(text=text, detected_language=None)
+
+    def _transcribe_via_stream(self, samples: np.ndarray, language: str) -> str:
+        """Fallback batch path (~10x slower: it runs the live-preview decoder)."""
+        stream = self.open_stream(language)
+        pcm = (samples * 32767.0).astype("<i2").tobytes()
+        step = 16000 * 2  # <= 1 s per push (engine limit)
+        try:
+            events: list[SttStreamEvent] = []
+            for offset in range(0, len(pcm), step):
+                events += stream.push(pcm[offset:offset + step])
+            events += stream.finish()
+        except Exception:
+            stream.close()
+            raise
+        text = ""
+        for event in events:
+            if event.kind == "commit":
+                text = append_committed(text, event.text, event.join)
+        return text
+
+    def release(self) -> None:
+        with self._load_lock:
+            self._models.clear()
+
+
 class FakeSttEngine:
     """Deterministic stand-in for tests — returns fixed text per language.
 
@@ -522,6 +798,7 @@ class FakeSttEngine:
 
     name = "fake-stt"
     model = "fake-stt"
+    supports_streaming = True
 
     def __init__(self) -> None:
         self._loaded = False
@@ -529,6 +806,7 @@ class FakeSttEngine:
         self.active_compute_type = "int8"
         self.calls: list[tuple[int, str]] = []  # (n_samples, language)
         self.detected_language: str | None = None  # scripted (test-side)
+        self.stream_languages: list[str] = []
 
     @property
     def loaded(self) -> bool:
@@ -550,3 +828,42 @@ class FakeSttEngine:
 
     def release(self) -> None:
         self._loaded = False
+
+    def open_stream(self, language: str) -> SttStreamSession:
+        if language == "auto":
+            raise UnsupportedLanguageError("fake-stt streaming needs a concrete language")
+        self.stream_languages.append(language)
+        text = self.transcribe(np.zeros(1, dtype=np.float32), 16000, language).text
+        return _FakeStream(text)
+
+
+class _FakeStream:
+    """Deterministic live session: every push reveals the next draft words;
+    every 3rd push commits the oldest uncommitted word; finish commits the
+    rest. Exercises partial-replaced-by-commit ordering hermetically."""
+
+    def __init__(self, text: str) -> None:
+        self._words = text.split()
+        self._committed = 0
+        self._pushes = 0
+        self.closed = False
+        self.finished = False
+
+    def push(self, pcm: bytes) -> list[SttStreamEvent]:
+        self._pushes += 1
+        events: list[SttStreamEvent] = []
+        if self._pushes % 3 == 0 and self._committed < len(self._words):
+            events.append(SttStreamEvent("commit", self._words[self._committed]))
+            self._committed += 1
+        draft = self._words[self._committed:self._committed + 2]
+        events.append(SttStreamEvent("partial", " ".join(draft)))
+        return events
+
+    def finish(self) -> list[SttStreamEvent]:
+        self.finished = True
+        rest = self._words[self._committed:]
+        self._committed = len(self._words)
+        return [SttStreamEvent("commit", " ".join(rest))] if rest else []
+
+    def close(self) -> None:
+        self.closed = True

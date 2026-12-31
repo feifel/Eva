@@ -1,5 +1,6 @@
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Audio;
+using Eva.Backend.Services.State;
 using Microsoft.Extensions.Logging;
 
 namespace Eva.Backend.Services.Voice;
@@ -70,6 +71,13 @@ public sealed class VoiceService
     private string? _recordingLanguage;
 
     private readonly VoiceSttOptions _sttOptions;
+    private readonly VoiceLanguageSetting? _languageSetting;
+    private readonly VoiceNameSetting? _voiceName;
+    private readonly EvaEventHub? _events;
+
+    /// <summary>Live-STT relay of the CURRENT recording (null = batch only). Mutated
+    /// only under <see cref="_sessionGate"/>; read lock-free for the live-text state.</summary>
+    private volatile LiveTranscriptionRelay? _relay;
 
     public VoiceService(
         IMicrophoneCapture capture,
@@ -78,8 +86,14 @@ public sealed class VoiceService
         IAudioPlayback playback,
         VoiceSidecarOptions options,
         VoiceSttOptions sttOptions,
-        ILogger<VoiceService> logger)
+        ILogger<VoiceService> logger,
+        VoiceLanguageSetting? languageSetting = null,
+        EvaEventHub? events = null,
+        VoiceNameSetting? voiceName = null)
     {
+        _voiceName = voiceName;
+        _languageSetting = languageSetting;
+        _events = events;
         _capture = capture;
         _sidecar = sidecar;
         _client = client;
@@ -99,9 +113,34 @@ public sealed class VoiceService
 
     public float PeakLevel => _recordingActive ? _capture.PeakLevel : 0f;
 
-    public string DefaultVoice => _options.DefaultVoice;
+    /// <summary>Default TTS voice for the CURRENT shared language (an explicitly
+    /// configured <c>voice:sidecar:defaultVoice</c> wins).</summary>
+    public string DefaultVoice => ResolveVoice(null, DefaultLanguage);
 
-    public string DefaultLanguage => _options.DefaultLanguage;
+    /// <summary>The shared app-wide voice language (<c>voice:language</c> / settings
+    /// <c>voiceLanguage</c>) — what TTS speaks when a request names no language.</summary>
+    public string DefaultLanguage => _languageSetting?.Current ?? _options.DefaultLanguage;
+
+    /// <summary>Explicit request voice wins; else the user setting (voiceName); else the configured
+    /// voice:sidecar:defaultVoice; else nina (never language-dependent). Without a shared setting wired in
+    /// (unit-test constructions) the legacy single default applies.</summary>
+    internal string ResolveVoice(string? requested, string language)
+    {
+        if (!string.IsNullOrWhiteSpace(requested))
+            return requested.Trim();
+        if (_languageSetting is null)
+            return _options.DefaultVoice;
+        return _voiceName?.Current ?? _options.ConfiguredVoice ?? VoiceLanguageSetting.DefaultVoice;
+    }
+
+    /// <summary>Live transcript of the running recording (empty when none/batch).</summary>
+    public LiveTranscriptSnapshot LiveText => _relay?.Current ?? LiveTranscriptSnapshot.Empty;
+
+    /// <summary>The STT language for a request: explicit wins, else the shared setting.
+    /// <c>auto</c> has no meaning for tinyasr (ONE concrete language per recognition) —
+    /// it resolves to the shared language there; other engines keep engine detection.</summary>
+    public string ResolveSttLanguage(string? requested) =>
+        VoiceLanguageSetting.ResolveStt(requested, _sttOptions, _languageSetting);
 
     /// <summary>
     /// STT default language (Wave 1 addendum, 2026-12-25): <c>auto</c> unless
@@ -110,7 +149,7 @@ public sealed class VoiceService
     /// response reports the DETECTED code. TTS keeps the concrete
     /// <see cref="DefaultLanguage"/> (en/de only — "auto" is not speakable).
     /// </summary>
-    public string SttDefaultLanguage => _sttOptions.DefaultLanguage;
+    public string SttDefaultLanguage => _languageSetting?.Current ?? _sttOptions.DefaultLanguage;
 
     // -- Talk flow (§5.2): record → STT → transcript -------------------------------
 
@@ -132,15 +171,46 @@ public sealed class VoiceService
             if (_capture.IsRecording)
                 throw new InvalidOperationException("A recording is already in progress");
 
-            // 120 s hard cap per recording (§5.2 Talk); the capture provider enforces it.
-            await _capture.StartAsync(new MicrophoneCaptureOptions
+            // A stale relay (recording that expired on its own and was never stopped).
+            if (_relay is { } stale)
             {
-                SampleRateHz = 16000,
-                Channels = 1,
-                MaxDuration = VoiceSidecarOptions.RecordCap,
-            }, ct).ConfigureAwait(false);
+                _relay = null;
+                await stale.DisposeAsync().ConfigureAwait(false);
+            }
+
+            // The language is fixed for the whole recording (also for the live pack).
+            var sttLanguage = ResolveSttLanguage(language);
+            // tinyasr recognises ONE concrete language: reject at START (400 via
+            // ArgumentException), not after the user has finished speaking.
+            if (_sttOptions.Engine == "tinyasr" && !VoiceLanguageSetting.Supported.Contains(sttLanguage))
+                throw new ArgumentException(
+                    $"STT engine tinyasr needs a concrete language (en|de), got '{sttLanguage}'");
+            LiveTranscriptionRelay? relay = null;
+            if (_sttOptions.Streaming && _sttOptions.Engine == "tinyasr" && sttLanguage != "auto")
+                relay = new LiveTranscriptionRelay(_client, sttLanguage, _log, s => PublishLive(s));
+
+            // 120 s hard cap per recording (§5.2 Talk); the capture provider enforces it.
+            try
+            {
+                await _capture.StartAsync(new MicrophoneCaptureOptions
+                {
+                    SampleRateHz = 16000,
+                    Channels = 1,
+                    MaxDuration = VoiceSidecarOptions.RecordCap,
+                    PcmBlockSink = relay is null ? null : relay.Enqueue,
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (relay is not null)
+                    await relay.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+
+            relay?.Start();
+            _relay = relay;
             _recordingActive = true;
-            _recordingLanguage = string.IsNullOrWhiteSpace(language) ? null : language.Trim();
+            _recordingLanguage = sttLanguage;
             _log.LogInformation("voice recording started (cap {Cap}s, language {Language})",
                 VoiceSidecarOptions.RecordCap.TotalSeconds, _recordingLanguage ?? SttDefaultLanguage);
         }
@@ -167,16 +237,25 @@ public sealed class VoiceService
         await _sessionGate.WaitAsync(ct).ConfigureAwait(false);
         MicrophoneCaptureResult result;
         string language;
+        LiveTranscriptionRelay? relay = null;
         try
         {
+            relay = _relay;
+            _relay = null;
             if (!_recordingActive)
                 throw new InvalidOperationException("No recording in progress");
             _recordingActive = false;
             // Wave 1 addendum (2026-12-25): no per-recording pick → the STT
             // default (auto — engine detection), NOT the shared TTS default.
-            language = _recordingLanguage ?? SttDefaultLanguage; // m10: per-recording selection
+            language = _recordingLanguage ?? ResolveSttLanguage(null); // m10: per-recording selection
             _recordingLanguage = null;
             result = await _capture.StopAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (relay is not null)
+                await relay.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
         finally
         {
@@ -202,8 +281,40 @@ public sealed class VoiceService
                     "check the microphone (muted/unplugged/wrong default device?); skipping STT (§6.5 honesty)",
                     result.Duration.TotalSeconds, analysis.RmsDbfs, analysis.PeakDbfs,
                     WavSilence.SilenceRmsDbfsThreshold);
+                if (relay is not null)
+                    await relay.DisposeAsync().ConfigureAwait(false);
+                relay = null;
+                PublishLive(LiveTranscriptSnapshot.Empty, force: true);
                 return new TranscriptionResult(
                     string.Empty, language, result.Duration.TotalSeconds, Silent: true);
+            }
+
+            // Live path (2026-12-31): the engine has been transcribing while we
+            // recorded - stop only flushes it (finish -> final, typically < 0.5 s).
+            // Anything unusable (engine without streaming, socket drop, audio not
+            // fully relayed) falls through to the batch upload of the buffered WAV.
+            if (relay is not null)
+            {
+                try
+                {
+                    var live = await relay.CompleteAsync(Math.Max(0, result.Wav.Length - Eva.Backend.Services.Audio.WavWriter.HeaderSize), ct)
+                        .ConfigureAwait(false);
+                    if (live is not null)
+                    {
+                        _log.LogInformation(
+                            "live-transcribed {Duration:n1}s of audio -> {Length} chars (stop->final path)",
+                            result.Duration.TotalSeconds, live.Text.Length);
+                        return new TranscriptionResult(live.Text, live.Language,
+                            result.Duration.TotalSeconds);
+                    }
+                    _log.LogInformation("live STT unusable ({Reason}) - batch transcription",
+                        relay.Failure ?? "incomplete audio");
+                }
+                finally
+                {
+                    await relay.DisposeAsync().ConfigureAwait(false);
+                    PublishLive(LiveTranscriptSnapshot.Empty, force: true);
+                }
             }
 
             var transcript = await _client
@@ -220,6 +331,30 @@ public sealed class VoiceService
         }
     }
 
+    /// <summary>Min spacing of live SSE frames (the state endpoint always has the latest).</summary>
+    internal static readonly TimeSpan LivePublishInterval = TimeSpan.FromMilliseconds(200);
+
+    private long _lastLivePublishTicks;
+
+    /// <summary>Throttled to >= 200 ms between frames; the final/empty snapshot
+    /// (<paramref name="force"/>) always goes out.</summary>
+    private void PublishLive(LiveTranscriptSnapshot snapshot, bool force = false)
+    {
+        if (_events is null)
+            return;
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref _lastLivePublishTicks);
+        if (!force && now - last < LivePublishInterval.TotalMilliseconds)
+            return;
+        Interlocked.Exchange(ref _lastLivePublishTicks, now);
+        _events.Publish(new ServerEvent("voice-partial", new
+        {
+            committed = snapshot.Committed,
+            draft = snapshot.Draft,
+            version = snapshot.Version,
+        }, DateTimeOffset.UtcNow));
+    }
+
     // -- STT passthrough for uploads (POST /api/voice/transcribe) ----------------------
 
     /// <summary>
@@ -232,7 +367,7 @@ public sealed class VoiceService
     /// </summary>
     public Task<TranscriptionResult> TranscribeAsync(
         ReadOnlyMemory<byte> wav, string language, CancellationToken ct = default) =>
-        _client.TranscribeAsync(wav.ToArray(), language, ct);
+        _client.TranscribeAsync(wav.ToArray(), ResolveSttLanguage(language), ct);
 
     /// <summary>
     /// On-demand STT of RAM-only audio (the ▾ "Speech to text" attachment seam):
@@ -246,8 +381,7 @@ public sealed class VoiceService
         byte[] wav, string? language, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(wav);
-        var resolvedLanguage = string.IsNullOrWhiteSpace(language)
-            ? SttDefaultLanguage : language.Trim();
+        var resolvedLanguage = ResolveSttLanguage(language);
 
         var analysis = WavSilence.Analyze(wav);
         if (analysis.IsSilent)
@@ -274,8 +408,8 @@ public sealed class VoiceService
     public async Task<SpeakOutcome> SpeakAsync(
         string input, string? voice, string? language, double? speed, bool play, CancellationToken ct = default)
     {
-        var resolvedVoice = string.IsNullOrWhiteSpace(voice) ? _options.DefaultVoice : voice.Trim();
-        var resolvedLanguage = string.IsNullOrWhiteSpace(language) ? _options.DefaultLanguage : language.Trim();
+        var resolvedLanguage = string.IsNullOrWhiteSpace(language) ? DefaultLanguage : language.Trim();
+        var resolvedVoice = ResolveVoice(voice, resolvedLanguage);
 
         var speech = await _client.SpeakAsync(input, resolvedVoice, resolvedLanguage,
             speed ?? 1.0, ct).ConfigureAwait(false);
@@ -335,8 +469,8 @@ public sealed class VoiceService
     public async Task<SpeakOutcome> SpeakStreamAsync(
         string input, string? voice, string? language, double? speed, bool play, CancellationToken ct = default)
     {
-        var resolvedVoice = string.IsNullOrWhiteSpace(voice) ? _options.DefaultVoice : voice.Trim();
-        var resolvedLanguage = string.IsNullOrWhiteSpace(language) ? _options.DefaultLanguage : language.Trim();
+        var resolvedLanguage = string.IsNullOrWhiteSpace(language) ? DefaultLanguage : language.Trim();
+        var resolvedVoice = ResolveVoice(voice, resolvedLanguage);
 
         var sampleRateHz = 0;
         long pcmBytes = 0;

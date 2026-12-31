@@ -800,6 +800,11 @@ try
     // actionable Bind message instead.
     var voiceSttOptions = VoiceSttOptions.Bind(builder.Configuration);
     builder.Services.AddSingleton(voiceSttOptions);
+    // 2026-12-31: ONE shared voice language (STT + TTS), runtime-changeable via
+    // PUT /api/settings {"voiceLanguage":"en"|"de"} — see VoiceLanguageSetting.
+    builder.Services.AddSingleton(sp => VoiceLanguageSetting.Bind(sp.GetRequiredService<IConfiguration>()));
+    builder.Services.AddSingleton(sp => new VoiceNameSetting(
+        sp.GetRequiredService<IConfiguration>()["voice:name"]));
     builder.Services.AddSingleton<IVoiceSidecarHost, VoiceSidecarHost>();
     builder.Services.AddSingleton(sp => new VoiceSidecarClient(
         sp.GetRequiredService<IVoiceSidecarHost>().EnsureRunningAsync,
@@ -818,7 +823,17 @@ try
             : new AudioPlaybackService(
                 sp.GetRequiredService<VoiceSidecarOptions>(), loggers.CreateLogger<AudioPlaybackService>());
     });
-    builder.Services.AddSingleton<VoiceService>();
+    builder.Services.AddSingleton(sp => new VoiceService(
+        sp.GetRequiredService<IMicrophoneCapture>(),
+        sp.GetRequiredService<IVoiceSidecarHost>(),
+        sp.GetRequiredService<VoiceSidecarClient>(),
+        sp.GetRequiredService<IAudioPlayback>(),
+        sp.GetRequiredService<VoiceSidecarOptions>(),
+        sp.GetRequiredService<VoiceSttOptions>(),
+        sp.GetRequiredService<ILogger<VoiceService>>(),
+        sp.GetRequiredService<VoiceLanguageSetting>(),
+        sp.GetRequiredService<EvaEventHub>(),
+        sp.GetRequiredService<VoiceNameSetting>()));
 
     // -- Microphone capture (§6.2/§6.5/§5.2 Talk) -------------------------------------
     //    REAL capture by default on every platform (Windows: WASAPI; Linux: pw-record/
@@ -920,7 +935,8 @@ try
         sp.GetRequiredService<EvaStateService>(),
         sp.GetRequiredService<EvaEventHub>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<AudioTodoService>(),
-        new SystemAudioOptIn(Path.Combine(paths.DataDir, "system-audio-optin"))));
+        new SystemAudioOptIn(Path.Combine(paths.DataDir, "system-audio-optin")),
+        sp.GetRequiredService<VoiceLanguageSetting>()));
     builder.Services.AddHostedService(sp => sp.GetRequiredService<AudioTodoService>());
     builder.Services.AddHostedService(sp => new VoiceTodoExtractionService(
         sp.GetRequiredService<VoiceTodoRepository>(),
@@ -1018,6 +1034,21 @@ try
     {
         var cache = app.Services.GetRequiredService<EvaCache>();
         await cache.InitializeAsync();
+
+        // 2026-12-31: restore the runtime-chosen shared voice language (settings table
+        // wins over config voice:language); failures keep the configured default.
+        try
+        {
+            var stored = await app.Services.GetRequiredService<SettingsRepository>().GetAllAsync();
+            if (stored.TryGetValue(VoiceLanguageSetting.SettingsKey, out var storedLanguage))
+                app.Services.GetRequiredService<VoiceLanguageSetting>().TryApply(storedLanguage);
+            if (stored.TryGetValue(VoiceNameSetting.SettingsKey, out var storedVoice))
+                app.Services.GetRequiredService<VoiceNameSetting>().TryApply(storedVoice);
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogWarning(ex, "Could not restore the stored voice language — using the configured default");
+        }
 
         var vault = app.Services.GetRequiredService<VaultStore>();
         await vault.EnsureRepositoryAsync();

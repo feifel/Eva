@@ -18,7 +18,10 @@ public sealed record VoiceStateDto(
     double ElapsedSeconds,
     double PeakLevel,
     string DefaultVoice,
-    string DefaultLanguage);
+    string DefaultLanguage,
+    string LiveCommitted = "",
+    string LiveDraft = "",
+    long LiveVersion = 0);
 
 /// <summary>STT transcript (§6.5 contract): <c>{text, language, duration_s}</c> plus the
 /// backend-level <c>silent</c> honesty flag (2026-12-25): true when the BACKEND measured
@@ -48,6 +51,16 @@ public interface IVoiceApiClient
     Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default);
 
     /// <summary>
+    /// PUT /api/settings <c>{"voiceLanguage":"en"|"de"}</c> — the ONE shared voice
+    /// language for STT and TTS (2026-12-31); takes effect immediately, no restart.
+    /// </summary>
+    Task SetVoiceLanguageAsync(string language, CancellationToken ct = default);
+
+    /// <summary>PUT /api/settings <c>{"voiceName":"nina"|"omar"|...}</c> — the TTS voice
+    /// (blank = back to the default, nina). Immediate, no restart.</summary>
+    Task SetVoiceNameAsync(string voice, CancellationToken ct = default);
+
+    /// <summary>
     /// POST /api/attachments/{id}/transcribe — on-demand STT of one AUDIO attachment
     /// (Wave 10 ▾ "Speech to text"). RAM-only: the backend feeds the store bytes to the
     /// sidecar and never persists the audio (§6.1).
@@ -74,6 +87,20 @@ public sealed class VoiceApiClient(HttpClient http) : IVoiceApiClient
     {
         using var response = await http.GetAsync("/api/voice/state", ct);
         return await ApiErrors.ReadAsync<VoiceStateDto>(response, ct);
+    }
+
+    public async Task SetVoiceLanguageAsync(string language, CancellationToken ct = default)
+    {
+        using var response = await http.PutAsJsonAsync("/api/settings",
+            new Dictionary<string, string> { ["voiceLanguage"] = language }, ApiErrors.Json, ct);
+        await ApiErrors.EnsureSuccessAsync(response, ct);
+    }
+
+    public async Task SetVoiceNameAsync(string voice, CancellationToken ct = default)
+    {
+        using var response = await http.PutAsJsonAsync("/api/settings",
+            new Dictionary<string, string> { ["voiceName"] = voice }, ApiErrors.Json, ct);
+        await ApiErrors.EnsureSuccessAsync(response, ct);
     }
 
     public async Task<VoiceTranscriptDto> TranscribeAttachmentAsync(

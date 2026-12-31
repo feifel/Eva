@@ -66,6 +66,31 @@
         <StackPanel Spacing="6">
           <TextBlock Text="{Binding SettingsTitle}" Classes="popup-title"/>
           <TextBlock Text="{Binding SettingsText}" TextWrapping="Wrap" FontSize="11"/>
+          <!-- ONE shared voice language for speech-to-text AND text-to-speech (2026-12-31). -->
+          <TextBlock Text="{Binding VoiceLanguageLabel}" FontSize="11" FontWeight="SemiBold"/>
+          <StackPanel Orientation="Horizontal" Spacing="12">
+            <RadioButton x:Name="VoiceLanguageEnglish" GroupName="VoiceLanguage"
+                         Content="{Binding LanguageEnglishLabel}"
+                         IsChecked="{Binding IsVoiceLanguageEnglish, Mode=TwoWay}"/>
+            <RadioButton x:Name="VoiceLanguageGerman" GroupName="VoiceLanguage"
+                         Content="{Binding LanguageGermanLabel}"
+                         IsChecked="{Binding IsVoiceLanguageGerman, Mode=TwoWay}"/>
+          </StackPanel>
+          <TextBlock Text="{Binding VoiceLanguageHint}" TextWrapping="Wrap" FontSize="10" Opacity="0.75"/>
+          <!-- TTS voice (2026-12-31): explicit choice wins, else nina. -->
+          <TextBlock Text="{Binding VoiceNameLabel}" FontSize="11" FontWeight="SemiBold" Margin="0,4,0,0"/>
+          <ItemsControl ItemsSource="{Binding VoiceOptions}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate><WrapPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate DataType="vm:VoiceOptionViewModel">
+                <RadioButton GroupName="VoiceName" Content="{Binding Label}" Margin="0,0,10,0"
+                             IsChecked="{Binding IsSelected, Mode=TwoWay}"/>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+          <TextBlock Text="{Binding VoiceNameHint}" TextWrapping="Wrap" FontSize="10" Opacity="0.75"/>
         </StackPanel>
       </Border>
     </Grid>

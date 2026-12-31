@@ -167,6 +167,13 @@ public sealed class ScreenshotRegionApiTests(EvaApiFactory factory)
             if (CaptureByteScanScope.IsRequestAttachmentFile(root, file))
                 continue;
 
+            // SQLite's WAL-index (-shm) is memory-mapped + byte-range locked on Windows while the
+            // backend is live (IOException) and holds only index hashes, never record payload.
+            // Transient git lock files (index.lock) can vanish between enumeration and open.
+            if (file.EndsWith("-shm", StringComparison.OrdinalIgnoreCase)
+                || file.EndsWith(".lock", StringComparison.OrdinalIgnoreCase))
+                continue;
+
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var copy = new MemoryStream();
             await stream.CopyToAsync(copy);

@@ -1308,6 +1308,12 @@ public sealed class WidgetViewModelTests
         public Task<VoiceStateDto> GetStateAsync(CancellationToken ct = default) =>
             throw new NotSupportedException("the non-voice widget paths never touch Talk");
 
+        public Task SetVoiceLanguageAsync(string language, CancellationToken ct = default) =>
+            throw new NotSupportedException("the non-voice widget paths never touch the voice language");
+
+        public Task SetVoiceNameAsync(string voice, CancellationToken ct = default) =>
+            throw new NotSupportedException("the non-voice widget paths never touch the voice name");
+
         public Task<VoiceTranscriptDto> TranscribeAttachmentAsync(
             string attachmentId, CancellationToken ct = default) =>
             throw new NotSupportedException("the non-voice widget paths never transcribe");

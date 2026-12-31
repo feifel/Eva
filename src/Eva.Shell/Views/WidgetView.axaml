@@ -158,6 +158,23 @@
                    TextWrapping="Wrap"
                    HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
 
+          <!-- Live STT text (2026-12-31): shown over the prompt while recording /
+               transcribing — committed words normal, the draft tail dimmed + italic and
+               REPLACED on every update. On stop the final text lands in the normal
+               editable prompt (this overlay hides). -->
+          <Border x:Name="LivePrompt" Grid.Column="1" Classes="live-prompt"
+                  IsVisible="{Binding HasLiveText}"
+                  Background="#121319" BorderBrush="#343A4F" BorderThickness="1"
+                  CornerRadius="6" Padding="9,6"
+                  HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+              <TextBlock TextWrapping="Wrap" Foreground="#D6D9E4">
+                <Run Text="{Binding LiveCommittedDisplay}"/><Run Text="{Binding LiveDraftDisplay}"
+                     FontStyle="Italic" Foreground="#8A8FA3"/>
+              </TextBlock>
+            </ScrollViewer>
+          </Border>
+
           <!-- Right controls (§5.1 sketch, Wave 10) — 2×2: ▷ ▾ / 🎤 ⚙ (🎤 Talk on the
                second row, left of ⚙). ▷ quick chat (flyout response) · ▾ actions (§5.2)
                · 🎤 Talk (record → click again → STT → transcript appended to the prompt)

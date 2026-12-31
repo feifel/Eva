@@ -72,10 +72,49 @@ public static class ApiEndpoints
         api.MapPut("/settings", async (
             [FromBody] Dictionary<string, string> updates,
             SettingsService settings,
+            Eva.Backend.Services.Voice.VoiceLanguageSetting voiceLanguage,
+            Eva.Backend.Services.Voice.VoiceNameSetting voiceName,
             EvaEventHub events,
             CancellationToken ct) =>
         {
+            // 2026-12-31: the shared voice language is validated (en|de) and applied
+            // live — no restart; explicit per-request languages still win.
+            if (updates.TryGetValue(Eva.Backend.Services.Voice.VoiceLanguageSetting.SettingsKey, out var rawLanguage))
+            {
+                var normalized = Eva.Backend.Services.Voice.VoiceLanguageSetting.Normalize(rawLanguage);
+                if (normalized is null)
+                    return Results.Json(new { error = new
+                    {
+                        message = $"unsupported voiceLanguage '{rawLanguage}'; supported: en, de",
+                        type = "invalid_request_error",
+                    } }, statusCode: StatusCodes.Status400BadRequest);
+                updates = new Dictionary<string, string>(updates)
+                {
+                    [Eva.Backend.Services.Voice.VoiceLanguageSetting.SettingsKey] = normalized,
+                };
+            }
+            // Voice name: blank = back to the default (nina); otherwise a known voice.
+            if (updates.TryGetValue(Eva.Backend.Services.Voice.VoiceNameSetting.SettingsKey, out var rawVoice))
+            {
+                var normalizedVoice = string.IsNullOrWhiteSpace(rawVoice)
+                    ? "" : Eva.Backend.Services.Voice.VoiceNameSetting.Normalize(rawVoice);
+                if (normalizedVoice is null)
+                    return Results.Json(new { error = new
+                    {
+                        message = $"unsupported voiceName '{rawVoice}'; supported: "
+                            + string.Join(", ", Eva.Backend.Services.Voice.VoiceService.KnownVoices),
+                        type = "invalid_request_error",
+                    } }, statusCode: StatusCodes.Status400BadRequest);
+                updates = new Dictionary<string, string>(updates)
+                {
+                    [Eva.Backend.Services.Voice.VoiceNameSetting.SettingsKey] = normalizedVoice,
+                };
+            }
             var merged = await settings.UpdateAsync(updates, ct);
+            if (updates.TryGetValue(Eva.Backend.Services.Voice.VoiceNameSetting.SettingsKey, out var appliedVoice))
+                voiceName.TryApply(appliedVoice);
+            if (updates.TryGetValue(Eva.Backend.Services.Voice.VoiceLanguageSetting.SettingsKey, out var applied))
+                voiceLanguage.TryApply(applied);
             events.Publish(ServerEvent.StateChanged(new { settings = merged }));
             return Results.Json(merged);
         });

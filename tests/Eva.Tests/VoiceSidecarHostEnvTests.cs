@@ -46,7 +46,7 @@ public sealed class VoiceSidecarHostEnvTests
     }
 
     [Fact]
-    public void BuildManagedOptions_DefaultEngineIsNemotron()
+    public void BuildManagedOptions_DefaultEngineIsTinyAsr()
     {
         // Wave 1: no voice:stt:engine configured → the sidecar gets the
         // default engine (nemotron) explicitly, never an unset variable.
@@ -54,7 +54,7 @@ public sealed class VoiceSidecarHostEnvTests
             SidecarOptions(), BindStt());
 
         Assert.NotNull(options.EnvironmentVariables);
-        Assert.Equal("nemotron", options.EnvironmentVariables!["EVA_STT_ENGINE"]);
+        Assert.Equal("tinyasr", options.EnvironmentVariables!["EVA_STT_ENGINE"]);
     }
 
     [Fact]

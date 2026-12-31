@@ -127,7 +127,7 @@ public sealed class DeviceAudioCapture : IMicrophoneCapture, IAudioCaptureProvid
             if (_talk is { Finished: false } || _stream is { Finished: false })
                 throw new MicrophoneConflictException("A microphone recording is already in progress");
 
-            var session = new Session(stream);
+            var session = new Session(stream) { Sink = stream ? null : options.PcmBlockSink };
             try
             {
                 var device = options.Device ?? _defaultDevice;
@@ -333,6 +333,7 @@ public sealed class DeviceAudioCapture : IMicrophoneCapture, IAudioCaptureProvid
         private IPcmDevice? _system;
         private int _retrying;
 
+        public Action<ReadOnlyMemory<byte>>? Sink { get; set; }
         public IPcmDevice? Microphone { get; set; }
         public IDisposable? Watch { get; set; }
         public CancellationToken Stopped => _cancel.Token;
@@ -372,7 +373,15 @@ public sealed class DeviceAudioCapture : IMicrophoneCapture, IAudioCaptureProvid
                 if (Chunks is not null)
                     Chunks.Writer.TryWrite(pcm);
                 else
+                {
                     _buffer.Write(pcm);
+                    if (Sink is { } sink)
+                    {
+                        // Live tap (PcmBlockSink): never let a consumer break capture.
+                        try { sink(pcm); }
+                        catch (Exception) { /* ignored — capture continues */ }
+                    }
+                }
             }
         }
 

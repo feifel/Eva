@@ -31,6 +31,8 @@ The app is importable without side effects: `create_app()` builds it, and
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import logging
 import os
 import sys
@@ -39,7 +41,8 @@ from typing import Optional
 
 import anyio
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import (FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket,
+                     WebSocketDisconnect)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -48,7 +51,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartParser
 
 import wavutil
-from stt import FakeSttEngine, NemotronSttEngine, SttEngine, WhisperSttEngine
+from stt import (FakeSttEngine, NemotronSttEngine, SttEngine, TinyAsrSttEngine,
+                 UnsupportedLanguageError, WhisperSttEngine, append_committed)
 from tts import (FakeTtsEngine, LibraTtsEngine, TtsEngine, normalize_tts_backend,
                  split_sentences)
 from versions import (
@@ -71,6 +75,9 @@ from versions import (
 logger = logging.getLogger("eva.voice")
 
 DEFAULT_STT_LANGUAGE = "en"
+# Live STT socket limits (tinyasr: <= 5 min of audio per session).
+WS_IDLE_TIMEOUT_S = 150.0
+WS_MAX_SESSION_BYTES = 300 * 32000
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024  # 30 s of 16-bit 48 kHz stereo ≈ 5.5 MB
 
 # §6.1 (RAM-only audio): Starlette's MultiPartParser spools file parts past a
@@ -93,11 +100,13 @@ def _resolve_stt_engine_name(value: str | None) -> str:
 
     The .NET backend forwards ``voice:stt:engine`` (VoiceSttOptions.Engine) as
     EVA_STT_ENGINE — the child-process environment is the sidecar's config
-    channel (§6.5, same as EVA_STT_DEVICE). Default: nemotron (user request);
-    faster-whisper stays the fallback.
+    channel (§6.5, same as EVA_STT_DEVICE). Default: tinyasr (user decision
+    2026-12-31); nemotron and faster-whisper stay selectable fallbacks.
     """
     raw = (value if value is not None
            else os.environ.get(ENV_STT_ENGINE, STT_DEFAULT_ENGINE)).strip().lower()
+    if not raw:
+        raw = STT_DEFAULT_ENGINE
     if raw not in STT_ENGINES:
         raise ValueError(
             f"invalid STT engine '{raw}' ({ENV_STT_ENGINE}); "
@@ -107,9 +116,16 @@ def _resolve_stt_engine_name(value: str | None) -> str:
 
 def _default_stt_engine() -> SttEngine:
     """Build the production STT engine from the resolved setting."""
-    if _resolve_stt_engine_name(None) == "whisper":
-        return WhisperSttEngine()
-    return NemotronSttEngine()
+    return _build_stt_engine(_resolve_stt_engine_name(None))
+
+
+def _build_stt_engine(name: str, threads: int | None = None,
+                      download_root: str | None = None) -> SttEngine:
+    if name == "whisper":
+        return WhisperSttEngine(cpu_threads=threads, download_root=download_root)
+    if name == "nemotron":
+        return NemotronSttEngine(cpu_threads=threads, download_root=download_root)
+    return TinyAsrSttEngine(cpu_threads=threads)
 
 
 def _clamp_tts_threads(threads: int) -> int:
@@ -272,6 +288,8 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                     "loaded": stt.loaded,
                     "device": getattr(stt, "active_device", None),
                     "compute_type": getattr(stt, "active_compute_type", None),
+                    # 2026-12-31: live streaming STT available on this engine?
+                    "streaming": bool(getattr(stt, "supports_streaming", False)),
                 },
                 # Wave 2: the configured synthesis thread pin (EVA_TTS_THREADS,
                 # default 8) — lets an operator confirm the backend's pin took
@@ -312,6 +330,10 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
                 "languages": list(SUPPORTED_STT_LANGUAGES),
                 "default_language": DEFAULT_STT_LANGUAGE,
                 "loaded": stt.loaded,
+                "engine": stt.name,
+                # 2026-12-31: WebSocket live STT (partial/commit events) at
+                # /v1/audio/transcriptions/stream - only engines that support it.
+                "streaming": bool(getattr(stt, "supports_streaming", False)),
             },
             "tts": {
                 "model": "libra-tts",
@@ -359,12 +381,21 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
             "transcription request: %d samples @ %d Hz (%.2fs), language=%s",
             len(samples), sample_rate, duration, language)
         stt_audio, stt_rate = wavutil.to_stt_input(samples, sample_rate)
-        _ensure_loaded("stt")
         stt_engine = engines["stt"]
         # M1 review fix: detection is PER REQUEST (SttResult) — never read it
         # back off the engine; a concurrent transcribe() could have clobbered
         # any shared attribute between the call and the read.
-        result = stt_engine.transcribe(stt_audio, stt_rate, language)
+        try:
+            if not isinstance(stt_engine, TinyAsrSttEngine):
+                _ensure_loaded("stt")
+            # tinyasr loads the pack of THIS request's language (lazy, per pack).
+            result = stt_engine.transcribe(stt_audio, stt_rate, language)
+        except UnsupportedLanguageError as exc:
+            raise _error(str(exc)) from exc
+        except RuntimeError as exc:
+            if not isinstance(stt_engine, TinyAsrSttEngine):
+                raise
+            raise _error(str(exc), "service_unavailable_error", 503) from exc
         # Wave 1 ("auto"): report the DETECTED language instead of echoing
         # "auto" (Nemotron: <xx-XX> tag; faster-whisper: info.language).
         # Engines that detected nothing, or an explicit en/de request, keep
@@ -497,6 +528,144 @@ def create_app(stt: Optional[SttEngine] = None, tts: Optional[TtsEngine] = None)
             "X-Eva-Stream": "1",
         })
 
+    # --- WS /v1/audio/transcriptions/stream (2026-12-31 live STT) -------------------
+    #
+    # Contract (SPECS.md §6.5): the client opens a WebSocket, sends
+    #   text  {"type":"start","language":"de","sample_rate":16000}
+    #   binary frames of raw 16 kHz mono s16le PCM (any size; ~160-320 ms is
+    #         the intended cadence, the server slices at 1 s for the engine)
+    #   text  {"type":"finish"}                      (end of audio)
+    # and receives JSON text messages, one per event:
+    #   {"type":"ready","engine":"tinyasr","language":"de"}
+    #   {"type":"partial","committed":"...","draft":"..."}  draft REPLACES the old one
+    #   {"type":"commit","committed":"<all final text>","draft":""}
+    #   {"type":"final","text":"...","language":"de","duration_s":6.5}
+    #   {"type":"error","code":"...","message":"..."}       then the socket closes
+    # Engines without streaming answer error code "streaming_unsupported" - the
+    # client falls back to the batch endpoint. Audio stays in RAM (§6.1); the
+    # session is per-connection state only, nothing persists after close.
+    @app.websocket("/v1/audio/transcriptions/stream")
+    async def transcribe_stream(ws: WebSocket) -> None:
+        # §9: a browser page must not be able to open this socket.
+        if ws.headers.get("origin"):
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+        stt_engine = engines["stt"]
+        session = None
+
+        async def fail(code: str, message: str) -> None:
+            try:
+                await ws.send_json({"type": "error", "code": code, "message": message})
+                await ws.close()
+            except Exception:  # noqa: BLE001 - socket already gone
+                pass
+
+        try:
+            first_message = await asyncio.wait_for(ws.receive(), WS_IDLE_TIMEOUT_S)
+            try:
+                first = json.loads(first_message.get("text") or "")
+            except ValueError:
+                first = None  # binary / non-JSON first frame
+            if not isinstance(first, dict) or first.get("type") != "start":
+                await fail("invalid_request", "first message must be a 'start' text object")
+                return
+            language = str(first.get("language") or DEFAULT_STT_LANGUAGE)
+            try:
+                sample_rate = int(first.get("sample_rate") or 16000)
+            except (TypeError, ValueError):
+                await fail("invalid_request", "sample_rate must be an integer (16000)")
+                return
+            if language not in SUPPORTED_STT_LANGUAGES:
+                await fail("unsupported_language",
+                           f"unsupported language '{language}'; "
+                           f"supported: {', '.join(SUPPORTED_STT_LANGUAGES)}")
+                return
+            if sample_rate != 16000:
+                await fail("invalid_request", "sample_rate must be 16000 (s16le mono)")
+                return
+            if not getattr(stt_engine, "supports_streaming", False):
+                await fail("streaming_unsupported",
+                           f"STT engine '{stt_engine.name}' has no live streaming; "
+                           "use POST /v1/audio/transcriptions")
+                return
+            try:
+                session = await run_in_threadpool(stt_engine.open_stream, language)
+            except UnsupportedLanguageError as exc:
+                await fail("unsupported_language", str(exc))
+                return
+            except Exception as exc:  # noqa: BLE001 - model load/download failure
+                logger.exception("streaming STT failed to open")
+                await fail("engine_unavailable", f"stt engine failed to load: {exc}")
+                return
+            await ws.send_json({"type": "ready", "engine": stt_engine.name,
+                                "language": language})
+
+            committed = ""
+            total_bytes = 0
+
+            async def emit(events) -> None:
+                nonlocal committed
+                for event in events:
+                    if event.kind == "commit":
+                        committed = append_committed(committed, event.text, event.join)
+                        await ws.send_json({"type": "commit", "committed": committed,
+                                            "draft": ""})
+                    else:
+                        await ws.send_json({"type": "partial", "committed": committed,
+                                            "draft": event.text})
+
+            slice_bytes = 16000 * 2  # <= 1 s per engine push
+            while True:
+                try:
+                    message = await asyncio.wait_for(ws.receive(), WS_IDLE_TIMEOUT_S)
+                except asyncio.TimeoutError:
+                    await fail("idle_timeout",
+                               f"no audio for {WS_IDLE_TIMEOUT_S:.0f}s - closing the session")
+                    return
+                if message["type"] == "websocket.disconnect":
+                    return
+                if message.get("bytes") is not None:
+                    pcm = message["bytes"]
+                    if len(pcm) % 2:
+                        pcm = pcm[:-1]  # drop a torn sample
+                    total_bytes += len(pcm)
+                    if total_bytes > WS_MAX_SESSION_BYTES:
+                        await fail("stream_limit",
+                                   "live STT session exceeds the 5 minute engine limit")
+                        return
+                    for offset in range(0, len(pcm), slice_bytes):
+                        events = await run_in_threadpool(
+                            session.push, pcm[offset:offset + slice_bytes])
+                        await emit(events)
+                elif message.get("text") is not None:
+                    try:
+                        control = json.loads(message["text"])
+                    except ValueError:
+                        control = {}
+                    if control.get("type") == "finish":
+                        await emit(await run_in_threadpool(session.finish))
+                        await ws.send_json({
+                            "type": "final", "text": committed, "language": language,
+                            "duration_s": total_bytes / 32000.0})
+                        await ws.close()
+                        session = None
+                        return
+        except WebSocketDisconnect:
+            return
+        except Exception as exc:  # noqa: BLE001 - engine error mid-stream
+            logger.exception("streaming STT failed")
+            await fail("engine_error", str(exc))
+        finally:
+            if session is not None:
+                # Shielded: a cancelled handler (client gone) must still free the
+                # engine session — same cancellation-proof cleanup as streaming TTS.
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await run_in_threadpool(session.close)
+                    except Exception:  # noqa: BLE001
+                        pass
+
     app.state.engines = engines
     return app
 
@@ -516,8 +685,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--engines", choices=("real", "fake"), default="real",
                         help="'fake' runs the HTTP contract with stub engines (smoke)")
     parser.add_argument("--stt-engine", choices=STT_ENGINES, default=None,
-                        help="STT engine for --engines real: nemotron (default, "
-                             "Wave 1) or whisper (fallback); overrides "
+                        help="STT engine for --engines real: tinyasr (default, "
+                             "2026-12-31), nemotron or whisper (fallbacks); overrides "
                              f"{ENV_STT_ENGINE}")
     parser.add_argument("--download-root", default=None,
                         help="model cache directory (default: library default)")
@@ -526,12 +695,8 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.engines == "fake":
         app = create_app(stt=FakeSttEngine(), tts=FakeTtsEngine())
     else:
-        if _resolve_stt_engine_name(args.stt_engine) == "whisper":
-            stt_engine: SttEngine = WhisperSttEngine(cpu_threads=args.threads,
-                                                     download_root=args.download_root)
-        else:
-            stt_engine = NemotronSttEngine(cpu_threads=args.threads,
-                                           download_root=args.download_root)
+        stt_engine: SttEngine = _build_stt_engine(
+            _resolve_stt_engine_name(args.stt_engine), args.threads, args.download_root)
         # Wave 2: TTS threads = --threads flag > EVA_TTS_THREADS (backend pin,
         # default 8) — the previous None meant the ORT default of 16.
         app = create_app(stt=stt_engine,

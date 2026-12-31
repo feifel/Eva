@@ -51,7 +51,7 @@ public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCapture
         _session = new FakeSession(
             options?.SampleRateHz ?? _sampleRateHz,
             options?.Channels ?? _channels,
-            Stopwatch.StartNew());
+            Stopwatch.StartNew()) { Sink = options?.PcmBlockSink };
         _lastResult = null;
         return Task.CompletedTask;
     }
@@ -66,6 +66,15 @@ public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCapture
 
         session.Finished = true;
         var pcm = SynthesizePcm(session.SampleRateHz, session.Channels, _syntheticDuration);
+        // Live tap: the synthetic recording is delivered in ~160 ms blocks at stop so
+        // the live-STT relay is exercisable without a real device (§13).
+        if (session.Sink is { } sink)
+        {
+            var block = Math.Max(2, session.SampleRateHz * session.Channels * 2 * 160 / 1000) & ~1;
+            for (var offset = 0; offset < pcm.Length; offset += block)
+                sink(pcm.AsMemory(offset, Math.Min(block, pcm.Length - offset)).ToArray());
+        }
+
         var wav = WavWriter.BuildWav(pcm, session.SampleRateHz, session.Channels);
         var result = new MicrophoneCaptureResult(
             wav, session.SampleRateHz, session.Channels, _syntheticDuration);
@@ -148,5 +157,6 @@ public sealed class FakeAudioCaptureProvider : IMicrophoneCapture, IAudioCapture
         public int Channels { get; } = channels;
         public Stopwatch Started { get; } = started;
         public volatile bool Finished;
+        public Action<ReadOnlyMemory<byte>>? Sink { get; init; }
     }
 }

@@ -64,9 +64,9 @@ public sealed class VoiceSttOptionsTests
     // -- Wave 1 (2026-12-25): voice:stt:engine — nemotron (default) | whisper ----
 
     [Fact]
-    public void Engine_DefaultsToNemotron()
+    public void Engine_DefaultsToTinyAsr()
     {
-        Assert.Equal("nemotron", Bind().Engine);
+        Assert.Equal("tinyasr", Bind().Engine);
     }
 
     [Fact]
@@ -78,7 +78,7 @@ public sealed class VoiceSttOptionsTests
     [Fact]
     public void BlankEngine_FallsBackToDefault()
     {
-        Assert.Equal("nemotron", Bind(("voice:stt:engine", "   ")).Engine);
+        Assert.Equal("tinyasr", Bind(("voice:stt:engine", "   ")).Engine);
     }
 
     [Theory]
@@ -89,7 +89,7 @@ public sealed class VoiceSttOptionsTests
         var ex = Assert.Throws<InvalidOperationException>(
             () => Bind(("voice:stt:engine", engine)));
         Assert.Contains("voice:stt:engine", ex.Message);
-        Assert.Contains("nemotron, whisper", ex.Message);
+        Assert.Contains("tinyasr, nemotron, whisper", ex.Message);
     }
 
     // -- Wave 1 addendum (2026-12-25): voice:stt:defaultLanguage ------------------

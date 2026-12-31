@@ -136,7 +136,7 @@ public static class VoiceEndpoints
                 // Wave 1 addendum (2026-12-25): no language in the form → the
                 // STT default (auto detection), NOT the shared TTS default.
                 var transcript = await voice.TranscribeAsync(buffer.GetBuffer().AsMemory(0, (int)buffer.Length),
-                    form.Language ?? voice.SttDefaultLanguage, ct);
+                    voice.ResolveSttLanguage(form.Language), ct);
 
                 // §6.1 Wave 3a (review m6): an uploaded-audio transcription is a user
                 // interaction — TEXT-FREE label (transcript content stays out of the
@@ -181,7 +181,12 @@ public static class VoiceEndpoints
                 voice.Elapsed.TotalSeconds,
                 voice.PeakLevel,
                 voice.DefaultVoice,
-                voice.DefaultLanguage)));
+                voice.DefaultLanguage,
+                // 2026-12-31 live STT: committed (final) + draft (replaced on every
+                // update) text of the running recording; empty when batch-only.
+                voice.LiveText.Committed,
+                voice.LiveText.Draft,
+                voice.LiveText.Version)));
 
         // -- Read-aloud (§5.3 template 1): TTS → playback ------------------------------
 

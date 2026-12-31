@@ -76,14 +76,18 @@ public sealed class VoiceSidecarClient
 
     private readonly Func<CancellationToken, Task<Uri>> _baseUrlResolver;
     private readonly HttpClient _http;
+    private readonly Func<Uri, CancellationToken, Task<ILiveSttSocket>> _liveSocketFactory;
 
     public VoiceSidecarClient(
         Func<CancellationToken, Task<Uri>> baseUrlResolver,
         HttpMessageHandler? handler = null,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        Func<Uri, CancellationToken, Task<ILiveSttSocket>>? liveSocketFactory = null)
     {
         ArgumentNullException.ThrowIfNull(baseUrlResolver);
         _baseUrlResolver = baseUrlResolver;
+        _liveSocketFactory = liveSocketFactory
+            ?? (async (uri, ct) => await WebSocketLiveSttSocket.ConnectAsync(uri, ct).ConfigureAwait(false));
         _http = new HttpClient(handler ?? new SocketsHttpHandler(), disposeHandler: true);
         _http.Timeout = timeout ?? TimeSpan.FromSeconds(600);
     }
@@ -117,6 +121,46 @@ public sealed class VoiceSidecarClient
             root.GetProperty("text").GetString() ?? string.Empty,
             root.GetProperty("language").GetString() ?? language,
             root.TryGetProperty("duration_s", out var duration) ? duration.GetDouble() : 0.0);
+    }
+
+    /// <summary>
+    /// WS /v1/audio/transcriptions/stream — opens a live STT session (§6.5, 2026-12-31).
+    /// The sidecar lazy-starts through the base-URL resolver; the language selects the
+    /// model pack and is sent with the session (stateless sidecar). Throws
+    /// <see cref="VoiceSidecarException"/>: 501 = this engine has no live streaming
+    /// (caller falls back to the batch endpoint), 400 = unsupported language,
+    /// 503/502 = engine/transport problems.
+    /// </summary>
+    public async Task<LiveSttSession> OpenLiveTranscriptionAsync(
+        string language, CancellationToken ct = default)
+    {
+        var baseUrl = await _baseUrlResolver(ct).ConfigureAwait(false);
+        var socket = await _liveSocketFactory(baseUrl, ct).ConfigureAwait(false);
+        try
+        {
+            await socket.SendTextAsync(JsonSerializer.Serialize(new
+            {
+                type = "start",
+                language,
+                sample_rate = 16000,
+            }), ct).ConfigureAwait(false);
+            var json = await socket.ReceiveTextAsync(ct).ConfigureAwait(false)
+                ?? throw new VoiceSidecarException(502, "sidecar closed the live STT socket during start");
+            var first = LiveSttSession.Parse(json);
+            if (first.Type == "ready")
+                return new LiveSttSession(socket);
+            throw first.Code switch
+            {
+                "streaming_unsupported" => new VoiceSidecarException(501, first.Message ?? "streaming unsupported"),
+                "unsupported_language" or "invalid_request" => new VoiceSidecarException(400, first.Message ?? "invalid request"),
+                _ => new VoiceSidecarException(503, first.Message ?? "live STT unavailable"),
+            };
+        }
+        catch
+        {
+            await socket.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>POST /v1/audio/speech — text in, 24 kHz mono WAV out (§6.5).</summary>

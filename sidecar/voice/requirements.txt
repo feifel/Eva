@@ -19,6 +19,16 @@ tokenizers==0.23.3
 huggingface_hub==2.8.0
 hf-xet==1.8.2
 
+# STT — TinyASR (default engine since 2026-12-31): third-party Python bindings
+# (yshalsager, GPL-3.0-or-later wrapper; engine + models Apache-2.0 — flagged
+# decision, SPECS §16). cp312-abi3 wheels only (win_amd64 / linux x86-64 /
+# macOS arm64), Python >= 3.12; deps: av (above), platformdirs.
+# Install with `pip install --only-binary=:all: -r requirements.txt`.
+tinyasr==0.3.0
+platformdirs==4.16.0
+# WebSocket transport for the live STT endpoint (uvicorn needs a ws library).
+websockets==17.4
+
 # TTS — Libra-TTS v0.1.2 @ commit 700cd13 (main, 2026-12-13), ONNX/CPU path
 libra-tts[onnx] @ https://github.com/ekambrar100/Libra-TTS/archive/700cd13010f71a99f0ae8e84910351fcafff9fe7.zip#sha256=a5beead3992cd3b498b7902dd1a97ea474bbf95caee122bb675a71ecf6606be2
 onnxruntime==1.32.0

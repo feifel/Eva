@@ -107,7 +107,7 @@ concerns). These come from the `voice:stt` config section (`VoiceSttOptions`):
 
 | Env var | Config key | Values | Default |
 |---|---|---|---|
-| `EVA_STT_ENGINE` | `voice:stt:engine` | `nemotron` \| `whisper` | `nemotron` (Wave 1) |
+| `EVA_STT_ENGINE` | `voice:stt:engine` | `tinyasr`, `nemotron`, `whisper` | `tinyasr` (2026-12-31) |
 | `EVA_STT_DEVICE` | `voice:stt:device` | `auto` \| `cuda` \| `cpu` | `auto` |
 | `EVA_STT_COMPUTE_TYPE` | `voice:stt:computeType` | any ctranslate2 compute type (`int8`, `float16`, …) | per device: `int8` (cpu), `float16` (cuda) |
 
@@ -287,3 +287,27 @@ time curl -s -X POST http://127.0.0.1:5095/v1/audio/speech -H 'Content-Type: app
   the *uploaded* audio duration, independent of engine load state.
 - Speech response: `audio/wav` body, `X-Sample-Rate: 24000`, `X-Voice`,
   `X-Language` headers.
+
+## TinyASR + live streaming (2026-12-31)
+
+`EVA_STT_ENGINE=tinyasr` is the default (`nemotron`, `whisper` stay selectable). PyPI `tinyasr==0.3.0`
+(third-party bindings, **GPL-3.0-or-later wrapper**, engine/models Apache-2.0 - flagged in SPECS §16).
+Install with `pip install --only-binary=:all: -r requirements.txt` (Python >= 3.12). One language per
+recognition: `de` -> `fr-de`, `en` -> `en-es-it-pt` (`versions.TINYASR_PACKS`); `auto` -> 400.
+Cache dir `EVA_STT_CACHE_DIR`, offline `EVA_STT_OFFLINE=1`, threads `--threads` (default min(4, cpus)).
+
+Live endpoint `WS /v1/audio/transcriptions/stream`: send `{"type":"start","language":"de","sample_rate":16000}`,
+binary s16le PCM frames, `{"type":"finish"}`; receive `ready`, `partial{committed,draft}`,
+`commit{committed}`, `final{text,language,duration_s}`, `error{code,message}`.
+
+Measured (Windows, CPU, 9.92 s German TTS sample, real sidecar): batch engine time 0.18-0.19 s
+(RTF 0.019; HTTP incl. curl 0.32 s warm, 0.9 s first call). Streaming at real-time pace (160 ms
+blocks): first non-empty partial 0.71 s after first push, partials arrive median 70 ms (max 117 ms)
+after the block that produced them, first commit at 5.07 s (after the sentence pause), finish->final
+0.28 s. As fast as possible: 2.05 s total (RTF 0.2 - the live decoder is ~10x costlier than batch).
+Tests: `tests/test_tinyasr_stt.py` (hermetic) + `-m real` German roundtrip.
+
+Shared voice language (backend, 2026-12-31): the sidecar stays stateless - the backend sends the language
+per request. `voice:language` defaults to `en` (Deutsch selectable in the widget settings); the TTS voice
+is the separate setting `voiceName` (default `nina`; `omar` is the German voice) - explicit voice setting
+wins, else `nina`, never derived from the language.

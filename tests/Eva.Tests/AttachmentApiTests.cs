@@ -349,7 +349,7 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("fake sidecar transcript", body.GetProperty("text").GetString()); // FakeSidecarStub default
-        Assert.Equal("auto", body.GetProperty("language").GetString()); // STT default (Wave 1 addendum)
+        Assert.Equal("en", body.GetProperty("language").GetString()); // shared voice language (2026-12-31)
         Assert.Equal(1.23, body.GetProperty("duration_s").GetDouble());
         // Additive honesty field (2026-12-25): the ● recording of an AUDIBLE fake capture
         // is never flagged silent — the flag exists so a SILENT capture can say so.
@@ -543,6 +543,13 @@ public sealed class AttachmentApiTests(EvaApiFactory factory)
         foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
         {
             if (CaptureByteScanScope.IsRequestAttachmentFile(root, file))
+                continue;
+
+            // SQLite's WAL-index (-shm) is memory-mapped + byte-range locked on Windows while the
+            // backend is live (IOException) and holds only index hashes, never record payload.
+            // Transient git lock files (index.lock) can vanish between enumeration and open.
+            if (file.EndsWith("-shm", StringComparison.OrdinalIgnoreCase)
+                || file.EndsWith(".lock", StringComparison.OrdinalIgnoreCase))
                 continue;
 
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);

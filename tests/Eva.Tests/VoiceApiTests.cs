@@ -85,8 +85,55 @@ public sealed class VoiceApiTests
         Assert.NotNull(state);
         Assert.False(state!.Recording);
         Assert.True(state.SidecarRunning); // stub host
-        Assert.Equal("nina", state.DefaultVoice);
-        Assert.Equal("de", state.DefaultLanguage); // Wave-4 default (2026-12-25, §6.5/§16)
+        Assert.Equal("nina", state.DefaultVoice); // default voice (2026-12-31: nina)
+        Assert.Equal("en", state.DefaultLanguage); // 2026-12-31 default: en
+    }
+
+    // -- shared voice language (2026-12-31) ----------------------------------------------
+
+    [Fact]
+    public async Task Settings_VoiceLanguageAndName_ChangeSttAndTtsLive_AndRejectJunk()
+    {
+        Task<HttpResponseMessage> Put(string key, string value) =>
+            _client.PutAsJsonAsync("/api/settings", new Dictionary<string, string> { [key] = value });
+        try
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, (await Put("voiceLanguage", "klingon")).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await Put("voiceName", "darth")).StatusCode);
+
+            Assert.Equal(HttpStatusCode.OK, (await Put("voiceLanguage", " DE ")).StatusCode);
+            var state = await _client.GetFromJsonAsync<VoiceStateDto>("/api/voice/state");
+            Assert.Equal("de", state!.DefaultLanguage);
+            Assert.Equal("nina", state.DefaultVoice); // choosing Deutsch does NOT change the voice
+
+            Assert.Equal(HttpStatusCode.OK, (await Put("voiceName", " Omar ")).StatusCode);
+            state = await _client.GetFromJsonAsync<VoiceStateDto>("/api/voice/state");
+            Assert.Equal("omar", state!.DefaultVoice);
+
+            // STT upload without an explicit language follows the shared language ...
+            using var upload = await _client.PostAsync("/api/voice/transcribe", WavForm());
+            using var doc = JsonDocument.Parse(await upload.Content.ReadAsStringAsync());
+            Assert.Equal("de", doc.RootElement.GetProperty("language").GetString());
+
+            // ... TTS follows language + chosen voice; explicit per-request values still win.
+            var speak = await _client.PostAsJsonAsync("/api/voice/speak", new { input = "Hallo", play = false });
+            Assert.Equal("de", speak.Headers.GetValues("X-Language").Single());
+            Assert.Equal("omar", speak.Headers.GetValues("X-Voice").Single());
+            var explicitEn = await _client.PostAsJsonAsync("/api/voice/speak",
+                new { input = "Hello", language = "en", voice = "jon", play = false });
+            Assert.Equal(("en", "jon"), (explicitEn.Headers.GetValues("X-Language").Single(),
+                explicitEn.Headers.GetValues("X-Voice").Single()));
+
+            // blank voiceName = back to the default
+            Assert.Equal(HttpStatusCode.OK, (await Put("voiceName", "")).StatusCode);
+            state = await _client.GetFromJsonAsync<VoiceStateDto>("/api/voice/state");
+            Assert.Equal("nina", state!.DefaultVoice);
+        }
+        finally
+        {
+            await Put("voiceLanguage", "en");
+            await Put("voiceName", "");
+        }
     }
 
     // -- Talk flow (§5.2) -------------------------------------------------------------
@@ -109,7 +156,7 @@ public sealed class VoiceApiTests
         Assert.Equal(HttpStatusCode.OK, stop.StatusCode);
         var transcript = await stop.Content.ReadFromJsonAsync<TranscriptionResult>();
         Assert.Equal("fake sidecar transcript", transcript!.Text);
-        Assert.Equal("auto", transcript.Language); // STT default (Wave 1 addendum)
+        Assert.Equal("en", transcript.Language); // shared voice language (2026-12-31)
         Assert.Equal(1.23, transcript.DurationSeconds);
 
         var after = await _client.GetFromJsonAsync<VoiceStateDto>("/api/voice/state");
@@ -188,7 +235,7 @@ public sealed class VoiceApiTests
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         var root = doc.RootElement;
         Assert.Equal("fake sidecar transcript", root.GetProperty("text").GetString());
-        Assert.Equal("auto", root.GetProperty("language").GetString()); // STT default (Wave 1 addendum)
+        Assert.Equal("en", root.GetProperty("language").GetString()); // shared voice language (2026-12-31)
         Assert.Equal(1.23, root.GetProperty("duration_s").GetDouble());
     }
 

@@ -55,11 +55,46 @@ SUPPORTED_STT_LANGUAGES = ("en", "de", "auto")
 #
 # `voice:stt:engine` in the .NET config (VoiceSttOptions.Engine) is forwarded
 # to the sidecar as EVA_STT_ENGINE (child-process environment — the same
-# config channel as EVA_STT_DEVICE, §6.5). Default: nemotron (user request,
-# Wave 1); faster-whisper stays the fallback engine.
-STT_ENGINES = ("nemotron", "whisper")
-STT_DEFAULT_ENGINE = "nemotron"
+# config channel as EVA_STT_DEVICE, §6.5). Default since 2026-12-31 (user
+# decision): tinyasr — CPU-only, ~46 MB RAM, RTF ~0.02, live streaming with
+# partial/commit events. nemotron (Wave 1 default) and faster-whisper stay
+# selectable as fallbacks (batch only — no live streaming).
+STT_ENGINES = ("tinyasr", "nemotron", "whisper")
+STT_DEFAULT_ENGINE = "tinyasr"
 ENV_STT_ENGINE = "EVA_STT_ENGINE"
+
+# --- STT: TinyASR (2026-12-31; third-party Python bindings by yshalsager) -----
+#
+# PyPI `tinyasr` 0.3.0 (cp312-abi3 wheels, win_amd64 / linux x86-64 / macOS
+# arm64; Python >= 3.12). Licensing — FLAGGED decision (SPECS §16): the PyPI
+# WRAPPER is GPL-3.0-or-later while the engine (dkaraush/tinyasr) and its
+# models are Apache-2.0. Eva uses it as a pip dependency of the SEPARATE
+# sidecar process that talks HTTP/WebSocket only — no linking into the .NET
+# core; the sidecar stays replaceable (§6.5). Lead decision, user informed.
+#
+# ONE language per recognition (no auto-guess), so the language selects a
+# model PACK. Packs are ~32-37 MB gz each (model + shared silero VAD), loaded
+# lazily per language and cached (~46 MB RAM per loaded pack, no VRAM).
+# en -> "en-es-it-pt" (32.2 MB) rather than "en-ru-uk" (33.4 MB): smaller and
+# measured equal on the WER sanity check (see sidecar README).
+TINYASR_VERSION = "0.3.0"
+TINYASR_PACKS = {
+    "de": "fr-de",
+    "fr": "fr-de",
+    "en": "en-es-it-pt",
+    "es": "en-es-it-pt",
+    "it": "en-es-it-pt",
+    "pt": "en-es-it-pt",
+    "ru": "en-ru-uk",
+    "uk": "en-ru-uk",
+}
+TINYASR_MODEL_LABEL = "tinyasr"
+# Optional model-cache override (default: platformdirs user cache `tinyasr`).
+ENV_STT_CACHE_DIR = "EVA_STT_CACHE_DIR"
+# Set to 1/true to forbid downloads (models must already be cached).
+ENV_STT_OFFLINE = "EVA_STT_OFFLINE"
+# Engine limit: 5 min of audio per streaming session; Eva caps Talk at 120 s.
+TINYASR_STREAM_LIMIT_S = 300
 
 # --- STT: Nemotron 3.5 ASR streaming 0.6B — community ONNX export (Wave 1) ----
 #
@@ -120,6 +155,8 @@ TTS_VOICES = {
     "sam": {"language": "en", "default": False, "note": "male"},
 }
 TTS_DEFAULT_LANGUAGE = "en"
+# 2026-12-31: the default voice is `nina` whatever the language; the user may pick
+# any voice (e.g. omar, the German one) in the widget settings (`voiceName`).
 SUPPORTED_TTS_LANGUAGES = ("en", "de")  # contract subset; Libra supports 16
 
 # --- TTS thread pinning (Wave 2, 2026-12-25) -----------------------------------

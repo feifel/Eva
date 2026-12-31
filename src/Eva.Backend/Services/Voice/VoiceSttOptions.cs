@@ -20,18 +20,34 @@ public sealed record VoiceSttOptions
         new(StringComparer.OrdinalIgnoreCase) { "auto", "cuda", "cpu" };
 
     private static readonly HashSet<string> KnownEngines =
-        new(StringComparer.OrdinalIgnoreCase) { "nemotron", "whisper" };
+        new(StringComparer.OrdinalIgnoreCase) { "tinyasr", "nemotron", "whisper" };
 
     /// <summary>Requested STT device: <c>auto</c> (default) | <c>cuda</c> | <c>cpu</c>.</summary>
     public string Device { get; init; } = "auto";
 
     /// <summary>
-    /// STT engine (Wave 1, 2026-12-25): <c>nemotron</c> (default — Nemotron 3.5
-    /// ASR streaming 0.6B, community ONNX export, CPU-only, built-in language
-    /// detection) | <c>whisper</c> (faster-whisper large-v3-turbo fallback).
-    /// Forwarded to the sidecar as <c>EVA_STT_ENGINE</c>.
+    /// STT engine: <c>tinyasr</c> (DEFAULT since 2026-12-31 — CPU-only, ~46 MB RAM,
+    /// live streaming, ONE concrete language per recognition) | <c>nemotron</c>
+    /// (Nemotron 3.5 ASR 0.6B ONNX, built-in language detection) | <c>whisper</c>
+    /// (faster-whisper large-v3-turbo). nemotron/whisper stay selectable fallbacks
+    /// (batch only — no live text). Forwarded to the sidecar as <c>EVA_STT_ENGINE</c>.
     /// </summary>
-    public string Engine { get; init; } = "nemotron";
+    public string Engine { get; init; } = "tinyasr";
+
+    /// <summary>
+    /// Live streaming STT while recording (2026-12-31, <c>voice:stt:streaming</c>,
+    /// default on): audio blocks are relayed to the sidecar WebSocket during the
+    /// recording and partial/commit text is exposed live. Off, or an engine without
+    /// streaming → the batch path (record → stop → one upload) as before.
+    /// </summary>
+    public bool Streaming { get; init; } = true;
+
+    /// <summary>Optional model-cache directory for tinyasr (<c>voice:stt:cacheDir</c> →
+    /// <c>EVA_STT_CACHE_DIR</c>); <c>null</c> = the library default (platformdirs).</summary>
+    public string? CacheDir { get; init; }
+
+    /// <summary>Forbid model downloads (<c>voice:stt:offline</c> → <c>EVA_STT_OFFLINE</c>).</summary>
+    public bool Offline { get; init; }
 
     /// <summary>
     /// Explicit ctranslate2 compute type (<c>int8</c>, <c>float16</c>, …);
@@ -41,7 +57,9 @@ public sealed record VoiceSttOptions
     public string? ComputeType { get; init; }
 
     /// <summary>
-    /// STT default language (§10, Wave 1 addendum 2026-12-25): <c>auto</c>
+    /// LEGACY (2026-12-31): superseded by the shared <see cref="VoiceLanguageSetting"/>
+    /// (<c>voice:language</c>) — only consulted when no shared setting is wired in
+    /// (unit-test constructions). STT default language (§10, Wave 1 addendum): <c>auto</c>
     /// (default — the engine detects EN vs DE and the sidecar response reports
     /// the DETECTED code; validated against
     /// <see cref="VoiceService.SupportedSttLanguages"/>) | <c>en</c> |
@@ -72,10 +90,10 @@ public sealed record VoiceSttOptions
 
         var engine = (section["engine"] ?? string.Empty).Trim();
         if (engine.Length == 0)
-            engine = "nemotron";
+            engine = "tinyasr";
         else if (!KnownEngines.Contains(engine))
             throw new InvalidOperationException(
-                $"invalid voice:stt:engine '{engine}'; supported: nemotron, whisper");
+                $"invalid voice:stt:engine '{engine}'; supported: tinyasr, nemotron, whisper");
 
         // Wave 1 addendum (2026-12-25): the STT default language — validated
         // against the sidecar contract's supported list (en/de/auto).
@@ -95,6 +113,9 @@ public sealed record VoiceSttOptions
             Engine = engine.ToLowerInvariant(),
             DefaultLanguage = defaultLanguage.ToLowerInvariant(),
             ComputeType = computeType.Length == 0 ? null : computeType,
+            Streaming = section.GetValue<bool?>("streaming") ?? true,
+            CacheDir = string.IsNullOrWhiteSpace(section["cacheDir"]) ? null : section["cacheDir"]!.Trim(),
+            Offline = section.GetValue<bool?>("offline") ?? false,
         };
     }
 }

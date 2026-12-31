@@ -112,7 +112,7 @@ public partial class WidgetViewModel : ObservableObject
 
     /// <summary>🎤 Talk state-poll interval while a voice recording is live (Wave 10 —
     /// same backend-truth rule as ● record).</summary>
-    private const double VoicePollIntervalSeconds = 1.5;
+    private const double VoicePollIntervalSeconds = 0.4; // live STT text rides this poll
 
     private CancellationTokenSource? _recordingPollCts;
     private CancellationTokenSource? _voicePollCts;
@@ -374,7 +374,11 @@ public partial class WidgetViewModel : ObservableObject
     partial void OnIsRefiningChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
     partial void OnIsSpeakingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
     partial void OnIsAddingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
-    partial void OnIsTranscribingChanged(bool value) => OnPropertyChanged(nameof(IsBusy));
+    partial void OnIsTranscribingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(IsBusy));
+        OnPropertyChanged(nameof(HasLiveText));
+    }
 
     partial void OnIsRecordingChanged(bool value) => OnPropertyChanged(nameof(RecordLabel));
 
@@ -382,6 +386,7 @@ public partial class WidgetViewModel : ObservableObject
 
     partial void OnIsVoiceRecordingChanged(bool value)
     {
+        OnPropertyChanged(nameof(HasLiveText));
         OnPropertyChanged(nameof(MicLabel));
         OnPropertyChanged(nameof(TooltipMic));
     }
@@ -678,6 +683,59 @@ public partial class WidgetViewModel : ObservableObject
         cts?.Cancel();
     }
 
+    // -- live STT text (2026-12-31) -----------------------------------------------------------
+
+    /// <summary>Final words of the running recording (append-only, from GET /api/voice/state).</summary>
+    [ObservableProperty]
+    private string _liveCommitted = "";
+
+    /// <summary>The engine's current guess for the unfinished tail — REPLACED on every update.</summary>
+    [ObservableProperty]
+    private string _liveDraft = "";
+
+    /// <summary>What was already in the prompt when the recording began (+ separator) —
+    /// the live view shows it first so the user sees where the transcript will land.</summary>
+    [ObservableProperty]
+    private string _liveBase = "";
+
+    /// <summary>Live overlay is shown while recording/transcribing once there is any live text.</summary>
+    public bool HasLiveText =>
+        (IsVoiceRecording || IsTranscribing) && (LiveCommitted.Length > 0 || LiveDraft.Length > 0);
+
+    /// <summary>Normal-weight run: existing prompt text + committed words.</summary>
+    public string LiveCommittedDisplay => LiveBase + LiveCommitted;
+
+    /// <summary>Dimmed/italic run: the draft, space-separated from committed words.</summary>
+    public string LiveDraftDisplay =>
+        LiveDraft.Length == 0 ? "" : (LiveCommitted.Length > 0 ? " " : "") + LiveDraft;
+
+    partial void OnLiveCommittedChanged(string value) => RaiseLiveChanged();
+
+    partial void OnLiveDraftChanged(string value) => RaiseLiveChanged();
+
+    partial void OnLiveBaseChanged(string value) => RaiseLiveChanged();
+
+    private void RaiseLiveChanged()
+    {
+        OnPropertyChanged(nameof(HasLiveText));
+        OnPropertyChanged(nameof(LiveCommittedDisplay));
+        OnPropertyChanged(nameof(LiveDraftDisplay));
+    }
+
+    /// <summary>Applies the backend's live text (UI thread). Public for headless tests.</summary>
+    public void ApplyLiveText(string? committed, string? draft)
+    {
+        LiveCommitted = committed ?? "";
+        LiveDraft = draft ?? "";
+    }
+
+    private void ClearLiveText()
+    {
+        LiveCommitted = "";
+        LiveDraft = "";
+        LiveBase = "";
+    }
+
     // -- 🎤 Talk (§5.2 Wave 10: record → STT → transcript appended to the prompt) ----------
 
     /// <summary>
@@ -712,6 +770,8 @@ public partial class WidgetViewModel : ObservableObject
         try
         {
             var started = await _voice.StartRecordingAsync();
+            ClearLiveText();
+            LiveBase = string.IsNullOrWhiteSpace(PromptText) ? "" : PromptText.TrimEnd() + "\n\n";
             IsVoiceRecording = true;
             VoiceElapsedSeconds = 0;
             HintText = string.Format(Strings.Get("mic.recording"),
@@ -746,6 +806,18 @@ public partial class WidgetViewModel : ObservableObject
         _voiceStopInFlight = true;
 
         StopMicPolling();
+        // One last poll so the overlay shows the newest live text instead of a stale
+        // snapshot while the final transcript is being produced (best effort).
+        try
+        {
+            var last = await _voice.GetStateAsync();
+            if (last.Recording)
+                ApplyLiveText(last.LiveCommitted, last.LiveDraft);
+        }
+        catch (Exception)
+        {
+            // keep the last snapshot
+        }
         // The backend ends capture before STT runs — the button leaves the recording
         // state right away and shows the (patient) transcribing state instead.
         IsVoiceRecording = false;
@@ -788,6 +860,8 @@ public partial class WidgetViewModel : ObservableObject
         {
             IsTranscribing = false;
             _voiceStopInFlight = false;
+            if (!IsVoiceRecording)
+                ClearLiveText(); // the final text now lives in the prompt (or the stop failed)
         }
     }
 
@@ -832,6 +906,8 @@ public partial class WidgetViewModel : ObservableObject
                 return; // superseded — the user stopped or the flow reset
 
             VoiceElapsedSeconds = state.ElapsedSeconds;
+            if (state.Recording)
+                ApplyLiveText(state.LiveCommitted, state.LiveDraft);
             if (!state.Recording)
             {
                 // External end: recover the buffer through the shared stop path (the
@@ -1618,6 +1694,7 @@ public partial class WidgetViewModel : ObservableObject
         }
 
         CloseAllPopups();
+        EnsureVoiceOptions();
         IsSettingsOpen = true;
 
         try
@@ -1629,7 +1706,152 @@ public partial class WidgetViewModel : ObservableObject
             LlmStatus = null; // backend unreachable — the popup shows what it knows
         }
 
+        // Shared voice language (STT + TTS): show what the backend currently uses.
+        try
+        {
+            var voiceState = await _voice.GetStateAsync();
+            SetVoiceLanguageLocal(voiceState.DefaultLanguage);
+            SetVoiceNameLocal(voiceState.DefaultVoice); // the EFFECTIVE voice (explicit, else nina)
+        }
+        catch (Exception)
+        {
+            // keep the last known value
+        }
+
         SettingsText = BuildSettingsText();
+    }
+
+    // -- shared voice language (2026-12-31): ONE setting for STT + TTS ----------------------------
+
+    /// <summary>Current shared voice language: <c>de</c> | <c>en</c> (mirrors the backend).</summary>
+    [ObservableProperty]
+    private string _voiceLanguage = "de";
+
+    private bool _suppressVoiceLanguagePush;
+
+    private void EnsureVoiceOptions()
+    {
+        if (VoiceOptions.Count == 0)
+            BuildVoiceOptions();
+    }
+
+    public string VoiceLanguageLabel => Strings.Get("settings.voiceLanguage");
+
+    public string VoiceLanguageHint => Strings.Get("settings.voiceLanguage.hint");
+
+    public string LanguageEnglishLabel => Strings.Get("language.en");
+
+    public string LanguageGermanLabel => Strings.Get("language.de");
+
+    public bool IsVoiceLanguageEnglish
+    {
+        get => VoiceLanguage == "en";
+        set { if (value) _ = SetVoiceLanguageAsync("en"); }
+    }
+
+    public bool IsVoiceLanguageGerman
+    {
+        get => VoiceLanguage == "de";
+        set { if (value) _ = SetVoiceLanguageAsync("de"); }
+    }
+
+    partial void OnVoiceLanguageChanged(string value)
+    {
+        OnPropertyChanged(nameof(IsVoiceLanguageEnglish));
+        OnPropertyChanged(nameof(IsVoiceLanguageGerman));
+    }
+
+    private void SetVoiceLanguageLocal(string? language)
+    {
+        var normalized = language?.Trim().ToLowerInvariant();
+        if (normalized is not ("en" or "de"))
+            return;
+        _suppressVoiceLanguagePush = true;
+        try { VoiceLanguage = normalized; }
+        finally { _suppressVoiceLanguagePush = false; }
+    }
+
+    // -- TTS voice (2026-12-31): explicit choice wins, else the backend default (nina) ---------------
+
+    /// <summary>Libra's fixed voices and the language each is native to (versions.py).</summary>
+    internal static readonly (string Id, string Language)[] KnownVoices =
+    [
+        ("nina", "en"), ("sofia", "en"), ("aliya", "en"), ("maya", "en"),
+        ("omar", "de"), ("jon", "en"), ("bob", "en"), ("sam", "en"),
+    ];
+
+    public System.Collections.ObjectModel.ObservableCollection<VoiceOptionViewModel> VoiceOptions { get; } = [];
+
+    [ObservableProperty]
+    private string _voiceName = "nina";
+
+    public string VoiceNameLabel => Strings.Get("settings.voice");
+
+    public string VoiceNameHint => Strings.Get("settings.voice.hint");
+
+    private void BuildVoiceOptions()
+    {
+        VoiceOptions.Clear();
+        foreach (var (id, language) in KnownVoices)
+        {
+            var label = string.Format(Strings.Get("settings.voice.option"),
+                char.ToUpperInvariant(id[0]) + id[1..],
+                Strings.Get(language == "de" ? "language.de" : "language.en"));
+            VoiceOptions.Add(new VoiceOptionViewModel(id, label, id == VoiceName,
+                pick => _ = SetVoiceNameAsync(pick)));
+        }
+    }
+
+    partial void OnVoiceNameChanged(string value)
+    {
+        foreach (var option in VoiceOptions)
+            option.SetSelectedSilently(option.Id == value);
+    }
+
+    private void SetVoiceNameLocal(string? voice)
+    {
+        var normalized = voice?.Trim().ToLowerInvariant();
+        if (normalized is null || !KnownVoices.Any(v => v.Id == normalized))
+            return;
+        VoiceName = normalized;
+    }
+
+    /// <summary>Selects the TTS voice and pushes it (PUT /api/settings voiceName); rolls back
+    /// to the previous choice when the backend refuses. Public for tests.</summary>
+    public async Task SetVoiceNameAsync(string voice)
+    {
+        if (voice == VoiceName)
+            return;
+        var previous = VoiceName;
+        VoiceName = voice;
+        try
+        {
+            await _voice.SetVoiceNameAsync(voice);
+        }
+        catch (Exception ex)
+        {
+            SetVoiceNameLocal(previous);
+            HintText = ex.Message;
+        }
+    }
+
+    /// <summary>Selects the shared voice language and pushes it to the backend
+    /// (PUT /api/settings voiceLanguage — immediate, no restart). Public for tests.</summary>
+    public async Task SetVoiceLanguageAsync(string language)
+    {
+        if (_suppressVoiceLanguagePush || language == VoiceLanguage)
+            return;
+        var previous = VoiceLanguage;
+        VoiceLanguage = language;
+        try
+        {
+            await _voice.SetVoiceLanguageAsync(language);
+        }
+        catch (Exception ex)
+        {
+            SetVoiceLanguageLocal(previous); // the backend did not take it — show the truth
+            HintText = ex.Message;
+        }
     }
 
     [ObservableProperty]
@@ -1702,5 +1924,39 @@ public partial class WidgetViewModel : ObservableObject
     {
         var span = TimeSpan.FromSeconds(Math.Max(0, seconds));
         return span.ToString(@"m\:ss", CultureInfo.InvariantCulture);
+    }
+}
+
+/// <summary>One selectable TTS voice in the ⚙ popup (RadioButton row).</summary>
+public sealed partial class VoiceOptionViewModel(string id, string label, bool selected, Action<string> onPick)
+    : CommunityToolkit.Mvvm.ComponentModel.ObservableObject
+{
+    private bool _isSelected = selected;
+    private bool _silent;
+
+    public string Id { get; } = id;
+
+    public string Label { get; } = label;
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (_isSelected == value)
+                return;
+            _isSelected = value;
+            OnPropertyChanged();
+            if (value && !_silent)
+                onPick(Id);
+        }
+    }
+
+    /// <summary>Mirrors backend/VM state without triggering a PUT.</summary>
+    internal void SetSelectedSilently(bool value)
+    {
+        _silent = true;
+        try { IsSelected = value; }
+        finally { _silent = false; }
     }
 }

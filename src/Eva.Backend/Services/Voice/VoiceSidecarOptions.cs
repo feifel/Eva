@@ -24,6 +24,13 @@ public sealed record VoiceSidecarOptions
     public string DefaultVoice { get; init; } = "nina";
 
     /// <summary>
+    /// Explicitly configured default voice (<c>voice:sidecar:defaultVoice</c>) or
+    /// <c>null</c> (2026-12-31): without one, the voice follows the shared voice
+    /// default (<see cref="VoiceLanguageSetting.DefaultVoice"/> = nina).
+    /// </summary>
+    public string? ConfiguredVoice { get; init; }
+
+    /// <summary>
     /// Default TTS language (§10/§6.5, Wave-4 decision 2026-12-25): <c>de</c> —
     /// user-verified empirically that DE conditioning pronounces ENGLISH text
     /// correctly, while EN conditioning degrades German text to unnatural German
@@ -133,7 +140,11 @@ public sealed record VoiceSidecarOptions
             AppPath = EvaPaths.ExpandUserPath(app),
             IdleTimeout = idleMinutes is > 0 ? TimeSpan.FromMinutes(idleMinutes.Value) : TimeSpan.FromMinutes(5),
             DefaultVoice = FirstNonEmpty(section["defaultVoice"], "nina"),
-            DefaultLanguage = NormalizeDefaultLanguage(section["defaultLanguage"]),
+            ConfiguredVoice = NullIfEmpty(section["defaultVoice"]),
+            // 2026-12-31: the shared voice:language wins; the legacy per-sidecar key
+            // only applies when the shared one is absent.
+            DefaultLanguage = NormalizeDefaultLanguage(
+                configuration["voice:language"] ?? section["defaultLanguage"]),
             PlaybackCommand = NullIfEmpty(section["playbackCommand"]),
             StreamPlaybackCommand = NullIfEmpty(section["streamPlaybackCommand"]),
             PlaybackPrebufferMs = section.GetValue<int?>("playbackPrebufferMs") is { } preMs and >= 0
