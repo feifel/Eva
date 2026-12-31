@@ -2,6 +2,7 @@
 #pragma warning disable GHCP001, MCPSDK001
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Channels;
 using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.Processes;
@@ -53,6 +54,7 @@ public sealed class CopilotRuntimeTests
         {
             "COPILOT_HOME", "COPILOT_PROVIDER_BASE_URL", "COPILOT_ALLOW_ALL", "OTEL_EXPORTER_OTLP_ENDPOINT",
             "GH_HOST", "GH_TOKEN", "GITHUB_TOKEN", "NODE_OPTIONS", "HTTPS_PROXY", "NO_PROXY", "PATH",
+            "TAVILY_API_KEY",
         }.Select(k => KeyValuePair.Create(k, "x"));
 
         var environment = SdkCopilotRuntime.ChildEnvironment(parent, "tmpdir");
@@ -61,6 +63,98 @@ public sealed class CopilotRuntimeTests
             ["COPILOT_AUTO_UPDATE", "COPILOT_TELEMETRY_DISABLED", "HTTPS_PROXY", "NO_PROXY", "PATH", "TEMP", "TMP", "TMPDIR"],
             environment.Keys.Order(StringComparer.Ordinal));
         Assert.Equal("tmpdir", environment["TEMP"]);
+        var strata = SdkCopilotRuntime.ChildEnvironment(parent.Append(KeyValuePair.Create("OPENAI_API_KEY", "x")),
+            "tmpdir", CopilotRuntimeProfile.StrataSearch);
+        Assert.DoesNotContain("HTTPS_PROXY", strata.Keys);
+        Assert.DoesNotContain("OPENAI_API_KEY", strata.Keys);
+    }
+
+    [CopilotCliFact]
+    public async Task InstalledCli_ByokKeylessCompletionsExecutesOnlyFakeSearchTool()
+    {
+        const string canary = "EVASYNTHETICSEARCH123";
+        var dir = Directory.CreateTempSubdirectory("eva-copilot-search-").FullName;
+        var tavilyHttp = new ScriptedHttp("""
+            {"results":[{"title":"Synthetic result","url":"https://example.com/","content":"Found the synthetic thing"}]}
+            """);
+        using var tavily = new TavilySearchClient("synthetic-secret", tavilyHttp);
+        using var model = new FakeModel(() => FilesContaining(dir, canary), (index, _) => index == 1
+            ? """
+              {"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"eva_web_search","arguments":"{\"query\":\"EVASYNTHETICSEARCH123\"}"}}]}
+              """
+            : """{"role":"assistant","content":"fake sourced answer"}""");
+        try
+        {
+            var linux = OperatingSystem.IsLinux();
+            await using var runtime = new SdkCopilotRuntime(
+                new GitHubCopilotOptions(IdleTimeoutSeconds: 30), dir, NullLogger.Instance,
+                linux ? CopilotRuntimeProfile.StrataSearch : CopilotRuntimeProfile.Plain);
+            var turn = new CopilotTurn("Search for public information", canary, null, null, WebSearch: linux)
+            {
+                Byok = linux ? new OpenAiCompatOptions(model.Url, Model: "private/strata") : null,
+                Tavily = linux ? tavily : null,
+            };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            // Linux exercises production admission and the relay lifecycle. Windows uses
+            // only a session fixture to exercise the SDK protocol without enabling Tavily.
+            await using var relay = linux ? null : await StrataOpenAiRelay.StartAsync(
+                new OpenAiCompatOptions(model.Url, Model: "private/strata"), timeout.Token);
+            if (relay is not null)
+            {
+                runtime.ConfigureSession = options => SdkCopilotRuntime.ConfigureSearch(options, turn with
+                {
+                    Byok = new OpenAiCompatOptions(relay.BaseUrl, ApiKey: relay.Key, Model: "private/strata"),
+                    Tavily = tavily,
+                }, CopilotRuntimeProfile.StrataSearch, timeout.Token);
+            }
+
+            var answer = new StringBuilder();
+            await foreach (var delta in runtime.StreamAsync(turn, timeout.Token))
+                answer.Append(delta);
+
+            Assert.Equal("fake sourced answer", answer.ToString());
+            Assert.Contains(canary, Assert.Single(tavilyHttp.Requests));
+            Assert.Contains("Found the synthetic thing", model.LastBody);
+            Assert.DoesNotContain("synthetic-secret", model.LastBody);
+            Assert.All(model.Requests, request =>
+            {
+                Assert.Equal("/v1/chat/completions", request.Path);
+                Assert.Null(request.Authorization);
+                using var body = JsonDocument.Parse(request.Body);
+                Assert.Equal("private/strata", body.RootElement.GetProperty("model").GetString());
+                var tool = Assert.Single(body.RootElement.GetProperty("tools").EnumerateArray());
+                Assert.Equal("eva_web_search", tool.GetProperty("function").GetProperty("name").GetString());
+            });
+            Assert.Empty(model.OnDiskDuringTurn);
+            Assert.Empty(FilesContaining(dir, canary));
+            Assert.False((await (await runtime.GetClientAsync(timeout.Token)).GetAuthStatusAsync()).IsAuthenticated);
+        }
+        finally
+        {
+            TestDirectory.Delete(dir);
+        }
+    }
+
+    [CopilotCliFact]
+    public async Task InstalledCli_ChecksExactSearchVersionWithoutAuthentication()
+    {
+        if (!OperatingSystem.IsWindows())
+            return; // Only the Windows GitHub-search runtime requires this build.
+        var dir = Directory.CreateTempSubdirectory("eva-copilot-version-").FullName;
+        try
+        {
+            var cli = Environment.GetEnvironmentVariable("COPILOT_CLI_PATH") ??
+                (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+                    .Select(path => Path.Combine(path, "copilot.exe")).First(File.Exists);
+            var env = SdkCopilotRuntime.ChildEnvironment(Environment.GetEnvironmentVariables()
+                .Cast<System.Collections.DictionaryEntry>()
+                .Select(e => KeyValuePair.Create((string)e.Key, (string)e.Value!)), dir);
+            await CopilotSearchCliQualification.VerifyAsync(cli, dir, dir, env, default);
+        }
+        finally
+        {
+            TestDirectory.Delete(dir);
+        }
     }
 
     [Fact]
@@ -229,24 +323,42 @@ public sealed class CopilotRuntimeTests
         public string Url { get; }
         public string LastBody { get; private set; } = "";
         public List<string> OnDiskDuringTurn { get; } = [];
+        public List<(string Path, string? Authorization, string Body)> Requests { get; } = [];
 
-        public FakeModel(Func<List<string>> scan)
+        public FakeModel(Func<List<string>> scan, Func<int, string, string>? makeDelta = null)
         {
-            var port = PortAllocator.FindFreePort();
-            Url = $"http://127.0.0.1:{port}/v1";
-            _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-            _listener.Start();
+            for (var attempt = 0; ; attempt++)
+            {
+                var port = PortAllocator.FindFreePort();
+                var prefix = $"http://127.0.0.1:{port}/";
+                _listener.Prefixes.Add(prefix);
+                try
+                {
+                    _listener.Start();
+                    Url = prefix + "v1";
+                    break;
+                }
+                catch (HttpListenerException ex) when (attempt < 4 && ex.NativeErrorCode is 98 or 10048)
+                {
+                    _listener.Close();
+                    _listener = new HttpListener();
+                }
+            }
             _ = Task.Run(async () =>
             {
                 while (_listener.IsListening)
                 {
                     var context = await _listener.GetContextAsync();
                     LastBody = await new StreamReader(context.Request.InputStream).ReadToEndAsync();
+                    Requests.Add((context.Request.Url!.AbsolutePath, context.Request.Headers["Authorization"], LastBody));
                     OnDiskDuringTurn.AddRange(scan());
                     context.Response.ContentType = "text/event-stream";
+                    var delta = makeDelta?.Invoke(Requests.Count, LastBody)
+                        ?? """{"role":"assistant","content":"fake answer"}""";
+                    var finish = delta.Contains("\"tool_calls\"", StringComparison.Ordinal) ? "tool_calls" : "stop";
                     var frames =
-                        "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fake answer\"},\"finish_reason\":null}]}\n\n" +
-                        "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                        "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":null}]}\n\n" +
+                        "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish + "\"}]}\n\n" +
                         "data: [DONE]\n\n";
                     await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(frames));
                     context.Response.Close();

@@ -152,13 +152,16 @@ public sealed class OpenAiCompatProvider : ILlmProvider
             IsLocal: _isLocal);
     }
 
-    public Task<LlmResponse> CompleteAsync(LlmRequest request, CancellationToken ct = default) =>
-        RunCompleteAsync(request, ct);
+    public Task<LlmResponse> CompleteAsync(LlmRequest request, CancellationToken ct = default) => request.WebSearch
+        ? Task.FromException<LlmResponse>(new NotSupportedException("Web search is not configured for this endpoint."))
+        : RunCompleteAsync(request, ct);
 
     public async IAsyncEnumerable<LlmChunk> StreamAsync(
         LlmRequest request,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
+        if (request.WebSearch)
+            throw new NotSupportedException("Web search is not configured for this endpoint.");
         var body = BuildRequestBody(request, stream: true);
         using var response = await PostAsync(body, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(response, ct).ConfigureAwait(false);

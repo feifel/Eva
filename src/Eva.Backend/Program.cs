@@ -35,6 +35,9 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
+    // Keep the Tavily key in Eva's memory only, before configuration or any process spawns.
+    var tavilyKey = Environment.GetEnvironmentVariable(TavilySearchClient.KeyEnvironmentVariable);
+    Environment.SetEnvironmentVariable(TavilySearchClient.KeyEnvironmentVariable, null);
     var paths = EvaPaths.Resolve();
 
     // `vaultPath` in the user config.json overrides the default vault location (§6.9/§6.7);
@@ -111,10 +114,13 @@ try
     var startupRebuildSignal = new StartupRebuildSignal();
     builder.Services.AddSingleton(startupRebuildSignal);
     builder.Services.AddSingleton<ConversationStore>();
+    builder.Services.AddSingleton(new Eva.Web.Services.ChatWebSearchAccess(new Uri($"http://127.0.0.1:{port}")));
 
     // LLM provider — selected by config (`llm:provider`; default mock, §13). Dev/E2E on
     // the Linux box never starts a second model server: MockProvider stays the default.
     builder.Services.AddSingleton(sp => SecretStoreFactory.Create(sp.GetRequiredService<ILoggerFactory>()));
+    if (OperatingSystem.IsLinux() && !string.IsNullOrWhiteSpace(tavilyKey))
+        builder.Services.AddSingleton(_ => new TavilySearchClient(tavilyKey.Trim()));
     builder.Services.AddSingleton<ILlmProvider>(sp => LlmProviderFactory.Create(
         sp.GetRequiredService<IConfiguration>(),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Llm"),
@@ -126,7 +132,10 @@ try
         gitHubCopilot: () => new GitHubCopilotProvider(
             sp.GetRequiredService<GitHubCopilotOptions>(),
             sp.GetRequiredService<GitHubAuthService>(),
-            sp.GetRequiredService<ICopilotRuntime>())));
+            sp.GetRequiredService<ICopilotRuntime>(),
+            OperatingSystem.IsWindows() ? sp.GetRequiredKeyedService<ICopilotRuntime>(CopilotRuntimeProfile.GitHubSearch) : null),
+        strataSearch: () => sp.GetRequiredKeyedService<ICopilotRuntime>(CopilotRuntimeProfile.StrataSearch),
+        tavily: sp.GetService<TavilySearchClient>()));
 
     // ▾ "Refine the prompt text with AI" (§5.2, Wave 4-prep) — bounded 15 s leg with
     // the honest fallback (original text + note); MockProvider parity via marker
@@ -168,6 +177,10 @@ try
         sp.GetRequiredService<GitHubCopilotOptions>(),
         paths.DataDir,
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Copilot")));
+    foreach (var profile in new[] { CopilotRuntimeProfile.GitHubSearch, CopilotRuntimeProfile.StrataSearch })
+        builder.Services.AddKeyedSingleton<ICopilotRuntime>(profile, (sp, _) => new SdkCopilotRuntime(
+            sp.GetRequiredService<GitHubCopilotOptions>(), paths.DataDir,
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Copilot.Search"), profile));
 
     // -- Vision pipeline (§6.3 image turns, §6.6 local VLM) -----------------------------
     //    MockProvider discipline (§13): `vision:useLocalVisionOnly` (legacy:
@@ -1026,6 +1039,8 @@ try
 
     // §6.1: nothing an earlier Copilot run left behind survives a start.
     (app.Services.GetRequiredService<ICopilotRuntime>() as SdkCopilotRuntime)?.SweepLeftovers();
+    foreach (var profile in new[] { CopilotRuntimeProfile.GitHubSearch, CopilotRuntimeProfile.StrataSearch })
+        (app.Services.GetRequiredKeyedService<ICopilotRuntime>(profile) as SdkCopilotRuntime)?.SweepLeftovers();
 
     // -- Startup (synchronous, fast): cache schema → vault repo → vault seeds.
     //    Deterministic for API consumers and tests; the vault must exist before the

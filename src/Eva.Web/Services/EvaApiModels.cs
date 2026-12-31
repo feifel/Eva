@@ -57,7 +57,8 @@ public sealed record ChatRequestDto(
     bool DraftWiki = false,
     IReadOnlyList<ChatAttachmentDto>? Attachments = null,
     string? Title = null,
-    IReadOnlyList<string>? AttachmentIds = null);
+    IReadOnlyList<string>? AttachmentIds = null,
+    bool WebSearch = false);
 
 /// <summary>
 /// One SSE frame from /api/chat/stream or /api/events:
@@ -133,7 +134,8 @@ public sealed record MessageAttachment(string Kind, string? Text, string? MimeTy
 }
 
 /// <summary>GET /api/llm/status (§6.3).</summary>
-public sealed record LlmStatusDto(string Provider, string DisplayName, GitHubStatusDto GitHub);
+public sealed record LlmStatusDto(string Provider, string DisplayName, GitHubStatusDto GitHub,
+    bool SupportsWebSearch = false);
 
 public sealed record GitHubStatusDto(
     bool ClientIdConfigured, bool SecretStoreAvailable, bool CliAvailable,

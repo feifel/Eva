@@ -23,7 +23,14 @@ public static class LlmProviderFactory
         IConfiguration configuration, ILogger? logger = null, ISecretStore? secrets = null,
         Func<ILlmProvider>? gitHubCopilot = null,
         Func<ILlmProvider>? m365 = null, bool m365SignedIn = false,
-        IModelManager? modelManager = null)
+        IModelManager? modelManager = null) =>
+        Create(configuration, logger, secrets, gitHubCopilot, m365, m365SignedIn, modelManager, null, null);
+
+    internal static ILlmProvider Create(
+        IConfiguration configuration, ILogger? logger, ISecretStore? secrets,
+        Func<ILlmProvider>? gitHubCopilot,
+        Func<ILlmProvider>? m365, bool m365SignedIn, IModelManager? modelManager,
+        Func<ICopilotRuntime>? strataSearch, TavilySearchClient? tavily)
     {
         var log = logger ?? NullLogger.Instance;
 
@@ -54,7 +61,12 @@ public static class LlmProviderFactory
             log.LogInformation("LLM provider: openai-compat → {BaseUrl} (model: {Model}, key: {KeySource})",
                 options.BaseUrl, options.Model,
                 options.ApiKey is null ? "none" : "configured");
-            return new OpenAiCompatProvider(options);
+            var plain = new OpenAiCompatProvider(options);
+            var enabled = bool.TryParse(configuration["llm:openaiCompat:strataWebSearchEnabled"], out var optIn) && optIn;
+            return strataSearch is not null && tavily is not null && StrataWebSearchProvider.CanConfigure(
+                OperatingSystem.IsLinux(), enabled, baseUrl, hasKey: true)
+                ? new StrataWebSearchProvider(plain, options, strataSearch(), tavily)
+                : plain;
         }
 
         if (name.Equals(LocalModelLlmProvider.ProviderId, StringComparison.OrdinalIgnoreCase))

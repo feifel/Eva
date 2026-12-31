@@ -79,7 +79,8 @@ public sealed record ChatRequestDto(
     bool DraftWiki = false,
     IReadOnlyList<ChatAttachmentDto>? Attachments = null,
     string? Title = null,
-    IReadOnlyList<string>? AttachmentIds = null);
+    IReadOnlyList<string>? AttachmentIds = null,
+    bool WebSearch = false);
 
 /// <summary>Conversation row (Chat tab sidebar).</summary>
 public sealed record ConversationDto(

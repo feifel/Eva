@@ -60,6 +60,9 @@ public sealed class GitHubAuthService : IDisposable
 
     public bool CanStoreTokens => _secrets.CanWrite;
     public bool IsSignedIn => Load() is not null;
+    internal bool CanSupplyToken => Load() is { } tokens &&
+        (tokens.ExpiresAt is not { } expires || expires - RefreshMargin > _time.GetUtcNow() ||
+         tokens.RefreshToken is not null && _options.ClientId is not null);
     public string? Login => Load()?.Login;
     public DeviceSignIn? Pending { get { lock (_sync) return _pending; } }
     public string? LastError { get { lock (_sync) return _lastError; } }

@@ -29,7 +29,8 @@ public sealed record ChatTurn(
     string? ConversationId = null,
     bool DraftWiki = false,
     IReadOnlyList<ChatAttachment>? Attachments = null,
-    string? Title = null);
+    string? Title = null,
+    bool WebSearch = false);
 
 /// <summary>
 /// One SSE frame of a chat stream. Kind: `conversation` (id resolved/created — always
@@ -134,10 +135,27 @@ public sealed class ChatService
         _requestActionExecution = requestActionExecution;
     }
 
+    internal string? ValidateWebSearch(string text, bool draftWiki, bool hasAttachments)
+    {
+        if (draftWiki || hasAttachments)
+            return "Web search is only available for text chat without attachments or wiki drafts.";
+        if (ChatConfirmation.IsConfirmation(text, _todosOptions.ConfirmationPhrases))
+            return "Web search is not available for action confirmations.";
+        return _provider is IChatWebSearchCapability { SupportsWebSearch: true }
+            ? null : "Web search is not available with the selected chat provider.";
+    }
+
     public async IAsyncEnumerable<ChatStreamEvent> StreamTurnAsync(
         ChatTurn turn,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
+        if (turn.WebSearch && ValidateWebSearch(turn.Text, turn.DraftWiki,
+                turn.Attachments is { Count: > 0 }) is { } webSearchError)
+        {
+            yield return new ChatStreamEvent("error", turn.ConversationId, Error: webSearchError);
+            yield break;
+        }
+
         // 1. Conversation — created on first use; the id is reported before any token.
         var conversation = await ResolveConversationAsync(turn, ct);
         yield return new ChatStreamEvent("conversation", ConversationId: conversation.Id);
@@ -276,7 +294,8 @@ public sealed class ChatService
             // turn receives the same context through its draft-context section
             // (no duplication). MockProvider is unaffected (its echo reads the last
             // USER message).
-            if (!turn.DraftWiki && _wiki is not null)
+            // Do not supply private wiki grounding as implicit input to a search-enabled model.
+            if (!turn.DraftWiki && !turn.WebSearch && _wiki is not null)
             {
                 var wikiContext = await _wiki.BuildContextAsync(ct);
                 if (!string.IsNullOrWhiteSpace(wikiContext))
@@ -289,7 +308,8 @@ public sealed class ChatService
                     ..messages,
                     new LlmMessage("user", llmContent),
                 ],
-                Attachments: llmAttachments);
+                Attachments: llmAttachments,
+                WebSearch: turn.WebSearch);
 
             var enumerator = _provider.StreamAsync(request, ct).GetAsyncEnumerator(ct);
             string? streamError = null;

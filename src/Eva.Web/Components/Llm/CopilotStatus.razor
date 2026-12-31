@@ -50,6 +50,7 @@
     private LlmStatusDto? _status;
     private bool _failed;
     private bool _polling;
+    [Parameter] public EventCallback<LlmStatusDto?> StatusChanged { get; set; }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
@@ -93,6 +94,7 @@
         try
         {
             _status = await _api!.GetLlmStatusAsync(_cts.Token);
+            await StatusChanged.InvokeAsync(_status);
             StateHasChanged();
             if (_polling)
                 return;
@@ -101,6 +103,7 @@
             {
                 await Task.Delay(2000, _cts.Token);
                 _status = await _api!.GetLlmStatusAsync(_cts.Token);
+                await StatusChanged.InvokeAsync(_status);
                 StateHasChanged();
             }
             _polling = false;

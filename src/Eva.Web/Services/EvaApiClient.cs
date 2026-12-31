@@ -26,7 +26,11 @@ public sealed class EvaApiClient : IDisposable
         _rest = new HttpClient { BaseAddress = baseAddress, Timeout = TimeSpan.FromSeconds(15) };
         // Chat turns can run long (real providers); the event stream lives for the whole
         // circuit — both rely on their CancellationToken, not on HttpClient.Timeout.
-        _stream = new HttpClient { BaseAddress = baseAddress, Timeout = Timeout.InfiniteTimeSpan };
+        _stream = new HttpClient(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false })
+        {
+            BaseAddress = baseAddress,
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
     }
 
     // -- LLM provider / GitHub sign-in (§6.3) ----------------------------------------------
@@ -695,12 +699,18 @@ public sealed class EvaApiClient : IDisposable
     /// </summary>
     public async IAsyncEnumerable<ServerFrame> StreamChatAsync(
         ChatRequestDto request,
-        [EnumeratorCancellation] CancellationToken ct = default)
+        [EnumeratorCancellation] CancellationToken ct = default,
+        ChatWebSearchAccess? searchAccess = null)
     {
-        using var message = new HttpRequestMessage(HttpMethod.Post, "/api/chat/stream")
+        var destination = request.WebSearch
+            ? new Uri((searchAccess ?? throw new InvalidOperationException("Web search requires a local chat credential.")).Origin, "/api/chat/stream")
+            : new Uri("/api/chat/stream", UriKind.Relative);
+        using var message = new HttpRequestMessage(HttpMethod.Post, destination)
         {
             Content = JsonContent.Create(request, options: Json),
         };
+        if (request.WebSearch)
+            searchAccess?.Authorize(message);
         using var response = await _stream.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct);
         await EnsureStreamSuccessAsync(response, ct);
 

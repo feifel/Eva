@@ -591,7 +591,8 @@ body {
 /* Wiki-draft mode toggle (Wave 2b): compact composer control that arms the NEXT
    turn with draftWiki: true. The active treatment (accent border + tint) keeps
    the armed mode unmistakable; idle reads as a neutral chip. */
-.chat-wiki-draft {
+.chat-wiki-draft,
+.chat-web-search {
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
@@ -607,19 +608,38 @@ body {
     white-space: nowrap;
 }
 
-.chat-wiki-draft:hover {
+.chat-wiki-draft:hover,
+.chat-web-search:not(:disabled):hover {
     color: var(--eva-text);
     border-color: var(--eva-muted);
 }
 
-.chat-wiki-draft.active {
+.chat-wiki-draft.active,
+.chat-web-search.active {
     background: #262140;
     border-color: var(--eva-accent);
     color: var(--eva-text);
 }
 
+.chat-web-search:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.chat-web-search-notice {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding: 0.45rem 1.2rem;
+    background: var(--eva-panel);
+    color: var(--eva-muted);
+    font-size: 0.8rem;
+}
+
 .chat-draft {
     flex: 1;
+    min-width: 0;
     /* No native resize grip — the composer grows with its content (rows + max-height). */
     resize: none;
     min-height: 2.2rem;
@@ -633,6 +653,40 @@ body {
     line-height: 1.4;
     padding: 0.45rem 0.6rem;
     box-sizing: border-box;
+}
+
+@media (max-width: 640px) {
+    .eva-tabbar {
+        flex-wrap: wrap;
+        padding-inline: 0.5rem;
+    }
+
+    .eva-tab-btn {
+        padding-inline: 0.55rem;
+    }
+
+    .eva-tabbar .eva-llm-strip {
+        flex: 1 0 100%;
+        justify-content: flex-start;
+        padding-block: 0.25rem;
+    }
+
+    .chat-panel {
+        flex-direction: column;
+        height: calc(100vh - 80px);
+    }
+
+    .chat-sidebar {
+        width: auto;
+        min-width: 0;
+        max-height: 25%;
+        border-right: 0;
+        border-bottom: 1px solid var(--eva-border);
+    }
+
+    .chat-composer {
+        flex-wrap: wrap;
+    }
 }
 
 .chat-draft:focus {

@@ -24,7 +24,7 @@
                 aria-selected="@(id == _activeTab ? "true" : "false")"
                 @onclick="() => SelectTabAsync(id)">@tab.Glyph @tab.Label</button>
     }
-    <CopilotStatus />
+    <CopilotStatus StatusChanged="status => _llmStatus = status" />
     <M365Status />
 </nav>
 
@@ -38,7 +38,7 @@
     </div>
 
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "chat"))">
-        <ChatPanel InitialConversationId="@_pendingChatId" />
+        <ChatPanel InitialConversationId="@_pendingChatId" IsActive="@(_activeTab == "chat")" LlmStatus="@_llmStatus" />
     </div>
 
     <div class="eva-tabpage" style="display:@(PageStyle(_activeTab, "wiki"))">
@@ -98,6 +98,7 @@
     private Tab[] _tabs = [];
     private string _activeTab = DefaultTab;
     private string? _pendingChatId;
+    private LlmStatusDto? _llmStatus;
 
     private readonly List<Toast> _toasts = [];
     private EvaApiClient? _api;

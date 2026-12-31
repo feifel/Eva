@@ -1,6 +1,7 @@
 @implements IAsyncDisposable
 @inject NavigationManager NavigationManager
 @inject IJSRuntime JS
+@inject ChatWebSearchAccess SearchAccess
 
 @* §5.5 tab 3 — Chat: conversation sidebar (newest first) + FTS5 search, thread view
    with live SSE streaming and the wiki-draft mode toggle (Wave 2b — replaces the
@@ -140,6 +141,17 @@
             <div @ref="_scrollEndRef"></div>
         </div>
 
+        @if (WebSearchNotice is not null || _webSearch)
+        {
+            <div class="chat-web-search-notice">
+                <button type="button" class="chat-web-search @(_webSearch ? "active" : "")"
+                        aria-pressed="@(_webSearch ? "true" : "false")"
+                        aria-describedby="chat-web-search-disclosure"
+                        disabled="@(_isStreaming || _draftWiki)"
+                        @onclick="() => _webSearch = !_webSearch">@Strings.Get(_webSearch ? "chat.webSearchArmed" : "chat.webSearch")</button>
+                <span id="chat-web-search-disclosure">@(WebSearchNotice ?? Strings.Get("chat.webSearchUnavailable"))</span>
+            </div>
+        }
         <div class="chat-composer">
             @* Wiki-draft mode toggle (Wave 2b — replaces the retired template picker):
                while active the NEXT turn is sent with draftWiki: true — the backend
@@ -164,7 +176,7 @@
             else
             {
                 <button type="button" class="chat-send"
-                        disabled="@(string.IsNullOrWhiteSpace(_draftText) || _loadFailed)"
+                        disabled="@(string.IsNullOrWhiteSpace(_draftText) || _loadFailed || SearchUnavailable)"
                         @onclick="SendAsync">@Strings.Get("chat.send")</button>
             }
         </div>
@@ -179,6 +191,8 @@
 
     /// <summary>Deep link (?chat=&lt;id&gt;) — conversation to open on first load.</summary>
     [Parameter] public string? InitialConversationId { get; set; }
+    [Parameter] public bool IsActive { get; set; }
+    [Parameter] public LlmStatusDto? LlmStatus { get; set; }
 
     private EvaApiClient? _api;
     private ElementReference _messagesRef;
@@ -204,12 +218,18 @@
     private bool _isOffline;
     private bool _loadFailed;
     private bool _enterSendPending;
+    private int _threadSelectionVersion;
 
     /// <summary>Wiki-draft mode (Wave 2b): when on, the next turn is sent with
     /// <c>draftWiki: true</c> — the backend files a born-proposed WikiDraft request
     /// and streams one readable preview. UI-only state (a composer mode, not business
     /// state); it stays armed until the user toggles it off.</summary>
     private bool _draftWiki;
+    private bool _webSearch;
+    private string? WebSearchNotice => LlmStatus is { SupportsWebSearch: true } status
+        ? Strings.Get(status.Provider == "github-copilot" ? "chat.webSearchGitHub" : "chat.webSearchTavily")
+        : null;
+    private bool SearchUnavailable => _webSearch && WebSearchNotice is null;
     private static bool _stringsLoaded;
 
     protected override async Task OnInitializedAsync()
@@ -224,6 +244,12 @@
         StartRenderLoop();
 
         await ReloadAsync();
+    }
+
+    protected override void OnParametersSet()
+    {
+        if (!IsActive)
+            _webSearch = false;
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -281,7 +307,9 @@
 
     private async Task SelectConversationAsync(string id)
     {
+        _threadSelectionVersion++;
         _selectedId = id;
+        _webSearch = false;
         _liveAnswerText = "";
         _sendError = null;
         await LoadMessagesAsync(id);
@@ -296,7 +324,9 @@
 
     private async Task NewConversationAsync()
     {
+        _threadSelectionVersion++;
         _selectedId = "";
+        _webSearch = false;
         _messages = [];
         _liveAnswerText = "";
         _sendError = null; // the render guard is `is not null` — "" would show an empty banner
@@ -419,14 +449,26 @@
 
     /// <summary>Arms/disarms wiki-draft mode (composer UI state only — the turn itself
     /// carries the intent as <c>draftWiki: true</c>).</summary>
-    private void ToggleWikiDraft() => _draftWiki = !_draftWiki;
+    private void ToggleWikiDraft()
+    {
+        _draftWiki = !_draftWiki;
+        if (_draftWiki)
+            _webSearch = false;
+    }
 
     private async Task SendAsync()
     {
         var text = _draftText.Trim();
-        if (text.Length == 0 || _isStreaming || _api is null)
+        if (text.Length == 0 || _isStreaming || _api is null || SearchUnavailable)
             return;
 
+        var request = new ChatRequestDto(
+            Text: text,
+            ConversationId: _selectedId.Length > 0 ? _selectedId : null,
+            DraftWiki: _draftWiki,
+            WebSearch: _webSearch && !_draftWiki && WebSearchNotice is not null);
+        var threadSelection = _threadSelectionVersion;
+        _webSearch = false;
         _isStreaming = true;
         _sendError = null;
         _liveAnswerText = "";
@@ -440,18 +482,14 @@
 
         try
         {
-            var request = new ChatRequestDto(
-                Text: text,
-                ConversationId: _selectedId.Length > 0 ? _selectedId : null,
-                DraftWiki: _draftWiki);
-
-            await foreach (var frame in _api.StreamChatAsync(request, ct))
+            await foreach (var frame in _api.StreamChatAsync(request, ct, SearchAccess))
             {
                 switch (frame.Type)
                 {
                     case "chat-conversation":
                         var conversationId = frame.GetString("conversationId");
-                        if (!string.IsNullOrEmpty(conversationId) && conversationId != _selectedId)
+                        if (threadSelection == _threadSelectionVersion &&
+                            !string.IsNullOrEmpty(conversationId) && conversationId != _selectedId)
                         {
                             _selectedId = conversationId;
                             await EnsureConversationInListAsync(conversationId);
@@ -460,8 +498,11 @@
                         break;
 
                     case "chat-token":
-                        _liveAnswerText += frame.GetString("text") ?? "";
-                        _renderDirty = true; // coalesced by the render loop
+                        if (threadSelection == _threadSelectionVersion)
+                        {
+                            _liveAnswerText += frame.GetString("text") ?? "";
+                            _renderDirty = true; // coalesced by the render loop
+                        }
                         break;
 
                     case "chat-done":
@@ -474,7 +515,8 @@
                         break;
 
                     case "chat-error":
-                        _sendError = frame.GetString("error") ?? Strings.Get("chat.errorGeneric");
+                        if (threadSelection == _threadSelectionVersion)
+                            _sendError = frame.GetString("error") ?? Strings.Get("chat.errorGeneric");
                         break;
                 }
 
@@ -485,6 +527,15 @@
         {
             // user pressed Stop — the incomplete turn is not persisted (§ ChatService)
             _sendError = Strings.Get("chat.stopped");
+        }
+        catch (HttpRequestException ex) when (request.WebSearch && threadSelection == _threadSelectionVersion)
+        {
+            _sendError = ex.Message;
+            if (_draftText.Length == 0)
+            {
+                _draftText = request.Text;
+                await SyncDraftToDomAsync();
+            }
         }
         catch (Exception ex)
         {

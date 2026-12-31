@@ -13,7 +13,14 @@ public sealed record LlmRequest(
     IReadOnlyList<LlmAttachment>? Attachments = null,
     int? MaxTokens = null,
     double? Temperature = null,
-    bool Background = false);
+    bool Background = false,
+    bool WebSearch = false);
+
+/// <summary>Whether the selected provider can accept an explicitly opted-in text chat turn.</summary>
+public interface IChatWebSearchCapability
+{
+    bool SupportsWebSearch { get; }
+}
 
 /// <summary>Non-streaming LLM answer.</summary>
 public sealed record LlmResponse(

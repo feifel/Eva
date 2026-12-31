@@ -9,7 +9,12 @@ public sealed record CopilotTurn(
     string SystemPrompt,
     string Prompt,
     string? Model,
-    string? Token);
+    string? Token,
+    bool WebSearch = false)
+{
+    internal OpenAiCompatOptions? Byok { get; init; }
+    internal TavilySearchClient? Tavily { get; init; }
+}
 
 /// <summary>A background call while the cloud provider's <c>backgroundCalls</c> opt-in is off.</summary>
 public sealed class BackgroundLlmDisabledException(string provider, string setting)
@@ -25,13 +30,21 @@ public interface ICopilotRuntime
     IAsyncEnumerable<string> StreamAsync(CopilotTurn turn, CancellationToken ct);
 }
 
-/// <summary>GitHub Copilot chat (§6.3) through the official SDK. No tools, no agent actions.</summary>
+/// <summary>GitHub Copilot chat (§6.3), with a separate runtime for opted-in Windows search.</summary>
 public sealed class GitHubCopilotProvider(
-    GitHubCopilotOptions options, GitHubAuthService auth, ICopilotRuntime runtime) : ILlmProvider
+    GitHubCopilotOptions options, GitHubAuthService auth, ICopilotRuntime runtime,
+    ICopilotRuntime? searchRuntime = null) : ILlmProvider, IChatWebSearchCapability
 {
     public const string ProviderId = "github-copilot";
 
     private const string DefaultSystemPrompt = "You are Eva, a concise assistant for a software developer.";
+    internal TimeSpan SearchTokenTimeout { get; init; } = TimeSpan.FromSeconds(10);
+
+    public bool SupportsWebSearch => IsWebSearchConfigured(OperatingSystem.IsWindows(), options) &&
+        searchRuntime is { IsAvailable: true } && auth.CanStoreTokens && auth.CanSupplyToken;
+
+    internal static bool IsWebSearchConfigured(bool windows, GitHubCopilotOptions options) =>
+        windows && options.WebSearchEnabled && !string.IsNullOrWhiteSpace(options.ClientId);
 
     public LlmProviderInfo Info { get; } = new(
         Id: ProviderId,
@@ -52,6 +65,17 @@ public sealed class GitHubCopilotProvider(
     public async IAsyncEnumerable<LlmChunk> StreamAsync(
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct = default)
     {
+        if (request.WebSearch)
+        {
+            ChatWebSearch.ValidateRequest(request, SupportsWebSearch);
+            using var deadline = ChatWebSearch.StartDeadline(ct);
+            var searchToken = await GetSearchTokenAsync(deadline.Token, ct).ConfigureAwait(false);
+            await foreach (var chunk in ChatWebSearch.StreamAsync(searchRuntime!, BuildTurn(request, searchToken), deadline.Token, ct)
+                               .ConfigureAwait(false))
+                yield return chunk;
+            yield break;
+        }
+
         if (request.Background && !options.BackgroundCalls)
             throw new BackgroundLlmDisabledException("GitHub Copilot", "llm:githubCopilot:backgroundCalls");
         // §6.1: the CLI's handling of image attachments cannot be proven RAM-only.
@@ -67,8 +91,36 @@ public sealed class GitHubCopilotProvider(
         yield return new LlmChunk(null, IsFinal: true, FinishReason: "stop");
     }
 
+    private async Task<string> GetSearchTokenAsync(CancellationToken turnDeadline, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(turnDeadline);
+        deadline.CancelAfter(SearchTokenTimeout);
+        var tokenTask = auth.GetAccessTokenAsync(deadline.Token);
+        try
+        {
+            return await tokenTask.WaitAsync(deadline.Token).ConfigureAwait(false)
+                ?? throw new GitHubAuthException("Not signed in to GitHub Copilot.");
+        }
+        catch (OperationCanceledException)
+        {
+            // A refresh already on the wire continues under GitHubAuthService's HTTP timeout so
+            // the rotated token is not lost. Observe any eventual failure without logging it.
+            _ = tokenTask.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            ct.ThrowIfCancellationRequested();
+            throw new TimeoutException("GitHub Copilot sign-in did not respond in time.");
+        }
+        catch (Exception)
+        {
+            throw new GitHubAuthException("Could not verify GitHub Copilot sign-in for web search. Sign in again and retry.");
+        }
+    }
+
     /// <summary>The SDK takes one prompt per turn, so earlier turns travel as a transcript.</summary>
-    private CopilotTurn BuildTurn(LlmRequest request, string? token)
+    private CopilotTurn BuildTurn(LlmRequest request, string? token) =>
+        BuildTurn(request, options.Model, token);
+
+    internal static CopilotTurn BuildTurn(LlmRequest request, string? model, string? token)
     {
         var system = string.Join("\n\n",
             request.Messages.Where(m => m.Role == "system").Select(m => m.Content));
@@ -83,7 +135,8 @@ public sealed class GitHubCopilotProvider(
         return new CopilotTurn(
             system.Length == 0 ? DefaultSystemPrompt : system,
             prompt,
-            options.Model,
-            token);
+            model,
+            token,
+            request.WebSearch);
     }
 }

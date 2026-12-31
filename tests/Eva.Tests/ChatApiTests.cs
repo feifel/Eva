@@ -1,7 +1,12 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using Eva.Backend.Abstractions;
 using Eva.Backend.Api;
+using ChatWebSearchAccess = Eva.Web.Services.ChatWebSearchAccess;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Eva.Tests;
 
@@ -62,6 +67,70 @@ public sealed class ChatApiTests
         Assert.NotNull(hits);
         var hit = Assert.Single(hits!, h => h.ConversationId == conversationId && h.Role == "user");
         Assert.False(string.IsNullOrEmpty(hit.ConversationTitle));
+    }
+
+    [Fact]
+    public async Task WebSearch_DefaultCapabilityIsFalse_AndOptInDoesNotFallBackToMock()
+    {
+        using var status = await _client.GetFromJsonAsync<JsonDocument>("/api/llm/status");
+        Assert.False(status!.RootElement.GetProperty("supportsWebSearch").GetBoolean());
+        using var response = await PostAuthorizedSearchAsync(_factory.Services, _client, new ChatRequestDto("test", WebSearch: true));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("selected chat provider", await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task WebSearch_MapsOptInPerTurn_AndRejectsNonTextIntentsEvenWhenSupported()
+    {
+        var recorder = new SearchCapableProvider();
+        await using var host = _factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(
+            services => services.AddSingleton<ILlmProvider>(recorder)));
+        using var client = host.CreateClient();
+        using var status = await client.GetFromJsonAsync<JsonDocument>("/api/llm/status");
+        Assert.True(status!.RootElement.GetProperty("supportsWebSearch").GetBoolean());
+
+        using var denied = await client.PostAsJsonAsync("/api/chat/stream", new ChatRequestDto("public facts", WebSearch: true));
+        using var draft = await PostAuthorizedSearchAsync(host.Services, client, new ChatRequestDto("public facts", DraftWiki: true, WebSearch: true));
+        using var image = await PostAuthorizedSearchAsync(host.Services, client, new ChatRequestDto("inspect", WebSearch: true,
+            Attachments: [new ChatAttachmentDto("image", ImageBase64: "AA==", MimeType: "image/png")]));
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, draft.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, image.StatusCode);
+        Assert.Empty(recorder.Turns);
+
+        using var search = await PostAuthorizedSearchAsync(host.Services, client, new ChatRequestDto("public facts", WebSearch: true));
+        using var plain = await client.PostAsJsonAsync("/api/chat/stream", new { text = "hello" });
+        foreach (var response in new[] { search, plain })
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Contains("chat-done", await response.Content.ReadAsStringAsync());
+        }
+        Assert.Equal([true, false], recorder.Turns.Select(t => t.WebSearch));
+    }
+
+    private static async Task<HttpResponseMessage> PostAuthorizedSearchAsync(IServiceProvider services, HttpClient client, ChatRequestDto dto)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/chat/stream") { Content = JsonContent.Create(dto) };
+        services.GetRequiredService<ChatWebSearchAccess>().Authorize(request);
+        return await client.SendAsync(request);
+    }
+
+    private sealed class SearchCapableProvider : ILlmProvider, IChatWebSearchCapability
+    {
+        public bool SupportsWebSearch => true;
+        public LlmProviderInfo Info { get; } = new("test", "test", ["test"], true, false, true);
+        public List<LlmRequest> Turns { get; } = [];
+
+        public Task<LlmResponse> CompleteAsync(LlmRequest request, CancellationToken ct = default) =>
+            Task.FromResult(new LlmResponse("answer", "test", "test", "stop", DateTimeOffset.UtcNow));
+
+        public async IAsyncEnumerable<LlmChunk> StreamAsync(LlmRequest request, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            Turns.Add(request);
+            await Task.Yield();
+            yield return new LlmChunk("answer", false);
+            yield return new LlmChunk(null, true, "stop");
+        }
     }
 
     [Fact]

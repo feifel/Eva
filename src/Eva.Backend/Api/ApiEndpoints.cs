@@ -124,17 +124,25 @@ public static class ApiEndpoints
             HttpContext context,
             [FromBody] ChatRequestDto dto,
             ChatService chat,
+            Eva.Web.Services.ChatWebSearchAccess searchAccess,
             ConversationStore conversations,
             RamAttachmentStore captures,
             Eva.Backend.Services.Attachments.AttachmentStore attachmentList,
             CancellationToken ct) =>
         {
+            if (dto.WebSearch && !searchAccess.Allows(context.Request.Headers[Eva.Web.Services.ChatWebSearchAccess.Header].ToString()))
+                return Results.Json(new { error = "Web search requires authorization from the Eva Chat UI." },
+                    statusCode: StatusCodes.Status403Forbidden);
+
             if (string.IsNullOrWhiteSpace(dto.Text))
                 return Results.BadRequest(new { error = "text is required" });
 
             // Preflight — clean REST errors BEFORE the SSE stream starts.
             if (dto.ConversationId is not null && await conversations.GetAsync(dto.ConversationId, ct) is null)
                 return Results.NotFound(new { error = $"conversation '{dto.ConversationId}' not found" });
+            if (dto.WebSearch && chat.ValidateWebSearch(dto.Text, dto.DraftWiki,
+                    dto.Attachments is { Count: > 0 } || dto.AttachmentIds is { Count: > 0 }) is { } searchError)
+                return Results.BadRequest(new { error = searchError });
 
             var attachments = new List<ChatAttachment>();
             var screenshotIds = new HashSet<string>(StringComparer.Ordinal);
@@ -203,7 +211,7 @@ public static class ApiEndpoints
                 attachmentList.Remove(consumedId);
 
             return await StreamChatAsync(context, new ChatTurn(
-                dto.Text, dto.ConversationId, dto.DraftWiki, attachments, dto.Title), chat, ct);
+                dto.Text, dto.ConversationId, dto.DraftWiki, attachments, dto.Title, dto.WebSearch), chat, ct);
         });
 
         api.MapGet("/conversations", async (ConversationStore conversations, CancellationToken ct) =>
@@ -423,9 +431,16 @@ public static class ApiEndpoints
                 await WriteSseAsync(context.Response, frame, ct);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || !turn.WebSearch)
         {
             // client disconnect — normal; the incomplete turn is not persisted.
+        }
+        catch (OperationCanceledException)
+        {
+            await WriteSseAsync(context.Response, new ServerEvent("chat-error", new
+            {
+                error = "The web-search chat turn was cancelled before it completed.",
+            }, DateTimeOffset.UtcNow), ct);
         }
 
         return Results.Empty;
