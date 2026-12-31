@@ -126,20 +126,25 @@ public sealed class EvaApiFactory : WebApplicationFactory<Program>
         });
     }
 
-    public override ValueTask DisposeAsync()
+    public override async ValueTask DisposeAsync()
     {
-        foreach (var key in new[] { "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT",
-                                     "REQUESTS__PROPOSELOOP__ENABLED",
-                                     "REQUESTS__EXECUTELOOP__ENABLED",
-                                     "REQUESTS__LEGACYMIGRATION__ENABLED",
-                                     "REQUESTS__TODOMIGRATION__ENABLED",
-                                     "REQUESTS__COLLECTORS__ENABLED",
-                                     "REQUESTS__WORKLOGSUBMISSION__ENABLED",
-                                     "REQUESTS__SEEDDEMOREQUESTS",
-                                     "WORKLOG__IDLECAPTURE__ENABLED" })
-            Environment.SetEnvironmentVariable(key, null);
-        TestDirectory.Delete(Root);
-        return base.DisposeAsync();
+        try
+        {
+            await base.DisposeAsync();
+        }
+        finally
+        {
+            foreach (var key in new[]
+            {
+                "EVA_CONFIG_DIR", "EVA_DATA_DIR", "EVA_VAULT_DIR", "EVA_PORT",
+                "REQUESTS__PROPOSELOOP__ENABLED", "REQUESTS__EXECUTELOOP__ENABLED",
+                "REQUESTS__LEGACYMIGRATION__ENABLED", "REQUESTS__TODOMIGRATION__ENABLED",
+                "REQUESTS__COLLECTORS__ENABLED", "REQUESTS__WORKLOGSUBMISSION__ENABLED",
+                "REQUESTS__SEEDDEMOREQUESTS", "WORKLOG__IDLECAPTURE__ENABLED",
+            })
+                Environment.SetEnvironmentVariable(key, null);
+            TestDirectory.Delete(Root);
+        }
     }
 }
 
