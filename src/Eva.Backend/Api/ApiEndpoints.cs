@@ -418,7 +418,7 @@ public static class ApiEndpoints
     /// </summary>
     internal static async Task<IResult> StreamChatAsync(
         HttpContext context, ChatTurn turn, ChatService chat, CancellationToken ct,
-        TimeSpan? webFetchTimeout = null)
+        Func<CancellationToken, CancellationTokenSource>? startFetchDeadline = null)
     {
         context.Response.Headers.ContentType = "text/event-stream";
         context.Response.Headers.CacheControl = "no-cache";
@@ -426,7 +426,8 @@ public static class ApiEndpoints
 
         // The provider's own iterator deadline cannot interrupt a caller blocked writing SSE.
         // Abort the transport at the fetch deadline even if SDK cleanup is still in progress.
-        using var fetchDeadline = turn.WebFetchUrl is null ? null : ChatWebSearch.StartDeadline(ct, webFetchTimeout);
+        using var fetchDeadline = turn.WebFetchUrl is null ? null :
+            startFetchDeadline?.Invoke(ct) ?? ChatWebSearch.StartDeadline(ct);
         using var abortOnDeadline = fetchDeadline?.Token.Register(() =>
         {
             if (!ct.IsCancellationRequested)

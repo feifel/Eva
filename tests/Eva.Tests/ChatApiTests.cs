@@ -205,15 +205,17 @@ public sealed class ChatApiTests
         var chat = host.Services.GetRequiredService<Eva.Backend.Services.Chat.ChatService>();
         using var body = new BlockedSseBody();
         using var caller = new CancellationTokenSource();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(caller.Token);
         var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
         context.Response.Body = body;
 
         var streaming = ApiEndpoints.StreamChatAsync(context,
             new Eva.Backend.Services.Chat.ChatTurn($"Read {url}", WebFetchUrl: url), chat, caller.Token,
-            webFetchTimeout: TimeSpan.FromSeconds(2));
+            startFetchDeadline: _ => deadline);
         try
         {
             var writeToken = await body.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await deadline.CancelAsync();
             await streaming.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.True(writeToken.IsCancellationRequested);
             Assert.False(caller.IsCancellationRequested);

@@ -6,10 +6,10 @@ namespace Eva.Backend.Services.Llm;
 
 internal static class ChatWebSearch
 {
-    internal static CancellationTokenSource StartDeadline(CancellationToken ct, TimeSpan? timeout = null)
+    internal static CancellationTokenSource StartDeadline(CancellationToken ct)
     {
         var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(90));
+        deadline.CancelAfter(TimeSpan.FromSeconds(90));
         return deadline;
     }
 
