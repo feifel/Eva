@@ -12,7 +12,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Eva.Backend.Services.Llm;
 
-/// <summary>One search turn's strictly local SDK transport. Only Eva can reach the configured upstream.</summary>
+/// <summary>One web-tool turn's strictly local SDK transport. Only Eva can reach the configured upstream.</summary>
 internal sealed class StrataOpenAiRelay : IAsyncDisposable
 {
     private const string CompletionsPath = "/v1/chat/completions";
@@ -45,7 +45,7 @@ internal sealed class StrataOpenAiRelay : IAsyncDisposable
     internal static async Task<StrataOpenAiRelay> StartAsync(OpenAiCompatOptions options, CancellationToken ct)
     {
         if (!TryGetUpstream(options.BaseUrl, out var upstream))
-            throw new InvalidOperationException("Strata search requires a numeric loopback endpoint.");
+            throw new InvalidOperationException("Strata web tools require a numeric loopback endpoint.");
 
         var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var http = new HttpClient(new SocketsHttpHandler
@@ -75,7 +75,7 @@ internal sealed class StrataOpenAiRelay : IAsyncDisposable
                 .Get<IServerAddressesFeature>()!.Addresses.Single();
             if (!Uri.TryCreate(listener, UriKind.Absolute, out var bound) || bound.Scheme != "http" ||
                 bound.Host != "127.0.0.1" || bound.Port == 0)
-                throw new InvalidOperationException("The Strata search relay did not bind to loopback.");
+                throw new InvalidOperationException("The Strata relay did not bind to loopback.");
             return new StrataOpenAiRelay(host, http, new Uri(bound, "/v1").AbsoluteUri, key);
         }
         catch

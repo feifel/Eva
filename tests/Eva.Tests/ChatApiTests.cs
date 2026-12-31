@@ -140,6 +140,104 @@ public sealed class ChatApiTests
         }
     }
 
+    [Fact]
+    public async Task WebFetch_DefaultCapabilityIsFalse_AndUnsupportedDoesNotFallBackToMock()
+    {
+        const string url = "https://example.com/news";
+        using var status = await _client.GetFromJsonAsync<JsonDocument>("/api/llm/status");
+        Assert.False(status!.RootElement.GetProperty("supportsWebFetch").GetBoolean());
+        using var response = await PostAuthorizedSearchAsync(_factory.Services, _client,
+            new ChatRequestDto($"Read {url}", WebFetchUrl: url));
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("selected chat provider", await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task WebFetch_GatesExactCurrentMessageAndDoesNotLeakToNextTurn()
+    {
+        const string url = "https://example.com/news?q=eva";
+        var text = $"Read {url}";
+        var recorder = new SearchCapableProvider();
+        await using var host = _factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(
+            services => services.AddSingleton<ILlmProvider>(recorder)));
+        using var client = host.CreateClient();
+        using var status = await client.GetFromJsonAsync<JsonDocument>("/api/llm/status");
+        Assert.True(status!.RootElement.GetProperty("supportsWebFetch").GetBoolean());
+        var request = new ChatRequestDto(text, WebFetchUrl: url);
+        using var denied = await client.PostAsJsonAsync("/api/chat/stream", request);
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        foreach (var bad in new[]
+        {
+            request with { Text = "Read the last page again" },
+            request with { Text = $"{text} or https://example.org/other" },
+            request with { WebFetchUrl = "https://example.com/news" },
+            request with { WebSearch = true },
+            request with { DraftWiki = true },
+            request with { AttachmentIds = ["synthetic-attachment"] },
+            request with { Text = "Read http://127.0.0.1/", WebFetchUrl = "http://127.0.0.1/" },
+        })
+        {
+            using var response = await PostAuthorizedSearchAsync(host.Services, client, bad);
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+        }
+        Assert.Empty(recorder.Turns);
+
+        using var fetched = await PostAuthorizedSearchAsync(host.Services, client, request);
+        Assert.Equal(HttpStatusCode.OK, fetched.StatusCode);
+        Assert.Contains("chat-done", await fetched.Content.ReadAsStringAsync());
+
+        using var plain = await client.PostAsJsonAsync("/api/chat/stream", new { text });
+        Assert.Equal(HttpStatusCode.OK, plain.StatusCode);
+        Assert.Contains("chat-done", await plain.Content.ReadAsStringAsync());
+        Assert.Equal([url, null], recorder.Turns.Select(t => t.WebFetchUrl));
+        Assert.All(recorder.Turns, t => Assert.False(t.WebSearch));
+    }
+
+    [Fact]
+    public async Task WebFetch_OuterDeadlineCancelsBlockedSseWrite()
+    {
+        const string url = "https://example.com/news";
+        var recorder = new SearchCapableProvider();
+        await using var host = _factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(
+            services => services.AddSingleton<ILlmProvider>(recorder)));
+        using var client = host.CreateClient();
+        var chat = host.Services.GetRequiredService<Eva.Backend.Services.Chat.ChatService>();
+        using var body = new BlockedSseBody();
+        using var caller = new CancellationTokenSource();
+        var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        context.Response.Body = body;
+
+        var streaming = ApiEndpoints.StreamChatAsync(context,
+            new Eva.Backend.Services.Chat.ChatTurn($"Read {url}", WebFetchUrl: url), chat, caller.Token,
+            webFetchTimeout: TimeSpan.FromSeconds(2));
+        try
+        {
+            var writeToken = await body.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await streaming.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(writeToken.IsCancellationRequested);
+            Assert.False(caller.IsCancellationRequested);
+            Assert.Empty(recorder.Turns); // Backpressure on the conversation frame precedes model invocation.
+        }
+        finally { caller.Cancel(); }
+    }
+
+    private sealed class BlockedSseBody : MemoryStream
+    {
+        public TaskCompletionSource<CancellationToken> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => BlockAsync(cancellationToken);
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            new(BlockAsync(cancellationToken));
+
+        private Task BlockAsync(CancellationToken ct)
+        {
+            Entered.TrySetResult(ct);
+            return Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
+    }
+
     private static async Task<HttpResponseMessage> PostAuthorizedSearchAsync(IServiceProvider services, HttpClient client, ChatRequestDto dto)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/chat/stream") { Content = JsonContent.Create(dto) };
@@ -147,9 +245,10 @@ public sealed class ChatApiTests
         return await client.SendAsync(request);
     }
 
-    private sealed class SearchCapableProvider : ILlmProvider, IChatWebSearchCapability
+    private sealed class SearchCapableProvider : ILlmProvider, IChatWebSearchCapability, IChatWebFetchCapability
     {
         public bool SupportsWebSearch => true;
+        public bool SupportsWebFetch => true;
         public LlmProviderInfo Info { get; } = new("test", "test", ["test"], true, false, true);
         public List<LlmRequest> Turns { get; } = [];
 

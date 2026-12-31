@@ -14,6 +14,7 @@ public sealed record CopilotTurn(
 {
     internal OpenAiCompatOptions? Byok { get; init; }
     internal TavilySearchClient? Tavily { get; init; }
+    internal ApprovedWebFetch? WebFetch { get; init; }
 }
 
 /// <summary>A background call while the cloud provider's <c>backgroundCalls</c> opt-in is off.</summary>
@@ -33,7 +34,8 @@ public interface ICopilotRuntime
 /// <summary>GitHub Copilot chat (§6.3), with a separate runtime for opted-in Windows search.</summary>
 public sealed class GitHubCopilotProvider(
     GitHubCopilotOptions options, GitHubAuthService auth, ICopilotRuntime runtime,
-    ICopilotRuntime? searchRuntime = null) : ILlmProvider, IChatWebSearchCapability
+    ICopilotRuntime? searchRuntime = null, ICopilotRuntime? fetchRuntime = null)
+    : ILlmProvider, IChatWebSearchCapability, IChatWebFetchCapability
 {
     public const string ProviderId = "github-copilot";
 
@@ -42,6 +44,12 @@ public sealed class GitHubCopilotProvider(
 
     public bool SupportsWebSearch => IsWebSearchConfigured(OperatingSystem.IsWindows(), options) &&
         searchRuntime is { IsAvailable: true } && auth.CanStoreTokens && auth.CanSupplyToken;
+
+    public bool SupportsWebFetch => IsWebFetchConfigured(OperatingSystem.IsWindows(), options) &&
+        fetchRuntime is { IsAvailable: true } && auth.CanStoreTokens && auth.CanSupplyToken;
+
+    internal static bool IsWebFetchConfigured(bool windows, GitHubCopilotOptions options) =>
+        windows && options.WebFetchEnabled && !string.IsNullOrWhiteSpace(options.ClientId);
 
     public async Task<bool> CheckWebSearchAsync(CancellationToken ct) => SupportsWebSearch &&
         (searchRuntime is not SdkCopilotRuntime sdk || await sdk.CheckSearchCliAsync(ct).ConfigureAwait(false));
@@ -68,11 +76,22 @@ public sealed class GitHubCopilotProvider(
     public async IAsyncEnumerable<LlmChunk> StreamAsync(
         LlmRequest request, [EnumeratorCancellation] CancellationToken ct = default)
     {
+        if (request.WebFetchUrl is not null)
+        {
+            var fetch = ApprovedWebFetch.ForTurn(request, SupportsWebFetch);
+            using var deadline = ChatWebSearch.StartDeadline(ct);
+            var tokenForFetch = await GetWebToolTokenAsync(deadline.Token, ct, "web fetch").ConfigureAwait(false);
+            var turn = BuildTurn(request, tokenForFetch) with { WebFetch = fetch };
+            await foreach (var chunk in ChatWebSearch.StreamAsync(fetchRuntime!, turn, deadline.Token, ct)
+                               .ConfigureAwait(false))
+                yield return chunk;
+            yield break;
+        }
         if (request.WebSearch)
         {
             ChatWebSearch.ValidateRequest(request, await CheckWebSearchAsync(ct).ConfigureAwait(false));
             using var deadline = ChatWebSearch.StartDeadline(ct);
-            var searchToken = await GetSearchTokenAsync(deadline.Token, ct).ConfigureAwait(false);
+            var searchToken = await GetWebToolTokenAsync(deadline.Token, ct, "web search").ConfigureAwait(false);
             await foreach (var chunk in ChatWebSearch.StreamAsync(searchRuntime!, BuildTurn(request, searchToken), deadline.Token, ct)
                                .ConfigureAwait(false))
                 yield return chunk;
@@ -94,7 +113,7 @@ public sealed class GitHubCopilotProvider(
         yield return new LlmChunk(null, IsFinal: true, FinishReason: "stop");
     }
 
-    private async Task<string> GetSearchTokenAsync(CancellationToken turnDeadline, CancellationToken ct)
+    private async Task<string> GetWebToolTokenAsync(CancellationToken turnDeadline, CancellationToken ct, string tool)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(turnDeadline);
         deadline.CancelAfter(SearchTokenTimeout);
@@ -115,7 +134,7 @@ public sealed class GitHubCopilotProvider(
         }
         catch (Exception)
         {
-            throw new GitHubAuthException("Could not verify GitHub Copilot sign-in for web search. Sign in again and retry.");
+            throw new GitHubAuthException($"Could not verify GitHub Copilot sign-in for {tool}. Sign in again and retry.");
         }
     }
 

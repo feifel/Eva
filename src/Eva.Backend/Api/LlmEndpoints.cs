@@ -13,7 +13,7 @@ public sealed record GitHubStatusDto(
     bool SignedIn, string? Login, GitHubSignInDto? Pending, string? Error);
 
 public sealed record LlmStatusDto(string Provider, string DisplayName, GitHubStatusDto GitHub,
-    bool SupportsWebSearch = false);
+    bool SupportsWebSearch = false, bool SupportsWebFetch = false);
 
 /// <summary>
 /// POST /api/llm/refine body (§5.2 ▾ "Refine the prompt text with AI", Wave 4-prep):
@@ -45,7 +45,7 @@ public static class LlmEndpoints
                 auth.IsSignedIn,
                 auth.Login,
                 auth.Pending is { } p ? ToDto(p) : null,
-                auth.LastError), supportsWebSearch));
+                auth.LastError), supportsWebSearch, provider is IChatWebFetchCapability { SupportsWebFetch: true }));
         });
 
         api.MapPost("/github/signin", async (GitHubAuthService auth, CancellationToken ct) =>

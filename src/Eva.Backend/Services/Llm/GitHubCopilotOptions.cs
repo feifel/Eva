@@ -15,7 +15,8 @@ public sealed record GitHubCopilotOptions(
     string Scope = "read:user",
     bool BackgroundCalls = false,
     int IdleTimeoutSeconds = 120,
-    bool WebSearchEnabled = false)
+    bool WebSearchEnabled = false,
+    bool WebFetchEnabled = false)
 {
     public static GitHubCopilotOptions Bind(IConfiguration configuration)
     {
@@ -29,6 +30,7 @@ public sealed record GitHubCopilotOptions(
             Scope: Value("scope") ?? "read:user",
             BackgroundCalls: bool.TryParse(Value("backgroundCalls"), out var background) && background,
             IdleTimeoutSeconds: int.TryParse(Value("idleTimeoutSeconds"), out var idle) && idle > 0 ? idle : 120,
-            WebSearchEnabled: bool.TryParse(Value("webSearchEnabled"), out var search) && search);
+            WebSearchEnabled: bool.TryParse(Value("webSearchEnabled"), out var search) && search,
+            WebFetchEnabled: bool.TryParse(Value("webFetchEnabled"), out var fetch) && fetch);
     }
 }

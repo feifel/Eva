@@ -118,7 +118,18 @@
                 </div>
             }
 
-            @if (_isStreaming || _liveAnswerText.Length > 0)
+            @if (_pendingUserMessage is { } pending)
+            {
+                <div class="chat-bubble user">
+                    <div class="chat-bubble-head">
+                        <span class="chat-bubble-role">@RoleLabel("user")</span>
+                        <span class="chat-bubble-time">@FormatTime(pending.CreatedAt)</span>
+                    </div>
+                    <div class="chat-bubble-content">@pending.Content</div>
+                </div>
+            }
+
+            @if (_liveAnswerText.Length > 0)
             {
                 <div class="chat-bubble assistant streaming">
                     <div class="chat-bubble-head">
@@ -150,6 +161,12 @@
                         disabled="@(_isStreaming || _draftWiki)"
                         @onclick="() => _webSearch = !_webSearch">@Strings.Get(_webSearch ? "chat.webSearchArmed" : "chat.webSearch")</button>
                 <span id="chat-web-search-disclosure">@(WebSearchNotice ?? Strings.Get("chat.webSearchUnavailable"))</span>
+            </div>
+        }
+        @if (FetchUrl is not null)
+        {
+            <div class="chat-web-search-notice">
+                <span class="chat-web-fetch-notice">@Strings.Get("chat.webFetchDisclosure")</span>
             </div>
         }
         <div class="chat-composer">
@@ -201,6 +218,7 @@
 
     private readonly List<ConversationDto> _conversations = [];
     private List<ChatMessageDto> _messages = [];
+    private (string Content, string CreatedAt)? _pendingUserMessage;
     private IReadOnlyList<MessageSearchDto>? _searchResults;
 
     private readonly CancellationTokenSource _disposeCts = new();
@@ -230,6 +248,8 @@
         ? Strings.Get(status.Provider == "github-copilot" ? "chat.webSearchGitHub" : "chat.webSearchTavily")
         : null;
     private bool SearchUnavailable => _webSearch && WebSearchNotice is null;
+    private string? FetchUrl => !_draftWiki && !_webSearch && LlmStatus is { SupportsWebFetch: true }
+        ? ChatWebFetchUrl.FromMessage(_draftText) : null;
     private static bool _stringsLoaded;
 
     protected override async Task OnInitializedAsync()
@@ -307,9 +327,12 @@
 
     private async Task SelectConversationAsync(string id)
     {
+        if (_isStreaming && _selectedId == id)
+            return; // Keep the pending turn when its own sidebar row is clicked.
         _threadSelectionVersion++;
         _selectedId = id;
         _webSearch = false;
+        _pendingUserMessage = null;
         _liveAnswerText = "";
         _sendError = null;
         await LoadMessagesAsync(id);
@@ -327,6 +350,7 @@
         _threadSelectionVersion++;
         _selectedId = "";
         _webSearch = false;
+        _pendingUserMessage = null;
         _messages = [];
         _liveAnswerText = "";
         _sendError = null; // the render guard is `is not null` — "" would show an empty banner
@@ -335,11 +359,13 @@
         await SyncDraftToDomAsync();
     }
 
-    private async Task LoadMessagesAsync(string conversationId)
+    private async Task LoadMessagesAsync(string conversationId, bool replacePendingTurn = false)
     {
         try
         {
             var detail = await _api!.GetConversationAsync(conversationId, _disposeCts.Token);
+            if (_selectedId != conversationId)
+                return;
             if (detail is null)
             {
                 _messages = [];
@@ -347,6 +373,11 @@
             }
 
             _messages = detail.Messages.ToList();
+            if (replacePendingTurn)
+            {
+                _pendingUserMessage = null;
+                _liveAnswerText = "";
+            }
 
             // keep the sidebar in sync (the first turn may have set the title)
             var index = _conversations.FindIndex(c => c.Id == conversationId);
@@ -466,19 +497,25 @@
             Text: text,
             ConversationId: _selectedId.Length > 0 ? _selectedId : null,
             DraftWiki: _draftWiki,
-            WebSearch: _webSearch && !_draftWiki && WebSearchNotice is not null);
+            WebSearch: _webSearch,
+            WebFetchUrl: FetchUrl);
         var threadSelection = _threadSelectionVersion;
+        string? activeTurnConversationId = null;
+        var receivedTerminalFrame = false;
+        _pendingUserMessage = (request.Text, DateTimeOffset.UtcNow.ToString("O"));
         _webSearch = false;
         _isStreaming = true;
         _sendError = null;
         _liveAnswerText = "";
         _draftText = "";
+        _sendCts = new CancellationTokenSource();
+        var ct = _sendCts.Token;
+        StateHasChanged();
         // Clear the ACTUAL control now via JS (value property) instead of relying on
         // the value binding alone — this also strips the newline the browser inserts
         // after an Enter keypress (see SyncDraftToDomAsync / OnDraftInput).
         await SyncDraftToDomAsync();
-        _sendCts = new CancellationTokenSource();
-        var ct = _sendCts.Token;
+        await ScrollToEndAsync();
 
         try
         {
@@ -488,6 +525,7 @@
                 {
                     case "chat-conversation":
                         var conversationId = frame.GetString("conversationId");
+                        activeTurnConversationId = conversationId;
                         if (threadSelection == _threadSelectionVersion &&
                             !string.IsNullOrEmpty(conversationId) && conversationId != _selectedId)
                         {
@@ -506,15 +544,16 @@
                         break;
 
                     case "chat-done":
+                        receivedTerminalFrame = true;
                         // the answer is persisted — replace the live buffer with the
                         // authoritative thread (avoids duplicate bubbles)
-                        _liveAnswerText = "";
                         await ReloadConversationsAsync();
-                        if (_selectedId.Length > 0)
-                            await LoadMessagesAsync(_selectedId);
+                        if (threadSelection == _threadSelectionVersion && activeTurnConversationId is not null)
+                            await LoadMessagesAsync(activeTurnConversationId, replacePendingTurn: true);
                         break;
 
                     case "chat-error":
+                        receivedTerminalFrame = true;
                         if (threadSelection == _threadSelectionVersion)
                             _sendError = frame.GetString("error") ?? Strings.Get("chat.errorGeneric");
                         break;
@@ -522,13 +561,16 @@
 
                 await InvokeAsync(StateHasChanged);
             }
+            if (!receivedTerminalFrame && threadSelection == _threadSelectionVersion)
+                _sendError = Strings.Get("chat.errorGeneric");
         }
         catch (OperationCanceledException)
         {
             // user pressed Stop — the incomplete turn is not persisted (§ ChatService)
-            _sendError = Strings.Get("chat.stopped");
+            if (threadSelection == _threadSelectionVersion)
+                _sendError = Strings.Get("chat.stopped");
         }
-        catch (HttpRequestException ex) when (request.WebSearch && threadSelection == _threadSelectionVersion)
+        catch (HttpRequestException ex) when (activeTurnConversationId is null && threadSelection == _threadSelectionVersion)
         {
             _sendError = ex.Message;
             if (_draftText.Length == 0)
@@ -539,10 +581,17 @@
         }
         catch (Exception ex)
         {
-            _sendError = ex.Message;
+            if (threadSelection == _threadSelectionVersion)
+                _sendError = ex.Message;
         }
         finally
         {
+            if (threadSelection == _threadSelectionVersion && _pendingUserMessage is not null)
+            {
+                if (activeTurnConversationId is not null)
+                    await LoadMessagesAsync(activeTurnConversationId, replacePendingTurn: true);
+                _pendingUserMessage = null;
+            }
             _isStreaming = false;
             _sendCts?.Dispose();
             _sendCts = null;

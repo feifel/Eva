@@ -72,7 +72,9 @@ public sealed record ChatAttachmentDto(
 /// (§5.2, GET /api/attachments) — additive to the classic `attachments` flow below;
 /// text/image ids resolve to turn attachments and are CONSUMED (dropped) once the
 /// turn is accepted (§5.2 post-send drop, drop-on-attempt); audio ids are rejected
-/// (400) until a transcription flow exists. Unknown ids → 400 naming the id.</summary>
+/// (400) until a transcription flow exists. Unknown ids → 400 naming the id.
+/// <c>webFetchUrl</c> must match the one explicit HTTP(S) URL in <c>text</c> and
+/// requires the local Chat UI credential; do not combine with <c>webSearch</c>.</summary>
 public sealed record ChatRequestDto(
     string Text,
     string? ConversationId = null,
@@ -80,7 +82,8 @@ public sealed record ChatRequestDto(
     IReadOnlyList<ChatAttachmentDto>? Attachments = null,
     string? Title = null,
     IReadOnlyList<string>? AttachmentIds = null,
-    bool WebSearch = false);
+    bool WebSearch = false,
+    string? WebFetchUrl = null);
 
 /// <summary>Conversation row (Chat tab sidebar).</summary>
 public sealed record ConversationDto(

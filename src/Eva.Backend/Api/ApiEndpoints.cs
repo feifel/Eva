@@ -4,6 +4,7 @@ using System.Text.Json;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Chat;
 using Eva.Backend.Services.Counters;
+using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
 using Eva.Backend.Services.Voice;
@@ -133,11 +134,17 @@ public static class ApiEndpoints
             if (dto.WebSearch && !searchAccess.Allows(context.Request.Headers[Eva.Web.Services.ChatWebSearchAccess.Header].ToString()))
                 return Results.Json(new { error = "Web search requires authorization from the Eva Chat UI." },
                     statusCode: StatusCodes.Status403Forbidden);
+            if (dto.WebFetchUrl is not null && !searchAccess.Allows(context.Request.Headers[Eva.Web.Services.ChatWebSearchAccess.Header].ToString()))
+                return Results.Json(new { error = "Web fetch requires authorization from the Eva Chat UI." },
+                    statusCode: StatusCodes.Status403Forbidden);
 
             if (string.IsNullOrWhiteSpace(dto.Text))
                 return Results.BadRequest(new { error = "text is required" });
 
             // Preflight — clean REST errors BEFORE the SSE stream starts.
+            if (dto.WebFetchUrl is not null && chat.ValidateWebFetch(dto.WebFetchUrl, dto.WebSearch, dto.Text, dto.DraftWiki,
+                    dto.Attachments is { Count: > 0 } || dto.AttachmentIds is { Count: > 0 }) is { } fetchError)
+                return Results.BadRequest(new { error = fetchError });
             if (dto.ConversationId is not null && await conversations.GetAsync(dto.ConversationId, ct) is null)
                 return Results.NotFound(new { error = $"conversation '{dto.ConversationId}' not found" });
             if (dto.WebSearch && await chat.ValidateWebSearchAsync(dto.Text, dto.DraftWiki,
@@ -211,7 +218,7 @@ public static class ApiEndpoints
                 attachmentList.Remove(consumedId);
 
             return await StreamChatAsync(context, new ChatTurn(
-                dto.Text, dto.ConversationId, dto.DraftWiki, attachments, dto.Title, dto.WebSearch), chat, ct);
+                dto.Text, dto.ConversationId, dto.DraftWiki, attachments, dto.Title, dto.WebSearch, dto.WebFetchUrl), chat, ct);
         });
 
         api.MapGet("/conversations", async (ConversationStore conversations, CancellationToken ct) =>
@@ -409,17 +416,28 @@ public static class ApiEndpoints
     /// RequestAborted cancels the turn (ChatService then persists nothing), and the
     /// response simply ends — no background subscription exists to clean up here.
     /// </summary>
-    private static async Task<IResult> StreamChatAsync(
-        HttpContext context, ChatTurn turn, ChatService chat, CancellationToken ct)
+    internal static async Task<IResult> StreamChatAsync(
+        HttpContext context, ChatTurn turn, ChatService chat, CancellationToken ct,
+        TimeSpan? webFetchTimeout = null)
     {
         context.Response.Headers.ContentType = "text/event-stream";
         context.Response.Headers.CacheControl = "no-cache";
         context.Response.Headers.Connection = "keep-alive";
 
+        // The provider's own iterator deadline cannot interrupt a caller blocked writing SSE.
+        // Abort the transport at the fetch deadline even if SDK cleanup is still in progress.
+        using var fetchDeadline = turn.WebFetchUrl is null ? null : ChatWebSearch.StartDeadline(ct, webFetchTimeout);
+        using var abortOnDeadline = fetchDeadline?.Token.Register(() =>
+        {
+            if (!ct.IsCancellationRequested)
+                context.Abort();
+        });
+        var turnToken = fetchDeadline?.Token ?? ct;
         try
         {
-            await foreach (var evt in chat.StreamTurnAsync(turn, ct))
+            await foreach (var evt in chat.StreamTurnAsync(turn, turnToken))
             {
+                turnToken.ThrowIfCancellationRequested();
                 var frame = new ServerEvent($"chat-{evt.Kind}", new
                 {
                     conversationId = evt.ConversationId,
@@ -428,19 +446,31 @@ public static class ApiEndpoints
                     error = evt.Error,
                     source = evt.Source,
                 }, DateTimeOffset.UtcNow);
-                await WriteSseAsync(context.Response, frame, ct);
+                await WriteSseAsync(context.Response, frame, turnToken);
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested || !turn.WebSearch)
+        catch (OperationCanceledException) when (turnToken.IsCancellationRequested || (!turn.WebSearch && turn.WebFetchUrl is null))
         {
-            // client disconnect — normal; the incomplete turn is not persisted.
+            // Client disconnect or fetch deadline; a blocked stream cannot reliably send an error frame.
+        }
+        catch (IOException) when (fetchDeadline?.IsCancellationRequested == true)
+        {
+            // The deadline callback aborted the transport during a write.
         }
         catch (OperationCanceledException)
         {
-            await WriteSseAsync(context.Response, new ServerEvent("chat-error", new
+            try
             {
-                error = "The web-search chat turn was cancelled before it completed.",
-            }, DateTimeOffset.UtcNow), ct);
+                await WriteSseAsync(context.Response, new ServerEvent("chat-error", new
+                {
+                    error = turn.WebSearch ? "The web-search chat turn was cancelled before it completed." :
+                        "The web-fetch chat turn was cancelled before it completed.",
+                }, DateTimeOffset.UtcNow), turnToken);
+            }
+            catch (Exception e) when (fetchDeadline?.IsCancellationRequested == true && e is OperationCanceledException or IOException)
+            {
+                // The fetch deadline also covers the best-effort error frame.
+            }
         }
 
         return Results.Empty;

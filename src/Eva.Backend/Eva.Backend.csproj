@@ -27,6 +27,8 @@
     <!-- Official GitHub Copilot SDK (MIT). Its build would download the proprietary CLI
          runtime; Eva neither downloads nor ships it and drives the user's installed CLI. -->
     <PackageReference Include="Microsoft.Copilot.SDK" Version="2.0.16" />
+    <!-- Approved public page fetch parses inert HTML to text, without subresource loading. -->
+    <PackageReference Include="AngleSharp" Version="1.11.4" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
     <PackageReference Include="Microsoft.Identity.Client" Version="4.94.0" />
     <PackageReference Include="Microsoft.Identity.Client.Broker" Version="4.94.0" />

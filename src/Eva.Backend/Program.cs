@@ -133,9 +133,11 @@ try
             sp.GetRequiredService<GitHubCopilotOptions>(),
             sp.GetRequiredService<GitHubAuthService>(),
             sp.GetRequiredService<ICopilotRuntime>(),
-            OperatingSystem.IsWindows() ? sp.GetRequiredKeyedService<ICopilotRuntime>(CopilotRuntimeProfile.GitHubSearch) : null),
+            OperatingSystem.IsWindows() ? sp.GetRequiredKeyedService<ICopilotRuntime>(CopilotRuntimeProfile.GitHubSearch) : null,
+            OperatingSystem.IsWindows() ? sp.GetRequiredKeyedService<ICopilotRuntime>(CopilotRuntimeProfile.GitHubFetch) : null),
         strataSearch: () => sp.GetRequiredKeyedService<ICopilotRuntime>(CopilotRuntimeProfile.StrataSearch),
-        tavily: sp.GetService<TavilySearchClient>()));
+        tavily: sp.GetService<TavilySearchClient>(),
+        strataFetch: () => sp.GetRequiredKeyedService<ICopilotRuntime>(CopilotRuntimeProfile.StrataFetch)));
 
     // ▾ "Refine the prompt text with AI" (§5.2, Wave 4-prep) — bounded 15 s leg with
     // the honest fallback (original text + note); MockProvider parity via marker
@@ -177,10 +179,11 @@ try
         sp.GetRequiredService<GitHubCopilotOptions>(),
         paths.DataDir,
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Copilot")));
-    foreach (var profile in new[] { CopilotRuntimeProfile.GitHubSearch, CopilotRuntimeProfile.StrataSearch })
+    foreach (var profile in Enum.GetValues<CopilotRuntimeProfile>().Where(p => p != CopilotRuntimeProfile.Plain))
         builder.Services.AddKeyedSingleton<ICopilotRuntime>(profile, (sp, _) => new SdkCopilotRuntime(
             sp.GetRequiredService<GitHubCopilotOptions>(), paths.DataDir,
-            sp.GetRequiredService<ILoggerFactory>().CreateLogger("Eva.Copilot.Search"), profile));
+            sp.GetRequiredService<ILoggerFactory>().CreateLogger(profile is CopilotRuntimeProfile.GitHubFetch or CopilotRuntimeProfile.StrataFetch
+                ? "Eva.Copilot.Fetch" : "Eva.Copilot.Search"), profile));
 
     // -- Vision pipeline (§6.3 image turns, §6.6 local VLM) -----------------------------
     //    MockProvider discipline (§13): `vision:useLocalVisionOnly` (legacy:
@@ -1039,7 +1042,7 @@ try
 
     // §6.1: nothing an earlier Copilot run left behind survives a start.
     (app.Services.GetRequiredService<ICopilotRuntime>() as SdkCopilotRuntime)?.SweepLeftovers();
-    foreach (var profile in new[] { CopilotRuntimeProfile.GitHubSearch, CopilotRuntimeProfile.StrataSearch })
+    foreach (var profile in Enum.GetValues<CopilotRuntimeProfile>().Where(p => p != CopilotRuntimeProfile.Plain))
         (app.Services.GetRequiredKeyedService<ICopilotRuntime>(profile) as SdkCopilotRuntime)?.SweepLeftovers();
 
     // -- Startup (synchronous, fast): cache schema → vault repo → vault seeds.

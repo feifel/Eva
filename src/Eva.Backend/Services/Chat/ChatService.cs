@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
+using Eva.Backend.Services.Llm;
 using Eva.Backend.Services.Requests;
 using Eva.Backend.Services.State;
 using Eva.Backend.Services.Storage;
@@ -30,7 +31,8 @@ public sealed record ChatTurn(
     bool DraftWiki = false,
     IReadOnlyList<ChatAttachment>? Attachments = null,
     string? Title = null,
-    bool WebSearch = false);
+    bool WebSearch = false,
+    string? WebFetchUrl = null);
 
 /// <summary>
 /// One SSE frame of a chat stream. Kind: `conversation` (id resolved/created — always
@@ -145,10 +147,32 @@ public sealed class ChatService
             ? null : "Web search is not available with the selected chat provider.";
     }
 
+    internal string? ValidateWebFetch(string url, bool search, string text, bool draftWiki, bool hasAttachments)
+    {
+        if (search)
+            return "Choose either web search or web fetch for this turn, not both.";
+        if (draftWiki || hasAttachments)
+            return "Web fetch is only available for text chat without attachments or wiki drafts.";
+        if (ChatConfirmation.IsConfirmation(text, _todosOptions.ConfirmationPhrases))
+            return "Web fetch is not available for action confirmations.";
+        if (!string.Equals(url, Eva.Web.Services.ChatWebFetchUrl.FromMessage(text), StringComparison.Ordinal))
+            return ApprovedWebFetch.UrlMismatchMessage;
+        if (!PublicWebPage.TryParseUrl(url, out _))
+            return PublicWebPage.InvalidUrlMessage;
+        return _provider is IChatWebFetchCapability { SupportsWebFetch: true }
+            ? null : "Web fetch is not available with the selected chat provider.";
+    }
+
     public async IAsyncEnumerable<ChatStreamEvent> StreamTurnAsync(
         ChatTurn turn,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
+        if (turn.WebFetchUrl is { } url && ValidateWebFetch(url, turn.WebSearch, turn.Text, turn.DraftWiki,
+                turn.Attachments is { Count: > 0 }) is { } webFetchError)
+        {
+            yield return new ChatStreamEvent("error", turn.ConversationId, Error: webFetchError);
+            yield break;
+        }
         if (turn.WebSearch && await ValidateWebSearchAsync(turn.Text, turn.DraftWiki,
                 turn.Attachments is { Count: > 0 }, ct) is { } webSearchError)
         {
@@ -295,7 +319,7 @@ public sealed class ChatService
             // (no duplication). MockProvider is unaffected (its echo reads the last
             // USER message).
             // Do not supply private wiki grounding as implicit input to a search-enabled model.
-            if (!turn.DraftWiki && !turn.WebSearch && _wiki is not null)
+            if (!turn.DraftWiki && !turn.WebSearch && turn.WebFetchUrl is null && _wiki is not null)
             {
                 var wikiContext = await _wiki.BuildContextAsync(ct);
                 if (!string.IsNullOrWhiteSpace(wikiContext))
@@ -309,7 +333,8 @@ public sealed class ChatService
                     new LlmMessage("user", llmContent),
                 ],
                 Attachments: llmAttachments,
-                WebSearch: turn.WebSearch);
+                WebSearch: turn.WebSearch,
+                WebFetchUrl: turn.WebFetchUrl);
 
             var enumerator = _provider.StreamAsync(request, ct).GetAsyncEnumerator(ct);
             string? streamError = null;

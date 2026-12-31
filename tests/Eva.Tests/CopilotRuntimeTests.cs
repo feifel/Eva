@@ -136,6 +136,75 @@ public sealed class CopilotRuntimeTests
     }
 
     [CopilotCliFact]
+    public async Task InstalledCli_ExposesOnlyHostedFetchAndRunsItAgainstSyntheticData()
+    {
+        const string canary = "EVASYNTHETICFETCH123";
+        var dir = Directory.CreateTempSubdirectory("eva-copilot-fetch-").FullName;
+        using var model = new FakeModel(() => FilesContaining(dir, canary), (index, _) => index == 1
+            ? """
+              {"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"eva_web_fetch","arguments":"{}"}}]}
+              """
+            : """{"role":"assistant","content":"fake page answer"}""");
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var linux = OperatingSystem.IsLinux();
+            if (!linux && !OperatingSystem.IsWindows())
+                return;
+            var byok = new OpenAiCompatOptions(model.Url, Model: "private/strata");
+            var calls = 0;
+            const string url = "https://example.com/test";
+            var fetch = new ApprovedWebFetch(new Uri(url), (uri, _) =>
+            {
+                Assert.Equal(url, uri.OriginalString);
+                Interlocked.Increment(ref calls);
+                return Task.FromResult(canary);
+            });
+            var turn = new CopilotTurn("Read the linked page", $"Summarize {url}", null, linux ? null : "synthetic-token")
+            {
+                Byok = linux ? byok : null,
+                WebFetch = fetch,
+            };
+            await using var runtime = new SdkCopilotRuntime(new GitHubCopilotOptions(IdleTimeoutSeconds: 30), dir,
+                NullLogger.Instance, linux ? CopilotRuntimeProfile.StrataFetch : CopilotRuntimeProfile.GitHubFetch);
+            // On Windows replace just the inference transport (before session creation) so
+            // the shipping GitHubFetch setup is exercised without sending any credentials.
+            await using var relay = linux ? null : await StrataOpenAiRelay.StartAsync(byok, timeout.Token);
+            if (relay is not null)
+                runtime.ConfigureSession = options =>
+                {
+                    options.GitHub!.Token = null;
+                    SdkCopilotRuntime.ConfigureByok(options, byok with { BaseUrl = relay.BaseUrl, ApiKey = relay.Key });
+                };
+
+            var answer = new StringBuilder();
+            await foreach (var delta in runtime.StreamAsync(turn, timeout.Token))
+                answer.Append(delta);
+
+            Assert.Equal("fake page answer", answer.ToString());
+            Assert.Equal(1, calls);
+            Assert.Contains(canary, model.LastBody);
+            Assert.Equal(2, model.Requests.Count);
+            Assert.All(model.Requests, request =>
+            {
+                Assert.Null(request.Authorization);
+                using var body = JsonDocument.Parse(request.Body);
+                var tool = Assert.Single(body.RootElement.GetProperty("tools").EnumerateArray());
+                var function = tool.GetProperty("function");
+                Assert.Equal("eva_web_fetch", function.GetProperty("name").GetString());
+                if (function.GetProperty("parameters").TryGetProperty("properties", out var properties))
+                    Assert.Empty(properties.EnumerateObject());
+            });
+            Assert.Empty(model.OnDiskDuringTurn);
+            Assert.Empty(FilesContaining(dir, canary));
+        }
+        finally
+        {
+            TestDirectory.Delete(dir);
+        }
+    }
+
+    [CopilotCliFact]
     public async Task InstalledCli_ChecksExactSearchVersionWithoutAuthentication()
     {
         if (!OperatingSystem.IsWindows())
@@ -186,6 +255,22 @@ public sealed class CopilotRuntimeTests
             () => Drain(_ => Task.CompletedTask, TimeSpan.FromMilliseconds(100)));
         await Assert.ThrowsAsync<IOException>(
             () => Drain(_ => throw new IOException("gone"), TimeSpan.FromMinutes(1)));
+    }
+
+    [Fact]
+    public async Task Deltas_DoesNotYieldAlreadyQueuedTextAfterCancellation()
+    {
+        var channel = Channel.CreateUnbounded<string?>();
+        channel.Writer.TryWrite("first");
+        channel.Writer.TryWrite("already queued");
+        channel.Writer.TryComplete();
+        using var deadline = new CancellationTokenSource();
+        await using var deltas = SdkCopilotRuntime.ReadDeltasAsync(channel.Reader,
+            _ => Task.CompletedTask, TimeSpan.FromMinutes(1), deadline.Token).GetAsyncEnumerator();
+        Assert.True(await deltas.MoveNextAsync());
+        Assert.Equal("first", deltas.Current);
+        deadline.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => deltas.MoveNextAsync().AsTask());
     }
 
     [Fact]

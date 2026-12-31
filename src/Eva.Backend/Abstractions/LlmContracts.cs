@@ -14,13 +14,19 @@ public sealed record LlmRequest(
     int? MaxTokens = null,
     double? Temperature = null,
     bool Background = false,
-    bool WebSearch = false);
+    bool WebSearch = false,
+    string? WebFetchUrl = null);
 
 /// <summary>Whether the selected provider can accept an explicitly opted-in text chat turn.</summary>
 public interface IChatWebSearchCapability
 {
     bool SupportsWebSearch { get; }
     Task<bool> CheckWebSearchAsync(CancellationToken ct) => Task.FromResult(SupportsWebSearch);
+}
+
+public interface IChatWebFetchCapability
+{
+    bool SupportsWebFetch { get; }
 }
 
 /// <summary>Non-streaming LLM answer.</summary>

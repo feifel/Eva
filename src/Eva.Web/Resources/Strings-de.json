@@ -296,6 +296,7 @@
   "chat.wikiDraft": "Wiki-Entwurf",
   "chat.wikiDraftTooltip": "Entwirft einen Wiki-Eintrag aus dieser Runde — Eva legt ihn als Vorschlag zur Prüfung im Anfragen-Tab ab.",
   "chat.webSearch": "Websuche",
+  "chat.webFetchDisclosure": "Eva kann den öffentlichen Link in dieser Nachricht öffnen und den Seitentext an das Chatmodell weitergeben.",
   "chat.webSearchArmed": "Websuche: für nächste Nachricht an",
   "chat.webSearchUnavailable": "Websuche ist nicht mehr verfügbar. Schalte sie aus, um ohne Suche zu senden.",
   "chat.webSearchGitHub": "GitHub Copilot kann aus der nächsten Nachricht und dem Chat-Verlauf Suchanfragen erzeugen und ohne weitere Bestätigung absenden.",

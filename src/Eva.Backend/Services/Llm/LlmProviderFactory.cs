@@ -30,7 +30,7 @@ public static class LlmProviderFactory
         IConfiguration configuration, ILogger? logger, ISecretStore? secrets,
         Func<ILlmProvider>? gitHubCopilot,
         Func<ILlmProvider>? m365, bool m365SignedIn, IModelManager? modelManager,
-        Func<ICopilotRuntime>? strataSearch, TavilySearchClient? tavily)
+        Func<ICopilotRuntime>? strataSearch, TavilySearchClient? tavily, Func<ICopilotRuntime>? strataFetch = null)
     {
         var log = logger ?? NullLogger.Instance;
 
@@ -63,9 +63,13 @@ public static class LlmProviderFactory
                 options.ApiKey is null ? "none" : "configured");
             var plain = new OpenAiCompatProvider(options);
             var enabled = bool.TryParse(configuration["llm:openaiCompat:strataWebSearchEnabled"], out var optIn) && optIn;
-            return strataSearch is not null && tavily is not null && StrataWebSearchProvider.CanConfigure(
-                OperatingSystem.IsLinux(), enabled, baseUrl, hasKey: true)
-                ? new StrataWebSearchProvider(plain, options, strataSearch(), tavily)
+            var fetchEnabled = bool.TryParse(configuration["llm:openaiCompat:strataWebFetchEnabled"], out var optInFetch) && optInFetch;
+            var search = tavily is not null && StrataWebSearchProvider.CanConfigure(
+                OperatingSystem.IsLinux(), enabled, baseUrl, hasKey: true) ? strataSearch?.Invoke() : null;
+            var fetch = StrataWebSearchProvider.CanConfigureFetch(OperatingSystem.IsLinux(), fetchEnabled, baseUrl)
+                ? strataFetch?.Invoke() : null;
+            return search is not null || fetch is not null
+                ? new StrataWebSearchProvider(plain, options, search, tavily, fetch)
                 : plain;
         }
 

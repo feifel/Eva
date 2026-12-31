@@ -702,14 +702,15 @@ public sealed class EvaApiClient : IDisposable
         [EnumeratorCancellation] CancellationToken ct = default,
         ChatWebSearchAccess? searchAccess = null)
     {
-        var destination = request.WebSearch
+        var usesWebTool = request.WebSearch || request.WebFetchUrl is not null;
+        var destination = usesWebTool
             ? new Uri((searchAccess ?? throw new InvalidOperationException("Web search requires a local chat credential.")).Origin, "/api/chat/stream")
             : new Uri("/api/chat/stream", UriKind.Relative);
         using var message = new HttpRequestMessage(HttpMethod.Post, destination)
         {
             Content = JsonContent.Create(request, options: Json),
         };
-        if (request.WebSearch)
+        if (usesWebTool)
             searchAccess?.Authorize(message);
         using var response = await _stream.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct);
         await EnsureStreamSuccessAsync(response, ct);
