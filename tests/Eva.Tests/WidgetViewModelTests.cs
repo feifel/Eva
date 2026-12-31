@@ -718,45 +718,23 @@ public sealed class WidgetViewModelTests
         Assert.Equal(Strings.Get("action.worklog.empty"), vm.HintText);
     }
 
-    // -- ▾ Read aloud DE / EN ----------------------------------------------------------------
+    // -- ▾ Read aloud ------------------------------------------------------------------------
 
-    [Theory]
-    [InlineData("de")]
-    [InlineData("en")]
-    public async Task Speak_PassesTheRequestedLanguage(string language)
+    [Fact]
+    public async Task Speak_SendsOnlyTheText_LanguageAndVoiceComeFromTheSharedSettings()
     {
+        // One "Read aloud" action: no language/voice parameter — the backend resolves the
+        // shared voice:language + voice:name settings (⚙).
         Strings.Load("en");
         var actions = new FakeActionsApi();
         var vm = Build(new FakeFlyout(), actions: actions);
         vm.PromptText = "hello world";
 
-        await vm.SpeakCommand.ExecuteAsync(language);
+        await vm.SpeakCommand.ExecuteAsync(null);
 
-        var call = Assert.Single(actions.SpeakCalls);
-        Assert.Equal("hello world", call.Input);
-        Assert.Equal(language, call.Language);
+        Assert.Equal("hello world", Assert.Single(actions.SpeakCalls));
         Assert.Equal(Strings.Get("action.speak.done"), vm.HintText);
-    }
-
-    [Theory]
-    [InlineData(null)]
-    [InlineData("")]
-    public async Task Speak_NoLanguageDefaultsToGerman(string? language)
-    {
-        // Wave-4 (2026-12-25, §16): DE is the default TTS language — a missing/empty
-        // parameter must send "de" (user-verified: DE conditioning pronounces English
-        // text correctly; EN conditioning does not the reverse), never a hard-coded
-        // "en"/"auto".
-        Strings.Load("en");
-        var actions = new FakeActionsApi();
-        var vm = Build(new FakeFlyout(), actions: actions);
-        vm.PromptText = "Guten Tag";
-
-        await vm.SpeakCommand.ExecuteAsync(language);
-
-        var call = Assert.Single(actions.SpeakCalls);
-        Assert.Equal("de", call.Language);
-        Assert.Equal(Strings.Get("action.speak.done"), vm.HintText);
+        Assert.Equal("Read aloud", vm.ActionSpeakLabel);
     }
 
     // -- ◎ bullseye ------------------------------------------------------------------------------------
@@ -1200,7 +1178,7 @@ public sealed class WidgetViewModelTests
 
         public List<(string Title, string? Body, IReadOnlyList<string>? Ids)> TodoCalls { get; } = [];
         public List<(string Text, string? Ticket)> WorklogCalls { get; } = [];
-        public List<(string Input, string Language)> SpeakCalls { get; } = [];
+        public List<string> SpeakCalls { get; } = [];
 
         public ApiException? TodoError { get; set; }
         public ApiException? WorklogError { get; set; }
@@ -1233,9 +1211,9 @@ public sealed class WidgetViewModelTests
             return Task.CompletedTask;
         }
 
-        public Task SpeakAsync(string input, string language, CancellationToken ct = default)
+        public Task SpeakAsync(string input, CancellationToken ct = default)
         {
-            SpeakCalls.Add((input, language));
+            SpeakCalls.Add(input);
             return Task.CompletedTask;
         }
     }

@@ -52,10 +52,8 @@
                 Content="{Binding ActionRefineLabel}"/>
         <Button Classes="menu-item menu-compact" Command="{Binding SpeechToTextCommand}"
                 Content="{Binding ActionSpeechToTextLabel}"/>
-        <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="de"
-                Content="{Binding ActionSpeakDeLabel}"/>
-        <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}" CommandParameter="en"
-                Content="{Binding ActionSpeakEnLabel}"/>
+        <Button Classes="menu-item menu-compact" Command="{Binding SpeakCommand}"
+                Content="{Binding ActionSpeakLabel}"/>
         <Button Classes="menu-item menu-compact" Command="{Binding OpenCacheCommand}" CommandParameter="{x:Null}"
                 Content="{Binding ActionPickCacheLabel}"/>
       </StackPanel>

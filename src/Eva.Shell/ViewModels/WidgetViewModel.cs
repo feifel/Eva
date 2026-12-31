@@ -317,9 +317,7 @@ public partial class WidgetViewModel : ObservableObject
 
     public string ActionRefineLabel => Strings.Get("action.refine");
 
-    public string ActionSpeakDeLabel => Strings.Get("action.speak.de");
-
-    public string ActionSpeakEnLabel => Strings.Get("action.speak.en");
+    public string ActionSpeakLabel => Strings.Get("action.speak");
 
     public string ActionPickCacheLabel => Strings.Get("action.pickCache");
 
@@ -1646,12 +1644,11 @@ public partial class WidgetViewModel : ObservableObject
         HintText = Strings.Get("action.speechToText.done");
     }
 
-    /// <summary>▾ "Read aloud DE / EN" — streaming TTS of the prompt text (§6.5). The
-    /// fallback language is <c>de</c> (Wave-4, 2026-12-25: user-verified that DE
-    /// conditioning pronounces English text correctly, EN conditioning does not the
-    /// reverse — §16); "de"/"en" are explicit overrides sent verbatim.</summary>
+    /// <summary>▾ "Read aloud" — streaming TTS of the prompt text (§6.5). No language is
+    /// sent: the backend speaks in the shared <c>voice:language</c> setting (⚙) with the
+    /// selected voice, so the one action follows the user's choice.</summary>
     [RelayCommand(AllowConcurrentExecutions = false)]
-    private async Task Speak(string? language)
+    private async Task Speak()
     {
         var text = PromptText?.Trim();
         if (string.IsNullOrEmpty(text) || IsBusy)
@@ -1659,17 +1656,11 @@ public partial class WidgetViewModel : ObservableObject
 
         CloseAllPopups();
         IsSpeaking = true;
-        // ONE effective language: the fallback ("de") and the hint label must never
-        // drift apart — the hint names exactly what is sent to the backend.
-        var lang = string.IsNullOrWhiteSpace(language) ? "de" : language;
-        var languageLabel = lang == "en"
-            ? Strings.Get("language.en")
-            : Strings.Get("language.de");
-        HintText = string.Format(Strings.Get("action.speak.working"), languageLabel);
+        HintText = Strings.Get("action.speak.working");
 
         try
         {
-            await _actions.SpeakAsync(text, lang);
+            await _actions.SpeakAsync(text);
             HintText = Strings.Get("action.speak.done");
         }
         catch (Exception ex)
@@ -1792,11 +1783,9 @@ public partial class WidgetViewModel : ObservableObject
     private void BuildVoiceOptions()
     {
         VoiceOptions.Clear();
-        foreach (var (id, language) in KnownVoices)
+        foreach (var (id, _) in KnownVoices)
         {
-            var label = string.Format(Strings.Get("settings.voice.option"),
-                char.ToUpperInvariant(id[0]) + id[1..],
-                Strings.Get(language == "de" ? "language.de" : "language.en"));
+            var label = char.ToUpperInvariant(id[0]) + id[1..];
             VoiceOptions.Add(new VoiceOptionViewModel(id, label, id == VoiceName,
                 pick => _ = SetVoiceNameAsync(pick)));
         }

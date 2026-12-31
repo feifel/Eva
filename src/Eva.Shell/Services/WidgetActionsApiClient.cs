@@ -46,9 +46,10 @@ public interface IWidgetActionsApiClient
     /// <summary>POST /api/worklog — manual entry; jiraTicket optional (§6.1).</summary>
     Task CreateWorklogAsync(string text, string? jiraTicket, CancellationToken ct = default);
 
-    /// <summary>POST /api/voice/speak — streaming TTS playback (DE/EN read-aloud, §6.5;
-    /// the backend default is "de" — Wave-4 decision, §16).</summary>
-    Task SpeakAsync(string input, string language, CancellationToken ct = default);
+    /// <summary>POST /api/voice/speak — streaming TTS playback (read-aloud, §6.5). No
+    /// language/voice is sent: the backend uses the shared <c>voice:language</c> and
+    /// <c>voice:name</c> settings.</summary>
+    Task SpeakAsync(string input, CancellationToken ct = default);
 }
 
 /// <inheritdoc />
@@ -90,10 +91,10 @@ public sealed class WidgetActionsApiClient(HttpClient http) : IWidgetActionsApiC
         await ApiErrors.EnsureSuccessAsync(response, ct);
     }
 
-    public async Task SpeakAsync(string input, string language, CancellationToken ct = default)
+    public async Task SpeakAsync(string input, CancellationToken ct = default)
     {
         using var response = await http.PostAsJsonAsync("/api/voice/speak",
-            new { input, language, stream = true, play = true }, ApiErrors.Json, ct);
+            new { input, stream = true, play = true }, ApiErrors.Json, ct);
         await ApiErrors.EnsureSuccessAsync(response, ct);
     }
 }

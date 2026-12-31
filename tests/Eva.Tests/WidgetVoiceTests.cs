@@ -205,7 +205,7 @@ public sealed class WidgetVoiceTests
         var nina = vm.VoiceOptions.Single(o => o.Id == "nina");
         var omar = vm.VoiceOptions.Single(o => o.Id == "omar");
         Assert.True(nina.IsSelected);
-        Assert.Equal("Omar (German)", omar.Label); // native language is shown
+        Assert.Equal("Omar", omar.Label); // plain name — all voices speak both languages
         Assert.Empty(voice.VoicePuts);            // showing the backend value never writes it back
 
         omar.IsSelected = true; // user picks Omar
@@ -246,7 +246,7 @@ public sealed class WidgetVoiceTests
             Assert.NotEqual("settings.voiceLanguage.hint", vm.VoiceLanguageHint);
             Assert.NotEqual("settings.voice", vm.VoiceNameLabel);
             Assert.NotEqual("settings.voice.hint", vm.VoiceNameHint);
-            Assert.NotEqual("settings.voice.option", Strings.Get("settings.voice.option"));
+            Assert.NotEqual("action.speak", vm.ActionSpeakLabel);
         }
         Strings.Load("en");
     }
@@ -795,7 +795,7 @@ public sealed class WidgetVoiceTests
         public Task CreateWorklogAsync(string text, string? jiraTicket, CancellationToken ct = default) =>
             throw new NotSupportedException();
 
-        public Task SpeakAsync(string input, string language, CancellationToken ct = default) =>
+        public Task SpeakAsync(string input, CancellationToken ct = default) =>
             throw new NotSupportedException();
     }
 
