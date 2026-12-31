@@ -140,8 +140,8 @@ public static class ApiEndpoints
             // Preflight — clean REST errors BEFORE the SSE stream starts.
             if (dto.ConversationId is not null && await conversations.GetAsync(dto.ConversationId, ct) is null)
                 return Results.NotFound(new { error = $"conversation '{dto.ConversationId}' not found" });
-            if (dto.WebSearch && chat.ValidateWebSearch(dto.Text, dto.DraftWiki,
-                    dto.Attachments is { Count: > 0 } || dto.AttachmentIds is { Count: > 0 }) is { } searchError)
+            if (dto.WebSearch && await chat.ValidateWebSearchAsync(dto.Text, dto.DraftWiki,
+                    dto.Attachments is { Count: > 0 } || dto.AttachmentIds is { Count: > 0 }, ct) is { } searchError)
                 return Results.BadRequest(new { error = searchError });
 
             var attachments = new List<ChatAttachment>();

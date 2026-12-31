@@ -20,6 +20,7 @@ public sealed record LlmRequest(
 public interface IChatWebSearchCapability
 {
     bool SupportsWebSearch { get; }
+    Task<bool> CheckWebSearchAsync(CancellationToken ct) => Task.FromResult(SupportsWebSearch);
 }
 
 /// <summary>Non-streaming LLM answer.</summary>

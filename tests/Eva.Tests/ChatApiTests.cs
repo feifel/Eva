@@ -4,9 +4,11 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Api;
+using Eva.Backend.Services.Llm;
 using ChatWebSearchAccess = Eva.Web.Services.ChatWebSearchAccess;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Eva.Tests;
 
@@ -106,6 +108,36 @@ public sealed class ChatApiTests
             Assert.Contains("chat-done", await response.Content.ReadAsStringAsync());
         }
         Assert.Equal([true, false], recorder.Turns.Select(t => t.WebSearch));
+    }
+
+    [WindowsFact]
+    public async Task WebSearch_UnqualifiedCliIsHiddenAndRejectedBeforeChatStarts()
+    {
+        var options = new GitHubCopilotOptions(ClientId: "test-client", WebSearchEnabled: true,
+            CliPath: Path.Combine(Environment.SystemDirectory, "where.exe"));
+        var secrets = new MemorySecretStore();
+        secrets.Write(SecretNames.GitHubCopilotTokens, """{"AccessToken":"synthetic-token"}""");
+        using var auth = new GitHubAuthService(options, secrets);
+        var root = Directory.CreateTempSubdirectory("eva-search-unqualified-").FullName;
+        try
+        {
+            await using var runtime = new SdkCopilotRuntime(options, root, NullLogger.Instance, CopilotRuntimeProfile.GitHubSearch);
+            var provider = new GitHubCopilotProvider(options, auth, runtime, runtime);
+            await using var host = _factory.WithWebHostBuilder(builder => builder.ConfigureTestServices(
+                services => services.AddSingleton<ILlmProvider>(provider)));
+            using var client = host.CreateClient();
+            using var status = await client.GetFromJsonAsync<JsonDocument>("/api/llm/status");
+            Assert.False(status!.RootElement.GetProperty("supportsWebSearch").GetBoolean());
+
+            using var response = await PostAuthorizedSearchAsync(host.Services, client, new ChatRequestDto("test", WebSearch: true));
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+            Assert.DoesNotContain("chat-conversation", await response.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            TestDirectory.Delete(root);
+        }
     }
 
     private static async Task<HttpResponseMessage> PostAuthorizedSearchAsync(IServiceProvider services, HttpClient client, ChatRequestDto dto)

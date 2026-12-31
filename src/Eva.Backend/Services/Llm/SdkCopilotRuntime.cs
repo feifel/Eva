@@ -46,6 +46,7 @@ public sealed class SdkCopilotRuntime : ICopilotRuntime, IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ConcurrentDictionary<string, RamSessionFs> _sessions = new();
     private CopilotClient? _client;
+    private (string Path, DateTime Modified, long Size, bool Qualified)? _cliQualification;
     private bool _disposed;
 
     public SdkCopilotRuntime(GitHubCopilotOptions options, string dataDir, ILogger logger)
@@ -71,6 +72,45 @@ public sealed class SdkCopilotRuntime : ICopilotRuntime, IAsyncDisposable
     internal Action<CreateSessionOptions>? ConfigureSession { get; set; }
 
     public bool IsAvailable => FindCli() is not null;
+
+    internal async Task<bool> CheckSearchCliAsync(CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_disposed || _profile != CopilotRuntimeProfile.GitHubSearch || FindCli() is not { } cli)
+                return false;
+            var file = new FileInfo(cli);
+            var modified = file.LastWriteTimeUtc;
+            var size = file.Length;
+            if (_cliQualification is { } cached && cached.Path == cli && cached.Modified == modified && cached.Size == size)
+                return cached.Qualified;
+
+            Directory.CreateDirectory(_home);
+            Directory.CreateDirectory(_tmp);
+            Directory.CreateDirectory(_workingDir);
+            var qualified = true;
+            try
+            {
+                await CopilotSearchCliQualification.VerifyAsync(cli, _home, _workingDir, CurrentChildEnvironment(), ct)
+                    .ConfigureAwait(false);
+            }
+            catch (CopilotSearchCliVersionException)
+            {
+                qualified = false;
+            }
+            _cliQualification = (cli, modified, size, qualified);
+            return qualified;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
     /// <summary>
     /// Deletes everything an earlier run (or crash) left in Eva's own Copilot directories.
@@ -452,10 +492,7 @@ public sealed class SdkCopilotRuntime : ICopilotRuntime, IAsyncDisposable
             Directory.CreateDirectory(_home);
             Directory.CreateDirectory(_tmp);
 
-            var environment = ChildEnvironment(
-                Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
-                    .Select(e => KeyValuePair.Create((string)e.Key, (string)e.Value!)),
-                _tmp, _profile);
+            var environment = CurrentChildEnvironment();
             if (_profile == CopilotRuntimeProfile.GitHubSearch)
                 await CopilotSearchCliQualification.VerifyAsync(cli, _home, _workingDir, environment, ct).ConfigureAwait(false);
 
@@ -500,6 +537,10 @@ public sealed class SdkCopilotRuntime : ICopilotRuntime, IAsyncDisposable
 
     internal static string[] CliArguments(CopilotRuntimeProfile profile) =>
         profile == CopilotRuntimeProfile.GitHubSearch ? [] : ["--disable-builtin-mcps"];
+
+    private Dictionary<string, string> CurrentChildEnvironment() => ChildEnvironment(
+        Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .Select(e => KeyValuePair.Create((string)e.Key, (string)e.Value!)), _tmp, _profile);
 
     /// <summary>
     /// The SDK spawns the CLI itself, so the freshly started child is looked up and put into

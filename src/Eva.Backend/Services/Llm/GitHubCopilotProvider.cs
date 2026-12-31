@@ -43,6 +43,9 @@ public sealed class GitHubCopilotProvider(
     public bool SupportsWebSearch => IsWebSearchConfigured(OperatingSystem.IsWindows(), options) &&
         searchRuntime is { IsAvailable: true } && auth.CanStoreTokens && auth.CanSupplyToken;
 
+    public async Task<bool> CheckWebSearchAsync(CancellationToken ct) => SupportsWebSearch &&
+        (searchRuntime is not SdkCopilotRuntime sdk || await sdk.CheckSearchCliAsync(ct).ConfigureAwait(false));
+
     internal static bool IsWebSearchConfigured(bool windows, GitHubCopilotOptions options) =>
         windows && options.WebSearchEnabled && !string.IsNullOrWhiteSpace(options.ClientId);
 
@@ -67,7 +70,7 @@ public sealed class GitHubCopilotProvider(
     {
         if (request.WebSearch)
         {
-            ChatWebSearch.ValidateRequest(request, SupportsWebSearch);
+            ChatWebSearch.ValidateRequest(request, await CheckWebSearchAsync(ct).ConfigureAwait(false));
             using var deadline = ChatWebSearch.StartDeadline(ct);
             var searchToken = await GetSearchTokenAsync(deadline.Token, ct).ConfigureAwait(false);
             await foreach (var chunk in ChatWebSearch.StreamAsync(searchRuntime!, BuildTurn(request, searchToken), deadline.Token, ct)

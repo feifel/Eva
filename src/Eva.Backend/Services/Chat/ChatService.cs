@@ -135,13 +135,13 @@ public sealed class ChatService
         _requestActionExecution = requestActionExecution;
     }
 
-    internal string? ValidateWebSearch(string text, bool draftWiki, bool hasAttachments)
+    internal async Task<string?> ValidateWebSearchAsync(string text, bool draftWiki, bool hasAttachments, CancellationToken ct)
     {
         if (draftWiki || hasAttachments)
             return "Web search is only available for text chat without attachments or wiki drafts.";
         if (ChatConfirmation.IsConfirmation(text, _todosOptions.ConfirmationPhrases))
             return "Web search is not available for action confirmations.";
-        return _provider is IChatWebSearchCapability { SupportsWebSearch: true }
+        return _provider is IChatWebSearchCapability capability && await capability.CheckWebSearchAsync(ct)
             ? null : "Web search is not available with the selected chat provider.";
     }
 
@@ -149,8 +149,8 @@ public sealed class ChatService
         ChatTurn turn,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        if (turn.WebSearch && ValidateWebSearch(turn.Text, turn.DraftWiki,
-                turn.Attachments is { Count: > 0 }) is { } webSearchError)
+        if (turn.WebSearch && await ValidateWebSearchAsync(turn.Text, turn.DraftWiki,
+                turn.Attachments is { Count: > 0 }, ct) is { } webSearchError)
         {
             yield return new ChatStreamEvent("error", turn.ConversationId, Error: webSearchError);
             yield break;

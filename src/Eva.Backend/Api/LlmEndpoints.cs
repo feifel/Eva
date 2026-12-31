@@ -34,9 +34,10 @@ public static class LlmEndpoints
     {
         var api = app.MapGroup("/api/llm");
 
-        api.MapGet("/status", (ILlmProvider provider, GitHubCopilotOptions options,
-            GitHubAuthService auth, ICopilotRuntime runtime) =>
+        api.MapGet("/status", async (ILlmProvider provider, GitHubCopilotOptions options,
+            GitHubAuthService auth, ICopilotRuntime runtime, CancellationToken ct) =>
         {
+            var supportsWebSearch = provider is IChatWebSearchCapability capability && await capability.CheckWebSearchAsync(ct);
             return Results.Json(new LlmStatusDto(provider.Info.Id, provider.Info.DisplayName, new GitHubStatusDto(
                 options.ClientId is not null,
                 auth.CanStoreTokens,
@@ -44,7 +45,7 @@ public static class LlmEndpoints
                 auth.IsSignedIn,
                 auth.Login,
                 auth.Pending is { } p ? ToDto(p) : null,
-                auth.LastError), provider is IChatWebSearchCapability { SupportsWebSearch: true }));
+                auth.LastError), supportsWebSearch));
         });
 
         api.MapPost("/github/signin", async (GitHubAuthService auth, CancellationToken ct) =>
