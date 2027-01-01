@@ -85,6 +85,40 @@ public sealed class OpenAiCompatProviderTests
     }
 
     [Fact]
+    public async Task StreamAsync_EnableThinking_KwargFollowsOptions()
+    {
+        // The factory binds `llm:openaiCompat:enableThinking` into the options —
+        // this pins the other half: the kwarg rides the request body ONLY when the
+        // option is set (true/false sent; absent/null → no chat_template_kwargs).
+        foreach (var enableThinking in new bool?[] { true, false })
+        {
+            var handler = new FakeHandler(_ => Sse(HttpMethod.Get, SseBody));
+            var provider = new OpenAiCompatProvider(
+                Options() with { EnableThinking = enableThinking }, handler);
+
+            await foreach (var _ in provider.StreamAsync(new LlmRequest([new LlmMessage("user", "hi")])))
+            { /* drain */ }
+
+            using var body = System.Text.Json.JsonDocument.Parse(handler.Bodies.Single());
+            var kwargs = body.RootElement.GetProperty("chat_template_kwargs");
+            Assert.Equal(enableThinking, kwargs.GetProperty("enable_thinking").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task StreamAsync_EnableThinkingNull_NoKwarg()
+    {
+        var handler = new FakeHandler(_ => Sse(HttpMethod.Get, SseBody));
+        var provider = CreateProvider(handler); // Options() leaves EnableThinking null
+
+        await foreach (var _ in provider.StreamAsync(new LlmRequest([new LlmMessage("user", "hi")])))
+        { /* drain */ }
+
+        using var body = System.Text.Json.JsonDocument.Parse(handler.Bodies.Single());
+        Assert.False(body.RootElement.TryGetProperty("chat_template_kwargs", out _));
+    }
+
+    [Fact]
     public async Task StreamAsync_ImageAttachment_BecomesContentParts()
     {
         var handler = new FakeHandler(_ => Sse(HttpMethod.Get, SseBody));

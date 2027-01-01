@@ -29,6 +29,10 @@
     <PackageReference Include="Microsoft.Copilot.SDK" Version="2.0.16" />
     <!-- Approved public page fetch parses inert HTML to text, without subresource loading. -->
     <PackageReference Include="AngleSharp" Version="1.11.4" />
+    <!-- HTML → Markdown for collected mail bodies (graph collector, §6.10). MIT,
+         AngleSharp-based — its AngleSharp >= 1.11.2 constraint is satisfied by the
+         1.11.4 pin above (NuGet unifies upward; no downgrade). Targets net10.0. -->
+    <PackageReference Include="ReverseMarkdown" Version="6.5.1" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
     <PackageReference Include="Microsoft.Identity.Client" Version="4.94.0" />
     <PackageReference Include="Microsoft.Identity.Client.Broker" Version="4.94.0" />

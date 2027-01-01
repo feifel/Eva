@@ -488,6 +488,16 @@ public static class RequestLimits
 {
     public const int MaxSubjectLength = 2 * 1024;
     public const int MaxBodyLength = 64 * 1024;
+
+    /// <summary>
+    /// Marker that lands INSIDE <see cref="MaxBodyLength"/> when a body was capped —
+    /// states that Eva truncated the content. Single source shared by the collector
+    /// service (adapter-item caps) and the mail body formatter (full-body fetch): a
+    /// pre-capped body passes the other cap unchanged, so the marker is never
+    /// doubled.
+    /// </summary>
+    public const string BodyTruncationMarker = "\n…[truncated by Eva]";
+
     public const int MaxSummaryLength = 2 * 1024;
     public const int MaxPayloadLength = 64 * 1024;
     public const int MaxTaskTypeLength = 64;

@@ -39,6 +39,83 @@ public sealed class RequestGraphCollectorTests : IDisposable
         new(GraphCollectorFake.FakeM365Options(), new GraphCollectorFake.Auth(),
             GraphCollectorFake.CreateFakeGraphClient(new GraphCollectorFake.Handler()), logger);
 
+    // -- the full-body fetch ($select=body) + the failure discipline --------------------------------------
+
+    [Fact]
+    public async Task MailKind_SelectCarriesBody_ForTheFullBodyFetch()
+    {
+        // `body` rides the LIST query (Graph returns the full body inline — no
+        // per-message extra call); bodyPreview STAYS selected (the fallback).
+        var handler = new GraphCollectorFake.Handler();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(), GraphCollectorFake.CreateFakeGraphClient(handler));
+
+        await collector.CollectAsync(MailConfig);
+
+        var query = InboxQuery(handler);
+        Assert.NotNull(query);
+        const string selectMarker = "$select=";
+        var selectIndex = query!.IndexOf(selectMarker, StringComparison.Ordinal);
+        Assert.True(selectIndex >= 0, $"no $select in the query: {query}");
+        var rest = query[(selectIndex + selectMarker.Length)..];
+        var amp = rest.IndexOf('&', StringComparison.Ordinal);
+        var fields = (amp < 0 ? rest : rest[..amp]).Split(',', StringSplitOptions.None);
+        Assert.Contains("body", fields);
+        Assert.Contains("bodyPreview", fields);
+    }
+
+    [Fact]
+    public async Task MailKind_ConversionFailure_KeepsPreview_AndWarnsOncePerPoll()
+    {
+        // Two html mails, both conversions fail (the test seam forces it — the real
+        // converter does not throw on ordinary strings): BOTH keep their bodyPreview
+        // and the poll logs exactly ONE warning (counted, never per item).
+        var mailList = """
+        {"value":[
+          {"id":"msg-fail-1","subject":"First","bodyPreview":"preview one",
+           "body":{"contentType":"html","content":"<p>one</p>"},"isRead":false},
+          {"id":"msg-fail-2","subject":"Second","bodyPreview":"preview two",
+           "body":{"contentType":"html","content":"<p>two</p>"},"isRead":false}
+        ]}
+        """;
+        var spy = new LogSpy();
+        var collector = new GraphRequestCollector(
+            GraphCollectorFake.FakeM365Options(), new GraphCollectorFake.Auth(),
+            new GraphClient(new GraphCollectorFake.Auth(),
+                new CustomMailListHandler(mailList)),
+            spy,
+            mailBodyConverter: _ => throw new InvalidOperationException("converter exploded"));
+
+        var result = await collector.CollectAsync(MailConfig);
+
+        Assert.Equal(2, result.Items.Count);
+        Assert.Equal("preview one", result.Items.Single(i => i.ExternalId == "graph:inbox:msg-fail-1").Body);
+        Assert.Equal("preview two", result.Items.Single(i => i.ExternalId == "graph:inbox:msg-fail-2").Body);
+        Assert.Single(spy.Warnings, w => w.Contains("could not be converted", StringComparison.Ordinal));
+        Assert.Contains("2", spy.Warnings.Single(w => w.Contains("could not be converted", StringComparison.Ordinal)), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task MailKind_ConversionSuccess_ProducesNoWarning()
+    {
+        // The healthy path: html bodies convert, NO warning at all.
+        var mailList = """
+        {"value":[
+          {"id":"msg-ok","subject":"Ok","bodyPreview":"stub",
+           "body":{"contentType":"html","content":"<p>full <strong>body</strong></p>"},"isRead":false}
+        ]}
+        """;
+        var spy = new LogSpy();
+        var collector = new GraphRequestCollector(
+            GraphCollectorFake.FakeM365Options(), new GraphCollectorFake.Auth(),
+            new GraphClient(new GraphCollectorFake.Auth(), new CustomMailListHandler(mailList)), spy);
+
+        var result = await collector.CollectAsync(MailConfig);
+
+        Assert.Contains("full **body**", result.Items.Single().Body, StringComparison.Ordinal);
+        Assert.Empty(spy.Warnings);
+    }
+
     // -- settings.kind parsing (REQUIRED discriminator, §6.10) ----------------------------------------
 
     [Theory]
@@ -71,7 +148,16 @@ public sealed class RequestGraphCollectorTests : IDisposable
 
         var first = result.Items.Single(i => i.ExternalId == GraphCollectorFake.MailFirstExternalId);
         Assert.Equal("Quarterly review prep", first.Subject);
-        Assert.Equal("Please review the Q1 numbers before Friday.", first.Body);
+        // Full-body fetch (2027-01-01): the canned HTML body converts to Markdown —
+        // heading, link and list survive; the Outlook quoted history (header block)
+        // is stripped; no raw HTML leaks (the request view renders with HTML
+        // disabled and would escape it into literal text).
+        Assert.Contains("Quarterly review", first.Body, StringComparison.Ordinal);
+        Assert.Contains("[Q1 numbers](https://localhost/numbers)", first.Body!, StringComparison.Ordinal);
+        Assert.Contains("Revenue", first.Body!, StringComparison.Ordinal);
+        Assert.DoesNotContain("Alice Manager", first.Body!, StringComparison.Ordinal);
+        Assert.DoesNotContain("The old thread continues here.", first.Body!, StringComparison.Ordinal);
+        Assert.DoesNotContain("<", first.Body!, StringComparison.Ordinal);
         Assert.Equal("Alice Manager <alice@contoso.example>", first.SenderName);
         Assert.Equal("https://localhost/mail/msg-1001", first.SourceUrl);
         Assert.Equal(new DateTimeOffset(2026, 12, 23, 8, 15, 0, TimeSpan.Zero), first.Timestamp);
@@ -81,11 +167,14 @@ public sealed class RequestGraphCollectorTests : IDisposable
         var withAttachment = result.Items.Single(
             i => i.ExternalId == GraphCollectorFake.MailWithAttachmentExternalId);
         Assert.Equal("Invoice 4711 received", withAttachment.Subject);
+        // No `body` in the canned data → the bodyPreview fallback (today's behavior).
+        Assert.Equal("The invoice for December is attached.", withAttachment.Body);
         var attachment = Assert.Single(withAttachment.Attachments!);
         Assert.Equal(GraphCollectorFake.AttachmentName, attachment.OriginalName);
         Assert.Equal(GraphCollectorFake.AttachmentContent, attachment.Content.ToArray());
 
         var third = result.Items.Single(i => i.ExternalId == GraphCollectorFake.MailThirdExternalId);
+        Assert.Equal("Look at the photos from the offsite!", third.Body); // no body → preview fallback
         Assert.Equal("Carol Colleague <carol@contoso.example>", third.SenderName);
         Assert.Equal(new DateTimeOffset(2026, 12, 24, 7, 45, 0, TimeSpan.Zero), third.Timestamp);
 
@@ -689,6 +778,25 @@ public sealed class RequestGraphCollectorTests : IDisposable
                         Encoding.UTF8, "application/json"),
                 });
             return base.SendAsync(request, ct);
+        }
+    }
+
+    /// <summary>Serves a CUSTOM mail-list JSON (the full-body-fetch fixtures need
+    /// bodies the canned data does not carry) + empty attachment lists.</summary>
+    private sealed class CustomMailListHandler(string mailListJson) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var url = Uri.UnescapeDataString(request.RequestUri!.PathAndQuery);
+            var (status, body) = url.Contains("mailFolders/inbox/messages", StringComparison.Ordinal)
+                ? (HttpStatusCode.OK, mailListJson)
+                : url.Contains("/attachments", StringComparison.Ordinal)
+                    ? (HttpStatusCode.OK, """{"value":[]}""")
+                    : (HttpStatusCode.NotFound, """{"error":{"message":"unused route"}}""");
+            return Task.FromResult(new HttpResponseMessage(status)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            });
         }
     }
 

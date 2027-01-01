@@ -129,6 +129,32 @@ public static class GraphCollectorSettings
 /// the regular per-poll failure logging — the adapter's own backoff is the next
 /// cycle's retry (.seen.json makes it a no-op once filed).</para>
 ///
+/// <para><b>Full mail bodies (2027-01-01):</b> the mail <c>$select</c> carries
+/// <c>body</c> — Graph returns the FULL body inline in the list response (no
+/// per-message extra call). <see cref="MailBodyFormatter"/> converts it for
+/// <c>request.md</c>: html → Markdown (ReverseMarkdown, CommonMark flavor — pure
+/// Markdown only: the request view renders with HTML disabled) with an Outlook
+/// quoted-history strip + blank-line collapse + the 64 KB domain cap (marker shared
+/// with the collector service — never double-marked); text rides as-is; a conversion
+/// failure keeps the item's <c>bodyPreview</c> and is logged as ONE warning per
+/// poll; a missing/empty body keeps <c>bodyPreview</c> (today's behavior). Body
+/// availability under <see cref="M365Options.MailCounterScope"/> (the Mail.ReadBasic
+/// family) AND the response size under Mail.ReadBasic at top=100 are real-Graph
+/// verification items for the Windows boundary (§14) — the preview fallback makes
+/// a trimmed/omitted body harmless either way.
+/// <b>Documented trade-off</b> (same class as the attachment-before-dedup note
+/// above): unread mail re-delivers its body on every poll until a human reads it —
+/// bounded by <see cref="GraphCollectorSettings.MailPageSize"/> × the poll interval;
+/// the .seen.json dedup stays authoritative.</para>
+///
+/// <para><b>Page-level failure mode (documented, no behavior change this wave):</b>
+/// a page of <see cref="GraphCollectorSettings.MailPageSize"/> (100) full HTML bodies
+/// is a multi-MB response, and <see cref="GraphClient"/> enforces a 60 s body
+/// deadline — ONE pathological mail can make the WHOLE poll fail: zero mails file
+/// that poll and the same page is retried until the mail ages out of the
+/// maxAgeDays window. Per-item degradation (fall back to the preview for an
+/// oversized/missing full body) is a follow-up candidate, not implemented.</para>
+///
 /// <para><b>Secrets:</b> none in the config (§6.10/§6.9) — credentials come from
 /// <see cref="IM365Auth"/> (MSAL token cache / temporary token mode), the token
 /// never leaves <see cref="GraphClient"/>.</para>
@@ -139,17 +165,26 @@ public sealed class GraphRequestCollector : IRequestCollector
     private readonly IM365Auth _auth;
     private readonly GraphClient _graph;
     private readonly ILogger<GraphRequestCollector> _logger;
+    private readonly Func<string, string>? _mailBodyConverter;
 
+    /// <param name="mailBodyConverter">TEST seam — replaces the built-in
+    /// ReverseMarkdown HTML→Markdown conversion of mail bodies (see
+    /// <see cref="MailBodyFormatter"/>); production passes <c>null</c>.</param>
     public GraphRequestCollector(
         M365Options options,
         IM365Auth auth,
         GraphClient graph,
-        ILogger<GraphRequestCollector>? logger = null)
+        ILogger<GraphRequestCollector>? logger = null,
+        Func<string, string>? mailBodyConverter = null)
     {
         _options = options;
         _auth = auth;
         _graph = graph;
         _logger = logger ?? NullLogger<GraphRequestCollector>.Instance;
+        // TEST seam: replaces the built-in ReverseMarkdown conversion for mail
+        // bodies (deterministic preview-fallback coverage — the converter does not
+        // throw on ordinary strings). Production never sets it.
+        _mailBodyConverter = mailBodyConverter;
     }
 
     /// <summary>Must match the config.json <c>"adapter"</c> value.</summary>
@@ -218,6 +253,16 @@ public sealed class GraphRequestCollector : IRequestCollector
         // but per item: id/subject/preview/sender/time/link. Newest first; one page.
         // The date window narrows the unread set (receivedDateTime is UTC in Graph):
         // `$filter=isRead eq false and receivedDateTime ge <cutoff>`.
+        // `body` rides the LIST query ($select) — Graph returns the FULL body inline
+        // (no per-message extra call). Scope note: the call runs under
+        // M365Options.MailCounterScope (the Mail.ReadBasic family — the counters'
+        // proven scope); whether Graph returns the full body under that scope — and
+        // the RESPONSE SIZE under Mail.ReadBasic at top=100 (a page of full HTML
+        // bodies is multi-MB; one pathological mail can fail the WHOLE poll — see
+        // the class doc's "Page-level failure mode") — are real-Graph verification
+        // items for the Windows boundary (§14). If the service trims or omits the
+        // body, the preview fallback keeps today's behavior (a missing body never
+        // fails a mail).
         var filter = "isRead eq false";
         string? cutoffText = null;
         if (maxAgeDays > 0)
@@ -239,12 +284,13 @@ public sealed class GraphRequestCollector : IRequestCollector
 
         var query = "v1.0/me/mailFolders/inbox/messages" +
             "?$filter=" + filter +
-            "&$select=id,subject,bodyPreview,from,receivedDateTime,webLink,internetMessageId" +
+            "&$select=id,subject,body,bodyPreview,from,receivedDateTime,webLink,internetMessageId" +
             "&$orderby=receivedDateTime desc" +
             "&$top=" + GraphCollectorSettings.MailPageSize.ToString(CultureInfo.InvariantCulture);
         var root = await _graph.GetAsync(query, [M365Options.MailCounterScope], ct);
 
         var items = new List<CollectedRequest>();
+        var bodyConversionFailures = 0;
         foreach (var message in (root["value"] as JsonArray ?? []).OfType<JsonObject>())
         {
             ct.ThrowIfCancellationRequested();
@@ -261,6 +307,19 @@ public sealed class GraphRequestCollector : IRequestCollector
             if (string.IsNullOrWhiteSpace(subject))
                 continue; // the service would skip a subject-less item anyway
 
+            // Full-body fetch (2027-01-01): the converted text (html → Markdown via
+            // ReverseMarkdown + quoted-history strip + cap) goes into the request;
+            // a conversion failure or a missing body falls back to this item's
+            // bodyPreview. Failures are COUNTED here and logged once after the
+            // loop — never per item (poll-cadence discipline, 10E-b).
+            var bodyFormat = MailBodyFormatter.Format(
+                NodeString(message["body"]?["contentType"]),
+                NodeString(message["body"]?["content"]),
+                NodeString(message["bodyPreview"]),
+                _mailBodyConverter);
+            if (bodyFormat.ConversionFailed)
+                bodyConversionFailures++;
+
             // Review 10E-MINOR-2 (documented trade-off): the attachment LIST call
             // runs per unread message BEFORE the collector's .seen.json dedup — the
             // service only learns the known externalIds AFTER this adapter returned,
@@ -272,17 +331,25 @@ public sealed class GraphRequestCollector : IRequestCollector
             // a wrong-hint failure mode (a false "seen" hint silently loses an
             // attachment) that is WORSE than the bounded re-download. The service's
             // dedup stays authoritative — a hint would be an optimization only.
+            // The FULL BODY re-delivers the same way until the mail is read — same
+            // class, same bounds (class doc).
             var attachments = await CollectMailAttachmentsAsync(id, ct);
             items.Add(new CollectedRequest(
                 ExternalId: $"graph:inbox:{id}",
                 Subject: subject,
-                Body: NodeString(message["bodyPreview"]),
+                Body: bodyFormat.Body,
                 SenderName: FormatMailSender(message["from"]?["emailAddress"]),
                 SourceUrl: NodeString(message["webLink"]),
                 Timestamp: ParseGraphDate(NodeString(message["receivedDateTime"])),
                 SourceKind: "graph:mail",
                 Attachments: attachments));
         }
+
+        if (bodyConversionFailures > 0)
+            _logger.LogWarning(
+                "graph collector: {Failed} inbox mail body/bodies could not be converted to Markdown " +
+                "— {Failed} mail(s) carry their bodyPreview instead (ONE warning per poll, never per item)",
+                bodyConversionFailures, bodyConversionFailures);
 
         _logger.LogDebug("graph collector: {Count} unread inbox mail(s) collected", items.Count);
         return new CollectedRequests { Items = items };
@@ -610,6 +677,7 @@ public static class GraphCollectorFake
           {"id":"msg-1001",
            "subject":"Quarterly review prep",
            "bodyPreview":"Please review the Q1 numbers before Friday.",
+           "body":{"contentType":"html","content":"<h2>Quarterly review</h2><p>Please review the <a href=\"https://localhost/numbers\">Q1 numbers</a> before Friday.</p><ul><li>Revenue</li><li>Costs</li></ul><div><div>From: Alice Manager<br>Sent: Friday, December 19, 2026 8:00 AM<br>To: Bob Colleague<br>Subject: Q1 prep<br><br>The old thread continues here.</div></div>"},
            "from":{"emailAddress":{"name":"Alice Manager","address":"alice@contoso.example"}},
            "receivedDateTime":"2026-12-23T08:15:00Z",
            "webLink":"https://localhost/mail/msg-1001",

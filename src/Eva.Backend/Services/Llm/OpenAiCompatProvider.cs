@@ -135,6 +135,13 @@ public sealed class OpenAiCompatProvider : ILlmProvider
 
     public LlmProviderInfo Info { get; }
 
+    /// <summary>
+    /// Test seam (InternalsVisibleTo Eva.Tests): the effective options the provider
+    /// sends — lets factory-level tests assert the config → options flow (e.g.
+    /// `llm:openaiCompat:enableThinking` / `topP` / `topK`) without a live endpoint.
+    /// </summary>
+    internal OpenAiCompatOptions Options => _options;
+
     private static bool IsLoopback(string baseUrl) =>
         Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) &&
         (uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||

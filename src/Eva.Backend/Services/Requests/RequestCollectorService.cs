@@ -506,9 +506,11 @@ public sealed class RequestCollectorService
     /// Truncation marker for an oversized adapter body — lands INSIDE
     /// <see cref="RequestLimits.MaxBodyLength"/> and states that Eva capped the
     /// content (a Teams chat body carries the FULL message text; an uncapped body
-    /// would fail the pipeline's body limit on every poll — forever).
+    /// would fail the pipeline's body limit on every poll — forever). Canonical
+    /// value: <see cref="RequestLimits.BodyTruncationMarker"/> — shared with the
+    /// mail body formatter, so a pre-capped body is never marked twice.
     /// </summary>
-    private const string BodyTruncationMarker = "\n…[truncated by Eva]";
+    private const string BodyTruncationMarker = RequestLimits.BodyTruncationMarker;
 
     /// <summary>
     /// Caps a subject at <see cref="RequestLimits.MaxSubjectLength"/> — the ellipsis

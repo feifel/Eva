@@ -61,6 +61,63 @@ public sealed class LlmProviderFactoryTests : IDisposable
         Assert.True(provider.Info.IsLocal);
     }
 
+    // -- sampling/knob binding (llm:openaiCompat:topP|topK|enableThinking) ------------------------------
+    // The factory must read them into OpenAiCompatOptions — absent/unparseable stays
+    // null (= the provider never sends the field / the chat_template_kwargs kwarg).
+
+    private static OpenAiCompatProvider CreateOpenAiCompat(params (string Key, string Value)[] extra)
+    {
+        var values = new List<(string Key, string Value)>
+        {
+            ("llm:provider", "openai-compat"),
+            ("llm:openaiCompat:baseUrl", "http://127.0.0.1:8080/v1"),
+        };
+        values.AddRange(extra);
+        return Assert.IsType<OpenAiCompatProvider>(LlmProviderFactory.Create(Config(values.ToArray())));
+    }
+
+    [Theory]
+    [InlineData(null, null)]        // key absent → the kwarg is never sent
+    [InlineData("", null)]          // blank → never sent
+    [InlineData("garbage", null)]   // unparseable → never sent
+    [InlineData("true", true)]
+    [InlineData("TRUE", true)]      // case-insensitive (bool.TryParse)
+    [InlineData("false", false)]    // explicit false IS sent (disables thinking)
+    public void OpenAiCompat_EnableThinking_BindsFromConfig(string? raw, bool? expected)
+    {
+        var extra = raw is null ? [] : new[] { ("llm:openaiCompat:enableThinking", raw) };
+        var options = CreateOpenAiCompat(extra).Options;
+        Assert.Equal(expected, options.EnableThinking);
+    }
+
+    [Theory]
+    [InlineData(null, null)]       // absent
+    [InlineData("0.95", 0.95)]
+    [InlineData("1", 1.0)]         // upper bound inclusive
+    [InlineData("0", null)]        // out of range (must be > 0)
+    [InlineData("1.5", null)]      // out of range (must be <= 1)
+    [InlineData("-0.5", null)]
+    [InlineData("garbage", null)]  // unparseable → never sent
+    public void OpenAiCompat_TopP_BindsFromConfig(string? raw, double? expected)
+    {
+        var extra = raw is null ? [] : new[] { ("llm:openaiCompat:topP", raw) };
+        var options = CreateOpenAiCompat(extra).Options;
+        Assert.Equal(expected, options.TopP);
+    }
+
+    [Theory]
+    [InlineData(null, null)]    // absent
+    [InlineData("64", 64)]
+    [InlineData("0", null)]     // out of range (must be > 0)
+    [InlineData("-1", null)]
+    [InlineData("garbage", null)]
+    public void OpenAiCompat_TopK_BindsFromConfig(string? raw, int? expected)
+    {
+        var extra = raw is null ? [] : new[] { ("llm:openaiCompat:topK", raw) };
+        var options = CreateOpenAiCompat(extra).Options;
+        Assert.Equal(expected, options.TopK);
+    }
+
     [Fact]
     public void ApiKey_ResolvesFromEnvVarNamedInConfig()
     {

@@ -14,6 +14,9 @@ namespace Eva.Backend.Services.Llm;
 /// `llm:openaiCompat:apiKeyEnv` (env var NAME, default `EVA_LLM_API_KEY`), then the
 /// platform credential store (<see cref="SecretNames.OpenAiCompatApiKey"/>), then the
 /// literal `llm:openaiCompat:apiKey` (user config only — never the repo's appsettings).
+/// Optional sampling/knob keys (<c>llm:openaiCompat:temperature|maxTokens|topP|topK|
+/// enableThinking</c>) flow into <see cref="OpenAiCompatOptions"/> — absent or
+/// unparseable values are simply never sent (the provider omits the field/kwarg).
 /// </summary>
 public static class LlmProviderFactory
 {
@@ -51,12 +54,26 @@ public static class LlmProviderFactory
                 return new MockLlmProvider();
             }
 
+            // Sampling + thinking knobs — ALL optional: absent/unparseable (or, for
+            // topP/topK, out of range) → null → the provider never sends the field /
+            // the chat_template_kwargs.enable_thinking kwarg. The topP/topK ranges
+            // mirror LocalModelLlmOptions.Bind (the same provider sits underneath it).
+            var topP = ParseDouble(configuration["llm:openaiCompat:topP"]);
+            if (topP is null or <= 0 or > 1)
+                topP = null;
+            var topK = ParseInt(configuration["llm:openaiCompat:topK"]);
+            if (topK is null or <= 0)
+                topK = null;
+
             var options = new OpenAiCompatOptions(
                 BaseUrl: baseUrl,
                 ApiKey: ResolveApiKey(configuration, secrets),
                 Model: configuration["llm:openaiCompat:model"] ?? "default",
                 Temperature: ParseDouble(configuration["llm:openaiCompat:temperature"]),
-                MaxTokens: ParseInt(configuration["llm:openaiCompat:maxTokens"]));
+                MaxTokens: ParseInt(configuration["llm:openaiCompat:maxTokens"]),
+                TopP: topP,
+                TopK: topK,
+                EnableThinking: ParseNullableBool(configuration["llm:openaiCompat:enableThinking"]));
 
             log.LogInformation("LLM provider: openai-compat → {BaseUrl} (model: {Model}, key: {KeySource})",
                 options.BaseUrl, options.Model,
@@ -146,4 +163,9 @@ public static class LlmProviderFactory
 
     private static int? ParseInt(string? value) =>
         int.TryParse(value, out var i) ? i : null;
+
+    /// <summary>Strict <c>true</c>/<c>false</c> (case-insensitive); anything else —
+    /// absent, blank, garbage — stays <c>null</c> (= the setting is never sent).</summary>
+    private static bool? ParseNullableBool(string? value) =>
+        bool.TryParse(value, out var b) ? b : null;
 }
