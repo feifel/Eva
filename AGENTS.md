@@ -800,6 +800,41 @@ yourself.
   pre-existing WorklogPanel teardown CTS guard — fixed here), ui-review
   **SHIP 8.5/10** (source-ref ellipsis verified in shots; the "edge artifact"
   NIT investigated = the active-tab underline + card accent border, by design).
+- **Mails pipeline on the Windows work machine + test-suite speed (2026-12-31/2027-01-01).**
+  **Mails collection:** configurable received-date window (`settings.maxAgeDays`, default 21
+  — `d3b169e`); FULL mail bodies fetched and stored as Markdown via ReverseMarkdown
+  (2.5 KB vs old ~500 B stubs) + `openaiCompat` thinking/sampling config binding
+  (`749793a`); proposer moved OFF Copilot to the local Qwen 4 35B (`openai-compat`
+  `http://192.168.50.69:8080/v1`, `enableThinking:false` — user config, backup kept);
+  `config-notes.md` documents the comment-free `config.json`. Wipe of 140 stale Mails
+  requests + fresh filing: 37 mails from the last 3 weeks, proposer on local Qwen first
+  try (~6–10 s each, 0 quarantined). `config.json` stays comment-free by user decision.
+  **Counter semantics (user report: "0 while 94 await review"):** tiles now count PENDING
+  requests — top-level `*.ptr` sum across `01-Requests`+`02-AiActionProposals`+
+  `03-ApprovedActions`, quarantine excluded (`c592fdc`, review SHIP-WITH-POLISH).
+  **Test-suite speed (the session's dominant cost hunt):** root cause = ~180 ms Defender
+  spawn floor × 3 git spawns per committed write. Fixes: worklog fixture write batching
+  (`adcf6d2`, wall −23%); **LibGit2Sharp in-process vault client** (`ae3dc62` — 829→129
+  ms/write, 6.4×, 7 interop tests pin CLI↔libgit2 both directions, caught a
+  trailing-separator production bug; GPL-2.0-with-linking-exception verified by review,
+  §16 row); suite temp root redirected into gitignored `artifacts/test-tmp` via
+  `tests/run-suite.ps1` (TEMP/TMP env — zero test-code changes; `64b61b3`) + user-added
+  Defender exclusion on `artifacts/` (production vault `Eva-Data` deliberately NOT
+  excluded). Cumulative wall **13:28 → 10:22 → 6:16 → 4:43 (~3×)**; RAM disk rejected
+  (Defender scans at the file-system layer regardless). Defender's remaining CPU is
+  process-launch + read scanning outside `artifacts/` — irreducible.
+  **Execution-time body fallback (`0d00281`, user request):** empty body-like action
+  fields (schema type `textarea`/`markdown` — a SCHEMA marker, never name-driven) resolve
+  the sibling `request.md`'s `## Body` at execution time (the executor's handler bridge —
+  shared by the 03-scanner and direct execution); filled values never overwritten,
+  persisted `action-NN.md` never rewritten, every injection audited as
+  `action.body_resolved` in the same transition commit. Injected values always survive
+  handler validation (schema `maxLength`, per-handler caps incl. a remote-aware JIRA
+  32,000 cap — review M1; duplicate-key payloads skipped — review m1). Two-part review:
+  part 2 SHIP, part 1 FIX-THEN-SHIP (both fixed). xUnit **2131/0/26 @ 4:35**. UI prefill
+  round (authoring-time suggestion, same source/caps, `action.body_resolved` provenance)
+  delegated to ui-engineer; queued follow-up: the collector due-gate flaw (an unavailable
+  scan consumes the full poll slot — a token pasted 1 s after a scan waits 60 min).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

@@ -184,6 +184,10 @@ public sealed class WebStringsParityTests
             "request.jiraViewSprintWithoutEpic", "request.jiraViewUnresolvedBlocker",
             "request.gitlabViewOldMrs", "request.gitlabViewOldBranches",
             "request.metadataEmpty", "request.proposalEmpty",
+            // Body prefill round (§6.8/§6.10 UI half): the authoring-time
+            // prefill hint + the execution-time body_resolved provenance cue.
+            "request.prefilledFromBody", "request.bodyResolved",
+            "request.bodyResolvedTruncated",
         })
         {
             Assert.True(en.ContainsKey(key), $"Strings-en.json is missing '{key}'");

@@ -2276,6 +2276,33 @@ div.request-body.markdown-body {
     color: #f0b8be;
 }
 
+/* Execution-time body provenance (§6.8/§6.10): the card-level cue that the
+   executor injected the request's ## Body into an empty body-like field — a
+   neutral info line (NOT a success/failure tone): muted like the timestamps,
+   the field detail rides a small inset chip (accent-soft on code-bg ≈ 5.9:1). */
+.request-action-body-resolved {
+    align-items: baseline;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.15rem 0.4rem;
+    font-size: 0.7rem;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.request-action-body-resolved-label {
+    color: var(--eva-muted);
+}
+
+.request-action-body-resolved-detail {
+    background: var(--eva-code-bg);
+    border: 1px solid var(--eva-border);
+    border-radius: 4px;
+    color: var(--eva-accent-soft);
+    font-size: 0.68rem;
+    padding: 0 0.3rem;
+}
+
 /* Log trail (log.jsonl) --------------------------------------------------------- */
 
 .request-log-event {
@@ -2806,6 +2833,18 @@ div.request-body.markdown-body {
     text-transform: none;
     letter-spacing: normal;
     margin-left: 0.35rem;
+}
+
+/* Authoring-time body prefill provenance (§6.8/§6.10 UI half): the subtle line
+   under a field whose draft came from the request's ## Body — muted italic like
+   the schema hint, block-level so it never crowds the control. Retires when the
+   user edits the field (the caller drops the key from the prefill set). */
+.request-field-prefill-hint {
+    color: var(--eva-muted);
+    display: block;
+    font-size: 0.68rem;
+    font-style: italic;
+    margin-top: 0.15rem;
 }
 
 .request-field-error {

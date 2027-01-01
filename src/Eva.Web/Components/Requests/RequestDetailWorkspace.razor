@@ -374,6 +374,11 @@ else
     private string _addRawPayload = "";
     private readonly Dictionary<string, string> _addFieldDrafts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, bool> _addFieldMarkdown = new(StringComparer.Ordinal);
+
+    /// <summary>Field keys whose add-form draft was PREFILLED from the request body
+    /// (§6.8/§6.10 UI half) — provenance view state for the editor's hint; a key
+    /// leaves the set when the user edits that field.</summary>
+    private readonly HashSet<string> _addFieldPrefilled = new(StringComparer.Ordinal);
     private bool _addBusy;
     private string? _addError;
 
@@ -394,17 +399,43 @@ else
 
     /// <summary>(Re)builds the add form's field drafts from the CURRENT skill's
     /// schema defaults — shared by the first form open and the skill dropdown, so
-    /// both render the schema defaults instead of empty fields.</summary>
+    /// both render the schema defaults instead of empty fields. An EMPTY body-like
+    /// field (schema type <c>textarea</c>/<c>markdown</c>) is additionally prefilled
+    /// with the request's <c>## Body</c> as an editable suggestion (§6.8/§6.10 UI
+    /// half — the same source/caps as the executor fallback, <see
+    /// cref="ActionCardSync.BodyPrefill"/>); the raw-payload mode (skill without a
+    /// schema) gets no prefill, consistent with the backend. Schema defaults WIN
+    /// over the prefill (an explicit default is author intent).</summary>
     private void PrefillAddFieldDrafts()
     {
         _addFieldDrafts.Clear();
         _addFieldMarkdown.Clear();
+        _addFieldPrefilled.Clear();
         var schema = _addSchema;
         if (schema is { Count: > 0 })
         {
+            var body = Tab.Detail?.Body;
             foreach (var field in schema)
-                _addFieldDrafts[field.Key] = field.Default ?? "";
+            {
+                var draft = field.Default ?? "";
+                if (string.IsNullOrWhiteSpace(draft) &&
+                    ActionCardSync.BodyPrefill(field, body) is { } suggestion)
+                {
+                    draft = suggestion;
+                    _addFieldPrefilled.Add(field.Key);
+                }
+                _addFieldDrafts[field.Key] = draft;
+            }
         }
+    }
+
+    /// <summary>The editor fired a field change — the user's value supersedes any
+    /// prefill provenance on that field (the suggestion stays a suggestion).</summary>
+    private void OnAddFieldEdited(string key)
+    {
+        _addFieldPrefilled.Remove(key);
+        _addError = null;
+        StateHasChanged();
     }
 
     private void OnAddSkillChanged(ChangeEventArgs e)
@@ -461,6 +492,7 @@ else
                 _addRawPayload = "";
                 _addFieldDrafts.Clear();
                 _addFieldMarkdown.Clear();
+                _addFieldPrefilled.Clear();
                 await MutatedAsync();
             }
         }
@@ -694,7 +726,8 @@ else
                     {
                         <SkillFieldEditor Fields="_addSchema" Values="_addFieldDrafts"
                                           MarkdownState="_addFieldMarkdown" Disabled="_addBusy"
-                                          OnChanged="() => { _addError = null; StateHasChanged(); }" />
+                                          PrefilledFromBody="_addFieldPrefilled"
+                                          OnChanged="OnAddFieldEdited" />
                     }
                     else
                     {

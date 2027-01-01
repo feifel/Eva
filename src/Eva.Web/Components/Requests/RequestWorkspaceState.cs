@@ -102,6 +102,30 @@ public sealed class ActionCardState
     /// false/absent = raw textarea).</summary>
     public Dictionary<string, bool> MarkdownRendered { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>Field keys whose current draft was PREFILLED from the request body
+    /// (§6.8/§6.10 UI half of the execution-time body fallback) — view state only,
+    /// NEVER submitted. Rebuilt on every untouched-card re-sync (the same gate as
+    /// <see cref="Fields"/>); a key leaves the set when the user edits that field
+    /// (the user's value supersedes the prefill provenance). While the card is
+    /// DIRTY the user's clear is final BY ITSELF — but a Save makes the card clean
+    /// again and the re-sync WOULD re-apply the prefill unless
+    /// <see cref="ClearedFromBody"/> remembers the clear (review M1); the executor
+    /// fallback stays the safety net for the empty field either way.</summary>
+    public HashSet<string> PrefilledFromBody { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>Field keys the user explicitly CLEARED (review M1) — the body
+    /// prefill must NOT re-apply for them across re-syncs. A clear rides through
+    /// the Save → dirty-false → re-Sync chain (the save ships the empty value,
+    /// the server echoes it back — the untouched-card rebuild would otherwise
+    /// resurrect the prefill and the next untouched Save would re-ship what the
+    /// user deleted). The set SURVIVES ordinary re-syncs (that is its whole
+    /// purpose — <see cref="ActionCardSync"/> never clears it wholesale); a key
+    /// leaves it when the server itself carries a non-blank value for the field
+    /// (someone/something filled it — the clear no longer applies), when the user
+    /// refills the field with a non-empty value, or when the skill changes
+    /// (context reset — old-schema keys must not suppress the new schema).</summary>
+    public HashSet<string> ClearedFromBody { get; } = new(StringComparer.Ordinal);
+
     // -- mutation feedback -----------------------------------------------------------------
     /// <summary>Inline card error (400 validation / 409 conflict text from the server).</summary>
     public string? Error { get; set; }
@@ -236,7 +260,11 @@ public static class ActionPayloadFields
 /// </summary>
 public static class ActionCardSync
 {
-    /// <summary>Fetches (or re-syncs) the draft state of one action into the tab.</summary>
+    /// <summary>Fetches (or re-syncs) the draft state of one action into the tab.
+    /// EMPTY body-like fields (schema type <c>textarea</c>/<c>markdown</c>) are
+    /// prefilled with the request's <c>## Body</c> as an editable suggestion
+    /// (§6.8/§6.10 UI half — see <see cref="BodyPrefill"/>); the prefill provenance
+    /// rides <see cref="ActionCardState.PrefilledFromBody"/>.</summary>
     public static ActionCardState Sync(
         RequestDetailTab tab,
         RequestActionDto action,
@@ -276,21 +304,121 @@ public static class ActionCardSync
         card.RawPayloadText = action.Payload ?? "";
 
         card.Fields.Clear();
+        card.PrefilledFromBody.Clear(); // provenance view state — rebuilt with the drafts
+        // NOTE: ClearedFromBody deliberately SURVIVES the rebuild (review M1) — it
+        // is the memory that keeps a user clear from being resurrected across the
+        // Save → dirty-false → re-Sync chain; only a server-side fill retires a
+        // key (the loop below), and a skill change resets the whole set
+        // (RebuildFieldsForSkillChange).
         if (moved)
             card.MarkdownRendered.Clear(); // preview toggle: view state, same gate as above
         if (hasSchema)
         {
             var parsed = ActionPayloadFields.Parse(action.Payload);
+            var body = tab.Detail?.Body;
             foreach (var field in schema!)
             {
-                var value = parsed.TryGetValue(field.Key, out var existing)
-                    ? existing
-                    : field.Default ?? "";
+                var hasServerValue = parsed.TryGetValue(field.Key, out var serverValue);
+                var value = hasServerValue ? serverValue ?? "" : field.Default ?? "";
+                // Review M1: an explicit user clear must survive the Save cycle —
+                // the clear retires when the server ITSELF carries a non-blank
+                // value for the key (someone/something filled it — the clear no
+                // longer applies). A whitespace server value is still "empty" and
+                // keeps the clear in force.
+                if (hasServerValue && !string.IsNullOrWhiteSpace(serverValue))
+                    card.ClearedFromBody.Remove(field.Key);
+                // Authoring-time body prefill (§6.8/§6.10 UI half): an EMPTY
+                // body-like field suggests the request's ## Body — the SAME source
+                // the executor fallback reads, capped at the schema maxLength.
+                // Suggestion only: the draft stays editable/clearable, a user
+                // edit (Dirty) is never re-prefilled (the early return above),
+                // and a remembered user CLEAR suppresses the prefill for as long
+                // as the key is in the set.
+                if (string.IsNullOrWhiteSpace(value) &&
+                    !card.ClearedFromBody.Contains(field.Key) &&
+                    BodyPrefill(field, body) is { } suggestion)
+                {
+                    value = suggestion;
+                    card.PrefilledFromBody.Add(field.Key);
+                }
                 card.Fields[field.Key] = value;
             }
         }
 
         return card;
+    }
+
+    /// <summary>Rebuilds the typed-field drafts of one card for a SKILL CHANGE —
+    /// the single source of the skill-switch discipline, shared by the card's
+    /// dropdown handler so it stays unit-testable (review N1/N3). CONTEXT RESET:
+    /// both provenance sets are cleared first — the old schema's prefill provenance
+    /// AND the old schema's user clears must not constrain the new schema — then,
+    /// for every field of the NEW schema: a non-blank same-key draft CARRIES OVER
+    /// untouched; an empty/WHITESPACE-only draft re-resolves from the parsed
+    /// server payload → schema default → the request-body prefill for EMPTY
+    /// body-like fields (the SAME rule as <see cref="Sync"/> — one consistent
+    /// whitespace test, review N1). A schema-less skill keeps the raw-payload
+    /// compatibility mode (RawPayload = true, fields untouched).</summary>
+    public static void RebuildFieldsForSkillChange(
+        ActionCardState card,
+        string? serverPayload,
+        IReadOnlyList<SkillFieldDefinitionDto>? schema,
+        string? body)
+    {
+        card.PrefilledFromBody.Clear(); // the old provenance belongs to the old schema
+        card.ClearedFromBody.Clear();   // …and so do the old schema's clears (context reset)
+        if (schema is { Count: > 0 })
+        {
+            card.RawPayload = false;
+            var parsed = ActionPayloadFields.Parse(serverPayload);
+            foreach (var field in schema)
+            {
+                card.Fields.TryGetValue(field.Key, out var existing);
+                if (!string.IsNullOrWhiteSpace(existing))
+                    continue; // same-key draft carries over (whitespace counts as empty — N1)
+                var value = parsed.TryGetValue(field.Key, out var fromPayload)
+                    ? fromPayload
+                    : field.Default ?? "";
+                if (string.IsNullOrWhiteSpace(value) &&
+                    BodyPrefill(field, body) is { } suggestion)
+                {
+                    value = suggestion;
+                    card.PrefilledFromBody.Add(field.Key);
+                }
+                card.Fields[field.Key] = value;
+            }
+        }
+        else
+        {
+            card.RawPayload = true;
+        }
+    }
+
+    /// <summary>True for the BODY-LIKE schema types — the free-text MULTI-LINE
+    /// types <c>textarea</c>/<c>markdown</c>. The SAME rule as the executor's
+    /// <c>RequestActionBodyFallback.IsBodyLike</c> (§6.8/§6.10): a schema marker,
+    /// NEVER a naming convention (<c>teams.draft</c>/<c>text.copy</c> use the field
+    /// name <c>text</c>, <c>worklog.report</c> uses <c>entries</c> — the single-line
+    /// <c>text</c> type is excluded), and a skill WITHOUT a field schema has no
+    /// marker and gets no prefill.</summary>
+    public static bool IsBodyLike(SkillFieldDefinitionDto field) =>
+        field.Type is "textarea" or "markdown";
+
+    /// <summary>The authoring-time prefill value of a body-like field from the
+    /// request's <c>## Body</c> (the same source the executor fallback reads —
+    /// <see cref="RequestDetailDto.Body"/>), truncated at the schema
+    /// <c>maxLength</c> when present. Null when the field is not body-like or the
+    /// body is empty/whitespace — no marker is appended (the prefill is a DRAFT the
+    /// user edits; the per-handler caps stay execution-time handler concerns,
+    /// recorded lead decision). The caller only calls this for an empty draft.</summary>
+    public static string? BodyPrefill(SkillFieldDefinitionDto field, string? body)
+    {
+        if (!IsBodyLike(field) || string.IsNullOrWhiteSpace(body))
+            return null;
+
+        return field.MaxLength is { } maxLength && maxLength > 0 && body.Length > maxLength
+            ? body[..maxLength]
+            : body;
     }
 
     /// <summary>The server-state signature of an action.</summary>
@@ -496,4 +624,42 @@ public static class RequestViewFormat
         < 1024 * 1024 => FormattableString.Invariant($"{bytes / 1024.0:0.#} KB"),
         _ => FormattableString.Invariant($"{bytes / (1024.0 * 1024.0):0.#} MB"),
     };
+
+    /// <summary>Human display of one <c>action.body_resolved</c> log detail
+    /// (<c>field=&lt;key&gt; bytes=&lt;n&gt;[ truncated]</c> — the executor's audit
+    /// shape): field key · byte count · truncation flag; an unexpected shape rides
+    /// its raw detail verbatim (never hide the audit trail). The truncation flag
+    /// matches <c>" truncated"</c> WITH the leading space the executor emits — and
+    /// as the FINAL token (review N2): a bare <c>Contains("truncated")</c>
+    /// false-positived on a field key containing the word ("untruncated"), and the
+    /// executor always appends the flag last (one event per injected field), so
+    /// <see cref="string.EndsWith(string, StringComparison)"/> is the exact shape.
+    /// Lives here (not in the card component) so the parsing stays unit-testable.</summary>
+    public static string DescribeBodyResolution(RequestLogEventDto entry)
+    {
+        var detail = entry.Detail ?? "";
+        var field = DetailToken(detail, "field=");
+        var bytes = DetailToken(detail, "bytes=");
+        if (field is null && bytes is null)
+            return detail;
+
+        var truncated = detail.EndsWith(" truncated", StringComparison.Ordinal);
+        return string.Join(" · ", new[]
+        {
+            field,
+            bytes is null ? null : $"{bytes} B",
+            truncated ? Strings.Get("request.bodyResolvedTruncated") : null,
+        }.Where(part => !string.IsNullOrEmpty(part)));
+    }
+
+    private static string? DetailToken(string detail, string prefix)
+    {
+        var index = detail.IndexOf(prefix, StringComparison.Ordinal);
+        if (index < 0)
+            return null;
+        var rest = detail[(index + prefix.Length)..];
+        var space = rest.IndexOf(' ');
+        var token = (space < 0 ? rest : rest[..space]).Trim();
+        return token.Length == 0 ? null : token;
+    }
 }

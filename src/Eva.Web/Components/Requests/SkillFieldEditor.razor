@@ -76,6 +76,13 @@
                        disabled="@Disabled"
                        @oninput='e => Raise(field, e.Value?.ToString() ?? "")' />
             }
+            @if (PrefilledFromBody?.Contains(field.Key) == true)
+            {
+                @* Authoring-time body prefill (§6.8/§6.10 UI half) — the value came
+                   from the request's ## Body; the hint rides until the user edits the
+                   field (the caller drops the key from the set). *@
+                <em class="request-field-prefill-hint">↩ @Strings.Get("request.prefilledFromBody")</em>
+            }
         </label>
     }
 </div>
@@ -98,14 +105,23 @@
     [Parameter]
     public bool Disabled { get; set; }
 
-    /// <summary>Fires after every value change — the caller marks its drafts dirty.</summary>
+    /// <summary>Field keys whose current draft was PREFILLED from the request body
+    /// (§6.8/§6.10 UI half) — a subtle provenance hint renders under those fields
+    /// until the caller drops the key (user edit). Null/empty → no hint. The caller
+    /// controls the set, so only the fields it prefilled are ever hinted.</summary>
     [Parameter]
-    public EventCallback OnChanged { get; set; }
+    public IReadOnlyCollection<string>? PrefilledFromBody { get; set; }
+
+    /// <summary>Fires after every value change, carrying the changed field's KEY —
+    /// the caller marks its drafts dirty and retires that field's prefill
+    /// provenance (the user's value supersedes the suggestion).</summary>
+    [Parameter]
+    public EventCallback<string> OnChanged { get; set; }
 
     private Task Raise(SkillFieldDefinitionDto field, string value)
     {
         Values[field.Key] = value;
-        return OnChanged.HasDelegate ? OnChanged.InvokeAsync() : Task.CompletedTask;
+        return OnChanged.HasDelegate ? OnChanged.InvokeAsync(field.Key) : Task.CompletedTask;
     }
 
     private void ToggleMarkdown(string key, bool rendered)

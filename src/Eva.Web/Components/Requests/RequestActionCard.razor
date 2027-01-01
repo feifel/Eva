@@ -68,6 +68,7 @@
             @* -- typed fields (machine-readable schema) ------------------------ *@
             <SkillFieldEditor Fields="CurrentSchema" Values="Card.Fields"
                               MarkdownState="Card.MarkdownRendered" Disabled="Card.Busy"
+                              PrefilledFromBody="Card.PrefilledFromBody"
                               OnChanged="OnFieldChanged" />
         }
         else
@@ -131,6 +132,21 @@
                 @Strings.Get("request.executedAt"): @RequestViewFormat.FormatInstant(Action.ExecutedAt)
             </div>
         }
+    }
+
+    @* -- execution-time body provenance (§6.8/§6.10): the log carries an
+       action.body_resolved line when the executor injected the request's ## Body
+       into an EMPTY body-like field at execution time — the card surfaces WHERE the
+       executed body came from (the Logs tab carries the raw events). *@
+    @if (BodyResolvedEvents.Count > 0)
+    {
+        <div class="request-action-body-resolved">
+            <span class="request-action-body-resolved-label">↩ @Strings.Get("request.bodyResolved")</span>
+            @foreach (var entry in BodyResolvedEvents)
+            {
+                <span class="request-action-body-resolved-detail">@RequestViewFormat.DescribeBodyResolution(entry)</span>
+            }
+        </div>
     }
 
     @if (!string.IsNullOrWhiteSpace(Action.Result))
@@ -286,29 +302,17 @@
         Card.Skill = skill;
         Card.Error = null;
 
-        // The new skill's schema drives the fields — empty/absent drafts pre-fill
-        // from the parsed payload (same-key values carry over) + the schema
-        // defaults; a card whose skill has no schema keeps the raw payload text.
+        // The new skill's schema drives the fields — the rebuild is a CONTEXT
+        // RESET (ActionCardSync.RebuildFieldsForSkillChange): both provenance
+        // sets are cleared (the old schema's provenance AND the old schema's
+        // user clears must not constrain the new schema), same-key drafts carry
+        // over, and empty/WHITESPACE-only fields re-resolve from the parsed
+        // payload + schema defaults + the request-body prefill for EMPTY
+        // body-like fields (§6.8/§6.10 UI half — the same rule as
+        // ActionCardSync.Sync, review N1); a skill without a schema keeps the
+        // raw payload text.
         var schema = Skills.FirstOrDefault(s => s.Name == skill)?.Fields;
-        if (schema is { Count: > 0 })
-        {
-            Card.RawPayload = false;
-            var parsed = ActionPayloadFields.Parse(Action.Payload);
-            foreach (var field in schema)
-            {
-                Card.Fields.TryGetValue(field.Key, out var existing);
-                if (string.IsNullOrEmpty(existing))
-                {
-                    Card.Fields[field.Key] = parsed.TryGetValue(field.Key, out var fromPayload)
-                        ? fromPayload
-                        : field.Default ?? "";
-                }
-            }
-        }
-        else
-        {
-            Card.RawPayload = true;
-        }
+        ActionCardSync.RebuildFieldsForSkillChange(Card, Action.Payload, schema, Tab.Detail?.Body);
 
         Card.Dirty = true;
         StateHasChanged();
@@ -436,10 +440,33 @@
             await OnMutated.InvokeAsync();
     }
 
-    private void OnFieldChanged()
+    private void OnFieldChanged(string key)
     {
         Card.Dirty = true;
+        Card.PrefilledFromBody.Remove(key); // the user's value supersedes the prefill provenance
+        // Review M1: an explicit clear must survive the Save → dirty-false →
+        // re-Sync cycle — remember WHICH field the user emptied so the prefill
+        // never resurrects (ActionCardSync.Sync consults the set). The editor
+        // mutates Values BEFORE firing OnChanged, so the NEW value is readable
+        // here: whitespace → the clear is remembered; non-empty → it retracts.
+        if (Card.Fields.TryGetValue(key, out var value) && string.IsNullOrWhiteSpace(value))
+            Card.ClearedFromBody.Add(key);
+        else
+            Card.ClearedFromBody.Remove(key);
         Card.Error = null;
         StateHasChanged();
     }
+
+    // -- execution-time body provenance (§6.8/§6.10) -------------------------------------
+
+    /// <summary>The <c>action.body_resolved</c> log events of THIS action — the
+    /// executor injected the request's <c>## Body</c> into an empty body-like field
+    /// at execution time. The events ride the detail's durable log trail (the same
+    /// source the Logs tab renders); the card surfaces them so the executed body's
+    /// origin stays visible where the user reads the action.</summary>
+    private IReadOnlyList<RequestLogEventDto> BodyResolvedEvents =>
+        Tab.Detail?.Log
+            .Where(e => e.Event == "action.body_resolved" &&
+                        string.Equals(e.Action, Action.Id, StringComparison.Ordinal))
+            .ToList() ?? [];
 }
