@@ -460,6 +460,64 @@ else:
     record("widget-rec-toggle", bool(rec_dims and rec_off),
            f"● armed (elapsed red state) then disarmed={bool(rec_off)} ({rec_dims}) → widget-rec-screenshot.png; "
            f"stop filed {len(rec_added)} audio clip(s) to the attachment list (cleaned up via the API)")
+
+# -- phantom-recording-probe (the MAJOR of the harness-fixes round, made explicit +
+# reproducible): an external start+stop while the widget's 5 s state poll samples the
+# LIVE window makes Apply() adopt it; the 1.5 s poll then sees Recording=false and runs
+# the shared stop path. Pre-fix that attempt got a deterministic 409 which the generic
+# catch re-armed → a stop-POST storm every 1.5 s (run-1/2 evidence: ~160 pairs in 4 min).
+# With the 409 branch (record.ended, stay idle) the event must cost the external stop
+# plus ONE widget recovery attempt and then go silent. Adoption is detected from the
+# log itself: GET /api/recordings/state only exists once the 1.5 s poll is armed.
+def log_n(needle):
+    with open(os.path.join(OUT, "runtime", "app.log"), encoding="utf-8", errors="replace") as f:
+        return sum(1 for l in f.read().splitlines()
+                   if "Request starting" in l and needle in l)
+
+
+STOP_N, STATE_N = "/api/recordings/stop", "/api/recordings/state"
+try:
+    b0 = log_n(STOP_N)
+    started = api("/api/recordings/start", {})
+    if started.get("recording") is not True:
+        record("phantom-recording-probe", False,
+               f"external start did not arm (recording={started.get('recording')}) — mic owner busy?")
+    else:
+        adopted, end_wait = False, time.time() + 20
+        while time.time() < end_wait:
+            g0 = log_n(STATE_N)
+            time.sleep(4)
+            if log_n(STATE_N) - g0 >= 2:
+                adopted = True
+                break
+        if not adopted:
+            api("/api/recordings/stop", {})
+            record("phantom-recording-probe", False,
+                   "widget never adopted the external recording (no GET /api/recordings/state "
+                   "rate rise within 20 s) — the adoption path was not exercised")
+        else:
+            capture(hwnd, "phantom-recording-adopted-screenshot.png")  # red ● chip = adoption proof
+            api("/api/recordings/stop", {})  # external stop #1
+            time.sleep(6)
+            s1 = log_n(STOP_N)
+            time.sleep(6)
+            s2 = log_n(STOP_N)
+            live = api("/api/recordings/state").get("recording")
+            cleanup_attachments()  # the external stop filed its clip into the RAM list
+            shot = capture(hwnd, "phantom-recording-probe-screenshot.png")
+            d1, d2 = s1 - b0, s2 - s1
+            record("phantom-recording-probe",
+                   bool(d1 <= 2 and d2 == 0 and live is False and shot),
+                   f"external start → widget adopted (1.5 s state-poll rate rise) → external stop: "
+                   f"stop-POSTs={d1} (honest bound 2 = external stop + ONE widget 409 recovery attempt), "
+                   f"growth over the next 6 s={d2} (pre-fix: a POST every 1.5 s), backend recording={live} "
+                   f"→ phantom-recording-adopted-screenshot.png + phantom-recording-probe-screenshot.png")
+except Exception as ex:
+    try:
+        api("/api/recordings/stop", {})
+    except Exception:
+        pass
+    record("phantom-recording-probe", False, f"probe error: {ex}")
 # -- 🎙 Audio→TODO: REMOVED by the 2026-12-25 CR (SPECS §5.2 line 210 / §16 line
 # 1139 — ● records audio-only clips instead; AudioTodoService dormant, E2E-only
 # arming covered by xUnit). No widget or menu surface remains to click — kept as
