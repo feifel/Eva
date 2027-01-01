@@ -22,7 +22,7 @@ public sealed record VaultWriteResult(
 /// <summary>
 /// The durable Git data vault (§6.7): JSON/Markdown records, one file per record, atomic
 /// writes (temp file + rename), batched commits, external-change detection and conflict
-/// surfacing. Uses the `git` CLI — no LibGit2Sharp.
+/// surfacing. Git operations run in-process via LibGit2Sharp (see <see cref="GitVaultClient"/>).
 /// </summary>
 public sealed class VaultStore
 {

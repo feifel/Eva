@@ -33,6 +33,14 @@
          AngleSharp-based — its AngleSharp >= 1.11.2 constraint is satisfied by the
          1.11.4 pin above (NuGet unifies upward; no downgrade). Targets net10.0. -->
     <PackageReference Include="ReverseMarkdown" Version="6.5.1" />
+    <!-- In-process Git for the durable vault (§6.7) — replaces the `git` CLI process
+          spawns (~180 ms floor per spawn on this box; a committed write cost 3 spawns).
+          Managed wrapper is MIT; the bundled libgit2 native is GPL-2.0-with-linking-
+          exception (unlimited permission to link and distribute — see SPECS §16).
+          0.32.0 targets net8.0/net472 (runs on net10.0) and pins
+          LibGit2Sharp.NativeBinaries 2.0.324, which carries the per-RID libgit2-*.dll
+          so the app needs NO installed git. -->
+    <PackageReference Include="LibGit2Sharp" Version="0.32.0" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
     <PackageReference Include="Microsoft.Identity.Client" Version="4.94.0" />
     <PackageReference Include="Microsoft.Identity.Client.Broker" Version="4.94.0" />
