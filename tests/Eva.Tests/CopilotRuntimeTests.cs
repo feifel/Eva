@@ -148,6 +148,9 @@ public sealed class CopilotRuntimeTests
             2 => """
                  {"role":"assistant","tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"eva_web_fetch","arguments":"{\"url\":\"?tab=repositories\"}"}}]}
                  """,
+            3 => """
+                 {"role":"assistant","tool_calls":[{"index":0,"id":"call_3","type":"function","function":{"name":"eva_web_fetch","arguments":"{\"url\":\"/test?page=2&tab=repositories\"}"}}]}
+                 """,
             _ => """{"role":"assistant","content":"fake page answer"}""",
         });
         try
@@ -162,10 +165,13 @@ public sealed class CopilotRuntimeTests
             var fetch = new ApprovedWebFetch(new Uri(url), (uri, _) =>
             {
                 var call = Interlocked.Increment(ref calls);
-                Assert.Equal(call == 1 ? url : url + "?tab=repositories", uri.OriginalString);
-                return Task.FromResult(call == 1
-                    ? new FetchedWebPage(canary + "-1\n- Tab/query: /test?tab=repositories", ["/test?tab=repositories"])
-                    : new FetchedWebPage(canary + "-2", []));
+                Assert.Equal(url + (call switch { 1 => "", 2 => "?tab=repositories", _ => "?page=2&tab=repositories" }), uri.OriginalString);
+                return Task.FromResult(call switch
+                {
+                    1 => new FetchedWebPage(canary + "-1\n- Repositories tab: /test?tab=repositories", ["/test?tab=repositories"]),
+                    2 => new FetchedWebPage(canary + "-2\n- Page: /test?page=2&tab=repositories", ["/test?page=2&tab=repositories"]),
+                    _ => new FetchedWebPage(canary + "-3", []),
+                });
             });
             var turn = new CopilotTurn("Read the linked page", $"Summarize {url}", null, linux ? null : "synthetic-token")
             {
@@ -189,10 +195,11 @@ public sealed class CopilotRuntimeTests
                 answer.Append(delta);
 
             Assert.Equal("fake page answer", answer.ToString());
-            Assert.Equal(2, calls);
+            Assert.Equal(3, calls);
             Assert.Contains(canary + "-1", model.LastBody);
             Assert.Contains(canary + "-2", model.LastBody);
-            Assert.Equal(3, model.Requests.Count);
+            Assert.Contains(canary + "-3", model.LastBody);
+            Assert.Equal(4, model.Requests.Count);
             Assert.All(model.Requests, request =>
             {
                 Assert.Null(request.Authorization);
