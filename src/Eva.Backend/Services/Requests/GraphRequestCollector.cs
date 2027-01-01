@@ -32,16 +32,24 @@ public enum GraphCollectorKind
 /// <summary>
 /// The graph adapter's config contract (§6.10 adapter settings): <c>kind</c> is the
 /// REQUIRED discriminator (<c>mail</c>/<c>teams</c> — missing/invalid makes the config
-/// invalid: the collector logs it and skips, the system keeps running), and
+/// invalid: the collector logs it and skips, the system keeps running);
 /// <c>maxAttachmentMb</c> is the per-task-type attachment size limit (default 25, §6.10
-/// / §15 risk 14). Query bounds mirror the M365 counters' proven windows (50 chats,
-/// 50 messages per chat; a generous single page of unread inbox mail) — documented
-/// follow-up: <c>@odata.nextLink</c> pagination if real unread volumes demand it.
+/// / §15 risk 14); and <c>maxAgeDays</c> (MAIL kind only) is the received-date window —
+/// only mail received within the last N days is collected (default 21 = 3 weeks,
+/// <c>0</c> = unlimited, invalid → default + warning; Teams is unaffected — its chat
+/// freshness is the read point, not an age window). Query bounds mirror the M365
+/// counters' proven windows (50 chats, 50 messages per chat; a generous single page of
+/// unread inbox mail) — documented follow-up: <c>@odata.nextLink</c> pagination if real
+/// unread volumes demand it.
 /// </summary>
 public static class GraphCollectorSettings
 {
     public const string KindKey = "kind";
     public const string MaxAttachmentMbKey = "maxAttachmentMb";
+    public const string MaxAgeDaysKey = "maxAgeDays";
+
+    /// <summary>The mail received-date window default (21 days = 3 weeks; §6.10).</summary>
+    public const int DefaultMaxAgeDays = 21;
 
     /// <summary>Unread inbox mail page per poll (single page; newest first — the
     /// .seen.json dedup guarantees exactly-once filing regardless of order).</summary>
@@ -70,12 +78,37 @@ public static class GraphCollectorSettings
                 return false;
         }
     }
+
+    /// <summary>Resolves <c>settings.maxAgeDays</c> — the MAIL received-date window
+    /// (§6.10): <c>0</c> = unlimited (no date filter). Missing/blank → the 21-day
+    /// default WITHOUT a warning (nothing misconfigured). Present but unparseable or
+    /// negative → the default WITH <c>false</c> (the caller logs the warning — the
+    /// GitLab <c>ageDays</c> precedent, review N5: an invalid value is never silent).
+    /// Values above 36500 are clamped by the caller to a ~100-year window (an absurd
+    /// value would overflow <see cref="DateTimeOffset.AddDays(int)"/>; beyond that
+    /// the window is unlimited in practice). The durable shape is a STRING —
+    /// <see cref="TaskTypeConfig"/> only keeps string values (the
+    /// <c>maxAttachmentMb</c> precedent).</summary>
+    public static bool TryParseMaxAgeDays(IReadOnlyDictionary<string, string>? settings, out int maxAgeDays)
+    {
+        maxAgeDays = DefaultMaxAgeDays;
+        if (settings is null || !settings.TryGetValue(MaxAgeDaysKey, out var raw) ||
+            string.IsNullOrWhiteSpace(raw))
+            return true; // missing/blank → default, not a config error
+        if (!int.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var days) ||
+            days < 0)
+            return false; // invalid → caller warns, default applies
+        maxAgeDays = days;
+        return true;
+    }
 }
 
 /// <summary>
 /// The <c>graph</c> collection adapter (§6.10/SPECS2 §5.1, Phase 10E-b) — one engine,
 /// parameterized by <c>config.json</c>: <c>settings.kind</c> selects the Graph query
-/// (unread Inbox mails / unread Teams chat messages), the M365 counters
+/// (unread Inbox mails / unread Teams chat messages), <c>settings.maxAgeDays</c>
+/// (MAIL only) narrows the inbox query to a received-date window (default 21 days,
+/// 0 = unlimited — <see cref="GraphCollectorSettings"/>), the M365 counters
 /// (<see cref="M365MailCounter"/>/<see cref="M365TeamsCounter"/>) are the proven query
 /// patterns. Per item the adapter returns RAW <see cref="CollectedRequest"/> data
 /// (namespaced externalIds <c>graph:inbox:&lt;msgId&gt;</c> /
@@ -147,7 +180,7 @@ public sealed class GraphRequestCollector : IRequestCollector
         try
         {
             return kind == GraphCollectorKind.Mail
-                ? await CollectMailAsync(ct)
+                ? await CollectMailAsync(config, ct)
                 : await CollectTeamsAsync(account, ct);
         }
         catch (M365AuthException ex)
@@ -160,12 +193,52 @@ public sealed class GraphRequestCollector : IRequestCollector
 
     // -- mail -------------------------------------------------------------------------------------------
 
-    private async Task<CollectedRequests> CollectMailAsync(CancellationToken ct)
+    private async Task<CollectedRequests> CollectMailAsync(TaskTypeConfig config, CancellationToken ct)
     {
+        // settings.maxAgeDays — the received-date window (MAIL kind only, §6.10):
+        // 0 = unlimited (no date filter); missing/invalid → the 21-day default
+        // (invalid warns — the GitLab ageDays precedent, review N5).
+        var maxAgeDays = GraphCollectorSettings.DefaultMaxAgeDays;
+        if (!GraphCollectorSettings.TryParseMaxAgeDays(config.Settings, out maxAgeDays))
+        {
+            var raw = config.Settings.TryGetValue(GraphCollectorSettings.MaxAgeDaysKey, out var value)
+                ? value.Trim()
+                : "?";
+            // Throttled like the GitLab ageDays warning (ConfigWarningGate, Wave-7a
+            // discipline): the config stays invalid until the user fixes it — once
+            // per task type + at most hourly, never at poll cadence.
+            if (ConfigWarningGate.ShouldLog($"graph:{config.TaskType}:maxagedays", DateTimeOffset.UtcNow))
+                _logger.LogWarning(
+                    "graph collector: task type '{TaskType}' — settings.maxAgeDays '{Raw}' is invalid " +
+                    "(non-negative integer expected, 0 = unlimited) — using the default {Default} days",
+                    config.TaskType, raw, GraphCollectorSettings.DefaultMaxAgeDays);
+        }
+
         // Unread Inbox messages — the M365MailCounter pattern (Mail.ReadBasic scope)
         // but per item: id/subject/preview/sender/time/link. Newest first; one page.
+        // The date window narrows the unread set (receivedDateTime is UTC in Graph):
+        // `$filter=isRead eq false and receivedDateTime ge <cutoff>`.
+        var filter = "isRead eq false";
+        string? cutoffText = null;
+        if (maxAgeDays > 0)
+        {
+            // Overflow guard: a window beyond ~100 years is unlimited in practice
+            // (DateTimeOffset.AddDays would throw on absurd values).
+            var cutoff = DateTimeOffset.UtcNow.AddDays(-Math.Min(maxAgeDays, 36_500));
+            cutoffText = cutoff.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+            filter += " and receivedDateTime ge " + cutoffText;
+        }
+
+        if (cutoffText is null)
+            _logger.LogDebug(
+                "graph collector: collecting mail with NO date filter (maxAgeDays=0 — unlimited)");
+        else
+            _logger.LogDebug(
+                "graph collector: collecting mail received since {Cutoff} (maxAgeDays={MaxAgeDays})",
+                cutoffText, maxAgeDays);
+
         var query = "v1.0/me/mailFolders/inbox/messages" +
-            "?$filter=isRead eq false" +
+            "?$filter=" + filter +
             "&$select=id,subject,bodyPreview,from,receivedDateTime,webLink,internetMessageId" +
             "&$orderby=receivedDateTime desc" +
             "&$top=" + GraphCollectorSettings.MailPageSize.ToString(CultureInfo.InvariantCulture);

@@ -22,7 +22,9 @@ namespace Eva.Backend.Services.Requests;
 ///     Since 10E-b the seeds carry the adapter's REQUIRED settings: <c>kind</c>
 ///     (<c>mail</c>/<c>teams</c> — a graph config without a valid kind is skipped as
 ///     invalid) and <c>maxAttachmentMb</c> (the §6.10 attachment size limit, default
-///     25 — a STRING value, the only shape <see cref="TaskTypeConfig"/> keeps).</item>
+///     25 — a STRING value, the only shape <see cref="TaskTypeConfig"/> keeps). The
+///     Mails seed additionally carries <c>maxAgeDays</c> (the received-date window
+///     default 21 — MAIL-only setting; existing configs are never migrated).</item>
 ///   <item>One Git commit covers the whole seed (startup, not tick-paced — §6.7).</item>
 /// </list>
 /// The seeded types match the counter policy's task types (§5.6: mail + teams tiles):
@@ -214,22 +216,35 @@ public sealed class RequestCollectorConfigSeeder
     /// <summary>
     /// Renders a seed config: the §6.10 contract fields plus the graph adapter's
     /// required settings (<c>kind</c>, <c>maxAttachmentMb</c> — the size limit as a
-    /// STRING, the only value shape <see cref="TaskTypeConfig"/> keeps). No secrets
-    /// (§6.10/§6.9): the adapter resolves its credentials through sign-in.
+    /// STRING, the only value shape <see cref="TaskTypeConfig"/> keeps). The MAIL seed
+    /// additionally carries <c>maxAgeDays</c> (the received-date window default —
+    /// fresh-vault visibility/discoverability; MAIL-only setting, the Teams seed does
+    /// not carry it). No secrets (§6.10/§6.9): the adapter resolves its credentials
+    /// through sign-in. Existing configs are user-owned and NEVER touched (the seeder
+    /// only writes missing files — no migration/repair of existing configs).
     /// </summary>
     public static string SerializeConfig(
-        string taskType, string adapter, int pollIntervalMinutes, string kind) =>
-        $$"""
+        string taskType, string adapter, int pollIntervalMinutes, string kind)
+    {
+        var settings = new JsonObject
         {
-          "taskType": "{{taskType}}",
-          "adapter": "{{adapter}}",
-          "pollIntervalMinutes": {{pollIntervalMinutes}},
-          "settings": {
-            "kind": "{{kind}}",
-            "maxAttachmentMb": "{{RequestAttachments.DefaultMaxAttachmentMb}}"
-          }
-        }
-        """ + "\n";
+            ["kind"] = kind,
+            ["maxAttachmentMb"] =
+                RequestAttachments.DefaultMaxAttachmentMb.ToString(CultureInfo.InvariantCulture),
+        };
+        if (string.Equals(kind, "mail", StringComparison.OrdinalIgnoreCase))
+            settings["maxAgeDays"] =
+                GraphCollectorSettings.DefaultMaxAgeDays.ToString(CultureInfo.InvariantCulture);
+
+        var doc = new JsonObject
+        {
+            ["taskType"] = taskType,
+            ["adapter"] = adapter,
+            ["pollIntervalMinutes"] = pollIntervalMinutes,
+            ["settings"] = settings,
+        };
+        return doc.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
+    }
 
     /// <summary>
     /// Renders a JIRA seed config (Wave 7a): the views map is a JSON-object STRING

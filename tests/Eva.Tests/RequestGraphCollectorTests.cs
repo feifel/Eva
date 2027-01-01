@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using Eva.Backend.Services.M365;
@@ -430,6 +431,185 @@ public sealed class RequestGraphCollectorTests : IDisposable
             })
             .Build();
         Assert.False(RequestOptions.Bind(garbage).GraphFakeEnabled);
+    }
+
+    // -- settings.maxAgeDays: the MAIL received-date window (§6.10) --------------------------------------
+
+    [Theory]
+    [InlineData(null, 21, true)]   // missing → default, NOT an error (no warning)
+    [InlineData("", 21, true)]     // blank → default, not an error
+    [InlineData("0", 0, true)]     // 0 = unlimited
+    [InlineData("7", 7, true)]
+    [InlineData(" 21 ", 21, true)] // trimmed (the maxAttachmentMb precedent)
+    [InlineData("365", 365, true)]
+    [InlineData("abc", 21, false)] // unparseable → default + caller warning
+    [InlineData("-3", 21, false)]  // negative → invalid → default + caller warning
+    public void TryParseMaxAgeDays(string? raw, int expectedDays, bool expectedValid)
+    {
+        var settings = raw is null
+            ? null
+            : new Dictionary<string, string> { [GraphCollectorSettings.MaxAgeDaysKey] = raw };
+
+        var valid = GraphCollectorSettings.TryParseMaxAgeDays(settings, out var days);
+
+        Assert.Equal(expectedValid, valid);
+        Assert.Equal(expectedDays, days);
+    }
+
+    /// <summary>The unread-inbox call's URL (the only call that carries the $filter).</summary>
+    private static string? InboxQuery(GraphCollectorFake.Handler handler) =>
+        handler.Calls.FirstOrDefault(
+            c => c.Contains("mailFolders/inbox/messages", StringComparison.Ordinal));
+
+    /// <summary>Extracts the cutoff after <c>receivedDateTime ge</c> from a query.</summary>
+    private static string ExtractCutoff(string query)
+    {
+        const string marker = "receivedDateTime ge ";
+        var index = query.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(index >= 0, $"no receivedDateTime window in the query: {query}");
+        var rest = query[(index + marker.Length)..];
+        var end = rest.IndexOf('&', StringComparison.Ordinal);
+        return end < 0 ? rest : rest[..end];
+    }
+
+    /// <summary>Asserts the cutoff is (UTC now − days), truncation-tolerant (whole seconds).</summary>
+    private static void AssertCutoffNear(DateTimeOffset before, DateTimeOffset after, DateTimeOffset cutoff, int days)
+    {
+        // The format truncates to whole seconds — the cutoff may sit up to 1 s before
+        // the exact instant; the upper bound is the "after" snapshot.
+        Assert.InRange(cutoff, before.AddDays(-days).AddSeconds(-1), after.AddDays(-days));
+    }
+
+    [Fact]
+    public async Task MailKind_DefaultWindow_FiltersToTheLast21Days()
+    {
+        var handler = new GraphCollectorFake.Handler();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(), GraphCollectorFake.CreateFakeGraphClient(handler));
+
+        var before = DateTimeOffset.UtcNow;
+        var result = await collector.CollectAsync(MailConfig); // no maxAgeDays setting
+        var after = DateTimeOffset.UtcNow;
+
+        Assert.Equal(3, result.Items.Count); // the canned data still maps
+        var query = InboxQuery(handler);
+        Assert.NotNull(query);
+        var cutoff = DateTimeOffset.Parse(ExtractCutoff(query!), CultureInfo.InvariantCulture);
+        AssertCutoffNear(before, after, cutoff, GraphCollectorSettings.DefaultMaxAgeDays);
+    }
+
+    [Fact]
+    public async Task MailKind_CustomMaxAgeDays_IsReflectedInTheFilter()
+    {
+        var handler = new GraphCollectorFake.Handler();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(), GraphCollectorFake.CreateFakeGraphClient(handler));
+        var config = new TaskTypeConfig("Mails", "graph", null,
+            new Dictionary<string, string> { ["kind"] = "mail", ["maxAgeDays"] = "7" });
+
+        var before = DateTimeOffset.UtcNow;
+        await collector.CollectAsync(config);
+        var after = DateTimeOffset.UtcNow;
+
+        var cutoff = DateTimeOffset.Parse(ExtractCutoff(InboxQuery(handler)!), CultureInfo.InvariantCulture);
+        AssertCutoffNear(before, after, cutoff, 7);
+    }
+
+    [Fact]
+    public async Task MailKind_ZeroMeansUnlimited_NoDateFilterInTheQuery()
+    {
+        var handler = new GraphCollectorFake.Handler();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(), GraphCollectorFake.CreateFakeGraphClient(handler));
+        var config = new TaskTypeConfig("Mails", "graph", null,
+            new Dictionary<string, string> { ["kind"] = "mail", ["maxAgeDays"] = "0" });
+
+        var result = await collector.CollectAsync(config);
+
+        Assert.Equal(3, result.Items.Count);
+        var query = InboxQuery(handler);
+        Assert.NotNull(query);
+        Assert.DoesNotContain("receivedDateTime ge", query, StringComparison.Ordinal);
+        Assert.Contains("$filter=isRead eq false", query, StringComparison.Ordinal); // the base filter stays
+    }
+
+    [Theory]
+    [InlineData("abc")]
+    [InlineData("-3")]
+    public async Task MailKind_InvalidMaxAgeDays_DefaultsTo21_AndWarns(string raw)
+    {
+        ConfigWarningGate.ResetForTests(); // the warning is gate-throttled per task type
+        var handler = new GraphCollectorFake.Handler();
+        var spy = new LogSpy();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(), GraphCollectorFake.CreateFakeGraphClient(handler), spy);
+        var config = new TaskTypeConfig("Mails", "graph", null,
+            new Dictionary<string, string> { ["kind"] = "mail", ["maxAgeDays"] = raw });
+
+        var before = DateTimeOffset.UtcNow;
+        await collector.CollectAsync(config);
+        var after = DateTimeOffset.UtcNow;
+
+        var cutoff = DateTimeOffset.Parse(ExtractCutoff(InboxQuery(handler)!), CultureInfo.InvariantCulture);
+        AssertCutoffNear(before, after, cutoff, GraphCollectorSettings.DefaultMaxAgeDays);
+        Assert.Contains(spy.Warnings, w => w.Contains("maxAgeDays", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task MailKind_InvalidMaxAgeDays_WarningIsThrottled_NotAtPollCadence()
+    {
+        // M1 (review): the invalid-value warning rides the ConfigWarningGate
+        // discipline (the GitLab ageDays precedent) — once per task type + at most
+        // hourly, NEVER at poll cadence. Three polls with the same bad config →
+        // exactly one warning line.
+        ConfigWarningGate.ResetForTests();
+        var spy = new LogSpy();
+        var collector = NewFakeGraphCollector(spy);
+        var config = new TaskTypeConfig("Mails", "graph", null,
+            new Dictionary<string, string> { ["kind"] = "mail", ["maxAgeDays"] = "abc" });
+
+        await collector.CollectAsync(config);
+        await collector.CollectAsync(config); // poll 2 — throttled
+        await collector.CollectAsync(config); // poll 3 — throttled
+
+        Assert.Single(spy.Warnings, w => w.Contains("maxAgeDays", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task MailKind_AbsurdMaxAgeDays_ClampsToThe100YearWindow_WithoutThrowing()
+    {
+        // N1 (review): the 36500-day clamp is load-bearing (DateTimeOffset.AddDays
+        // would overflow on absurd values) — "40000" must file a cutoff ~100 years
+        // back, NOT 40000 days (and must not throw).
+        var handler = new GraphCollectorFake.Handler();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(), GraphCollectorFake.CreateFakeGraphClient(handler));
+        var config = new TaskTypeConfig("Mails", "graph", null,
+            new Dictionary<string, string> { ["kind"] = "mail", ["maxAgeDays"] = "40000" });
+
+        var before = DateTimeOffset.UtcNow;
+        await collector.CollectAsync(config); // no throw
+        var after = DateTimeOffset.UtcNow;
+
+        var cutoff = DateTimeOffset.Parse(ExtractCutoff(InboxQuery(handler)!), CultureInfo.InvariantCulture);
+        AssertCutoffNear(before, after, cutoff, 36_500);
+    }
+
+    [Fact]
+    public async Task TeamsKind_IsUnaffected_NoDateFilterOnAnyChatQuery()
+    {
+        var handler = new GraphCollectorFake.Handler();
+        var collector = new GraphRequestCollector(GraphCollectorFake.FakeM365Options(),
+            new GraphCollectorFake.Auth(), GraphCollectorFake.CreateFakeGraphClient(handler));
+        var config = new TaskTypeConfig("Teams", "graph", null,
+            new Dictionary<string, string> { ["kind"] = "teams", ["maxAgeDays"] = "7" });
+
+        var result = await collector.CollectAsync(config);
+
+        var item = Assert.Single(result.Items); // the canned chat message still maps
+        Assert.Equal(GraphCollectorFake.TeamsMessageExternalId, item.ExternalId);
+        Assert.DoesNotContain(handler.Calls,
+            c => c.Contains("receivedDateTime", StringComparison.Ordinal));
     }
 
     // -- helpers ------------------------------------------------------------------------------------------------

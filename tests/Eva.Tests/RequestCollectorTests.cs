@@ -296,6 +296,11 @@ public sealed class RequestCollectorTests : IDisposable
         Assert.Equal("teams", teamsConfig.Settings["kind"]);
         Assert.Equal("25", teamsConfig.Settings["maxAttachmentMb"]);
 
+        // The MAIL seed carries the received-date window default (fresh-vault
+        // visibility); the Teams seed does NOT (chat freshness is the read point).
+        Assert.Equal("21", mailsConfig.Settings["maxAgeDays"]);
+        Assert.False(teamsConfig.Settings.ContainsKey("maxAgeDays"));
+
         // No secrets in the seeds (§6.10/§6.9) — the adapter resolves credentials
         // through sign-in, never through the config.
         Assert.DoesNotContain("token", mails, StringComparison.OrdinalIgnoreCase);
