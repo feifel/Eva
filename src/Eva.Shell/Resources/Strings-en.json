@@ -18,6 +18,7 @@
   "record.stop.tooltip": "Stop recording — the clip becomes an attachment",
   "record.listening": "Recording… (max {0} s) — click the timer to stop",
   "record.stopped": "Recording added to attachments",
+  "record.ended": "Recording already ended.",
   "screenshot.tooltip": "Take a screenshot",
   "screenshot.added": "Screenshot attached",
   "screenshot.unavailable": "Screen capture is not available on this platform yet",

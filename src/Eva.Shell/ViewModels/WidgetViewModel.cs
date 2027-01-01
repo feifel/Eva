@@ -513,6 +513,12 @@ public partial class WidgetViewModel : ObservableObject
             // when the local stop POST failed — if the backend is still recording but
             // the UI went idle (or a recording was started elsewhere), re-arm the
             // indicator + the 1.5 s elapsed poll so the clip stays recoverable.
+            // A STALE snapshot (recording started+stopped elsewhere mid-flight) resolves
+            // in ONE cycle: the 1.5 s poll reports Recording=false → the shared stop
+            // path gets a definitive 409 → idle (see StopRecordingAsync). No pre-arm
+            // confirmation needed: both endpoints read the same RecordingService state
+            // (GET /api/state and GET /api/recordings/state — one truth, §7), so the
+            // only divergence possible is the transient race handled above.
             if (recordings.Recording && !IsRecording)
             {
                 IsRecording = true;
@@ -595,12 +601,24 @@ public partial class WidgetViewModel : ObservableObject
             AddAttachment(item);
             HintText = Strings.Get("record.stopped");
         }
+        catch (ApiException ex) when (ex.StatusCode == 409)
+        {
+            // The backend DEFINITIVELY says no recording exists ("no recording is in
+            // progress") — a stale adoption sampled a start+stop mid-flight, or a
+            // second stop raced the cap watchdog. Stay idle: re-arming here recreated
+            // the phantom loop (adopt → poll-false → stop-409 → re-arm → …, a stop-POST
+            // storm every 1.5 s) and left the conflict guard blocking ● + 🎤 for the
+            // rest of the session. The backend body is English-only — the localized
+            // honest hint replaces it.
+            HintText = Strings.Get("record.ended");
+        }
         catch (Exception ex)
         {
-            // The stop POST failed (network down / 5xx) but the backend may still be
-            // recording — restore the honest UI state so the user can retry the stop
-            // (review MAJOR-1: without this, widget+tray show idle while the mic stays
-            // hot, and the only escape is waiting for the backend cap).
+            // The stop POST failed with an AMBIGUOUS failure (network down / 5xx) but
+            // the backend may still be recording — restore the honest UI state so the
+            // user can retry the stop (review MAJOR-1: without this, widget+tray show
+            // idle while the mic stays hot, and the only escape is waiting for the
+            // backend cap).
             IsRecording = true;
             StartRecordingPolling();
             HintText = ex.Message;

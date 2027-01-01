@@ -18,6 +18,7 @@
   "record.stop.tooltip": "Aufnahme stoppen — der Clip wird angehängt",
   "record.listening": "Nehme auf… (max. {0} s) — auf die Zeitanzeige klicken zum Stoppen",
   "record.stopped": "Aufnahme in Anhängen abgelegt",
+  "record.ended": "Aufnahme bereits beendet.",
   "screenshot.tooltip": "Bildschirmfoto aufnehmen",
   "screenshot.added": "Bildschirmfoto angehängt",
   "screenshot.unavailable": "Bildschirmaufnahme ist auf dieser Plattform noch nicht verfügbar",

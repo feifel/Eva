@@ -322,6 +322,93 @@ public sealed class WidgetViewModelTests
         Assert.False(vm2.IsRecording);
     }
 
+    // -- phantom-recording loop (QA-found MAJOR): the 409 catch kills the storm -------
+
+    [Fact]
+    public async Task Record_PhantomAdoption_Stop409_StaysIdle_AndTheLoopStaysDead()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            RecordStopError = new ApiException(409, "no recording is in progress"),
+        };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        // Stale 5 s snapshot — a recording was started+stopped elsewhere mid-flight:
+        // the adoption re-arms (the review MAJOR-1 recovery path, kept).
+        vm.Apply(new StateSnapshotDto("1", DateTimeOffset.UnixEpoch, [],
+            Recordings: new RecordingsStateDto(true, 12, 600, false)));
+        Assert.True(vm.IsRecording);
+
+        // The 1.5 s poll reports Recording=false (the truth) → the shared stop path
+        // fires; the backend DEFINITIVELY says no recording exists.
+        attachments.Recording = false;
+        await vm.PollRecordingStateOnceAsync();
+        await Task.Delay(60); // the recovery runs fire-and-forget on the UI invoke
+
+        Assert.False(vm.IsRecording);                  // idle — NO phantom re-arm
+        Assert.Equal(1, attachments.RecordStopCalls);  // exactly one stop attempt
+        Assert.Equal(Strings.Get("record.ended"), vm.HintText); // localized, not the EN 409 body
+
+        // The loop is dead: a second tick must not re-arm or re-stop. (Previously this
+        // was an infinite adopt → poll-false → stop-409 → re-arm storm every 1.5 s,
+        // ~160 GET+stop pairs in 4 min, with ● + 🎤 blocked by the conflict guard.)
+        await vm.PollRecordingStateOnceAsync();
+        await Task.Delay(60);
+
+        Assert.False(vm.IsRecording);
+        Assert.Equal(1, attachments.RecordStopCalls);
+        Assert.Equal(Strings.Get("record.ended"), vm.HintText);
+    }
+
+    [Fact]
+    public async Task Record_StopAmbiguousFailure_StillReArms_ReviewMajor1Contract()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            RecordStopError = new ApiException(503, "device busy"),
+        };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+
+        // The SAME phantom scenario but with an AMBIGUOUS failure (5xx / network shape):
+        // the backend MAY still be recording — the honest UI state must come back so
+        // the user can retry the stop (review MAJOR-1 preserved; only the definitive
+        // 409 stays idle).
+        vm.Apply(new StateSnapshotDto("1", DateTimeOffset.UnixEpoch, [],
+            Recordings: new RecordingsStateDto(true, 12, 600, false)));
+        attachments.Recording = false;
+        await vm.PollRecordingStateOnceAsync();
+        await Task.Delay(60);
+
+        Assert.True(vm.IsRecording);
+        Assert.Equal(1, attachments.RecordStopCalls);
+        Assert.Equal("device busy", vm.HintText);
+    }
+
+    [Fact]
+    public async Task Record_UserClickStop_Stop409_StaysIdle()
+    {
+        Strings.Load("en");
+        var attachments = new FakeAttachmentApi
+        {
+            RecordStopError = new ApiException(409, "no recording is in progress"),
+        };
+        var vm = Build(new FakeFlyout(), attachments: attachments);
+        await vm.ToggleRecordCommand.ExecuteAsync(null); // start
+        Assert.True(vm.IsRecording);
+
+        await vm.ToggleRecordCommand.ExecuteAsync(null); // user-click stop → 409
+
+        // The user-click entry shares the stop path with the poll entry — the
+        // definitive 409 stays idle there too (no phantom re-arm on the MOST
+        // common stop entry; review MINOR 1 — cheap insurance against a future
+        // refactor splitting the two paths).
+        Assert.False(vm.IsRecording);
+        Assert.Equal(1, attachments.RecordStopCalls);
+        Assert.Equal(Strings.Get("record.ended"), vm.HintText);
+    }
+
     // -- 📷 screenshot -----------------------------------------------------------------------------
 
     [Fact]

@@ -833,13 +833,34 @@ yourself.
   32,000 cap — review M1; duplicate-key payloads skipped — review m1). Two-part review:
   part 2 SHIP, part 1 FIX-THEN-SHIP (both fixed). xUnit **2131/0/26 @ 4:35**. UI prefill
   round (authoring-time suggestion, same source/caps, `action.body_resolved` provenance)
-  delegated to ui-engineer; queued follow-up: the collector due-gate flaw (an unavailable
-  scan consumes the full poll slot — a token pasted 1 s after a scan waits 60 min).
+  delegated to ui-engineer and committed (`eb02d2a`: QA PASS 2162/0/26, harness prefill +
+  markdown/DE evidence checks PASS, ui-review SHIP-WITH-POLISH 8/10 with all findings
+  resolved — the two evidence gaps closed by dedicated shots). Harness tooling round
+  committed (`92f934b`: Wave-10/11 geometry, honest evidence needles, retry-hardened
+  overlay flow, scoped log searches — 112/0/9 over the full 121-check set).
+  **Phantom-recording loop MAJOR (QA-found, harness runs 1–2) fixed:** the widget
+  adopted a stale recording snapshot, the 1.5 s poll's auto-stop hit the deterministic
+  409 "no recording is in progress", and `StopRecordingAsync`'s catch UNCONDITIONALLY
+  re-armed → infinite stop-POST storm (~160 GET+stop pairs in 4 min), red 0:00 phantom
+  chip, 🎤+● blocked by the conflict guard for the session. Fix: `catch (ApiException)
+  when 409` stays idle + localized `record.ended` hint (the backend body is
+  English-only); the ambiguous-failure re-arm (review MAJOR-1 contract) is
+  byte-identical; adoption needs no confirmation — GET /api/state and
+  GET /api/recordings/state read ONE `RecordingService.IsRecording`. +3 headless tests
+  (loop death, ambiguous re-arm, user-click stop 409 — review MINOR 1); suite
+  **2164/0/26**; harness **113/0/9** over 122 checks incl. the new
+  `phantom-recording-probe` (stop-POST delta ≤2 = external stop + ONE recovery attempt,
+  zero growth over the next 6 s; pre-fix signature delta ≈4–5 + growth ≥3); code review
+  SHIP. Queued: the collector due-gate flaw (an unavailable scan consumes the full poll
+  slot — a token pasted 1 s after a scan waits 60 min).
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);
   widget buttons Partial/Screen inert (Phase 8; Talk + Rec active since Phases 3/4,
-  Audio→TODO active since Phase 5); Blazor Wiki tab live since Phase 6 (TODO since
+  Audio→TODO active since Phase 5); tray-menu exit-time crash (Avalonia
+  `DefaultMenuInteractionHandler is not attached to the menu` on
+  `MenuFlyoutPresenter.OnDetachedFromVisualTree` at shutdown — `tray-quit` itself
+  passes; cosmetic/exit-time only, QA-reported 2027-01-01); Blazor Wiki tab live since Phase 6 (TODO since
   Phase 5, Work Log since Phase 4); image
   attachments metadata-only in vault + thread (SPECS §16); German TTS (`omar`)
   synthesizes but is not own-ears tested (§15 risk 5, Piper fallback ready as engine-seam
