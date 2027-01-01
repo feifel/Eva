@@ -74,7 +74,7 @@ yourself.
 
 ## Environment & tooling
 
-- Build: `dotnet build` · unit tests: `dotnet test` · E2E: `npx playwright test`
+- Build: `dotnet build` · unit tests: `dotnet test` (preferred: `powershell -ExecutionPolicy Bypass -File tests\run-suite.ps1` — redirects the suite's temp root into gitignored `artifacts\test-tmp` so one Defender exclusion on `artifacts\` covers every test write; see the script header) · E2E: `npx playwright test`
 - Sidecar (Python): `pytest` in `sidecar/voice/` once it exists.
 - You can view images: open PNG screenshots with the `read` tool — the model accepts image
   input. `qa` and `ui-reviewer` depend on this.
