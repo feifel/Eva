@@ -16,8 +16,8 @@ namespace Eva.Backend.Services.Requests;
 /// (<c>"views": "{\"veracode-open\":\"project = MP ...\"}"</c>); the flat
 /// <c>view.&lt;viewKey&gt;</c> keys are the user-editable alternative (one JQL per line
 /// — friendlier to hand edits) and MERGE under the map (a conflict resolves to the
-/// map — the lock's primary shape). <c>settings.baseUrl</c>/<c>settings.authMode</c>
-/// override the app-level <see cref="JiraOptions"/> per task type (multi-site setups);
+/// map — the lock's primary shape). Optional <c>settings.baseUrl</c>/<c>settings.authMode</c>
+/// must match the local app's <see cref="JiraOptions"/>; vault config cannot retarget credentials.
 /// <c>maxAttachmentMb</c> rides for uniformity (the adapter collects no attachments in
 /// v1 — the documented deferral, like the graph adapter's Teams attachments).
 /// </summary>
@@ -32,6 +32,7 @@ public static class JiraCollectorSettings
     /// adapter's single page): 50 issues per page × up to 10 pages.</summary>
     public const int PageSize = 50;
     public const int MaxIssuesPerView = 500;
+    internal const int MaxPagesPerView = MaxIssuesPerView / PageSize;
 
     /// <summary>Views per config cap (bounded fan-out — a config with more views is
     /// logged and truncated, never silently dropped per view).</summary>
@@ -90,9 +91,8 @@ public static class JiraCollectorSettings
     }
 
     /// <summary>
-    /// Resolves the effective base URL for a task type: <c>settings.baseUrl</c> wins
-    /// over the app default. Returns false (with the reason) when neither is an
-    /// absolute URL — an invalid config is logged + skipped, never a crash (§6.10).
+    /// Only the local app config can select a destination. Optional matching legacy
+    /// vault config is accepted, but an invalid or different URL is logged and skipped.
     /// </summary>
     public static bool TryResolveBaseUrl(
         IReadOnlyDictionary<string, string> settings, string appDefault,
@@ -100,28 +100,28 @@ public static class JiraCollectorSettings
     {
         baseUrl = appDefault;
         error = null;
-        if (settings.TryGetValue(BaseUrlKey, out var raw) && !string.IsNullOrWhiteSpace(raw))
-            baseUrl = raw.Trim();
-        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        if (!JiraEndpoint.TryParse(baseUrl, out var trusted))
         {
-            error = $"'{baseUrl}' is not an absolute http(s) URL";
+            error = JiraEndpoint.BaseUrlError;
+            return false;
+        }
+        if (settings.TryGetValue(BaseUrlKey, out var raw) && !string.IsNullOrWhiteSpace(raw) &&
+            (!JiraEndpoint.TryParse(raw.Trim(), out var proposed) ||
+             trusted.Scheme != proposed.Scheme ||
+             !string.Equals(trusted.IdnHost, proposed.IdnHost, StringComparison.OrdinalIgnoreCase) ||
+             trusted.Port != proposed.Port ||
+             !string.Equals(trusted.AbsolutePath, proposed.AbsolutePath, StringComparison.Ordinal)))
+        {
+            error = "settings.baseUrl must match the locally configured Jira site URL";
             return false;
         }
         return true;
     }
 
-    /// <summary>Resolves <c>settings.authMode</c> (cloud | server) over the app default.</summary>
-    public static JiraAuthMode ResolveAuthMode(
-        IReadOnlyDictionary<string, string> settings, JiraAuthMode appDefault)
-    {
-        if (settings.TryGetValue(AuthModeKey, out var raw) && !string.IsNullOrWhiteSpace(raw))
-        {
-            if (string.Equals(raw.Trim(), "server", StringComparison.OrdinalIgnoreCase))
-                return JiraAuthMode.Server;
-        }
-        return appDefault;
-    }
+    /// <summary>Allows an omitted or matching vault auth mode; never switches credential schemes.</summary>
+    public static bool MatchesAuthMode(IReadOnlyDictionary<string, string> settings, JiraAuthMode localMode) =>
+        !settings.TryGetValue(AuthModeKey, out var raw) || string.IsNullOrWhiteSpace(raw) ||
+        string.Equals(raw.Trim(), localMode == JiraAuthMode.Server ? "server" : "cloud", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -240,9 +240,15 @@ public sealed class JiraRequestCollector : IRequestCollector
             return CollectedRequests.Empty;
         }
 
-        var authMode = JiraCollectorSettings.ResolveAuthMode(config.Settings, _options.AuthMode);
-        using var client = new JiraClient(
-            _options with { BaseUrl = baseUrl, AuthMode = authMode }, _secrets, _transport, _logger);
+        if (!JiraCollectorSettings.MatchesAuthMode(config.Settings, _options.AuthMode))
+        {
+            if (ConfigWarningGate.ShouldLog($"jira:{config.TaskType}:authMode", DateTimeOffset.UtcNow))
+                _logger.LogWarning("jira collector: task type '{TaskType}' — settings.authMode must match " +
+                    "the locally configured Jira auth mode — config skipped", config.TaskType);
+            return CollectedRequests.Empty;
+        }
+
+        using var client = new JiraClient(_options, _secrets, _transport);
 
         // Fail BEFORE any network round trip when the store carries no credentials —
         // the honest "not configured" state (the per-call check stays authoritative).
@@ -293,7 +299,10 @@ public sealed class JiraRequestCollector : IRequestCollector
     {
         var issues = new List<JiraCollectedIssue>();
         var startAt = 0;
-        while (issues.Count < JiraCollectorSettings.MaxIssuesPerView)
+        string? nextPageToken = null;
+        var seenTokens = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < JiraCollectorSettings.MaxPagesPerView &&
+                        issues.Count < JiraCollectorSettings.MaxIssuesPerView; i++)
         {
             ct.ThrowIfCancellationRequested();
             var pageCount = Math.Min(
@@ -302,7 +311,7 @@ public sealed class JiraRequestCollector : IRequestCollector
             JsonNode page;
             try
             {
-                page = await client.SearchAsync(jql, startAt, pageCount, ct);
+                page = await client.SearchAsync(jql, startAt, pageCount, ct, nextPageToken);
             }
             catch (JiraCollectorUnavailableException)
             {
@@ -318,7 +327,7 @@ public sealed class JiraRequestCollector : IRequestCollector
                 break;
             }
 
-            if (page["issues"] is not JsonArray array)
+            if (page is not JsonObject result || result["issues"] is not JsonArray array)
                 break; // unexpected shape — stop honestly (never fabricate issues)
 
             foreach (var node in array.OfType<JsonObject>())
@@ -326,14 +335,29 @@ public sealed class JiraRequestCollector : IRequestCollector
                 var parsed = ParseIssue(node);
                 if (parsed is not null)
                     issues.Add(parsed);
+                if (issues.Count >= JiraCollectorSettings.MaxIssuesPerView)
+                    break;
             }
 
-            if (array.Count < pageCount)
-                break; // short page — the end of the result set
-            startAt += array.Count;
+            if (client.AuthMode == JiraAuthMode.Cloud)
+            {
+                if (result["isLast"] is JsonValue last && last.TryGetValue<bool>(out var isLast) && isLast)
+                    break;
+                nextPageToken = NodeString(result["nextPageToken"]);
+                if (string.IsNullOrWhiteSpace(nextPageToken) || !seenTokens.Add(nextPageToken))
+                    break;
+                continue; // short or empty Cloud pages can still have a continuation
+            }
 
-            if (page["total"] is JsonValue totalValue &&
-                totalValue.TryGetValue<int>(out var total) && startAt >= total)
+            if (array.Count == 0)
+                break;
+            startAt += array.Count;
+            if (result["total"] is JsonValue totalValue && totalValue.TryGetValue<int>(out var total))
+            {
+                if (startAt >= total)
+                    break;
+            }
+            else if (array.Count < pageCount)
                 break;
         }
         return issues;
@@ -357,7 +381,7 @@ public sealed class JiraRequestCollector : IRequestCollector
             Project: NodeString(fields?["project"]?["key"]),
             Updated: NodeString(fields?["updated"]),
             Created: NodeString(fields?["created"]),
-            DescriptionText: ExtractAdfText(fields?["description"]));
+            DescriptionText: ExtractDescription(fields?["description"]));
     }
 
     // -- item building --------------------------------------------------------------------------------
@@ -408,20 +432,22 @@ public sealed class JiraRequestCollector : IRequestCollector
             : null;
 
     /// <summary>
-    /// Minimal Atlassian-Document-Format text extraction (the issue description is
-    /// ADF): collects <c>text</c> nodes, paragraph breaks become blank lines, lists
+    /// Plain text on Data Center or minimal Atlassian Document Format extraction
+    /// on Cloud: collects <c>text</c> nodes, paragraph breaks become blank lines, lists
     /// become bullet lines. Capped (the body is a request preview — the full issue
     /// lives in JIRA and the link rides the item). Never throws on a malformed doc.
     /// </summary>
     private const int MaxDescriptionChars = 4000;
 
-    private static string? ExtractAdfText(JsonNode? description)
+    private static string? ExtractDescription(JsonNode? description)
     {
         if (description is null)
             return null;
         var sb = new StringBuilder();
-        Walk(description, sb, 0);
-        var text = sb.ToString().Trim();
+        var plainText = NodeString(description);
+        if (plainText is null)
+            Walk(description, sb, 0);
+        var text = (plainText ?? sb.ToString()).Trim();
         if (text.Length == 0)
             return null;
         return text.Length <= MaxDescriptionChars

@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
+using System.Text.Json.Nodes;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Jira;
 using Eva.Backend.Services.Requests;
@@ -9,7 +11,7 @@ namespace Eva.Tests;
 /// <summary>
 /// Wave 7a (§14.1 row 7) — the JIRA client + the <c>jira</c> collector adapter:
 /// auth modes (Cloud Basic / Server Bearer, secret-store resolved, never logged),
-/// the search fallback (GET /search → POST /search/jql on 404/405/410), the
+/// the separate Cloud and Data Center search contracts, the
 /// unavailable discipline (missing credentials / 401 / 403 →
 /// <see cref="JiraCollectorUnavailableException"/>, the collector service's throttle
 /// owns it), the config-driven saved views (JSON map + flat <c>view.&lt;key&gt;</c>
@@ -27,29 +29,30 @@ public sealed class JiraWave7aTests
     private sealed class CapturingHandler(params (string PathContains, HttpStatusCode Status, string Body)[] routes)
         : HttpMessageHandler
     {
-        public List<(string Method, string Path, string? Authorization)> Calls { get; } = [];
+        public List<(string Method, string Path, string? Authorization, string Query, string? Body)> Calls { get; } = [];
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var path = request.RequestUri!.AbsolutePath;
             Calls.Add((request.Method.Method, path,
-                request.Headers.Authorization?.ToString()));
+                request.Headers.Authorization?.ToString(), request.RequestUri.Query,
+                request.Content is null ? null : await request.Content.ReadAsStringAsync(ct)));
 
             foreach (var (pathContains, status, body) in routes)
             {
                 if (path.Contains(pathContains, StringComparison.Ordinal))
                 {
-                    return Task.FromResult(new HttpResponseMessage(status)
+                    return new HttpResponseMessage(status)
                     {
                         Content = new StringContent(body, Encoding.UTF8, "application/json"),
-                    });
+                    };
                 }
             }
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+            return new HttpResponseMessage(HttpStatusCode.NotFound)
             {
                 Content = new StringContent("{\"error\":\"fake: unknown route\"}",
                     Encoding.UTF8, "application/json"),
-            });
+            };
         }
     }
 
@@ -58,30 +61,35 @@ public sealed class JiraWave7aTests
     [Fact]
     public async Task JiraClient_CloudMode_SendsBasicAuthFromTheSecretStore()
     {
-        var handler = new CapturingHandler(("rest/api/3/search", HttpStatusCode.OK, EmptySearchAnswer));
-        var client = new JiraClient(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
+        var handler = new CapturingHandler(("/rest/api/3/search/jql", HttpStatusCode.OK, EmptySearchAnswer));
+        using var client = new JiraClient(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
 
         await client.SearchAsync("project = MP", 0, 50);
 
         var call = Assert.Single(handler.Calls);
-        Assert.Equal("GET", call.Method);
+        Assert.Equal("POST", call.Method);
+        Assert.Equal("/rest/api/3/search/jql", call.Path);
         var expected = Convert.ToBase64String(Encoding.UTF8.GetBytes(
             JiraCollectorFake.Email + ":" + JiraCollectorFake.Pat));
         Assert.Equal("Basic " + expected, call.Authorization);
     }
 
     [Fact]
-    public async Task JiraClient_ServerMode_SendsBearerPat()
+    public async Task JiraClient_ServerMode_SendsBearerWithV2AndKeepsTheContextPath()
     {
-        var handler = new CapturingHandler(("rest/api/3/search", HttpStatusCode.OK, EmptySearchAnswer));
-        var client = new JiraClient(
-            new JiraOptions { AuthMode = JiraAuthMode.Server },
-            new JiraCollectorFake.FakeSecretStore(), handler);
+        var handler = new CapturingHandler(("/jira/rest/api/2/search", HttpStatusCode.OK, EmptySearchAnswer));
+        using var client = new JiraClient(
+            new JiraOptions { AuthMode = JiraAuthMode.Server, BaseUrl = "https://jira.example.test/jira" },
+            new PatOnlySecretStore(), handler);
 
-        await client.SearchAsync("project = MP", 0, 50);
+        await client.SearchAsync("project = MP", 12, 50);
 
-        Assert.Equal("Bearer " + JiraCollectorFake.Pat,
-            Assert.Single(handler.Calls).Authorization);
+        var call = Assert.Single(handler.Calls);
+        Assert.Equal("Bearer " + JiraCollectorFake.Pat, call.Authorization);
+        Assert.Equal("GET", call.Method);
+        Assert.Equal("/jira/rest/api/2/search", call.Path);
+        Assert.Contains("jql=project%20%3D%20MP&startAt=12&maxResults=50&fields=", call.Query);
+        Assert.Null(call.Body);
     }
 
     [Fact]
@@ -115,6 +123,7 @@ public sealed class JiraWave7aTests
         var ex = await Assert.ThrowsAsync<JiraCollectorUnavailableException>(
             () => client.SearchAsync("project = MP", 0, 50));
         Assert.Contains("401", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("/rest/api/3/search/jql", Assert.Single(handler.Calls).Path);
     }
 
     [Fact]
@@ -130,68 +139,64 @@ public sealed class JiraWave7aTests
         Assert.DoesNotContain("leak-me", ex.Message, StringComparison.Ordinal); // status-only (§9)
     }
 
-    // -- JiraClient: the search fallback (documented Wave-7a deviation) --------------------------------
-
     [Fact]
-    public async Task JiraClient_Search_FallsBackToJqlPost_WhenGetSearchIsGone()
+    public async Task JiraClient_CloudSearch_SendsTheCursorAndNeverAnOffset()
     {
-        // The Data Center shape: GET /search answered 404 → POST /search/jql.
-        var handler = new CapturingHandler(
-            ("rest/api/3/search/jql", HttpStatusCode.OK, EmptySearchAnswer),
-            ("rest/api/3/search", HttpStatusCode.NotFound, "{}"));
-        var client = new JiraClient(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
+        var handler = new CapturingHandler(("/rest/api/3/search/jql", HttpStatusCode.OK, EmptySearchAnswer));
+        using var client = new JiraClient(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
 
         await client.SearchAsync("project = MP", 0, 50);
+        await client.SearchAsync("project = MP", 50, 50, nextPageToken: "opaque/+?=");
 
-        Assert.Equal(2, handler.Calls.Count);
-        Assert.Equal("GET", handler.Calls[0].Method);
-        // AbsolutePath carries no query string — the GET-search shape is asserted on
-        // the path alone; the fallback POST carries the JQL in its body.
-        Assert.EndsWith("rest/api/3/search", handler.Calls[0].Path, StringComparison.Ordinal);
-        Assert.Equal("POST", handler.Calls[1].Method);
-        Assert.Contains("rest/api/3/search/jql", handler.Calls[1].Path);
+        Assert.Collection(handler.Calls,
+            first => Assert.False(JsonNode.Parse(first.Body!)!.AsObject().ContainsKey("nextPageToken")),
+            next => Assert.Equal("opaque/+?=", (string?)JsonNode.Parse(next.Body!)!["nextPageToken"]));
+        Assert.All(handler.Calls, call =>
+        {
+            Assert.Equal("POST", call.Method);
+            Assert.Equal("/rest/api/3/search/jql", call.Path);
+            var body = JsonNode.Parse(call.Body!)!.AsObject();
+            Assert.Equal("project = MP", (string?)body["jql"]);
+            Assert.Equal(50, (int?)body["maxResults"]);
+            Assert.Contains("description", body["fields"]!.AsArray().Select(field => (string?)field));
+            Assert.False(body.ContainsKey("startAt"));
+        });
     }
 
-    [Fact]
-    public async Task JiraClient_Search_KeepsTheGetAnswer_WhenItWorks()
+    [Theory]
+    [InlineData(JiraAuthMode.Server, "/rest/api/2", null)]
+    [InlineData(JiraAuthMode.Cloud, "/rest/api/3", "cloud-account-id")]
+    public async Task JiraClient_LookupsUseTheConfiguredApiVersion(
+        JiraAuthMode mode, string path, string? accountId)
     {
-        var handler = new CapturingHandler(("rest/api/3/search", HttpStatusCode.OK, EmptySearchAnswer));
-        var client = new JiraClient(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
+        var handler = new CapturingHandler(
+            (path + "/issue/MP-1", HttpStatusCode.OK, """{"id":"123"}"""),
+            (path + "/myself", HttpStatusCode.OK, accountId is null
+                ? """{"key":"server-user-key","name":"server-user"}"""
+                : """{"accountId":"cloud-account-id"}"""));
+        using var client = new JiraClient(new JiraOptions { AuthMode = mode },
+            new JiraCollectorFake.FakeSecretStore(), handler);
 
-        var answer = await client.SearchAsync("project = MP", 0, 50);
-
-        Assert.Single(handler.Calls); // no fallback needed
-        Assert.NotNull(answer["issues"]);
+        Assert.Equal("123", (string?)(await client.GetIssueAsync("MP-1"))["id"]);
+        Assert.Equal(accountId, await client.GetMyAccountIdAsync());
+        Assert.Equal(new[] { path + "/issue/MP-1", path + "/myself" }, handler.Calls.Select(c => c.Path));
     }
 
-    [Fact]
-    public async Task JiraClient_Search_BadRequest400_DoesNotFallBackToTheJqlPost()
+    [Theory]
+    [InlineData(JiraAuthMode.Server, "/rest/api/2/search", HttpStatusCode.NotFound)]
+    [InlineData(JiraAuthMode.Cloud, "/rest/api/3/search/jql", HttpStatusCode.BadRequest)]
+    public async Task JiraClient_Search_DoesNotTryAnotherEndpoint(
+        JiraAuthMode mode, string path, HttpStatusCode status)
     {
-        // m5 (Wave-7a review): ONLY 404/405/410 fall back to POST /search/jql — a 400
-        // (bad JQL) is the caller's problem and must surface as-is, never retried
-        // against the other endpoint shape.
-        var handler = new CapturingHandler(("rest/api/3/search", HttpStatusCode.BadRequest, "{}"));
-        var client = new JiraClient(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
+        var handler = new CapturingHandler((path, status, "{}"));
+        using var client = new JiraClient(new JiraOptions { AuthMode = mode },
+            new JiraCollectorFake.FakeSecretStore(), handler);
 
         var ex = await Assert.ThrowsAsync<JiraApiException>(
             () => client.SearchAsync("project = MP", 0, 50));
 
-        Assert.Equal(400, ex.StatusCode);
-        Assert.Single(handler.Calls); // the GET only — NO POST fallback
-    }
-
-    [Fact]
-    public async Task JiraClient_Search_Unauthorized401_DoesNotFallBackToTheJqlPost()
-    {
-        // m5: 401/403 are credential states (JiraCollectorUnavailableException) —
-        // they must NOT trigger the endpoint-shape fallback either.
-        var handler = new CapturingHandler(("rest/api/3/search", HttpStatusCode.Unauthorized, "{}"));
-        var client = new JiraClient(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
-
-        await Assert.ThrowsAsync<JiraCollectorUnavailableException>(
-            () => client.SearchAsync("project = MP", 0, 50));
-
-        Assert.Single(handler.Calls); // the GET only — NO POST fallback
+        Assert.Equal((int)status, ex.StatusCode);
+        Assert.Equal(path, Assert.Single(handler.Calls).Path);
     }
 
     // -- JiraCollectorSettings: the config contract -------------------------------------------------------
@@ -240,32 +245,139 @@ public sealed class JiraWave7aTests
     }
 
     [Fact]
-    public void ResolveAuthMode_SettingsOverrideBeatsTheAppDefault()
+    public void MatchesAuthMode_DisallowsOverridesAndTypos()
     {
-        Assert.Equal(JiraAuthMode.Server, JiraCollectorSettings.ResolveAuthMode(
+        Assert.False(JiraCollectorSettings.MatchesAuthMode(
             new Dictionary<string, string> { ["authMode"] = "server" }, JiraAuthMode.Cloud));
-        Assert.Equal(JiraAuthMode.Cloud, JiraCollectorSettings.ResolveAuthMode(
+        Assert.True(JiraCollectorSettings.MatchesAuthMode(
             new Dictionary<string, string> { ["authMode"] = "CLOUD" }, JiraAuthMode.Cloud));
-        Assert.Equal(JiraAuthMode.Server, JiraCollectorSettings.ResolveAuthMode(
-            new Dictionary<string, string>(), JiraAuthMode.Server)); // absent → the app default
+        Assert.True(JiraCollectorSettings.MatchesAuthMode(new Dictionary<string, string>(), JiraAuthMode.Server));
+        Assert.False(JiraCollectorSettings.MatchesAuthMode(
+            new Dictionary<string, string> { ["authMode"] = "serve" }, JiraAuthMode.Server));
     }
 
     [Fact]
-    public void TryResolveBaseUrl_SettingsOverride_OrAppDefault_HttpsOnly()
+    public void TryResolveBaseUrl_RequiresMatchToLocalSite()
     {
         Assert.True(JiraCollectorSettings.TryResolveBaseUrl(new Dictionary<string, string>(),
             "https://jira.bottomline.tech", out var resolved, out _));
         Assert.Equal("https://jira.bottomline.tech", resolved);
 
         Assert.True(JiraCollectorSettings.TryResolveBaseUrl(
-            new Dictionary<string, string> { ["baseUrl"] = "https://jira.example.com" },
+            new Dictionary<string, string> { ["baseUrl"] = "https://JIRA.BOTTOMLINE.tech:443/" },
             "https://jira.bottomline.tech", out resolved, out _));
-        Assert.Equal("https://jira.example.com", resolved);
+        Assert.Equal("https://jira.bottomline.tech", resolved);
 
         Assert.False(JiraCollectorSettings.TryResolveBaseUrl(
             new Dictionary<string, string> { ["baseUrl"] = "not a url" },
             "https://jira.bottomline.tech", out _, out var error));
         Assert.NotNull(error);
+    }
+
+    [Theory]
+    [InlineData("http://jira.example.test/jira")]
+    [InlineData("http://localhost.example.test")]
+    [InlineData("http://user@localhost.example.test")]
+    [InlineData("https://user:secret@jira.example.test")]
+    [InlineData("https://jira.example.test/jira?query=1")]
+    [InlineData("https://jira.example.test/jira#fragment")]
+    public async Task CredentialedClientsAndCollector_RejectUnsafeBaseUrls(string baseUrl)
+    {
+        var secrets = new UnexpectedSecretStore();
+        var handler = new CapturingHandler();
+        using var jira = new JiraClient(new JiraOptions { BaseUrl = baseUrl }, secrets, handler);
+        using var tempo = new TempoClient(new TempoOptions { BaseUrl = baseUrl }, secrets, handler);
+        Assert.False(jira.IsConfigured());
+        var jiraError = await Assert.ThrowsAsync<JiraCollectorUnavailableException>(() => jira.GetMyAccountIdAsync());
+        var tempoError = await Assert.ThrowsAsync<JiraCollectorUnavailableException>(() => tempo.SearchWorklogsAsync("2026-12-25", "2026-12-25"));
+        Assert.DoesNotContain(baseUrl, jiraError.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(baseUrl, tempoError.Message, StringComparison.Ordinal);
+
+        var collector = new JiraRequestCollector(new JiraOptions(), secrets, handler);
+        var config = new TaskTypeConfig("JiraTickets", "jira", 60,
+            new Dictionary<string, string> { ["baseUrl"] = baseUrl, ["view.v"] = "project = MP" });
+        Assert.Empty((await collector.CollectAsync(config)).Items);
+        Assert.Empty(handler.Calls);
+    }
+
+    [Theory]
+    [InlineData("baseUrl", "https://unrelated.example.test/jira")]
+    [InlineData("baseUrl", "https://jira.example.test:8443/jira")]
+    [InlineData("baseUrl", "https://jira.example.test/other")]
+    [InlineData("authMode", "server")]
+    public async Task VaultJiraConfig_CannotRetargetSiteCredentials(string key, string value)
+    {
+        var transport = new CapturingHandler();
+        var collector = new JiraRequestCollector(new JiraOptions { BaseUrl = "https://jira.example.test/jira" },
+            new UnexpectedSecretStore(), transport);
+        var config = new TaskTypeConfig("AnotherJiraType", "jira", 60,
+            new Dictionary<string, string> { [key] = value, ["view.v"] = "project = MP" });
+
+        Assert.Empty((await collector.CollectAsync(config)).Items);
+        Assert.Empty(transport.Calls);
+    }
+
+    [Fact]
+    public async Task TempoClient_OnlyReadsDedicatedSecret_AndUsesTheCloudQueryContract()
+    {
+        var transport = new CapturingHandler(("/4/worklogs", HttpStatusCode.OK, "{}"));
+        var secrets = new TempoOnlySecretStore();
+        using var client = new TempoClient(new TempoOptions(), secrets, transport);
+        await Assert.ThrowsAsync<JiraCollectorUnavailableException>(() => client.SearchWorklogsAsync("2026-12-25", "2026-12-26"));
+        Assert.Empty(transport.Calls);
+
+        secrets.Token = "synthetic-tempo";
+        await client.SearchWorklogsAsync("2026-12-25", "2026-12-26");
+        var call = Assert.Single(transport.Calls);
+        Assert.Equal("GET", call.Method);
+        Assert.Equal("Bearer synthetic-tempo", call.Authorization);
+        Assert.Equal("?from=2026-12-25&to=2026-12-26", call.Query);
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1:5080/jira")]
+    [InlineData("http://[::1]:5080/jira")]
+    [InlineData("http://localhost:5080/jira")]
+    public void Collector_AllowsPlaintextLoopbackFixtures(string baseUrl)
+    {
+        Assert.True(JiraCollectorSettings.TryResolveBaseUrl(new Dictionary<string, string>(),
+            baseUrl, out var effective, out _));
+        Assert.Equal(baseUrl, effective);
+    }
+
+    [Fact]
+    public async Task JiraClient_DefaultTransport_DoesNotFollowRedirect()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var client = new JiraClient(new JiraOptions
+        {
+            AuthMode = JiraAuthMode.Server,
+            BaseUrl = $"http://127.0.0.1:{port}/jira",
+        }, new PatOnlySecretStore());
+
+        var serving = ServeRedirectAsync();
+        try
+        {
+            var error = await Assert.ThrowsAsync<JiraApiException>(() => client.GetMyAccountIdAsync(ct.Token));
+            Assert.Equal(302, error.StatusCode);
+        }
+        finally { await serving; }
+
+        async Task ServeRedirectAsync()
+        {
+            using var peer = await listener.AcceptTcpClientAsync(ct.Token);
+            await using var stream = peer.GetStream();
+            using var reader = new StreamReader(stream, leaveOpen: true);
+            Assert.Equal("GET /jira/rest/api/2/myself HTTP/1.1", await reader.ReadLineAsync(ct.Token));
+            var headers = new List<string>();
+            while (await reader.ReadLineAsync(ct.Token) is { Length: > 0 } line)
+                headers.Add(line);
+            Assert.Contains(headers, h => h.StartsWith("Authorization: Bearer ", StringComparison.OrdinalIgnoreCase));
+            await stream.WriteAsync("HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), ct.Token);
+        }
     }
 
     // -- JiraRequestCollector: the canned mapping + the merge -----------------------------------------------
@@ -368,21 +480,21 @@ public sealed class JiraWave7aTests
     }
 
     [Fact]
-    public async Task Collector_PerTaskTypeBaseUrlOverride_SteersTheBrowserLink()
+    public async Task Collector_MatchingVaultUrl_UsesLocalSiteAndContextPathInBrowserLink()
     {
         var handler = new JiraCollectorFake.Handler();
-        var collector = new JiraRequestCollector(new JiraOptions(),
+        var collector = new JiraRequestCollector(new JiraOptions { BaseUrl = "https://jira.internal.example/jira" },
             new JiraCollectorFake.FakeSecretStore(), handler);
 
         var result = await collector.CollectAsync(new TaskTypeConfig("JiraTickets", "jira", 60,
             new Dictionary<string, string>
             {
                 ["view.v"] = "project = MP",
-                ["baseUrl"] = "https://jira.internal.example",
+                ["baseUrl"] = "https://JIRA.internal.example:443/jira/",
             }));
 
         var item = Assert.Single(result.Items, i => i.ExternalId == "jira:EVA-101");
-        Assert.Equal("https://jira.internal.example/browse/EVA-101", item.SourceUrl);
+        Assert.Equal("https://jira.internal.example/jira/browse/EVA-101", item.SourceUrl);
     }
 
     [Fact]
@@ -406,6 +518,85 @@ public sealed class JiraWave7aTests
     // -- JiraCollectorSettings: the pagination bounds are documented constants ------------------------------
 
     [Fact]
+    public async Task Collector_ServerSearch_UsesOffsetEvenWhenTheServerCapsPageSize()
+    {
+        var handler = new PagedSearchHandler(JiraAuthMode.Server,
+            """{"issues":[{"key":"MP-1","fields":{"description":"Plain Data Center description"}}],"startAt":0,"maxResults":1,"total":2}""",
+            """{"issues":[{"key":"MP-2"}],"startAt":1,"maxResults":1,"total":2}""");
+        var collector = new JiraRequestCollector(new JiraOptions { AuthMode = JiraAuthMode.Server }, new PatOnlySecretStore(), handler);
+
+        var results = await collector.CollectAsync(new TaskTypeConfig("AnotherJiraType", "jira", 60,
+            new Dictionary<string, string> { ["authMode"] = "server", ["view.v"] = "project = MP" }));
+
+        Assert.Equal(new[] { "jira:MP-1", "jira:MP-2" }, results.Items.Select(i => i.ExternalId));
+        Assert.Contains("Plain Data Center description", results.Items[0].Body);
+        Assert.Collection(handler.Queries,
+            first => Assert.Contains("&startAt=0&", first),
+            second => Assert.Contains("&startAt=1&", second));
+    }
+
+    [Fact]
+    public async Task Collector_CloudSearch_FollowsShortAndEmptyPages_AndStopsAtIsLast()
+    {
+        var handler = new PagedSearchHandler(JiraAuthMode.Cloud,
+            """{"issues":[{"key":"MP-1"}],"isLast":false,"nextPageToken":"page-2"}""",
+            """{"issues":[],"isLast":false,"nextPageToken":"page-3"}""",
+            """{"issues":[{"key":"MP-2"}],"isLast":true,"nextPageToken":"ignored"}""");
+        var collector = new JiraRequestCollector(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
+
+        var results = await collector.CollectAsync(ConfigWithViews(("v", "project = MP")));
+
+        Assert.Equal(new[] { "jira:MP-1", "jira:MP-2" }, results.Items.Select(i => i.ExternalId));
+        Assert.Equal(new[] { null, "page-2", "page-3" }, handler.Tokens);
+    }
+
+    [Fact]
+    public async Task Collector_CloudSearch_IsBoundedEvenWhenPagesNeverYieldAnIssue()
+    {
+        var pages = Enumerable.Range(1, 20).Select(i =>
+            $$"""{"issues":[],"isLast":false,"nextPageToken":"page-{{i}}"}""").ToArray();
+        var handler = new PagedSearchHandler(JiraAuthMode.Cloud, pages);
+        var collector = new JiraRequestCollector(new JiraOptions(), new JiraCollectorFake.FakeSecretStore(), handler);
+
+        var results = await collector.CollectAsync(ConfigWithViews(("v", "project = MP")));
+
+        Assert.Empty(results.Items);
+        Assert.Equal(10, handler.Tokens.Count);
+    }
+
+    private sealed class PagedSearchHandler(JiraAuthMode mode, params string[] pages) : HttpMessageHandler
+    {
+        private int _offset;
+        public List<string> Queries { get; } = [];
+        public List<string?> Tokens { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (mode == JiraAuthMode.Server)
+            {
+                Assert.Equal(HttpMethod.Get, request.Method);
+                Assert.Equal("/rest/api/2/search", request.RequestUri!.AbsolutePath);
+                Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+                Queries.Add(request.RequestUri.Query);
+            }
+            else
+            {
+                Assert.Equal(HttpMethod.Post, request.Method);
+                Assert.Equal("/rest/api/3/search/jql", request.RequestUri!.AbsolutePath);
+                Assert.Equal("Basic", request.Headers.Authorization?.Scheme);
+                var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!.AsObject();
+                Assert.False(body.ContainsKey("startAt"));
+                Tokens.Add((string?)body["nextPageToken"]);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(pages[_offset++], Encoding.UTF8, "application/json"),
+            };
+        }
+    }
+
+    [Fact]
     public void PaginationBounds_AreTheDocumentedConstants()
     {
         Assert.Equal(50, JiraCollectorSettings.PageSize);
@@ -416,6 +607,20 @@ public sealed class JiraWave7aTests
     private sealed class EmptySecretStore : ISecretStore
     {
         public string? TryRead(string name) => null;
+    }
+
+    private sealed class UnexpectedSecretStore : ISecretStore
+    {
+        public string? TryRead(string name) => throw new InvalidOperationException("Rejected configuration read a secret.");
+    }
+
+    private sealed class TempoOnlySecretStore : ISecretStore
+    {
+        public string? Token { get; set; }
+
+        public string? TryRead(string name) => name == SecretNames.TempoApiToken
+            ? Token
+            : throw new InvalidOperationException("Tempo tried to read a Jira credential.");
     }
 
     private sealed class PatOnlySecretStore : ISecretStore

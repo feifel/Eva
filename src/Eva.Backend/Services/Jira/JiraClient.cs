@@ -5,18 +5,14 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Requests;
-using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Eva.Backend.Services.Jira;
 
 /// <summary>
-/// The JIRA authentication mode (Wave-7a lead decision, §16 line 1020 — "Cloud-vs-DC
-/// auth mode open until Windows"): <see cref="Cloud"/> sends HTTP Basic
-/// (<c>base64(email:pat)</c>, the Atlassian Cloud PAT flow); <see cref="Server"/> sends
+/// <see cref="Cloud"/> sends HTTP Basic (<c>base64(email:apiToken)</c>);
+/// <see cref="Server"/> sends
 /// <c>Bearer &lt;pat&gt;</c> (Jira Data Center personal access tokens). Config-bound via
-/// <c>jira:authMode</c> (default <c>cloud</c>) — or per task type via the collector
-/// config's <c>settings.authMode</c> (multi-site setups). The Windows verification step
+/// <c>jira:authMode</c> (default <c>cloud</c>). The Windows verification step
 /// settles which mode the real tenant uses (§16).
 /// </summary>
 public enum JiraAuthMode
@@ -85,20 +81,17 @@ public sealed class JiraCollectorUnavailableException(string message, Exception?
     : CollectorUnavailableException(message, inner);
 
 /// <summary>
-/// The JIRA REST v3 client (§6.4 "JIRA: REST v3, PAT token"; Wave-7a lead decision):
+/// The Jira REST client (§6.8):
 /// one small surface over the endpoints Eva needs — saved-view search (the
 /// <c>jira</c> collector), issue create (<c>jira.create_issue</c>) and the two lookups
 /// the Tempo submission needs (issue key → numeric id, and the authenticated account
-/// id). Auth per <see cref="JiraOptions.AuthMode"/>: Cloud = HTTP Basic
-/// <c>base64(email:pat)</c>, Server = <c>Bearer &lt;pat&gt;</c> — both resolved per
+/// id). Cloud uses REST v3 and HTTP Basic <c>base64(email:apiToken)</c>; Server/Data
+/// Center uses REST v2 and <c>Bearer &lt;pat&gt;</c>. Credentials are resolved per
 /// call from the secret store (§9: secrets never in config, never logged, never in
 /// argv). Redirects are NOT followed (the credential header stays on the configured
 /// host) and nothing beyond status codes is logged.
 ///
-/// <para><b>Search endpoint:</b> GET <c>/rest/api/3/search</c> is tried first (the
-/// endpoint Jira Data Center has and Cloud still serves — deprecated but functional);
-/// a 404/405/410 answer falls back to the current Cloud POST <c>/rest/api/3/search/jql</c>
-/// shape. The fallback order is documented for the Windows verification step (§16).</para>
+/// <para>Data Center search uses an offset; Cloud enhanced search uses a cursor.</para>
 /// </summary>
 public sealed class JiraClient : IDisposable
 {
@@ -109,26 +102,23 @@ public sealed class JiraClient : IDisposable
     private readonly JiraOptions _options;
     private readonly ISecretStore _secrets;
     private readonly HttpClient _http;
-    private readonly ILogger _logger;
 
     public JiraClient(
         JiraOptions options,
         ISecretStore secrets,
-        HttpMessageHandler? handler = null,
-        ILogger? logger = null)
+        HttpMessageHandler? handler = null)
     {
         _options = options;
         _secrets = secrets;
-        _logger = logger ?? NullLogger.Instance;
-        _http = new HttpClient(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false })
-        {
-            BaseAddress = ToBase(options.BaseUrl),
-            Timeout = TimeSpan.FromSeconds(60),
-        };
+        _http = JiraEndpoint.CreateClient(options.BaseUrl, handler);
     }
 
-    /// <summary>The configured base URL (per-task-type collector overrides build their own client).</summary>
+    /// <summary>The site URL configured by the local app.</summary>
     public string BaseUrl => _options.BaseUrl;
+
+    internal JiraAuthMode AuthMode => _options.AuthMode;
+
+    private string ApiPath => _options.AuthMode == JiraAuthMode.Server ? "rest/api/2" : "rest/api/3";
 
     /// <summary>
     /// True when the secret store carries a JIRA PAT (+ e-mail for Cloud). Cheap
@@ -137,47 +127,39 @@ public sealed class JiraClient : IDisposable
     /// <see cref="ResolveAuthHeader"/>.
     /// </summary>
     public bool IsConfigured() =>
-        _secrets.TryRead(SecretNames.JiraPat) is { Length: > 0 } pat &&
+        _http.BaseAddress is not null && !string.IsNullOrWhiteSpace(_secrets.TryRead(SecretNames.JiraPat)) &&
         (_options.AuthMode == JiraAuthMode.Server ||
-         _secrets.TryRead(SecretNames.JiraEmail) is { Length: > 0 });
+         !string.IsNullOrWhiteSpace(_secrets.TryRead(SecretNames.JiraEmail)));
 
     /// <summary>
-    /// Searches issues by JQL (one page). GET <c>/rest/api/3/search</c> first; a
-    /// 404/405/410 falls back to POST <c>/rest/api/3/search/jql</c> (the current Cloud
-    /// shape — documented for the Windows verification). Returns the raw JSON answer
-    /// (<c>{ "issues": [...], "total": n, ... }</c>); the adapter parses.
+    /// Searches issues by JQL (one page). Server uses <paramref name="startAt"/>;
+    /// Cloud uses <paramref name="nextPageToken"/> and does not accept an offset.
     /// </summary>
     public async Task<JsonNode> SearchAsync(
-        string jql, int startAt, int maxResults, CancellationToken ct = default)
+        string jql, int startAt, int maxResults, CancellationToken ct = default,
+        string? nextPageToken = null)
     {
         if (string.IsNullOrWhiteSpace(jql))
             throw new ArgumentException("jql is required", nameof(jql));
 
-        var query = $"rest/api/3/search?jql={Uri.EscapeDataString(jql)}" +
-                    $"&startAt={startAt.ToString(System.Globalization.CultureInfo.InvariantCulture)}" +
-                    $"&maxResults={maxResults.ToString(System.Globalization.CultureInfo.InvariantCulture)}" +
-                    "&fields=" + string.Join(',', CollectorFields);
-
-        try
+        if (AuthMode == JiraAuthMode.Server)
         {
+            var query = $"{ApiPath}/search?jql={Uri.EscapeDataString(jql)}" +
+                        $"&startAt={startAt.ToString(System.Globalization.CultureInfo.InvariantCulture)}" +
+                        $"&maxResults={maxResults.ToString(System.Globalization.CultureInfo.InvariantCulture)}" +
+                        "&fields=" + string.Join(',', CollectorFields);
             return await SendAsync(HttpMethod.Get, query, body: null, ct).ConfigureAwait(false);
         }
-        catch (JiraApiException ex) when (ex.StatusCode is 404 or 405 or 410)
+
+        var body = new JsonObject
         {
-            // Data Center has no /search/jql; Cloud may retire GET /search — the
-            // fallback covers both directions (documented decision, Wave 7a).
-            _logger.LogDebug(
-                "jira: GET /search answered {Status} — falling back to POST /search/jql", ex.StatusCode);
-            var body = new JsonObject
-            {
-                ["jql"] = jql,
-                ["startAt"] = startAt,
-                ["maxResults"] = maxResults,
-                ["fields"] = new JsonArray(CollectorFields.Select(f => (JsonNode)f).ToArray()),
-            };
-            return await SendAsync(HttpMethod.Post, "rest/api/3/search/jql", body, ct)
-                .ConfigureAwait(false);
-        }
+            ["jql"] = jql,
+            ["maxResults"] = maxResults,
+            ["fields"] = new JsonArray(CollectorFields.Select(f => (JsonNode)f).ToArray()),
+        };
+        if (nextPageToken is not null)
+            body["nextPageToken"] = nextPageToken;
+        return await SendAsync(HttpMethod.Post, $"{ApiPath}/search/jql", body, ct).ConfigureAwait(false);
     }
 
     /// <summary>One issue by key or id (Tempo's issue-id resolution + enrichment).</summary>
@@ -185,18 +167,33 @@ public sealed class JiraClient : IDisposable
     {
         if (string.IsNullOrWhiteSpace(issueKeyOrId))
             throw new ArgumentException("issue key is required", nameof(issueKeyOrId));
-        return await SendAsync(HttpMethod.Get, $"rest/api/3/issue/{Uri.EscapeDataString(issueKeyOrId)}",
+        return await SendAsync(HttpMethod.Get, $"{ApiPath}/issue/{Uri.EscapeDataString(issueKeyOrId)}",
             body: null, ct).ConfigureAwait(false);
     }
 
     /// <summary>Creates an issue (the <c>jira.create_issue</c> handler's single call).</summary>
-    public async Task<JsonNode> CreateIssueAsync(JsonObject fields, CancellationToken ct = default)
+    public async Task<JsonNode> CreateIssueAsync(JsonObject fields, string description, CancellationToken ct = default)
     {
-        // The create endpoint expects the JIRA envelope {"fields": …} (SPECS §6.8 /
-        // JIRA Cloud platform API) — not the bare fields object.
+        // Cloud v3 requires Atlassian Document Format for description; v2 takes a string.
+        fields["description"] = _options.AuthMode == JiraAuthMode.Cloud
+            ? ToAdf(description)
+            : JsonValue.Create(description);
         var body = new JsonObject { ["fields"] = fields };
-        return await SendAsync(HttpMethod.Post, "rest/api/3/issue", body, ct).ConfigureAwait(false);
+        return await SendAsync(HttpMethod.Post, $"{ApiPath}/issue", body, ct).ConfigureAwait(false);
     }
+
+    private static JsonObject ToAdf(string text) => new()
+    {
+        ["type"] = "doc",
+        ["version"] = 1,
+        ["content"] = new JsonArray(text.ReplaceLineEndings("\n").Split('\n').Select(line =>
+        {
+            var paragraph = new JsonObject { ["type"] = "paragraph" };
+            if (line.Length > 0)
+                paragraph["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = line });
+            return (JsonNode)paragraph;
+        }).ToArray()),
+    };
 
     /// <summary>
     /// The authenticated user's account id (Tempo v4 worklogs carry <c>authorAccountId</c>)
@@ -204,7 +201,7 @@ public sealed class JiraClient : IDisposable
     /// </summary>
     public async Task<string?> GetMyAccountIdAsync(CancellationToken ct = default)
     {
-        var node = await SendAsync(HttpMethod.Get, "rest/api/3/myself", body: null, ct)
+        var node = await SendAsync(HttpMethod.Get, $"{ApiPath}/myself", body: null, ct)
             .ConfigureAwait(false);
         return node["accountId"] is JsonValue v && v.TryGetValue<string>(out var id) ? id : null;
     }
@@ -215,6 +212,7 @@ public sealed class JiraClient : IDisposable
         HttpMethod method, string path, JsonNode? body, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(method, path);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         request.Headers.Authorization = ResolveAuthHeader();
         if (body is not null)
         {
@@ -246,6 +244,9 @@ public sealed class JiraClient : IDisposable
     /// </summary>
     private AuthenticationHeaderValue ResolveAuthHeader()
     {
+        if (_http.BaseAddress is null)
+            throw new JiraCollectorUnavailableException("JIRA is not configured — " + JiraEndpoint.BaseUrlError);
+
         var pat = _secrets.TryRead(SecretNames.JiraPat);
         if (string.IsNullOrWhiteSpace(pat))
             throw new JiraCollectorUnavailableException(
@@ -284,11 +285,6 @@ public sealed class JiraClient : IDisposable
             throw new JiraApiException((int)response.StatusCode, "JIRA returned an unreadable answer.");
         }
     }
-
-    private static Uri ToBase(string baseUrl) =>
-        Uri.TryCreate(baseUrl.EndsWith('/') ? baseUrl : baseUrl + "/", UriKind.Absolute, out var uri)
-            ? uri
-            : throw new ArgumentException($"'{baseUrl}' is not an absolute URL", nameof(baseUrl));
 
     public void Dispose() => _http.Dispose();
 }

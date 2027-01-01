@@ -612,11 +612,8 @@ try
         var options = sp.GetRequiredService<JiraOptions>();
         return sp.GetRequiredService<RequestOptions>().JiraFakeEnabled
             ? new JiraClient(options, new JiraCollectorFake.FakeSecretStore(),
-                new JiraCollectorFake.Handler(),
-                sp.GetRequiredService<ILoggerFactory>().CreateLogger<JiraClient>())
-            : new JiraClient(options, sp.GetRequiredService<ISecretStore>(),
-                handler: null,
-                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<JiraClient>());
+                new JiraCollectorFake.Handler())
+            : new JiraClient(options, sp.GetRequiredService<ISecretStore>());
     });
     builder.Services.AddSingleton(sp =>
     {
@@ -630,7 +627,7 @@ try
                 logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<TempoClient>());
     });
     //    JIRA adapter — config-driven saved views (settings.views map or view.<key>
-    //    entries; per-task-type baseUrl/authMode overrides). No credentials in the store
+    //    entries; any vault baseUrl/authMode must match the local app). No credentials in the store
     //    → JiraCollectorUnavailableException, whose log the service throttles.
     builder.Services.AddSingleton<IRequestCollector>(sp =>
         new JiraRequestCollector(

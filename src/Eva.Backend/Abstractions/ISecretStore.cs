@@ -44,11 +44,6 @@ public static class SecretNames
     /// <summary>The GitLab personal access token (PRIVATE-TOKEN header).</summary>
     public const string GitLabPat = "Eva/gitlab/pat";
 
-    /// <summary>
-    /// OPTIONAL separate Tempo API token (Bearer). When absent, the Tempo client falls
-    /// back to the Cloud basic-auth pair above (Eva/jira/email + pat) — the lead's
-    /// Wave-7a lock. A tenant that requires its own Tempo token stores it HERE
-    /// (Windows-time config concern; documented in the report).
-    /// </summary>
+    /// <summary>Dedicated Tempo Cloud API token (Bearer). Jira credentials are never used for Tempo.</summary>
     public const string TempoApiToken = "Eva/tempo/apiToken";
 }

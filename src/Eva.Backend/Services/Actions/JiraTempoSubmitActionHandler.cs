@@ -117,6 +117,10 @@ public sealed class JiraTempoSubmitActionHandler : IActionHandler
             return new ActionOutcome(false,
                 Error: "jira.tempo.submit: 'groups' carries no tickets — nothing to submit");
 
+        if (_jira.AuthMode != JiraAuthMode.Cloud)
+            return new ActionOutcome(false,
+                Error: "Tempo submission requires Jira Cloud; Tempo for Jira Server/Data Center is not supported.");
+
         var unticketed = int.TryParse(
             TodoActionContext.TryGet(context, "unticketed", out var unticketedRaw) ? unticketedRaw : null,
             NumberStyles.Integer, CultureInfo.InvariantCulture, out var unticketedCount)
@@ -139,18 +143,8 @@ public sealed class JiraTempoSubmitActionHandler : IActionHandler
             var alreadySubmitted = await CollectSubmittedTicketsAsync(
                 day.Trim(), proposal.Id, ct).ConfigureAwait(false);
 
-            // Tempo v4 wants the author account id — best effort (omitted when unknown:
-            // Tempo then books against the authenticated user).
+            // Resolve the required Cloud ID only if this run actually has a ticket to create.
             string? authorAccountId = null;
-            try
-            {
-                authorAccountId = await _jira.GetMyAccountIdAsync(ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is JiraApiException or OperationCanceledException)
-            {
-                _logger.LogDebug(ex, "jira.tempo.submit: author account lookup failed — omitting authorAccountId");
-            }
-
             foreach (var group in groups)
             {
                 ct.ThrowIfCancellationRequested();
@@ -163,6 +157,20 @@ public sealed class JiraTempoSubmitActionHandler : IActionHandler
                 {
                     priorCovered.Add(group.Ticket);
                     continue; // C2: landed in a prior run — never re-submitted
+                }
+
+                if (authorAccountId is null)
+                {
+                    try
+                    {
+                        authorAccountId = await _jira.GetMyAccountIdAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (JiraApiException ex)
+                    {
+                        return new ActionOutcome(false, Error: "Tempo author lookup failed — " + ex.Message);
+                    }
+                    if (string.IsNullOrWhiteSpace(authorAccountId))
+                        return new ActionOutcome(false, Error: "Jira Cloud did not return the account ID required by Tempo.");
                 }
 
                 try
@@ -179,6 +187,7 @@ public sealed class JiraTempoSubmitActionHandler : IActionHandler
                         ["issueId"] = issueId.Value,
                         ["timeSpentSeconds"] = group.Seconds,
                         ["startDate"] = day.Trim(),
+                        ["authorAccountId"] = authorAccountId,
                         // C2: the PER-TICKET marker — eva-action:<id>:<TICKET> — so a
                         // partial prior run is detectable per ticket (an
                         // action-granular marker cannot tell WHICH tickets landed).
@@ -186,9 +195,6 @@ public sealed class JiraTempoSubmitActionHandler : IActionHandler
                             $"Eva worklog {day.Trim()} for {group.Ticket} — " +
                             $"{MarkerPrefix}{proposal.Id}:{group.Ticket}",
                     };
-                    if (!string.IsNullOrWhiteSpace(authorAccountId))
-                        body["authorAccountId"] = authorAccountId;
-
                     await _tempo.CreateWorklogAsync(body, ct).ConfigureAwait(false);
                     submitted.Add(group.Ticket);
                 }

@@ -60,6 +60,24 @@ persistiert in der Tabelle `settings`, Mirror runtime-fähiger Keys in `config.j
 `templates/<id>.json` im Vault (Save = Commit); die SQLite-Tabellen sind stets
 rebuildbar. Secrets gehören in den Platform-Credential-Store, nie in Config oder Vault (§9).
 
+### Jira unter Windows einrichten
+
+1. **Anmeldeinformationsverwaltung → Windows-Anmeldeinformationen → Generische Anmeldeinformationen hinzufügen**: Als Adresse `Eva/jira/pat` eintragen, als Benutzername `eva` und als Kennwort den Jira-PAT.
+2. In `%APPDATA%\Eva\config.json` auf oberster Ebene den Abschnitt `jira` ergänzen. Für eine Jira-Data-Center-Instanz mit PAT sieht er so aus:
+
+   ```json
+   "jira": {
+     "baseUrl": "https://jira.bottomline.tech",
+     "authMode": "server",
+     "defaultProject": "MP"
+   }
+   ```
+
+   Für Jira Cloud `authMode` auf `cloud` setzen, die Cloud-Site als `baseUrl` eintragen und den Atlassian-API-Token unter `Eva/jira/pat` speichern. Die Konto-E-Mail kommt als Kennwort in eine zweite generische Anmeldeinformation `Eva/jira/email` (Benutzername ebenfalls `eva`).
+3. Eva neu starten. Die Jira-Ansichten und ihre JQL-Abfragen liegen im Vault in `requests/JiraTickets/config.json` und `requests/RoadmapReady/config.json`.
+
+Die Tempo-Arbeitszeitübermittlung unterstützt derzeit nur Jira Cloud und benötigt einen separaten Tempo-Token unter `Eva/tempo/apiToken`.
+
 ## Microsoft 365: temporärer Testmodus (nur Windows)
 
 `m365:enabled=true` + `m365:testTokenMode=true` (Standard: aus): Das Widget fragt nach einem

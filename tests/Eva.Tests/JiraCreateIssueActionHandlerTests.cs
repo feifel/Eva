@@ -30,15 +30,17 @@ public sealed class JiraCreateIssueActionHandlerTests
 
     // -- the happy path --------------------------------------------------------------------------------
 
-    [Fact]
-    public async Task CreateIssue_HonourablePayload_CreatesTheIssue_WithEveryField()
+    [Theory]
+    [InlineData(JiraAuthMode.Server, "POST /rest/api/2/issue")]
+    [InlineData(JiraAuthMode.Cloud, "POST /rest/api/3/issue")]
+    public async Task CreateIssue_HonourablePayload_CreatesTheIssue_WithEveryField(JiraAuthMode mode, string endpoint)
     {
-        var (handler, transport) = Build();
+        var (handler, transport) = Build(new JiraOptions { AuthMode = mode });
 
         var outcome = await handler.ExecuteAsync(Proposal(new()
         {
             ["title"] = "Export module: SQL injection in the report query",
-            ["body"] = "The Veracode scan flagged a high finding in the export module.",
+            ["body"] = "First line.\n\nSecond line.",
             ["issuetype"] = "Bug",
             ["labels"] = "veracode, security, q1",
         }));
@@ -46,6 +48,7 @@ public sealed class JiraCreateIssueActionHandlerTests
         Assert.True(outcome.Success);
         Assert.Contains(JiraCollectorFake.CreatedIssueKey, outcome.ResultText, StringComparison.Ordinal);
         Assert.Contains("project MP", outcome.ResultText, StringComparison.Ordinal); // the config default
+        Assert.Equal(endpoint, Assert.Single(transport.Calls));
 
         var created = Assert.Single(transport.CreatedIssues);
         var fields = JsonNode.Parse(created)!["fields"]!.AsObject();
@@ -54,13 +57,32 @@ public sealed class JiraCreateIssueActionHandlerTests
         Assert.Equal("Bug", (string)fields["issuetype"]!["name"]!);
         // m1 (Wave-7a review): the body rides the description WITH the idempotency
         // marker (eva-action:<proposal id>) — a retry duplicate is findable.
-        var description = (string)fields["description"]!;
-        Assert.StartsWith("The Veracode scan flagged a high finding in the export module.",
-            description, StringComparison.Ordinal);
-        Assert.Contains(JiraTempoSubmitActionHandler.MarkerPrefix + "action-1",
-            description, StringComparison.Ordinal);
+        var marker = JiraTempoSubmitActionHandler.MarkerPrefix + "action-1";
+        if (mode == JiraAuthMode.Server)
+        {
+            Assert.Equal("First line.\n\nSecond line.\n" + marker, (string)fields["description"]!);
+        }
+        else
+        {
+            var doc = fields["description"]!.AsObject();
+            Assert.Equal("doc", (string?)doc["type"]);
+            Assert.Equal(1, (int?)doc["version"]);
+            Assert.Collection(doc["content"]!.AsArray(),
+                p => CheckAdfParagraph(p!, "First line."),
+                p => Assert.Equal("paragraph", (string?)p!["type"]), // blank line
+                p => CheckAdfParagraph(p!, "Second line."),
+                p => CheckAdfParagraph(p!, marker));
+        }
         var labels = fields["labels"]!.AsArray();
         Assert.Equal(["veracode", "security", "q1"], labels.Select(l => l!.GetValue<string>()));
+    }
+
+    private static void CheckAdfParagraph(JsonNode paragraph, string expected)
+    {
+        Assert.Equal("paragraph", (string?)paragraph["type"]);
+        var text = Assert.Single(paragraph["content"]!.AsArray());
+        Assert.Equal("text", (string?)text!["type"]);
+        Assert.Equal(expected, (string?)text["text"]);
     }
 
     [Fact]
@@ -75,8 +97,8 @@ public sealed class JiraCreateIssueActionHandlerTests
         Assert.Equal("Triage the intake", (string)fields["summary"]!); // trimmed
         Assert.Equal("Task", (string)fields["issuetype"]!["name"]!);    // the documented default
         // m1: even WITHOUT a body the description carries the idempotency marker.
-        Assert.Equal(JiraTempoSubmitActionHandler.MarkerPrefix + "action-1",
-            (string)fields["description"]!);
+        CheckAdfParagraph(Assert.Single(fields["description"]!["content"]!.AsArray())!,
+            JiraTempoSubmitActionHandler.MarkerPrefix + "action-1");
         Assert.Null(fields["labels"]);
     }
 

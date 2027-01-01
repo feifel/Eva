@@ -100,14 +100,14 @@ public sealed class JiraCreateIssueActionHandler : IActionHandler
         if (!string.IsNullOrWhiteSpace(body))
             descriptionParts.Add(body.Trim());
         descriptionParts.Add($"{JiraTempoSubmitActionHandler.MarkerPrefix}{proposal.Id}");
-        fields["description"] = string.Join("\n", descriptionParts);
 
         if (labels.Count > 0)
             fields["labels"] = new JsonArray(labels.Select(l => (JsonNode)l).ToArray());
 
         try
         {
-            var answer = await _client.CreateIssueAsync(fields, ct).ConfigureAwait(false);
+            var answer = await _client.CreateIssueAsync(fields, string.Join("\n", descriptionParts), ct)
+                .ConfigureAwait(false);
             string? key = answer["key"] is JsonValue keyNode && keyNode.TryGetValue<string>(out var keyText)
                 ? keyText
                 : null;

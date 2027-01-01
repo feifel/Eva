@@ -32,17 +32,15 @@ public static class JiraCollectorFake
     public const string FirstIssueKey = "EVA-101";
     public const string SecondIssueKey = "EVA-102";
 
-    /// <summary>The deterministic key a canned <c>POST /rest/api/3/issue</c> creates.</summary>
+    /// <summary>The deterministic key a canned Jira issue create returns.</summary>
     public const string CreatedIssueKey = "EVAFAKE-1";
 
     /// <summary>The deterministic numeric issue id (Tempo's issueId input).</summary>
     public const long CreatedIssueId = 10001;
 
     /// <summary>
-    /// The fake secret store: serves the PAT + e-mail (the Tempo Bearer path stays
-    /// unset — the Tempo client falls back to the Cloud basic pair, exactly like
-    /// production when no separate Tempo token is stored). Tests reuse it as-is; the
-    /// real store is NEVER consulted on the fake seam.
+    /// The fake secret store: serves synthetic Jira and dedicated Tempo credentials.
+    /// The real store is never consulted on the fake seam.
     /// </summary>
     public sealed class FakeSecretStore : ISecretStore
     {
@@ -50,6 +48,7 @@ public static class JiraCollectorFake
         {
             SecretNames.JiraPat => Pat,
             SecretNames.JiraEmail => Email,
+            SecretNames.TempoApiToken => "fake-tempo-token",
             _ => null,
         };
     }
@@ -88,11 +87,21 @@ public static class JiraCollectorFake
         // issue lookup, a 500 on create, …).
         protected virtual (HttpStatusCode, string) Route(HttpRequestMessage request, string path)
         {
-            if (path.Contains("rest/api/3/search", StringComparison.Ordinal))
-                return (HttpStatusCode.OK, SearchResultJson);
+            if (request.Method == HttpMethod.Post && path.EndsWith("/rest/api/3/search/jql", StringComparison.Ordinal))
+                return (HttpStatusCode.OK, "{\"issues\":" + SearchIssuesJson + ",\"isLast\":true}");
+
+            if (request.Method == HttpMethod.Get && path.EndsWith("/rest/api/2/search", StringComparison.Ordinal))
+            {
+                var issues = JsonNode.Parse(SearchIssuesJson)!.AsArray();
+                var fields = issues[0]!["fields"]!.AsObject();
+                fields["description"] = "The Veracode scan flagged three high findings.\n" +
+                    "Fix the SQL injection in the export module.";
+                return (HttpStatusCode.OK, "{\"issues\":" + issues.ToJsonString() + ",\"maxResults\":50,\"startAt\":0,\"total\":2}");
+            }
 
             if (request.Method == HttpMethod.Post &&
-                path.Contains("rest/api/3/issue", StringComparison.Ordinal))
+                (path.EndsWith("/rest/api/3/issue", StringComparison.Ordinal) ||
+                 path.EndsWith("/rest/api/2/issue", StringComparison.Ordinal)))
             {
                 // Issue create (jira.create_issue) — deterministic key + id; the body
                 // is recorded for assertions.
@@ -102,13 +111,14 @@ public static class JiraCollectorFake
                 {
                     ["id"] = id,
                     ["key"] = CreatedIssueKey,
-                    ["self"] = "https://localhost/rest/api/3/issue/" + id,
+                    ["self"] = request.RequestUri!.GetLeftPart(UriPartial.Path) + "/" + id,
                 };
                 return (HttpStatusCode.Created, created.ToJsonString());
             }
 
             if (request.Method == HttpMethod.Get &&
-                path.Contains("rest/api/3/issue/", StringComparison.Ordinal))
+                (path.Contains("/rest/api/3/issue/", StringComparison.Ordinal) ||
+                 path.Contains("/rest/api/2/issue/", StringComparison.Ordinal)))
             {
                 // Issue lookup (Tempo's issueId resolution) — a deterministic numeric id.
                 var lookup = new JsonObject
@@ -119,7 +129,10 @@ public static class JiraCollectorFake
                 return (HttpStatusCode.OK, lookup.ToJsonString());
             }
 
-            if (path.Contains("rest/api/3/myself", StringComparison.Ordinal))
+            if (path.EndsWith("/rest/api/2/myself", StringComparison.Ordinal))
+                return (HttpStatusCode.OK, """{"name":"fake-user","key":"fake-user-key"}""");
+
+            if (path.EndsWith("/rest/api/3/myself", StringComparison.Ordinal))
                 return (HttpStatusCode.OK,
                     """
                     {"accountId":"fake-jira-account","displayName":"Fake User"}
@@ -135,8 +148,8 @@ public static class JiraCollectorFake
         /// The canned search page: EVA-101 (full ADF description — the extraction path)
         /// + EVA-102 (unassigned, no description). Stable keys/fields for assertions.
         /// </summary>
-        private const string SearchResultJson = """
-        {"issues":[
+        private const string SearchIssuesJson = """
+        [
           {"key":"EVA-101","id":"10101","self":"https://localhost/rest/api/3/issue/10101",
            "fields":{
              "summary":"Veracode scan findings for the Q1 release",
@@ -162,7 +175,7 @@ public static class JiraCollectorFake
              "updated":"2026-12-23T16:00:00.000+0000",
              "created":"2026-12-22T08:00:00.000+0000",
              "description":null}
-        }],"maxResults":50,"startAt":0,"total":2}
+         }]
         """;
     }
 }

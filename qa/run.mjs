@@ -742,15 +742,7 @@ try {
 //    end-to-end through the REAL pipeline — manual intake → proposal → approve →
 //    executor → fake JIRA → the created issue key in the action outcome.
 //    Real JIRA traffic verifies on Windows (§14.1 row 7); this proves the wiring.
-//    H1 (Wave-7a fixes, QA's FAIL): the product's proposer loop (3 s scan) races
-//    this check's explicit propose seam — when the loop wins, the seam correctly
-//    409s, but the loop's MockProvider proposal picks `todo.create` (its fixed
-//    preference) with an EMPTY payload (by design), and refine can only rewrite
-//    summary/payload (the skill is fixed at proposal time). Resolution: on a 409
-//    REJECT the raced request and retry intake+propose clean (up to 3× — same
-//    pattern as requests-action-approve-confirm), so the seam wins. (Gating the
-//    proposer loop for the check's window is NOT viable: the loop is
-//    process-global and requests-lifecycle + jira-extensibility depend on it.) --
+//    If the proposer wins the race, refine its proposal to the Jira create skill.
 try {
     const problems = [];
     let reqId = null;
@@ -778,11 +770,11 @@ try {
         if (propose.code === 200) {
             reqId = id; // the seam won the race — its proposal is in
         } else if (propose.code === 409) {
-            // The proposer loop beat us to it with MockProvider's todo.create
-            // proposal; the skill is fixed at proposal time (refine only rewrites
-            // summary/payload), so reject this request and retry clean — same
-            // pattern as requests-action-approve-confirm.
-            await sendJson('POST', `/api/requests/JiraTickets/${id}/reject`, {});
+            const refine = await sendJson('PATCH', `/api/requests/JiraTickets/${id}/actions/action-01`, {
+                skill: 'jira.create_issue', summary: 'Create the QA probe issue', payload: qaPayload,
+            });
+            if (refine.code === 200) reqId = id;
+            else await sendJson('POST', `/api/requests/JiraTickets/${id}/reject`, {});
         } else {
             problems.push(`propose → HTTP ${propose.code} ${JSON.stringify(propose.json)?.slice(0, 120)}`);
             break;

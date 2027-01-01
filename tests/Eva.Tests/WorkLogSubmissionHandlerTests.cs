@@ -89,6 +89,54 @@ public sealed class WorkLogSubmissionHandlerTests : IDisposable
     }
 
     [Fact]
+    public async Task JiraTempoSubmit_ServerModeFailsBeforeEitherServiceIsCalled()
+    {
+        var secrets = new JiraCollectorFake.FakeSecretStore();
+        var jiraTransport = new JiraCollectorFake.Handler();
+        var tempoTransport = new TempoClientFake.Handler();
+        using var jira = new JiraClient(new JiraOptions { AuthMode = JiraAuthMode.Server }, secrets, jiraTransport);
+        using var tempo = new TempoClient(new TempoOptions(), secrets, tempoTransport);
+        var handler = new JiraTempoSubmitActionHandler(jira, tempo);
+
+        var outcome = await handler.ExecuteAsync(Proposal(handler.Id, new()
+        {
+            ["day"] = "2026-12-25",
+            ["groups"] = GroupsJson,
+        }));
+
+        Assert.False(outcome.Success);
+        Assert.Contains("Tempo for Jira Server/Data Center is not supported", outcome.Error);
+        Assert.Empty(jiraTransport.Calls);
+        Assert.Empty(tempoTransport.Calls);
+    }
+
+    [Fact]
+    public async Task JiraTempoSubmit_WithoutCloudAccountId_DoesNotPostAWorklog()
+    {
+        var secrets = new JiraCollectorFake.FakeSecretStore();
+        var tempoTransport = new TempoClientFake.Handler();
+        using var jira = new JiraClient(new JiraOptions(), secrets, new MissingCloudAccountJiraFake());
+        using var tempo = new TempoClient(new TempoOptions(), secrets, tempoTransport);
+        var handler = new JiraTempoSubmitActionHandler(jira, tempo);
+
+        var outcome = await handler.ExecuteAsync(Proposal(handler.Id, new()
+        {
+            ["day"] = "2026-12-25",
+            ["groups"] = GroupsJson,
+        }));
+
+        Assert.False(outcome.Success);
+        Assert.Contains("account ID required by Tempo", outcome.Error);
+        Assert.StartsWith("GET /4/worklogs?from=", Assert.Single(tempoTransport.Calls));
+    }
+
+    private sealed class MissingCloudAccountJiraFake : JiraCollectorFake.Handler
+    {
+        protected override (HttpStatusCode, string) Route(HttpRequestMessage request, string path) =>
+            path.EndsWith("/myself", StringComparison.Ordinal) ? (HttpStatusCode.OK, "{}") : base.Route(request, path);
+    }
+
+    [Fact]
     public async Task JiraTempoSubmit_MissingDayOrEntries_FailsValidation()
     {
         var (handler, _, _) = BuildHandler();
