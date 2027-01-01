@@ -51,6 +51,19 @@ internal sealed class WorkLogSubmissionTestRig : IDisposable
     /// <summary>Controlled LOCAL clock — the hour gate reads TimeOfDay from this.</summary>
     public DateTimeOffset LocalNow { get; set; } = new(2026, 12, 25, 17, 30, 0, TimeSpan.Zero);
 
+    /// <summary>
+    /// True when fixture seeding has written vault records that are not yet committed.
+    /// The collector's READ path never depends on commit granularity (entries are read
+    /// through <see cref="Query"/>'s SQLite cache — mirrored on every append regardless
+    /// of the commit flag — and the collector's own vault reads are direct file reads),
+    /// so the fixtures are written with <c>commit: false</c> and flushed as ONE commit
+    /// right before the operation under test runs (<see cref="Collector"/>). That keeps
+    /// the production invariant the tests rely on (a committed tree before the collector
+    /// acts) while replacing one git commit pair per fixture write with a single batch —
+    /// on a spawn-bound machine each skipped commit pair saves ~0.5-1 s.
+    /// </summary>
+    private bool _fixtureDirty;
+
     public WorklogEntryRow[] DayRows => Query.GetEntriesAsync(
             new DateTimeOffset(Now.Year, Now.Month, Now.Day, 0, 0, 0, TimeSpan.Zero),
             new DateTimeOffset(Now.Year, Now.Month, Now.Day, 0, 0, 0, TimeSpan.Zero).AddDays(1).AddTicks(-1),
@@ -58,9 +71,19 @@ internal sealed class WorkLogSubmissionTestRig : IDisposable
         .GetAwaiter().GetResult().ToArray();
 
     public WorkLogSubmissionCollectorService Collector(
-        ILlmProvider? provider = null, TimeSpan? llmTimeout = null) =>
-        new(Vault, Requests, Query, provider ?? Llm,
+        ILlmProvider? provider = null, TimeSpan? llmTimeout = null)
+    {
+        // Flush the batched fixture writes (if any) so the collector-under-test always
+        // starts from a committed tree — same state the per-write commits produced,
+        // one commit pair instead of one per fixture write (see _fixtureDirty).
+        if (_fixtureDirty)
+        {
+            Vault.CommitPendingAsync("test: flush batched worklog fixture").GetAwaiter().GetResult();
+            _fixtureDirty = false;
+        }
+        return new(Vault, Requests, Query, provider ?? Llm,
             clock: () => Now, localClock: () => LocalNow, llmTimeout: llmTimeout);
+    }
 
     public WorkLogSubmissionTestRig()
     {
@@ -84,18 +107,22 @@ internal sealed class WorkLogSubmissionTestRig : IDisposable
             WikiRepository, Hub, clock: () => Now);
     }
 
-    public async Task SeedConfigAsync() =>
+    public async Task SeedConfigAsync()
+    {
         await Vault.WriteRecordAsync(
             $"requests/WorkLogSubmission/{RequestCollectorConfigSeeder.ConfigFileName}",
             RequestCollectorConfigSeeder.SerializeWorkLogSubmissionConfig(),
             "test: seed worklog submission config",
-            expectedHash: null, commit: true);
+            expectedHash: null, commit: false);
+        _fixtureDirty = true;
+    }
 
     public async Task AddEntryAsync(
         string kind = WorklogEntryRecord.KindActivity,
         string? ticket = null,
         string? task = null,
-        DateTimeOffset? startedAt = null) =>
+        DateTimeOffset? startedAt = null)
+    {
         await Worklog.AppendEntryAsync(new WorklogEntryRecord
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -108,7 +135,9 @@ internal sealed class WorkLogSubmissionTestRig : IDisposable
             JiraTicket = ticket,
             WindowTitle = "Rider — Eva",
             ProcessName = "rider",
-        }, commit: true);
+        }, commit: false);
+        _fixtureDirty = true;
+    }
 
     public string DataFolderRelative(int sequence = RequestIds.FixedDailySequence) =>
         RequestVaultStore.DataFolderPath(
