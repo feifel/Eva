@@ -140,11 +140,16 @@ public sealed class CopilotRuntimeTests
     {
         const string canary = "EVASYNTHETICFETCH123";
         var dir = Directory.CreateTempSubdirectory("eva-copilot-fetch-").FullName;
-        using var model = new FakeModel(() => FilesContaining(dir, canary), (index, _) => index == 1
-            ? """
-              {"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"eva_web_fetch","arguments":"{}"}}]}
-              """
-            : """{"role":"assistant","content":"fake page answer"}""");
+        using var model = new FakeModel(() => FilesContaining(dir, canary), (index, _) => index switch
+        {
+            1 => """
+                 {"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"eva_web_fetch","arguments":"{\"url\":\"https://example.com/test\"}"}}]}
+                 """,
+            2 => """
+                 {"role":"assistant","tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"eva_web_fetch","arguments":"{\"url\":\"?tab=repositories\"}"}}]}
+                 """,
+            _ => """{"role":"assistant","content":"fake page answer"}""",
+        });
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -156,9 +161,11 @@ public sealed class CopilotRuntimeTests
             const string url = "https://example.com/test";
             var fetch = new ApprovedWebFetch(new Uri(url), (uri, _) =>
             {
-                Assert.Equal(url, uri.OriginalString);
-                Interlocked.Increment(ref calls);
-                return Task.FromResult(canary);
+                var call = Interlocked.Increment(ref calls);
+                Assert.Equal(call == 1 ? url : url + "?tab=repositories", uri.OriginalString);
+                return Task.FromResult(call == 1
+                    ? new FetchedWebPage(canary + "-1\n- Tab/query: /test?tab=repositories", ["/test?tab=repositories"])
+                    : new FetchedWebPage(canary + "-2", []));
             });
             var turn = new CopilotTurn("Read the linked page", $"Summarize {url}", null, linux ? null : "synthetic-token")
             {
@@ -182,9 +189,10 @@ public sealed class CopilotRuntimeTests
                 answer.Append(delta);
 
             Assert.Equal("fake page answer", answer.ToString());
-            Assert.Equal(1, calls);
-            Assert.Contains(canary, model.LastBody);
-            Assert.Equal(2, model.Requests.Count);
+            Assert.Equal(2, calls);
+            Assert.Contains(canary + "-1", model.LastBody);
+            Assert.Contains(canary + "-2", model.LastBody);
+            Assert.Equal(3, model.Requests.Count);
             Assert.All(model.Requests, request =>
             {
                 Assert.Null(request.Authorization);
@@ -192,8 +200,7 @@ public sealed class CopilotRuntimeTests
                 var tool = Assert.Single(body.RootElement.GetProperty("tools").EnumerateArray());
                 var function = tool.GetProperty("function");
                 Assert.Equal("eva_web_fetch", function.GetProperty("name").GetString());
-                if (function.GetProperty("parameters").TryGetProperty("properties", out var properties))
-                    Assert.Empty(properties.EnumerateObject());
+                ApprovedWebFetchTests.AssertUrlSchema(function.GetProperty("parameters"));
             });
             Assert.Empty(model.OnDiskDuringTurn);
             Assert.Empty(FilesContaining(dir, canary));

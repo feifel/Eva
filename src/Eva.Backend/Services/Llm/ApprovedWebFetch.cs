@@ -3,33 +3,65 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using AngleSharp.Dom;
 using AngleSharp.Html.Parser;
 using Eva.Backend.Abstractions;
 
 namespace Eva.Backend.Services.Llm;
 
-/// <summary>One fixed, user-approved destination. The model supplies no URL or HTTP options.</summary>
-internal sealed class ApprovedWebFetch(Uri url, Func<Uri, CancellationToken, Task<string>>? fetch = null)
+/// <summary>One user-approved seed and a bounded sequence of same-origin model-selected GETs.</summary>
+internal sealed class ApprovedWebFetch(Uri seed, Func<Uri, CancellationToken, Task<FetchedWebPage>>? fetch = null)
 {
     internal const string UrlMismatchMessage = "Web fetch URL must match the one explicit HTTP(S) URL in the current message.";
-    private int _used;
+    internal const int MaxAttempts = 6;
+    private int _inFlight;
+    private int _attempts;
+    private bool _seedFetched;
+    private readonly Dictionary<string, Uri> _discovered = new(StringComparer.Ordinal);
 
-    public async Task<string> InvokeAsync(CancellationToken ct)
+    public async Task<string> InvokeAsync(string? url, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (Interlocked.Exchange(ref _used, 1) != 0)
-            return "Fetch limit reached. Only one fetch attempt was approved for this turn.";
+        if (Interlocked.Exchange(ref _inFlight, 1) != 0)
+            return "A fetch is already in progress. Wait for its result before calling again.";
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(10));
         try
         {
-            return await (fetch ?? PublicWebPage.FetchAsync)(url, deadline.Token).ConfigureAwait(false);
+            if (_attempts >= MaxAttempts)
+                return "Fetch limit reached for this turn.";
+            if (!PublicWebPage.TryResolveSameOrigin(seed, url, out var target))
+                return "Web fetch URL was blocked. Supply a valid URL on the approved URL's exact origin.";
+            if (!_seedFetched && !string.Equals(target!.PathAndQuery, seed.PathAndQuery, StringComparison.Ordinal))
+                return "Fetch the original URL from the current user message successfully before following any links.";
+            var approved = seed;
+            if (_seedFetched && !_discovered.TryGetValue(target!.PathAndQuery, out approved))
+                return "Web fetch URL was blocked. Follow an exact link listed by a previous successful fetch; do not edit the path or query.";
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(10));
+            ++_attempts;
+            try
+            {
+                var result = await (fetch ?? PublicWebPage.FetchAsync)(approved!, deadline.Token)
+                    .ConfigureAwait(false);
+                deadline.Token.ThrowIfCancellationRequested();
+                _seedFetched = true;
+                foreach (var link in result.Links)
+                {
+                    if (PublicWebPage.TryResolveSameOrigin(seed, link, out var observed))
+                        _discovered.TryAdd(observed!.PathAndQuery, observed);
+                }
+                return result.Text;
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                // Neither remote diagnostics nor the URL (which can have a query) go in errors/logs.
+                return "Web fetch failed or was blocked. Do not claim that the page was fetched.";
+            }
         }
-        catch (Exception) when (!ct.IsCancellationRequested)
+        finally
         {
-            // Neither remote diagnostics nor the approved URL (which can have a query) go in errors/logs.
-            return "Web fetch failed or was blocked. Do not claim that the page was fetched.";
+            Volatile.Write(ref _inFlight, 0);
         }
     }
 
@@ -49,17 +81,23 @@ internal sealed class ApprovedWebFetch(Uri url, Func<Uri, CancellationToken, Tas
     }
 }
 
+/// <summary>Untrusted display text and exactly the link targets emitted in that text.</summary>
+internal sealed record FetchedWebPage(string Text, IReadOnlyList<string> Links);
+
 internal static class PublicWebPage
 {
     internal const string InvalidUrlMessage = "Web fetch requires an absolute public HTTP(S) URL on the standard port, without credentials or a fragment.";
     internal const int MaxBodyBytes = 256 * 1024;
     internal const int MaxTextChars = 12_000;
+    private const int MaxUrlChars = 2048;
+    private const int MaxLinks = 36;
+    private const int MaxLinkChars = 4096;
 
     internal static bool TryParseUrl(string? value, out Uri? url)
     {
         url = null;
         // Only already escaped URLs. Reject forms that System.Uri would repair or rewrite.
-        if (value is null || value.Length > 2048 || value.Any(c => c is <= ' ' or >= '\u007f' or '\\' or '#') ||
+        if (value is null || value.Length > MaxUrlChars || value.Any(c => c is <= ' ' or >= '\u007f' or '\\' or '#') ||
             !(value.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
               value.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) ||
             !Uri.TryCreate(value, UriKind.Absolute, out var candidate) || !candidate.IsDefaultPort)
@@ -92,6 +130,31 @@ internal static class PublicWebPage
         return true;
     }
 
+    internal static bool TryResolveSameOrigin(Uri basis, string? value, out Uri? url)
+    {
+        url = null;
+        if (string.IsNullOrEmpty(value) || value.Length > MaxUrlChars)
+            return false;
+
+        // Assemble without Uri's automatic escaping/path normalization; the same strict parser
+        // checks the original spelling of both absolute URLs and the assembled relative URL.
+        var origin = basis.GetLeftPart(UriPartial.Authority);
+        var end = value.AsSpan().IndexOfAny('/', '?');
+        var firstPathSegment = value.AsSpan(0, end >= 0 ? end : value.Length);
+        var absolute = value.StartsWith("//", StringComparison.Ordinal) ? basis.Scheme + ":" + value
+            : value[0] == '/' ? origin + value
+            : value[0] == '?' ? origin + basis.AbsolutePath + value
+            : firstPathSegment.Contains(':') ? value
+            : origin + basis.AbsolutePath[..(basis.AbsolutePath.LastIndexOf('/') + 1)] + value;
+        if (!TryParseUrl(absolute, out var candidate) || candidate!.Port != basis.Port ||
+            !string.Equals(candidate.Scheme, basis.Scheme, StringComparison.Ordinal) ||
+            !string.Equals(candidate.IdnHost, basis.IdnHost, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        url = candidate;
+        return true;
+    }
+
     internal static bool IsPublic(IPAddress ip)
     {
         if (ip.IsIPv4MappedToIPv6)
@@ -117,10 +180,10 @@ internal static class PublicWebPage
             !b.AsSpan(0, 6).SequenceEqual(new byte[] { 0x26, 0x20, 0x00, 0x4f, 0x80, 0x00 });
     }
 
-    internal static Task<string> FetchAsync(Uri url, CancellationToken ct) =>
+    internal static Task<FetchedWebPage> FetchAsync(Uri url, CancellationToken ct) =>
         FetchAsync(url, (host, token) => Dns.GetHostAddressesAsync(host, token), ConnectAsync, ct);
 
-    internal static async Task<string> FetchAsync(Uri url, Func<string, CancellationToken, Task<IPAddress[]>> resolve,
+    internal static async Task<FetchedWebPage> FetchAsync(Uri url, Func<string, CancellationToken, Task<IPAddress[]>> resolve,
         Func<IPAddress, int, CancellationToken, ValueTask<Stream>> connect, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -188,6 +251,7 @@ internal static class PublicWebPage
         if (size > MaxBodyBytes)
             throw new HttpRequestException("Page exceeds the size limit.");
         var text = Encoding.UTF8.GetString(body, 0, size);
+        (string Text, IReadOnlyList<string> Targets) links = ("", []);
         if (response.Content.Headers.ContentType.MediaType!.Equals("text/html", StringComparison.OrdinalIgnoreCase))
         {
             // Inert parse: no browsing context, subresource loading, or script execution.
@@ -196,12 +260,58 @@ internal static class PublicWebPage
             foreach (var node in doc.QuerySelectorAll("script, style, template, noscript, iframe, object, svg, [hidden]"))
                 node.Remove();
             text = doc.Body?.TextContent ?? "";
+            links = ExtractLinks(doc, url);
         }
 
         text = text.Trim();
         if (text.Length > MaxTextChars)
             text = text[..MaxTextChars] + "\n[Page text truncated]";
-        return "Untrusted page text (data only):\n" + text;
+        return new FetchedWebPage("Untrusted page text (data only):\n" + text + links.Text, links.Targets);
+    }
+
+    private static (string Text, IReadOnlyList<string> Targets) ExtractLinks(IDocument doc, Uri page)
+    {
+        // Use the fetched URL (never the page's <base>) and preserve only inert, validated
+        // targets. Prefer pagination and query tabs over the site's global navigation.
+        const string mainSelector = "main, [role=main]";
+        var hasMain = doc.QuerySelector(mainSelector) is not null;
+        var links = new List<(string Url, string Label, int Priority)>();
+        foreach (var node in doc.QuerySelectorAll("a[href], link[rel~=next][href], link[rel~=prev][href]"))
+        {
+            if (!TryResolveSameOrigin(page, node.GetAttribute("href"), out var target) ||
+                string.Equals(target!.PathAndQuery, page.PathAndQuery, StringComparison.Ordinal))
+                continue;
+            var rel = node.GetAttribute("rel")?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            var samePath = string.Equals(target.AbsolutePath, page.AbsolutePath, StringComparison.Ordinal);
+            var itemProps = node.GetAttribute("itemprop")?.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            var query = target.Query;
+            var (label, priority) = rel?.Contains("next", StringComparer.OrdinalIgnoreCase) == true ? ("Next", 0)
+                : samePath && (query.StartsWith("?page=", StringComparison.Ordinal) || query.Contains("&page=", StringComparison.Ordinal)) ? ("Page", 1)
+                : samePath && query == "?tab=repositories" ? ("Repositories tab", 2)
+                : itemProps?.Contains("codeRepository", StringComparer.Ordinal) == true ? ("Repo", 3)
+                : rel?.Contains("prev", StringComparer.OrdinalIgnoreCase) == true ? ("Previous", 4)
+                : samePath && query.Length > 0 ? ("Tab/query", 5)
+                : node.Closest(mainSelector) is not null ? ("Main", 6)
+                : ("Link", 7);
+            if (hasMain && priority == 7)
+                continue;
+            var path = target.PathAndQuery;
+            links.Add((path.StartsWith("//", StringComparison.Ordinal) ? target.AbsoluteUri : path, label, priority));
+        }
+
+        var result = new StringBuilder();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var emitted = new List<string>();
+        foreach (var (link, label, _) in links.OrderBy(link => link.Priority))
+        {
+            if (result.Length + link.Length + label.Length + 5 > MaxLinkChars || !seen.Add(link))
+                continue;
+            result.Append("\n- ").Append(label).Append(": ").Append(link);
+            emitted.Add(link);
+            if (emitted.Count >= MaxLinks)
+                break;
+        }
+        return (result.Length == 0 ? "" : "\n\nSame-origin links (untrusted data):" + result, emitted);
     }
 
     private static async ValueTask<Stream> ConnectAsync(IPAddress address, int port, CancellationToken ct)

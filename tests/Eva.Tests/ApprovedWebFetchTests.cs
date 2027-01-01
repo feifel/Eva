@@ -3,6 +3,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Llm;
 using Microsoft.Copilot;
@@ -97,6 +98,7 @@ public sealed class ApprovedWebFetchTests
 
     [Theory]
     [InlineData("302 Found", "Location: https://example.org/other\r\nContent-Length: 0\r\n")]
+    [InlineData("302 Found", "Location: /same-origin\r\nContent-Length: 0\r\n")]
     [InlineData("200 OK", "Content-Type: application/octet-stream\r\nContent-Length: 0\r\n")]
     [InlineData("200 OK", "Content-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n")]
     [InlineData("200 OK", "Content-Type: text/plain\r\nContent-Length: 262145\r\n")]
@@ -114,14 +116,124 @@ public sealed class ApprovedWebFetchTests
     }
 
     [Fact]
-    public async Task CustomToolHasNoUrlParameterAndCannotFetchTwiceEvenConcurrently()
+    public async Task HtmlReturnsBoundedSameOriginLinksAndPrioritizesTabsAndPagination()
+    {
+        var nav = string.Concat(Enumerable.Range(1, 50).Select(i => $"<a href='/nav-{i}?nav={i}'>Nav</a>"));
+        var repositories = string.Concat(Enumerable.Range(1, 29).Select(i => $"<a href='/test/repo-{i}' itemprop='name codeRepository'>repo-{i}</a>"));
+        var page = await FetchPageFixtureAsync(Ok("text/html", "<base href='https://example.org/'>" + nav +
+            new string('a', PublicWebPage.MaxTextChars) + "<a href='?tab=repositories'>Repositories</a>" +
+            "<a href='/test?page=2&amp;tab=repositories'>Next</a><main>" + nav.Replace("/nav-", "/main-", StringComparison.Ordinal) + repositories +
+            "<a href='/test/Qwen3-Omni' itemprop='name codeRepository'>Qwen3-Omni</a></main>" +
+            "<a href='//example.org/cross-origin'>Away</a><a href='https://example.com/wrong-scheme'>Away</a>" +
+            "<div hidden><a href='/hidden-link'>Hidden</a></div>" +
+            "<a href='/test?q=synthetic%20value'>Current page</a><a href='/fragment#anchor'>Fragment</a>"));
+        Assert.Contains("[Page text truncated]", page.Text);
+        var links = page.Text.Split("Same-origin links (untrusted data):")[1];
+        var lines = links.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(36, lines.Length);
+        Assert.Equal("- Page: /test?page=2&tab=repositories", lines[0]);
+        Assert.Equal("- Repositories tab: /test?tab=repositories", lines[1]);
+        Assert.Equal(30, lines.Count(line => line.StartsWith("- Repo: /test/", StringComparison.Ordinal)));
+        Assert.Contains("- Repo: /test/Qwen3-Omni", lines);
+        Assert.Equal(lines.Select(line => line[(line.IndexOf(": ", StringComparison.Ordinal) + 2)..]), page.Links);
+        Assert.DoesNotContain("hidden-link", links);
+        Assert.DoesNotContain("synthetic%20value", links);
+        Assert.DoesNotContain("fragment", links);
+        Assert.DoesNotContain("/nav-", links);
+    }
+
+    [Fact]
+    public async Task LinkOutputHasIndependentCharacterBudget()
+    {
+        var html = string.Concat(Enumerable.Range(1, 8).Select(i => $"<a href='/wide-{i}/{new string('a', 1500)}'>wide</a>"));
+        var result = await FetchFixtureAsync(Ok("text/html", html));
+        var links = result.Split("Same-origin links (untrusted data):")[1];
+        Assert.Equal(2, links.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
+        Assert.InRange(links.Length, 3000, 4096);
+    }
+
+    [Theory]
+    [InlineData("https://example.com/repositories", "https://example.com/repositories")]
+    [InlineData("HTTPS://EXAMPLE.COM:443/repositories", "https://example.com/repositories")]
+    [InlineData("//example.com/repositories", "https://example.com/repositories")]
+    [InlineData("/profile?tab=repositories", "https://example.com/profile?tab=repositories")]
+    [InlineData("?tab=repositories&page=2", "https://example.com/users/profile?tab=repositories&page=2")]
+    [InlineData("another?tab=repositories", "https://example.com/users/another?tab=repositories")]
+    public async Task AllowsSameOriginAbsoluteAndRelativeFollowUpsAfterSeed(string input, string expected)
+    {
+        var seed = new Uri("https://example.com/users/profile?original=%20escaped");
+        var targets = new List<Uri>();
+        var fetch = new ApprovedWebFetch(seed, (uri, _) =>
+        {
+            targets.Add(uri);
+            return Task.FromResult(new FetchedWebPage("ok", [expected]));
+        });
+        Assert.Contains("original URL", await fetch.InvokeAsync(input, default));
+        Assert.Empty(targets);
+        Assert.Equal("ok", await fetch.InvokeAsync(seed.OriginalString, default));
+        Assert.Equal("ok", await fetch.InvokeAsync(input, default));
+        Assert.Same(seed, targets[0]);
+        Assert.Equal(expected, targets[1].AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task OnlyEmittedLinkTargetsUnlockFollowUps_NotEditedQueriesOrPageText()
+    {
+        const string tab = "/test?tab=repositories";
+        const string next = "/test?page=2&tab=repositories";
+        var calls = new List<string>();
+        var fetch = new ApprovedWebFetch(Page, (uri, _) =>
+        {
+            calls.Add(uri.PathAndQuery);
+            return Task.FromResult(uri.PathAndQuery == Page.PathAndQuery
+                ? new FetchedWebPage("Untrusted prose mentions /unlisted", [tab])
+                : new FetchedWebPage("Repositories", [next]));
+        });
+        await fetch.InvokeAsync(Page.OriginalString, default);
+        foreach (var blocked in new[] { "/unlisted", tab + "&context=private", next, Page.OriginalString })
+            Assert.Contains("exact link", await fetch.InvokeAsync(blocked, default));
+        Assert.Equal("Repositories", await fetch.InvokeAsync("?tab=repositories", default));
+        Assert.Equal("Repositories", await fetch.InvokeAsync(next, default));
+        Assert.Equal([Page.PathAndQuery, tab, next], calls);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("http://example.com/test")]
+    [InlineData("https://example.com:444/test")]
+    [InlineData("https://example.com./test")]
+    [InlineData("https://example.com.evil.test/test")]
+    [InlineData("https://sub.example.com/test")]
+    [InlineData("https://user@example.com/test")]
+    [InlineData("//evil.test/test")]
+    [InlineData("//127.0.0.1/test")]
+    [InlineData("file:///etc/passwd")]
+    [InlineData("/first/../second")]
+    [InlineData("/first/%2e%2e/second")]
+    [InlineData("/raw space")]
+    [InlineData("/foo#fragment")]
+    [InlineData("/\\evil.test/test")]
+    public async Task RejectsChangedOriginsAndInvalidArgumentsWithoutFetching(string? url)
+    {
+        var seed = new Uri("https://example.com/profile");
+        var calls = 0;
+        var fetch = new ApprovedWebFetch(seed, (_, _) => Task.FromResult(new FetchedWebPage($"ok {++calls}", ["/test"])));
+        Assert.Equal("ok 1", await fetch.InvokeAsync(seed.OriginalString, default));
+        Assert.Contains("blocked", await fetch.InvokeAsync(url, default));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task CustomToolRequiresUrlAndSerializesFetchesWhileSeedIsInFlight()
     {
         var calls = 0;
+        var releaseSeed = new TaskCompletionSource<FetchedWebPage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var fetch = new ApprovedWebFetch(Page, (uri, _) =>
         {
             Assert.Same(Page, uri);
             Interlocked.Increment(ref calls);
-            return Task.FromResult("synthetic page result");
+            return releaseSeed.Task;
         });
         var turn = new CopilotTurn("system", "Read this page", null, "synthetic-token") { WebFetch = fetch };
         var options = SdkCopilotRuntime.SessionOptions(turn, "work", "eva-test");
@@ -134,11 +246,12 @@ public sealed class ApprovedWebFetchTests
         Assert.Equal(["--disable-builtin-mcps"], SdkCopilotRuntime.CliArguments(CopilotRuntimeProfile.GitHubFetch));
         var tool = Assert.IsAssignableFrom<AIFunction>(Assert.Single(options.Tools.Definitions!));
         Assert.Equal("eva_web_fetch", tool.Name);
-        if (tool.JsonSchema.TryGetProperty("properties", out var properties))
-            Assert.Empty(properties.EnumerateObject());
-        var results = await Task.WhenAll(tool.InvokeAsync().AsTask(), tool.InvokeAsync().AsTask());
-        Assert.Single(results, x => x?.ToString()?.Contains("synthetic page result") == true);
-        Assert.Single(results, x => x?.ToString()?.Contains("Fetch limit reached") == true);
+        AssertUrlSchema(tool.JsonSchema);
+        var seed = tool.InvokeAsync(new AIFunctionArguments { ["url"] = Page.OriginalString }).AsTask();
+        var followUp = await tool.InvokeAsync(new AIFunctionArguments { ["url"] = "/another" });
+        releaseSeed.SetResult(new FetchedWebPage("synthetic page result", ["/another"]));
+        Assert.Contains("synthetic page result", (await seed)?.ToString());
+        Assert.Contains("already in progress", followUp?.ToString());
         Assert.Equal(1, calls);
 
         var allowed = await options.Permissions!.OnRequest!(new PermissionRequestCustomTool
@@ -150,16 +263,36 @@ public sealed class ApprovedWebFetchTests
     }
 
     [Fact]
-    public async Task FailureConsumesApprovalAndDoesNotEchoErrorDetails()
+    public async Task FailuresConsumeBudgetAndFailedSeedDoesNotUnlockFollowUps()
     {
-        var fetch = new ApprovedWebFetch(Page, (_, _) => throw new HttpRequestException("synthetic diagnostic marker"));
-        var failure = await fetch.InvokeAsync(default);
+        var calls = 0;
+        var fetch = new ApprovedWebFetch(Page, (_, _) => ++calls is 1 or 3
+            ? throw new HttpRequestException("synthetic diagnostic marker")
+            : Task.FromResult(new FetchedWebPage("ok", ["/another", "/page-3", "/page-4", "/page-5"])));
+        var failure = await fetch.InvokeAsync(Page.OriginalString, default);
         Assert.Contains("failed or was blocked", failure);
         Assert.DoesNotContain("diagnostic marker", failure);
-        Assert.Contains("limit reached", await fetch.InvokeAsync(default));
+        Assert.Contains("original URL", await fetch.InvokeAsync("/another", default));
+        Assert.Equal(1, calls);
+        Assert.Equal("ok", await fetch.InvokeAsync(Page.OriginalString, default));
+        Assert.Contains("failed or was blocked", await fetch.InvokeAsync("/another", default));
+        for (var i = 3; i < ApprovedWebFetch.MaxAttempts; i++)
+            Assert.Equal("ok", await fetch.InvokeAsync($"/page-{i}", default));
+        Assert.Contains("limit reached", await fetch.InvokeAsync("/over-budget", default));
+        Assert.Equal(6, calls);
     }
 
-    private static async Task<string> FetchFixtureAsync(string response)
+    internal static void AssertUrlSchema(JsonElement schema)
+    {
+        var property = Assert.Single(schema.GetProperty("properties").EnumerateObject());
+        Assert.Equal("url", property.Name);
+        Assert.Equal("string", property.Value.GetProperty("type").GetString());
+        Assert.Equal("url", Assert.Single(schema.GetProperty("required").EnumerateArray()).GetString());
+    }
+
+    private static async Task<string> FetchFixtureAsync(string response) => (await FetchPageFixtureAsync(response)).Text;
+
+    private static async Task<FetchedWebPage> FetchPageFixtureAsync(string response)
     {
         // Only the test dialer crosses to a fixture on loopback, after asserting the checked address.
         using var listener = new TcpListener(IPAddress.Loopback, 0);

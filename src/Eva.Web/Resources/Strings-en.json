@@ -296,7 +296,7 @@
   "chat.wikiDraft": "Wiki draft",
   "chat.wikiDraftTooltip": "Draft a wiki entry from this turn — Eva files it as a proposal for your review in the Requests tab.",
   "chat.webSearch": "Web search",
-  "chat.webFetchDisclosure": "Eva can open the public link in this message and share the page text with your chat model.",
+  "chat.webFetchDisclosure": "Eva can open the public link and related pages on the same site, and share their text with your chat model.",
   "chat.webSearchArmed": "Web search: on for next message",
   "chat.webSearchUnavailable": "Web search is no longer available. Turn it off to send without search.",
   "chat.webSearchGitHub": "GitHub Copilot can generate and send search queries based on the next message and your chat history without further confirmation.",
