@@ -81,14 +81,15 @@ public sealed class ApiSmokeTests
 
         Assert.NotNull(state);
 
-        // Phase 10E-c (§5.6/§16): mail/teams/jira_new/roadmap_ready are PIPELINE
-        // BACKLOG counts — the number of top-level *.ptr pointers in the factory
-        // vault's 01-Requests folders (RequestBacklogCounterService is their single
-        // writer; the M365 mock counters AND the Wave-7a JIRA mock providers are
-        // deregistered). The refresh is EVENT-DRIVEN, so the assertion is CONVERGENT:
-        // poll until each tile equals the vault-derived count (the harness's
-        // counter-backlog pattern) — order-independent against the rest of the
-        // collection, honest whatever the backlog happens to be.
+        // Phase 10E-c (§5.6/§16; count definition superseded §16 2027-01-01):
+        // mail/teams/jira_new/roadmap_ready are PIPELINE PENDING counts — the number
+        // of top-level *.ptr pointers across the factory vault's workflow stages
+        // 01+02+03 per type (RequestBacklogCounterService is their single writer;
+        // the M365 mock counters AND the Wave-7a JIRA mock providers are deregistered).
+        // The refresh is EVENT-DRIVEN, so the assertion is CONVERGENT: poll until each
+        // tile equals the vault-derived count (the harness's counter-backlog pattern)
+        // — order-independent against the rest of the collection, honest whatever the
+        // pending count happens to be.
         var tiles = new (string Tile, string TaskType)[]
         {
             ("mail", "Mails"),
@@ -122,17 +123,29 @@ public sealed class ApiSmokeTests
         Assert.False(converged.Recording.AudioRecording);
     }
 
-    /// <summary>The backlog of a task type in the factory vault — the SAME shape the
-    /// RequestBacklogCounterService counts (top-level *.ptr in 01-Requests).</summary>
+    /// <summary>The PENDING count of a task type in the factory vault — the SAME
+    /// shape the RequestBacklogCounterService counts (§16, 2027-01-01: top-level
+    /// *.ptr across the three workflow stages 01+02+03, quarantine subfolders
+    /// excluded, missing stage folder = 0).</summary>
     private int CountBacklogPointers(string taskType)
     {
-        var folder = Path.Combine(
+        var workflow = Path.Combine(
             _factory.Root, "vault", RequestVaultStore.RootDirectory, taskType,
-            "Workflow", RequestVaultStore.RequestedFolder);
-        return Directory.Exists(folder)
-            ? Directory.EnumerateFiles(folder, "*" + RequestVaultStore.PointerExtension,
-                  SearchOption.TopDirectoryOnly).Count()
-            : 0;
+            "Workflow");
+        var total = 0;
+        foreach (var stage in new[]
+        {
+            RequestVaultStore.RequestedFolder,
+            RequestVaultStore.ProposedFolder,
+            RequestVaultStore.ApprovedFolder,
+        })
+        {
+            var folder = Path.Combine(workflow, stage);
+            if (Directory.Exists(folder))
+                total += Directory.EnumerateFiles(folder, "*" + RequestVaultStore.PointerExtension,
+                    SearchOption.TopDirectoryOnly).Count();
+        }
+        return total;
     }
 
     [Fact]

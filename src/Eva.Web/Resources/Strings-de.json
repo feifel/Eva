@@ -103,7 +103,7 @@
   "request.approveActionConfirmNone": "Keine weiteren Aktionen — bestätigen?",
   "request.approveActionConfirmOne": "Lehnt die andere Aktion ab — bestätigen?",
   "request.approveActionConfirmMany": "Lehnt die anderen {0} Aktionen ab — bestätigen?",
-  "request.subtabCountHint": "Backlog = Anfragen, die in 01-Requests warten (noch nicht vorgeschlagen). Vorgeschlagene Anfragen wandern in die Liste unten — bei ToDo: in die Todoliste selbst.",
+  "request.subtabCountHint": "Offen = Anfragen in Bearbeitung: neue Anfragen, KI-Vorschläge ohne Prüfung und freigegebene Aktionen ohne Ausführung (isolierte Einträge ausgenommen).",
   "tab.worklog": "Arbeitsprotokoll",
   "tab.chat": "Chat",
   "tab.wiki": "Wiki",

@@ -58,7 +58,7 @@
   "request.subtabToBeDocumented": "To Be Documented",
   "request.subtabWorklogSubmissions": "Work Log Submissions",
   "request.subtabWikiDraft": "WikiDraft",
-  "request.subtabCountHint": "Backlog = requests waiting in 01-Requests (not yet proposed). Proposed requests move to the list below — for ToDo: the todo list itself.",
+  "request.subtabCountHint": "Pending = requests awaiting processing: new requests, AI proposals awaiting review, and approved actions awaiting execution (quarantined items excluded).",
   "request.notConfigured": "Not configured yet — this task type's collector arrives with a later wave. No fake data is shown.",
   "request.jiraViewOpenVeracode": "Open Veracode tickets",
   "request.jiraViewUnassignedMp": "Unassigned MP tickets",

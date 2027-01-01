@@ -769,13 +769,14 @@ try
             sp.GetRequiredService<ILoggerFactory>().CreateLogger<WikiEmbeddingRebuildService>()));
     }
 
-    // Phase 10E-c (§5.6/§16): the mail/teams tiles are PIPELINE BACKLOG counts —
-    // RequestBacklogCounterService (below) is their SINGLE writer (it counts the
-    // 01-Requests pointers). The M365 unread counters (M365MailCounter/M365TeamsCounter)
+    // Phase 10E-c (§5.6/§16; §16 2027-01-01 count definition): the mail/teams tiles are
+    // PIPELINE PENDING counts — RequestBacklogCounterService (below) is their SINGLE
+    // writer (it counts the pending pointers across the workflow stages 01+02+03).
+    // The M365 unread counters (M365MailCounter/M365TeamsCounter)
     // and their mock stand-ins are therefore NO LONGER registered as ICounterProvider —
     // the classes stay (tests + the graph collector's query reference them; see the
     // superseded notes there). Wave 7a (§14.1 row 7): jira_new/roadmap_ready JOIN the
-    // backlog-owned tiles (JiraTickets/RoadmapReady task types — RequestBacklogCounterService
+    // pipeline-owned tiles (JiraTickets/RoadmapReady task types — RequestBacklogCounterService
     // is their single writer too); the mock JIRA providers are retired the same way.
 
     builder.Services.AddSingleton<EvaStateService>();
@@ -965,7 +966,7 @@ try
         sp.GetRequiredService<ILoggerFactory>().CreateLogger<VoiceTodoExtractionService>()));
 
     // Counters are refreshed by the scheduler (§5.6); /api/state only reads the cache.
-    // Phase 10E-c: the mail/teams tiles are pipeline BACKLOG counts (RequestBacklogCounterService
+    // Phase 10E-c: the mail/teams tiles are pipeline PENDING counts (RequestBacklogCounterService
     // below) — the provider list no longer contains them and the owned-id skip is
     // defense-in-depth. The counter-todo bridge (onIncrement → CounterTodoCreator) is
     // UNWIRED: a counter increment no longer creates a todo (§16 superseded rows).
@@ -976,9 +977,10 @@ try
         recheckStale: sp.GetRequiredService<M365Options>().TokenMode,
         pipelineOwnedIds: RequestBacklogCounterService.OwnedTileIds));
 
-    // -- Pipeline backlog counters (§5.6, Phase 10E-c) ------------------------------------------------
-    //    The mail/teams tiles count their task type's 01-Requests pointers (top-level
-    //    *.ptr only — the _failed/ quarantine is EXCLUDED): one number, one source,
+    // -- Pipeline pending counters (§5.6, Phase 10E-c; §16 2027-01-01 count definition) ------------------
+    //    The mail/teams tiles count their task type's PENDING requests — top-level *.ptr
+    //    pointers across the workflow stages 01-Requests + 02-AiActionProposals +
+    //    03-ApprovedActions (quarantine subfolders EXCLUDED): one number, one source,
     //    derived from the vault, cached in SQLite for the widget strip. Triggers:
     //    startup + EVERY request-updated transition (event-driven, single-flight) + a
     //    ~60 s safety-net tick. Kill-switch: requests:backlogLoop:enabled=false.

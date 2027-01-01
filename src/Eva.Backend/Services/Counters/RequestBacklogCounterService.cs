@@ -7,22 +7,30 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace Eva.Backend.Services.Counters;
 
 /// <summary>
-/// The §5.6 counter tiles as PIPELINE BACKLOG counts (Phase 10E-c, §16): every tile
-/// counts the pointer files in its task type's <c>01-Requests</c> folder — one number,
-/// one source of truth, no drift between "unread" (a Graph aggregate) and "awaiting
-/// processing" (the pipeline). The M365 unread counters (and their mock stand-ins) are
-/// NO LONGER registered as <see cref="Abstractions.ICounterProvider"/> — this service is
-/// the SINGLE writer of the mail/teams tiles.
+/// The §5.6 counter tiles as PIPELINE PENDING counts (Phase 10E-c, §16; count definition
+/// superseded §16 2027-01-01): every tile counts the pointer files in its task type's
+/// THREE workflow stages — <c>01-Requests</c> + <c>02-AiActionProposals</c> +
+/// <c>03-ApprovedActions</c> — one number, one source of truth. Pending = every
+/// NON-TERMINAL request: terminal requests (completed/rejected/dead-lettered) carry NO
+/// pointer (pointers are deleted on those transitions), so the pointer sum across the
+/// three stages IS the pending count. Rationale for the 01-only → 01+02+03 change: the
+/// proposer moves pointers 01→02 once actions are filed, so a 01-only tile showed 0
+/// while dozens of requests awaited review (user-reported, live-verified). The M365
+/// unread counters (and their mock stand-ins) are NO LONGER registered as
+/// <see cref="Abstractions.ICounterProvider"/> — this service is the SINGLE writer of
+/// the mail/teams tiles.
 ///
 /// Counting rules (binding, §16 decision log):
 /// <list type="bullet">
-///   <item>ONLY top-level <c>*.ptr</c> files of <c>requests/&lt;Type&gt;/Workflow/01-Requests/</c>
-///     count. The <c>_failed/</c> quarantine subfolder is EXCLUDED: those pointers are
-///     inert until a human moves them back (§6.10) and must not inflate the tile —
-///     <see cref="SearchOption.TopDirectoryOnly"/> never descends into subfolders.
-///     Foreign extensions (a stray <c>notes.txt</c>) are ignored the same way.</item>
-///   <item>A missing workflow folder is an EMPTY backlog (0), not an error — the vault
-///     simply has no pending work for the type yet.</item>
+///   <item>ONLY top-level <c>*.ptr</c> files of the three stage folders of
+///     <c>requests/&lt;Type&gt;/Workflow/</c> count. Quarantine subfolders
+///     (<c>_failed/</c> in any stage, <c>_deadletter/</c> in <c>03</c>) are EXCLUDED:
+///     those pointers are inert until a human moves them back (§6.10) and must not
+///     inflate the tile — <see cref="SearchOption.TopDirectoryOnly"/> never descends
+///     into subfolders. Foreign extensions (a stray <c>notes.txt</c>) are ignored the
+///     same way.</item>
+///   <item>A missing stage folder contributes 0 (an EMPTY count), not an error — the
+///     vault simply has no pending work in that stage/type yet.</item>
 ///   <item>A counting failure keeps the LAST cached value and marks it stale (§5.6:
 ///     "a failing adapter degrades gracefully") — same stale semantics as
 ///     <see cref="CounterRefreshService"/>.</item>
@@ -86,7 +94,7 @@ public sealed class RequestBacklogCounterService : BackgroundService
     private readonly ILogger<RequestBacklogCounterService> _logger;
 
     /// <param name="countOverride">
-    /// Test seam (§13): replaces the pointer enumeration (task type → backlog count).
+    /// Test seam (§13): replaces the pointer enumeration (task type → pending count).
     /// Null in production. Used to drive the stale path deterministically.
     /// </param>
     public RequestBacklogCounterService(
@@ -124,9 +132,9 @@ public sealed class RequestBacklogCounterService : BackgroundService
 
     /// <summary>
     /// Refreshes EVERY mapped tile (all task types — a transition of any type is the
-    /// trigger; the scans are two directory listings, filtering by the payload's task
-    /// type would only save a listing). Per-type failure isolation: one type's counting
-    /// error keeps that tile stale and never stops the other.
+    /// trigger; the scans are a handful of directory listings, filtering by the
+    /// payload's task type would only save a listing). Per-type failure isolation: one
+    /// type's counting error keeps that tile stale and never stops the other.
     /// </summary>
     public async Task RefreshAllAsync(CancellationToken ct = default)
     {
@@ -136,7 +144,7 @@ public sealed class RequestBacklogCounterService : BackgroundService
             {
                 var count = _countOverride is not null
                     ? await _countOverride(taskType, ct)
-                    : CountBacklogPointers(taskType);
+                    : CountPendingPointers(taskType);
                 await _repository.UpsertAsync(tileId, count, _clock(), stale: false, ct,
                     SourceFor(taskType));
             }
@@ -146,9 +154,9 @@ public sealed class RequestBacklogCounterService : BackgroundService
             }
             catch (Exception ex)
             {
-                // §5.6 degradation: keep the last known backlog, mark it stale.
+                // §5.6 degradation: keep the last known pending count, mark it stale.
                 _logger.LogWarning(ex,
-                    "Backlog count failed for tile '{Tile}' (task type {TaskType}) — keeping the last value",
+                    "Pending count failed for tile '{Tile}' (task type {TaskType}) — keeping the last value",
                     tileId, taskType);
                 await KeepLastValueStaleAsync(tileId, taskType, ct);
             }
@@ -156,34 +164,58 @@ public sealed class RequestBacklogCounterService : BackgroundService
     }
 
     /// <summary>
-    /// The backlog of one task type: the number of top-level <c>*.ptr</c> pointers in
-    /// <c>requests/&lt;Type&gt;/Workflow/01-Requests/</c>. The <c>_failed/</c> quarantine
-    /// is a SUBFOLDER and never counted (TopDirectoryOnly); a missing folder is an empty
-    /// backlog, not an error.
+    /// The workflow stages whose top-level pointers are PENDING (§16, 2027-01-01):
+    /// requested (01) + proposed (02) + approved (03). Terminal requests carry no
+    /// pointer, so the sum over these three folders is the pending count in the
+    /// pointer-file unit: requests in 01/02 contribute one pointer each, an approved
+    /// request one per approved action.
+    /// Quarantine subfolders (<c>_failed/</c>, <c>_deadletter/</c>) live UNDER these
+    /// folders and are never counted (<see cref="SearchOption.TopDirectoryOnly"/>).
     /// </summary>
-    private int CountBacklogPointers(string taskType)
+    private static readonly string[] PendingStageFolders =
+    [
+        RequestVaultStore.RequestedFolder,
+        RequestVaultStore.ProposedFolder,
+        RequestVaultStore.ApprovedFolder,
+    ];
+
+    /// <summary>
+    /// The PENDING count of one task type (§16): the number of top-level <c>*.ptr</c>
+    /// pointers across <c>requests/&lt;Type&gt;/Workflow/01-Requests/</c> +
+    /// <c>02-AiActionProposals/</c> + <c>03-ApprovedActions/</c>. Quarantine
+    /// subfolders (<c>_failed/</c>/<c>_deadletter/</c> in any stage) are never counted
+    /// (TopDirectoryOnly); a missing stage folder contributes 0, not an error.
+    /// </summary>
+    private int CountPendingPointers(string taskType)
     {
-        var folder = Path.Combine(
+        var workflow = Path.Combine(
             _store.RootPath, RequestVaultStore.RootDirectory,
-            TaskTypeNames.EnsureValid(taskType), "Workflow",
-            RequestVaultStore.RequestedFolder);
-        if (!Directory.Exists(folder))
-            return 0;
-        return Directory.EnumerateFiles(
-            folder, "*" + RequestVaultStore.PointerExtension, SearchOption.TopDirectoryOnly).Count();
+            TaskTypeNames.EnsureValid(taskType), "Workflow");
+        var total = 0;
+        foreach (var stage in PendingStageFolders)
+        {
+            var folder = Path.Combine(workflow, stage);
+            if (!Directory.Exists(folder))
+                continue; // missing stage folder = empty contribution, never an error
+            total += Directory.EnumerateFiles(
+                folder, "*" + RequestVaultStore.PointerExtension,
+                SearchOption.TopDirectoryOnly).Count();
+        }
+        return total;
     }
 
     /// <summary>
-    /// ALL task types' backlog counts (§5.6 policy — the SAME counting rules as the
-    /// tiles: top-level <c>*.ptr</c> in the type's <c>01-Requests</c>, <c>_failed/</c>
-    /// excluded, missing folder = 0) — the <c>GET /api/requests/counts</c> surface for
-    /// the widget icon row (Wave 4-prep, CR 2026-12-25).
+    /// ALL task types' PENDING counts (§5.6 policy — the SAME counting rules as the
+    /// tiles: top-level <c>*.ptr</c> in the type's three workflow stages 01+02+03,
+    /// quarantine subfolders excluded, missing folder = 0) — the
+    /// <c>GET /api/requests/counts</c> surface for the widget icon row (Wave 4-prep,
+    /// CR 2026-12-25).
     ///
     /// Type set = the valid task-type directories that EXIST in the vault UNION the
     /// collector-config seed defaults (Mails/Teams/…) UNION the code-registered
     /// types (<see cref="TaskTypeNames.Known"/>) — Wave 9 (§5.1/§16): the widget icon
     /// row renders EVERY known type ALWAYS on a fresh vault (a missing folder is a 0
-    /// backlog, never a missing icon), and any externally registered type (Phase 11
+    /// count, never a missing icon), and any externally registered type (Phase 11
     /// JIRA adapters) appears as soon as its folder does. Pure read, never throws for
     /// a missing folder; an enumeration surprise degrades that type to 0 with a warning
     /// (the endpoint shape stays stable for the icon row).
@@ -212,12 +244,12 @@ public sealed class RequestBacklogCounterService : BackgroundService
         {
             try
             {
-                counts[taskType] = CountBacklogPointers(taskType);
+                counts[taskType] = CountPendingPointers(taskType);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex,
-                    "backlog count failed for task type '{TaskType}' — reporting 0", taskType);
+                    "pending count failed for task type '{TaskType}' — reporting 0", taskType);
                 counts[taskType] = 0;
             }
         }

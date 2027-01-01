@@ -38,7 +38,9 @@
                     aria-selected="@(id == _activeSubtab ? "true" : "false")"
                     @onclick="() => SelectSubtab(id)">
                 <span class="request-subtab-label">@sub.Label</span>
-                @* B10 (QA): the NN badge counts the 01-Requests BACKLOG only (§5.6). *@
+                @* B10 (QA): the NN badge counts PENDING requests — top-level pointers
+                   across 01-Requests + 02-AiActionProposals + 03-ApprovedActions,
+                   quarantine excluded (§5.6; §16 row 2027-01-01). *@
                 <span class="request-subtab-count" title="@Strings.Get("request.subtabCountHint")">@CountFor(sub.TaskType)</span>
             </button>
         }

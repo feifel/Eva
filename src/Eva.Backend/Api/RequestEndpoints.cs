@@ -83,12 +83,12 @@ public static class RequestEndpoints
             }
         });
 
-        // -- per-task-type backlog counts (§5.6 policy, Wave 4-prep) ------------------------------------
-        //    { "<TaskType>": <01-Requests pointer count> } — the SAME source the mail/teams
-        //    counter tiles use (top-level *.ptr, _failed/ excluded, missing folder = 0).
-        //    Additive convenience for the widget icon row; the list endpoint stays the
-        //    source of truth for individual requests. Pure read — the backlog loop's
-        //    kill-switch never affects it.
+        // -- per-task-type pending counts (§5.6 policy, Wave 4-prep) ------------------------------------
+        //    { "<TaskType>": <pending pointer count> } — the SAME source the mail/teams
+        //    counter tiles use (top-level *.ptr across the stages 01+02+03, quarantine
+        //    subfolders excluded, missing folder = 0). Additive convenience for the
+        //    widget icon row; the list endpoint stays the source of truth for individual
+        //    requests. Pure read — the backlog loop's kill-switch never affects it.
         api.MapGet("/requests/counts", ([FromServices] RequestBacklogCounterService counters) =>
             Results.Json(counters.CountAllBacklog()));
 

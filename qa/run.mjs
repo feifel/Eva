@@ -804,15 +804,21 @@ try {
     record('jira-create-issue-e2e', false, err.message);
 }
 
-// -- counter-backlog (Phase 10E-c, §5.6): the mail/teams tiles count the 01-Requests
-//    backlog — API value must equal the top-level .ptr count in the vault (event-driven
-//    refresh converges; the proposer may move pointers meanwhile, so the comparison
-//    retries until both sides agree). ----------------------------------------------------------------
+// -- counter-backlog (Phase 10E-c, §5.6; PENDING semantics per the 2027-01-01 §16 row):
+//    the mail/teams tiles count PENDING requests — API value must equal the sum of the
+//    top-level .ptr counts across the workflow stages 01-Requests + 02-AiActionProposals
+//    + 03-ApprovedActions (quarantine subfolders are never counted; missing stage = 0;
+//    event-driven refresh converges; the proposer may move pointers meanwhile, so the
+//    comparison retries until both sides agree). ------------------------------------------------------
 try {
     const countPtrs = (taskType) => {
-        const dir = path.join(vaultDir, 'requests', taskType, 'Workflow', '01-Requests');
-        try { return readdirSync(dir).filter((f) => f.endsWith('.ptr')).length; }
-        catch { return 0; }
+        let total = 0;
+        for (const stage of ['01-Requests', '02-AiActionProposals', '03-ApprovedActions']) {
+            const dir = path.join(vaultDir, 'requests', taskType, 'Workflow', stage);
+            try { total += readdirSync(dir).filter((f) => f.endsWith('.ptr')).length; }
+            catch { /* missing stage folder contributes 0 */ }
+        }
+        return total;
     };
     let consistent = false;
     let detail = '';
@@ -843,8 +849,8 @@ try {
         await sleep(500);
     }
     record('counter-backlog', consistent, consistent
-        ? `mail/teams/jira_new/roadmap_ready tiles = 01-Requests backlog (${detail}); event-driven cache refresh consistent with the vault`
-        : `tiles never matched the vault backlog: ${detail}`);
+        ? `mail/teams/jira_new/roadmap_ready tiles = pending (01+02+03 pointers) (${detail}); event-driven cache refresh consistent with the vault`
+        : `tiles never matched the vault pending count: ${detail}`);
 } catch (err) {
     record('counter-backlog', false, err.message);
 }
