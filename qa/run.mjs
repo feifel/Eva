@@ -479,6 +479,59 @@ try {
 } catch (err) {
     record('requests-lifecycle', false, err.message);
 }
+// -- body-prefill-api (body-prefill round): a request WITH a ## Body lands as
+//    PROPOSED with a todo.create action whose payload leaves the body-like
+//    `body` field EMPTY (missing key) — the browser-phase block then proves
+//    (1) the authoring-time prefill (card field + provenance hint, clear-sticks
+//    across Save→re-Sync) and (2) the execution-time fallback (approve →
+//    executor injects the request body → action.body_resolved audit + the
+//    executed card's provenance line). The request stays PROPOSED until the
+//    browser phase approves it. ---------------------------------------------
+let bodyProofId = null;
+const bodyProofSubject = `${unique}-req-bodyproof`;
+const bodyProofBody = `BODYPROOF ${unique} — the informational body the execution-time fallback must resolve into the empty action field.`;
+try {
+    const created = await sendJson('POST', '/api/requests', { taskType: 'General', subject: bodyProofSubject, body: bodyProofBody });
+    if (created.code !== 201 || !created.json?.id) {
+        record('body-prefill-api', false, `POST /api/requests → HTTP ${created.code} ${JSON.stringify(created.json)?.slice(0, 120)}`);
+    } else {
+        bodyProofId = created.json.id;
+        let proposed = false;
+        for (let i = 0; i < 40 && !proposed; i++) {
+            await sleep(500);
+            const d = await getJson(`/api/requests/General/${bodyProofId}`).catch(() => null);
+            if (d?.status === 'proposed') proposed = true;
+        }
+        if (!proposed) {
+            record('body-prefill-api', false, 'bodyproof request never reached proposed (proposer scan loop)');
+        } else {
+            // Control the payload: title set, the body-like `body` field left EMPTY
+            // (missing key) — the fallback's trigger condition. The MockProvider's
+            // own proposal may carry a body; this PATCH pins the trigger shape.
+            const patch = await sendJson('PATCH', `/api/requests/General/${bodyProofId}/actions/action-01`, {
+                skill: 'todo.create',
+                summary: 'Create the bodyproof todo',
+                payload: 'title: "BODYPROOF todo"',
+            });
+            if (patch.code !== 200) {
+                record('body-prefill-api', false, `payload refine → HTTP ${patch.code} ${JSON.stringify(patch.json)?.slice(0, 120)}`);
+            } else {
+                const detail = await getJson(`/api/requests/General/${bodyProofId}`);
+                const a1 = (detail?.actions || []).find((a) => a.id === 'action-01');
+                if (a1?.skill !== 'todo.create') {
+                    record('body-prefill-api', false, `action-01 skill=${JSON.stringify(a1?.skill)} (expected todo.create)`);
+                } else if (/(^|\n)\s*body\s*:/i.test(a1.payload ?? '')) {
+                    record('body-prefill-api', false, `action-01 payload still carries a body key: '${(a1.payload ?? '').replace(/\s+/g, ' ').slice(0, 120)}'`);
+                } else {
+                    record('body-prefill-api', true, `bodyproof ${bodyProofId} proposed; action-01 (todo.create) payload '${(a1.payload ?? '').replace(/\s+/g, ' ').trim()}' — body-like field EMPTY, ready for the browser-phase prefill + fallback proof`);
+                }
+            }
+        }
+    }
+} catch (err) {
+    record('body-prefill-api', false, err.message);
+}
+
 
 // -- collector-e2e (Phase 10E): the config-driven graph collector (fake adapter,
 //    REQUESTS__COLLECTORS__GRAPHFAKE__ENABLED=true) files the pipeline from
@@ -1528,6 +1581,9 @@ try {
             // double-click opens the detail workspace tab — exactly the five §5.5 sections
             await page.locator(`.request-overview-list .request-row:has-text("${unique}-ui")`).first().dblclick();
             await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+            // the inner workspace renders asynchronously (detail fetch + generation guard);
+            // sampling right after the outer tab activates reads tabs: [] (race, runs c+d).
+            await page.waitForFunction(() => document.querySelectorAll('.request-panel .request-detail-tab').length >= 5, { timeout: 15000 });
             const detailTabs = await page.locator('.request-panel .request-detail-tab').allTextContents();
             for (const expected of ['Metadata', 'Request', 'Proposal', 'Actions', 'Logs']) {
                 if (!detailTabs.some((t) => t.includes(expected)))
@@ -2296,6 +2352,282 @@ try {
         } catch (err) {
             record('requests-workspace-contract', false, err.message);
         }
+        // -- Body-prefill evidence (body-prefill round DoD): the PROPOSED bodyproof
+        //    request from body-prefill-api — THREE surfaces, each with its own shot:
+        //      1. body-prefill-card-screenshot.png — the Actions card's body-like
+        //         field arrives PREFILLED from the request's ## Body + the provenance
+        //         hint;
+        //      2. body-prefill-clear-sticks-screenshot.png — clearing the field +
+        //         Save keeps it EMPTY across the re-Sync (review M1 ClearedFromBody);
+        //      3. body-resolved-provenance-screenshot.png — after approve → executor,
+        //         the executed card carries the action.body_resolved provenance line.
+        try {
+            if (!bodyProofId) throw new Error('no bodyproof request id from the body-prefill-api check');
+            const problems = [];
+            const openBodyProofActions = async () => {
+                await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+                if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active');
+                await page.waitForSelector('.request-panel .request-workspace', { timeout: 15000 });
+                await page.locator('.request-panel .request-subtab', { hasText: 'General' }).first().click();
+                await page.locator('.request-panel .request-filter[data-filter="all"]').click();
+                const row = page.locator('.request-panel .request-row')
+                    .filter({ has: page.locator(`.request-row-title:text-is("${bodyProofSubject}")`) })
+                    .first();
+                await row.waitFor({ state: 'visible', timeout: 10000 });
+                await row.dblclick();
+                await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+                await page.locator('.request-panel .request-detail-tab', { hasText: 'Actions' }).first().click();
+                await page.waitForSelector('.request-panel .request-action-card', { timeout: 10000 });
+            };
+            await openBodyProofActions();
+            // todo.create renders EXACTLY ONE textarea — the optional body field.
+            const card = page.locator('.request-panel .request-action-card').first();
+            const bodyTa = card.locator('textarea.request-action-textarea').first();
+            await bodyTa.waitFor({ state: 'visible', timeout: 10000 });
+
+            // (1) authoring-time prefill: value + provenance hint.
+            const prefillHint = card.locator('.request-field-prefill-hint');
+            const taValue = await bodyTa.inputValue();
+            if (!taValue.includes(`BODYPROOF ${unique}`)) {
+                problems.push(`the body textarea was NOT prefilled from the request body (value '${taValue.slice(0, 120)}')`);
+            }
+            if (await prefillHint.count() !== 1) {
+                problems.push(`the prefill hint is missing/ambiguous (${await prefillHint.count()} — expected exactly 1)`);
+            } else {
+                const hintText = (await prefillHint.first().textContent()) || '';
+                if (!hintText.includes('Prefilled from the request body')) {
+                    problems.push(`prefill hint text '${hintText.trim()}' unexpected (expected the request.prefilledFromBody key)`);
+                }
+            }
+            await page.screenshot({ path: path.join(outDirArg, 'body-prefill-card-screenshot.png'), fullPage: true });
+            console.log('body-prefill-card-screenshot.png captured');
+
+            // (2) clear-sticks (review M1): clear → the hint retires → Save →
+            //     the re-Sync must NOT resurrect the prefill. Server truth first,
+            //     then a 3 s DOM sample so a resurrection inside the re-Sync fails.
+            await bodyTa.fill('');
+            for (let i = 0; i < 10 && await prefillHint.count() > 0; i++) await sleep(200);
+            if (await prefillHint.count() !== 0) problems.push('the prefill hint stayed after clearing the prefilled field');
+            await card.locator('.request-action-save').click();
+            let serverSettled = false;
+            for (let i = 0; i < 20 && !serverSettled; i++) {
+                await sleep(500);
+                const sd = await getJson(`/api/requests/General/${bodyProofId}`).catch(() => null);
+                const sa1 = (sd?.actions || []).find((a) => a.id === 'action-01');
+                if (sa1 && !/(^|\n)\s*body\s*:\s*\S/i.test(sa1.payload ?? '')) serverSettled = true;
+            }
+            if (!serverSettled) problems.push('the server payload regained a non-empty body after the clear+Save');
+            let clearStuck = true;
+            for (let i = 0; i < 6; i++) {
+                await sleep(500);
+                const v = await bodyTa.inputValue().catch(() => null);
+                if (v !== '' || await prefillHint.count() > 0) { clearStuck = false; break; }
+            }
+            if (!clearStuck) problems.push('the cleared body field did NOT stay empty across the Save + re-Sync (prefill resurrected — review M1)');
+            const saveErr = await card.locator('.worklog-save-error').count().catch(() => 0);
+            if (saveErr) problems.push('the clear+Save produced a field error');
+            await page.screenshot({ path: path.join(outDirArg, 'body-prefill-clear-sticks-screenshot.png'), fullPage: true });
+            console.log('body-prefill-clear-sticks-screenshot.png captured');
+
+            // (3) execution-time fallback: approve → executor loop → the injected
+            //     body is audited as action.body_resolved and the executed card
+            //     carries the provenance line (the persisted action-NN.md is never
+            //     rewritten — the log event + the card line ARE the proof).
+            const approve = await sendJson('POST', `/api/requests/General/${bodyProofId}/approve`, {});
+            if (approve.code !== 200) problems.push(`approve → HTTP ${approve.code} ${JSON.stringify(approve.json)?.slice(0, 120)}`);
+            const done = await pollRequestStatus('General', bodyProofId, ['completed', 'failed']);
+            if (!done || done.status !== 'completed') {
+                problems.push(`final status=${done?.status} (expected completed)`);
+            } else {
+                const a1 = (done.actions || []).find((a) => a.id === 'action-01');
+                if (a1?.status !== 'executed') problems.push(`action-01 status '${a1?.status}' (expected executed)`);
+                const br = (done.log || []).filter((e) => e.event === 'action.body_resolved' && e.action === 'action-01');
+                if (br.length !== 1) {
+                    problems.push(`detail log carries ${br.length} action.body_resolved event(s) for action-01 (expected exactly 1)`);
+                } else if (!/field=body\b/.test(br[0].detail ?? '')) {
+                    problems.push(`body_resolved detail '${br[0].detail}' lacks field=body`);
+                }
+            }
+            // fresh navigation — the executed card re-renders from the server state.
+            await openBodyProofActions();
+            const prov = page.locator('.request-panel .request-action-body-resolved');
+            try { await prov.first().waitFor({ state: 'visible', timeout: 10000 }); } catch { /* reported below */ }
+            if (await prov.count() !== 1) {
+                problems.push(`the executed card shows ${await prov.count()} action.body_resolved provenance block(s) (expected exactly 1)`);
+            } else {
+                const provLabel = (await prov.first().locator('.request-action-body-resolved-label').textContent().catch(() => '')) || '';
+                if (!provLabel.includes('Body resolved from the request at execution')) {
+                    problems.push(`provenance label '${provLabel.trim()}' unexpected (expected the request.bodyResolved key)`);
+                }
+            }
+            await page.screenshot({ path: path.join(outDirArg, 'body-resolved-provenance-screenshot.png'), fullPage: true });
+            console.log('body-resolved-provenance-screenshot.png captured');
+
+            record('body-prefill-ui', problems.length === 0, problems.length === 0
+                ? `card body field prefilled from the request body + hint (body-prefill-card-screenshot.png); clear+Save stays empty across the re-Sync — review M1 (body-prefill-clear-sticks-screenshot.png); approve → executor → action.body_resolved (field=body) + the executed card's provenance line (body-resolved-provenance-screenshot.png)`
+                : problems.join('; '));
+        } catch (err) {
+            record('body-prefill-ui', false, err.message);
+        }
+        // Cold-circuit safety (harness-fixes run evidence): a freshly (re)loaded Blazor
+        // Server page can stay non-interactive for seconds — Playwright cannot see the
+        // circuit state, so clicks fired before connect are silently dropped (the DE
+        // subtab click was lost and the panel only re-fetched ~15 s later). Every
+        // click-until-verified action retries up to ~44 s.
+        const clickUntilActive = async (pg, selector, matchText) => {
+            for (let i = 0; i < 40; i++) {
+                await pg.locator(selector, matchText ? { hasText: matchText } : undefined).first().click().catch(() => {});
+                const active = await pg.evaluate(([sel, txt]) => {
+                    const els = [...document.querySelectorAll(sel)];
+                    const el = txt ? els.find((x) => x.textContent.includes(txt)) : els[0];
+                    return !!el && el.classList.contains('active');
+                }, [selector, matchText || null]).catch(() => false);
+                if (active) return true;
+                await sleep(1000);
+            }
+            return false;
+        };
+
+        // -- body-prefill-markdown (ui-reviewer evidence gap 1, additive evidence):
+        //    the prefill hint under a MARKDOWN-type field — the type carrying the
+        //    raw/rendered toggle. Same intake as body-prefill-api, but action-01 is
+        //    reskilled to wiki.create_entry (body = schema type markdown). One shot,
+        //    no behaviour assertion beyond hint + toggle presence. ----------------
+        try {
+            const mdSubject = `${unique}-req-mdproof`;
+            const created = await sendJson('POST', '/api/requests', { taskType: 'General', subject: mdSubject, body: `MDPROOF ${unique} — the body the markdown-field prefill must show.` });
+            if (created.code !== 201) throw new Error(`POST /api/requests → HTTP ${created.code}`);
+            const mdId = created.json.id;
+            let mdProposed = false;
+            for (let i = 0; i < 40 && !mdProposed; i++) {
+                await sleep(500);
+                const d = await getJson(`/api/requests/General/${mdId}`).catch(() => null);
+                if (d?.status === 'proposed') mdProposed = true;
+            }
+            if (!mdProposed) throw new Error('mdproof request never reached proposed');
+            const mdPatch = await sendJson('PATCH', `/api/requests/General/${mdId}/actions/action-01`, {
+                skill: 'wiki.create_entry',
+                summary: 'Create the markdownproof wiki entry',
+                payload: 'title: "MDPROOF wiki"',
+            });
+            if (mdPatch.code !== 200) throw new Error(`reskill PATCH → HTTP ${mdPatch.code} ${JSON.stringify(mdPatch.json)?.slice(0, 120)}`);
+            await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
+            if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active');
+            await page.waitForSelector('.request-panel .request-workspace', { timeout: 15000 });
+            if (!await clickUntilActive(page, '.request-panel .request-subtab', 'General')) throw new Error('the General subtab never became active');
+            if (!await clickUntilActive(page, '.request-panel .request-filter[data-filter="all"]', null)) throw new Error('the all filter never became active');
+            const mdRow = page.locator('.request-panel .request-row')
+                .filter({ has: page.locator(`.request-row-title:text-is("${mdSubject}")`) }).first();
+            await mdRow.waitFor({ state: 'visible', timeout: 20000 });
+            await mdRow.dblclick();
+            await page.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+            await page.locator('.request-panel .request-detail-tab', { hasText: 'Actions' }).first().click();
+            await page.waitForSelector('.request-panel .request-action-card', { timeout: 10000 });
+            await page.waitForSelector('.request-panel .request-field-prefill-hint', { timeout: 10000 });
+            const mdToggles = await page.locator('.request-panel .request-md-toggle').count();
+            const mdHintText = (await page.locator('.request-panel .request-field-prefill-hint').first().textContent()) || '';
+            if (mdToggles < 1) throw new Error('markdown field renders no raw/rendered toggle');
+            await page.screenshot({ path: path.join(outDirArg, 'body-prefill-markdown-screenshot.png'), fullPage: true });
+            record('body-prefill-markdown', mdHintText.includes('Prefilled'),
+                `markdown-field card (wiki.create_entry): prefill hint "${mdHintText.trim().slice(0, 80)}" + ${mdToggles} raw/rendered toggle(s) present → body-prefill-markdown-screenshot.png`);
+        } catch (err) {
+            record('body-prefill-markdown', false, err.message);
+        }
+
+        // -- body-prefill-evidence-de (ui-reviewer evidence gap 2, additive evidence):
+        //    the two German strings are 30–40 % longer than EN and the detail column
+        //    is narrow — prove (a) the DE prefill hint wraps cleanly (≤2 lines, no
+        //    collision with the next label) and (b) the executed card's DE provenance
+        //    line wraps without horizontal overflow. Runs against the German backend
+        //    (deBase); its proposer/executor scan loops keep their defaults, so the
+        //    waits below are bounded (~110 s / ~40 s). ----------------------------
+        try {
+            if (!deBase) throw new Error('no German backend (DE_ARG empty)');
+            const deJson = async (method, p, body) => {
+                const res = await fetch(deBase + p, {
+                    method,
+                    headers: { 'Content-Type': 'application/json' },
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                });
+                let json = null;
+                try { json = await res.json(); } catch { /* empty body */ }
+                return { code: res.status, json };
+            };
+            const deSubject = `${unique}-de-mdproof`;
+            const deCreated = await deJson('POST', '/api/requests', { taskType: 'General', subject: deSubject, body: `MDDE ${unique} — the German body whose hint + provenance must wrap cleanly.` });
+            if (deCreated.code !== 201) throw new Error(`DE POST /api/requests → HTTP ${deCreated.code}`);
+            const deId = deCreated.json?.id;
+            let deProposed = false;
+            for (let i = 0; i < 55 && !deProposed; i++) {   // DE proposer scan keeps its 60 s default
+                await sleep(2000);
+                const d = await deJson('GET', `/api/requests/General/${deId}`).catch(() => null);
+                if (d?.json?.status === 'proposed') deProposed = true;
+            }
+            if (!deProposed) throw new Error('DE request never reached proposed within 110 s');
+            const dePatch = await deJson('PATCH', `/api/requests/General/${deId}/actions/action-01`, {
+                skill: 'wiki.create_entry', summary: 'Den Markdownproof-Wiki-Eintrag anlegen', payload: 'title: "MDDE wiki"',
+            });
+            if (dePatch.code !== 200) throw new Error(`DE reskill PATCH → HTTP ${dePatch.code} ${JSON.stringify(dePatch.json)?.slice(0, 120)}`);
+            const problemsDe = [];
+            const pageDe2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+            pageDe2.on('console', (msg) => { if (msg.type() === 'error') noteBrowserError('console(de-prefill)', msg.text()); });
+            pageDe2.on('pageerror', (err) => noteBrowserError('pageerror(de-prefill)', err.message));
+            await pageDe2.goto(`${deBase}/`, { waitUntil: 'load', timeout: 20000 });
+            await pageDe2.waitForSelector('.request-panel .request-workspace', { timeout: 20000 });
+            if (!await clickUntilActive(pageDe2, '.request-panel .request-subtab', 'General')) throw new Error('the General subtab never became active (cold-circuit race?)');
+            await clickUntilActive(pageDe2, '.request-panel .request-filter[data-filter="all"]', null);
+            const deRow = pageDe2.locator('.request-panel .request-row')
+                .filter({ has: pageDe2.locator(`.request-row-title:text-is("${deSubject}")`) }).first();
+            await deRow.waitFor({ state: 'visible', timeout: 20000 });
+            await deRow.dblclick();
+            await pageDe2.waitForSelector('.request-panel .request-wstab-detail.active', { timeout: 10000 });
+            await pageDe2.locator('.request-panel .request-detail-tab').nth(3).click();  // Actions (fixed 5-tab order, both locales)
+            await pageDe2.waitForSelector('.request-panel .request-action-card', { timeout: 10000 });
+            const deHint = pageDe2.locator('.request-panel .request-field-prefill-hint').first();
+            await deHint.waitFor({ state: 'visible', timeout: 10000 });
+            const wrap = await deHint.evaluate((el) => {
+                const cs = getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.4;
+                const next = el.nextElementSibling;
+                return { height: r.height, lineHeight: lh, overlap: next ? r.bottom - next.getBoundingClientRect().top : null, text: el.textContent.trim() };
+            });
+            if (!(wrap.height <= wrap.lineHeight * 2 + 2)) problemsDe.push(`DE hint wraps to >2 lines (${wrap.height.toFixed(0)}px vs line ${wrap.lineHeight.toFixed(0)}px)`);
+            if (wrap.overlap !== null && wrap.overlap > 1) problemsDe.push(`DE hint collides with the next label by ${wrap.overlap.toFixed(0)}px`);
+            if (!wrap.text.includes('vorausgefüllt')) problemsDe.push(`DE hint text '${wrap.text.slice(0, 60)}' misses 'vorausgefüllt'`);
+            await pageDe2.screenshot({ path: path.join(outDirArg, 'body-prefill-de-card-screenshot.png'), fullPage: true });
+            const deApprove = await deJson('POST', `/api/requests/General/${deId}/approve`, {});
+            if (deApprove.code !== 200) throw new Error(`DE approve → HTTP ${deApprove.code} ${JSON.stringify(deApprove.json)?.slice(0, 120)}`);
+            let deExecuted = false;
+            for (let i = 0; i < 40 && !deExecuted; i++) {
+                await sleep(1000);
+                const d = await deJson('GET', `/api/requests/General/${deId}`);
+                deExecuted = (d.json?.actions || []).some((a) => a.id === 'action-01' && a.status === 'executed');
+            }
+            if (!deExecuted) throw new Error('DE action-01 never executed within 40 s');
+            // No second goto: a full reload builds a NEW circuit — the cold-circuit
+            // race this block just fixed once more. The open detail refreshes through
+            // the panel's SSE; wait for the provenance block on the live card and
+            // fall back to one Actions-tab click as a re-render trigger.
+            const deProv = pageDe2.locator('.request-panel .request-action-body-resolved').first();
+            try {
+                await deProv.waitFor({ state: 'visible', timeout: 15000 });
+            } catch {
+                await pageDe2.locator('.request-panel .request-detail-tab').nth(3).click().catch(() => {});
+                await deProv.waitFor({ state: 'visible', timeout: 8000 });
+            }
+            const provInfo = await deProv.evaluate((el) => ({ overflow: el.scrollWidth - el.clientWidth, text: el.textContent.trim() }));
+            if (provInfo.overflow > 1) problemsDe.push(`DE provenance block overflows horizontally by ${provInfo.overflow}px`);
+            if (!provInfo.text.includes('aufgelöst')) problemsDe.push(`DE provenance text '${provInfo.text.slice(0, 80)}' misses 'aufgelöst'`);
+            await pageDe2.screenshot({ path: path.join(outDirArg, 'body-prefill-de-provenance-screenshot.png'), fullPage: true });
+            await pageDe2.close();
+            record('body-prefill-evidence-de', problemsDe.length === 0, problemsDe.length === 0
+                ? `DE Actions tab: prefill hint wraps ≤2 lines (${wrap.height.toFixed(0)}px, no collision, 'vorausgefüllt' present) → body-prefill-de-card-screenshot.png; executed card DE provenance '${provInfo.text.slice(0, 60)}' without horizontal overflow → body-prefill-de-provenance-screenshot.png`
+                : problemsDe.join('; '));
+        } catch (err) {
+            record('body-prefill-evidence-de', false, err.message);
+        }
+
 
         // -- Phase-6: Wiki tab (§5.5 tab 4) — the inbox band is GONE (Phase 10D-2a:
         // review lives in Tab 5 now); the entry list/search/detail/context toggle and

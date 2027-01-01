@@ -10,16 +10,20 @@ Usage: widget_windows.py <shell-windows-pid> <out-dir> <base-url> <checks.ndjson
 EVA_QA_OPEN_BROWSER=1 also clicks "Maximized", which opens a tab in the default
 browser — opt-in because the harness cannot close that tab again.
 
-STALE-STATE NOTE (Wave 9, 2026-12-25): the chip-coordinate sections below (Talk,
-Screen/Partial attach, Rec/Audio toggles) target UI that Wave 4 REMOVED from the
-widget (§5.4: no Talk/Rec/Audio chips; §5.1 Wave 9: 2×2 grids, 400×280 default,
-min 380×240) — they have been stale since Wave 4 and need a full rewrite against
-the binding §5.1 sketch on the Windows work machine (unverifiable on the Linux
-dev box). New DIP geometry for that rewrite (§5.1 Wave 9, default 400×280):
-  ● (23,51) · 📷 (55,51) · 📎 (23,83) · + (55,83)   [capture 2×2]
-  ▷ (345,51) · ▾ (377,51) · ⚙ (377,83)             [right controls 2×2]
-  prompt centre (200,141) · window buttons row 0: ◎ (327,19) ✕ (353,19) □ (379,19)
-  (no minimize button — ✕ hides to tray; tray Quit is the only shutdown)
+WAVE-10 GEOMETRY (2027-01-01 rewrite, derived from WidgetView.axaml and
+cross-checked against the PrintWindow render at 150 %): default 400×156
+(content-hugging, SPECS §16 line 1158), min 380×156:
+  ● (22,50) · 📷 (54,50) · 📎 (22,82) · + (54,82)   [capture 2×2]
+  ▷ (346,50) · ▾ (378,50) · 🎤 (346,82) · ⚙ (378,82) [right controls 2×2]
+  prompt centre (200,80) · window buttons row 0: ◎ (328,18) ✕ (354,18) □ (380,18)
+  (no minimize button — ✕ hides to tray; □ opens the maximized view)
+RETIRED SURFACES (CR 2026-12-25, SPECS §5.2 line 210 / §16 line 1139): the old
+⏺ Rec 60s and 🎙 Audio→TODO chips and their toggle endpoints are GONE — ● records
+an audio-only clip into the RAM attachment list (widget-rec-toggle arms via
+/api/recordings/state and cleans the clip up via the API); widget-audio-toggle and
+widget-minimize are kept as explicit retirement SKIPs. The + menu is an owner-child
+WidgetPopupView window (Wave 11b): its "✂ Partial screenshot" item is the 2nd row →
+centre (popupW/2, 63) DIP (ring padding 10 + title ~17 + spacing 1 + item 23).
 """
 import ctypes
 import json
@@ -197,15 +201,16 @@ frameless = user32.GetWindowLongW(hwnd, -16) & WS_CAPTION != WS_CAPTION
 topmost = bool(user32.GetWindowLongW(hwnd, -20) & WS_EX_TOPMOST)
 record("widget-frameless-topmost", frameless and topmost, f"frameless={frameless} always-on-top={topmost}")
 awareness = user32.GetAwarenessFromDpiAwarenessContext(user32.GetWindowDpiAwarenessContext(hwnd))
-# §5.1 Wave 9: default window 400×280 (min 380×240).
-sized = abs(w - 400 * s) <= 2 and abs(h - 280 * s) <= 2
+# §5.1 Wave 10: default window 400×156 (content-hugging; min 380×156 —
+# WidgetView.axaml Width/Height + SPECS §16 line 1158).
+sized = abs(w - 400 * s) <= 2 and abs(h - 156 * s) <= 2
 record("widget-dpi", awareness == 2 and sized,
-       f"DPI awareness={awareness} (2=per-monitor), scale={s:.2f}, size {w}x{h} vs expected {400 * s:.0f}x{280 * s:.0f}")
+       f"DPI awareness={awareness} (2=per-monitor), scale={s:.2f}, size {w}x{h} vs expected {400 * s:.0f}x{156 * s:.0f}")
 time.sleep(1.5)
 shot_check("widget-screenshot", hwnd, "widget-screenshot.png", "widget captured")
 
-# -- flyout (§5.1) — Wave-9 geometry (STALE for the rest of this file, see header) ----
-click(hwnd, 200, 141)  # prompt text area centre (400×280 layout)
+# -- flyout (§5.1) — Wave-10 geometry (derivation in the header) -----------------
+click(hwnd, 200, 80)  # prompt text area centre (400×156 layout)
 for ch in "flyout probe":
     user32.PostMessageW(hwnd, WM_CHAR, ord(ch), 1)
     time.sleep(0.03)
@@ -223,7 +228,10 @@ if flyout:
     record("widget-flyout", True, f"flyout appeared ({fw}x{fh} at {fx},{fy}), widget at {x},{y}")
     time.sleep(2)
     shot_check("flyout-screenshot", flyout, "flyout-screenshot.png", "flyout captured")
-    click(flyout, fw / scale(flyout) - 25, 21)  # ✕
+    click(flyout, fw / scale(flyout) - 25, 21)  # ✕ window-btn (FlyoutView top-right)
+    time.sleep(0.5)
+    if user32.IsWindowVisible(W.HWND(flyout)):
+        user32.PostMessageW(W.HWND(flyout), 0x10, 0, 0)  # WM_CLOSE — never leak the flyout into later popup detection
 else:
     record("widget-flyout", False, "no flyout window after prompt + Send")
     record("flyout-screenshot", False, "no flyout window")
@@ -231,13 +239,13 @@ else:
 # -- Talk (§5.2, fake capture: the real microphone is never opened) -----------------
 talking = lambda: api("/api/voice/state").get("recording")
 for _ in range(3):
-    click(hwnd, 296, 93)
+    click(hwnd, 346, 82)  # 🎤 Talk (right 2×2 grid, bottom-left cell)
     if wait(lambda: talking() is True, 4):
         break
 if talking() is True:
     time.sleep(1.8)
     shot_check("widget-talk-recording", hwnd, "widget-recording-screenshot.png", "recording state")
-    click(hwnd, 296, 93)
+    click(hwnd, 346, 82)
     if wait(lambda: talking() is False, 10):
         time.sleep(1.8)
         shot_check("widget-talk-transcript", hwnd, "widget-transcribed-screenshot.png", "transcript in prompt")
@@ -249,36 +257,53 @@ else:
     record("widget-talk-transcript", False, "recording never armed")
 
 # -- Screen attachment (§5.2): the harness backend returns a SYNTHETIC image (capture:e2e) ----
-def affinity(window):
-    value = W.DWORD()
-    user32.GetWindowDisplayAffinity(W.HWND(window), ctypes.byref(value))
-    return value.value
-
-
 def log_count():
     with open(os.path.join(OUT, "runtime", "app.log"), encoding="utf-8", errors="replace") as f:
-        return f.read().count("Screenshot attachment captured")
+        text = f.read()
+    # The widget paths log "…attachment filed" (AttachmentEndpoints.cs); only the
+    # API-only /api/capture/screen path logs "…attachment captured"
+    # (CaptureEndpoints.cs) — count BOTH so the checks follow the product's real log
+    # lines (the old single needle never saw widget captures: harness-fixes run).
+    return text.count("attachment captured") + text.count("attachment filed")
+
+
+def attachment_ids():
+    try:
+        return [a.get("id") for a in api("/api/attachments") if a.get("id")]
+    except Exception:
+        return []
+
+
+def cleanup_attachments():
+    """📎-list cleanup via the API — the Wave-4 detach chip is gone (CR 2026-12-25)."""
+    for aid in set(attachment_ids()):
+        try:
+            urllib.request.urlopen(
+                urllib.request.Request(BASE + f"/api/attachments/{aid}", method="DELETE"), timeout=5)
+        except OSError:
+            pass
 
 
 before = log_count()
+att_before = set(attachment_ids())
 s_now = scale(hwnd)
-lp = (int(85 * s_now) << 16) | int(127 * s_now)
+lp = (int(54 * s_now) << 16) | int(50 * s_now)  # 📷 capture column, top-right cell
 for msg, wp in ((WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)):
     user32.PostMessageW(hwnd, msg, wp, lp)
     time.sleep(0.02)
-seen = set()
-end = time.time() + 3
-while time.time() < end:
-    seen.add(affinity(hwnd))
-    time.sleep(0.005)
 captured = wait(lambda: log_count() > before, 6)
 time.sleep(1)
 dims = capture(hwnd, "widget-screen-attached-screenshot.png")
-restored = affinity(hwnd) == 0
-record("widget-screen-attach", captured and 0x11 in seen and restored and dims,
-       f"Screen chip → backend capture={bool(captured)}, widget excluded from capture during it={0x11 in seen}, "
-       f"restored={restored} ({dims}) → widget-screen-attached-screenshot.png")
-click(hwnd, 127, 85)  # detach
+# The old WDA_EXCLUDEFROMCAPTURE affinity probe asserted display-affinity exclusion
+# the product REMOVED (the hide/restore discipline applies only to the ✂ region flow
+# — TakeScreenshot neither hides nor excludes). The remaining contract: the clip
+# lands in the RAM attachment list.
+att_added = [a for a in attachment_ids() if a not in att_before]
+record("widget-screen-attach", captured and bool(att_added) and dims,
+       f"Screen chip → backend capture={bool(captured)}, clip filed into the attachment list={bool(att_added)} "
+       f"({dims}) → widget-screen-attached-screenshot.png (the WDA affinity exclusion was removed from the "
+       "product — ✂ region hides windows instead, 📷 does no exclusion)")
+cleanup_attachments()  # the clip is in the RAM list — remove it via the API
 
 # -- Partial screenshot (§5.2): the shell runs with a SOLID overlay backdrop, so overlay
 # captures contain no user content; the backend crops the SYNTHETIC image (capture:e2e).
@@ -297,11 +322,55 @@ def post(window, msg, wp, px=0, py=0):
     time.sleep(0.1)
 
 
+def popup_window():
+    """The + menu is an owner-child WidgetPopupView window (Wave 11b) — the newest
+    visible shell window that is not the widget, an overlay or the closed flyout."""
+    return next((p for p in windows() if p != hwnd and rect(p)[2] >= 50 and rect(p)[3] >= 50
+                 and title(p) != "Eva region select"), None)
+
+
+def dump_windows():
+    """Diagnostic: every shell window the driver can see — #hwnd 'title' x,y WxH vis."""
+    rows = []
+    for w in windows():
+        r = rect(w)
+        rows.append(f"#{w} '{title(w)}' {r[0]},{r[1]} {r[2]}x{r[3]} "
+                    f"vis={bool(user32.IsWindowVisible(W.HWND(w)))}")
+    return "; ".join(rows) or "(no shell windows)"
+
+
 def open_overlay():
-    click(hwnd, 45, 85)
-    wait(lambda: len(overlays()) == user32.GetSystemMetrics(80), 5)
-    time.sleep(0.8)
-    return next((h for h in overlays() if rect(h)[:2] == (0, 0)), None)
+    """Open the region overlay via the + menu → ✂ Partial; returns the primary overlay
+    handle (the (0,0) one, else the largest) or None.
+
+    Run-3 failure mode this replaces: the FIRST open worked, the two re-opens after an
+    Esc-cancel cycle produced no overlay at all (dual-monitor box — the widget sat on
+    the secondary screen at -600,1294) with NO backend trace, i.e. the flow died before
+    the capture POST. The old code clicked + blindly (Wave-11 toggle semantics: a stale
+    OPEN menu would CLOSE on the next + click) and gave up after a single 5 s wait.
+    Now: reuse any visible popup instead of blind-toggling, retry up to 3×, dismiss
+    stray popups (Escape) between attempts, accept ANY overlay position."""
+    for _attempt in range(3):
+        popup = wait(popup_window, 5)
+        if popup is None:
+            click(hwnd, 54, 82)  # + add menu (capture 2×2, bottom-right cell)
+            popup = wait(popup_window, 5)
+        if popup:
+            time.sleep(0.3)  # let a re-shown popup lay out before measuring
+            popup = next((p for p in windows()
+                          if p != hwnd and rect(p)[2] >= 50 and rect(p)[3] >= 50
+                          and title(p) != "Eva region select"), popup)
+            click(popup, rect(popup)[2] / scale(popup) / 2, 63)  # 2nd row: ✂ Partial screenshot
+        if wait(lambda: len(overlays()) >= 1, 6):
+            time.sleep(0.8)
+            found = overlays()
+            return next((h for h in found if rect(h)[:2] == (0, 0)),
+                        max(found, key=lambda h: rect(h)[2] * rect(h)[3]))
+        # no overlay — dismiss any stray popup (Escape) so the next + click opens cleanly
+        for stray in [w for w in windows() if w != hwnd and w not in overlays()]:
+            user32.PostMessageW(W.HWND(stray), WM_KEYDOWN, 0x1B, 0)
+        time.sleep(0.4)
+    return None
 
 
 def closed():
@@ -310,10 +379,16 @@ def closed():
 
 try:
     before = log_count()
+    # Scope for the crop-line search below: lines written from here on only.
+    with open(os.path.join(OUT, "runtime", "app.log"), encoding="utf-8", errors="replace") as f:
+        before_lines = len(f.read().splitlines())
     primary = open_overlay()
     if not primary:
-        record("widget-partial-overlay", False, "clicking ✂ Partial opened no overlay on the primary monitor")
+        dump = dump_windows()
+        record("widget-partial-overlay", False, f"clicking ✂ Partial (via the + menu) opened no overlay after 3 tries — windows: {dump}")
+        record("widget-partial-attach", False, f"no overlay opened — the + menu Partial item never produced the region overlay (was silently dropped before this fix) — windows: {dump}")
     else:
+        wait(lambda: len(overlays()) == user32.GetSystemMetrics(80), 3)  # let the last overlay map
         count, monitors = len(overlays()), user32.GetSystemMetrics(80)
         size = rect(primary)[2:]
         screen = (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
@@ -343,25 +418,56 @@ try:
         captured = wait(lambda: log_count() > before, 6)
         time.sleep(1)
         chip = capture(hwnd, "widget-partial-attached-screenshot.png")
+        # Scope the crop-line search to lines written AFTER this check started: a
+        # whole-log scan also matched the capture-region API check's own "(300x200)"
+        # line — run 3 reported "crop logged=True" for a flow that never reached the
+        # backend (zero /api/capture/screenshot-region POSTs in the whole run).
         with open(os.path.join(OUT, "runtime", "app.log"), encoding="utf-8", errors="replace") as f:
-            line = next((l for l in reversed(f.read().splitlines()) if "Screenshot attachment captured" in l), "")
-        record("widget-partial-attach", gone and captured and "(300x200" in line and dims and chip,
-               f"300x200 px drag → overlay closed={gone}, backend crop logged={'(300x200' in line}, "
-               f"overlay {dims} → region-overlay-screenshot.png, chip → widget-partial-attached-screenshot.png")
-        click(hwnd, 45, 85)  # detach
+            tail = f.read().splitlines()[before_lines:]
+        line = next((l for l in reversed(tail)
+                     if ("attachment captured" in l or "attachment filed" in l) and "(300x200" in l), "")
+        record("widget-partial-attach", gone and captured and bool(line) and dims and chip,
+               f"300x200 px drag → overlay closed={gone}, backend crop POST={bool(captured)}, "
+               f"crop logged={bool(line)}, overlay {dims} → region-overlay-screenshot.png, "
+               f"chip → widget-partial-attached-screenshot.png")
+        cleanup_attachments()  # remove the partial clip via the API
 finally:  # never leave an overlay covering the screen
     for leftover in overlays():
         user32.PostMessageW(leftover, 0x10, 0, 0)  # WM_CLOSE
 
-toggle("widget-rec-toggle", hwnd, (51, 219),
-       lambda: api("/api/state").get("recording", {}).get("screenRecording"),
-       "widget-rec-screenshot.png", "Rec chip armed (red dot + hint)",
-       lambda: api("/api/state/recording/screen", {"on": False}))
-toggle("widget-audio-toggle", hwnd, (154, 219),
-       lambda: api("/api/state").get("audioTodo", {}).get("enabled"),
-       "widget-audio-screenshot.png", "Audio→TODO chip armed (live dot, Talk disabled)",
-       lambda: api("/api/voice/todo-listen", {"enabled": False}))
-
+# -- ● record (CR 2026-12-25 §5.2: audio-only clip → RAM attachment list; the old
+# screenRecording toggle endpoint is retired). Arm → /api/recordings/state, disarm →
+# the clip lands in /api/attachments; clean the clip up via the API afterwards.
+rec_state = lambda: api("/api/recordings/state").get("recording")
+rec_before = set(attachment_ids())
+rec_armed = False
+for _ in range(3):
+    click(hwnd, 22, 50)  # ● capture column, top-left cell
+    if wait(lambda: rec_state() is True, 4):
+        rec_armed = True
+        break
+if not rec_armed:
+    record("widget-rec-toggle", False, "click at (22, 50) DIP did not arm the recording")
+else:
+    time.sleep(1.8)
+    rec_dims = capture(hwnd, "widget-rec-screenshot.png")
+    click(hwnd, 22, 50)
+    rec_off = wait(lambda: rec_state() is False, 10)
+    if not rec_off:
+        api("/api/recordings/stop", {})
+    rec_added = [a for a in attachment_ids() if a not in rec_before]
+    cleanup_attachments()
+    record("widget-rec-toggle", bool(rec_dims and rec_off),
+           f"● armed (elapsed red state) then disarmed={bool(rec_off)} ({rec_dims}) → widget-rec-screenshot.png; "
+           f"stop filed {len(rec_added)} audio clip(s) to the attachment list (cleaned up via the API)")
+# -- 🎙 Audio→TODO: REMOVED by the 2026-12-25 CR (SPECS §5.2 line 210 / §16 line
+# 1139 — ● records audio-only clips instead; AudioTodoService dormant, E2E-only
+# arming covered by xUnit). No widget or menu surface remains to click — kept as
+# an explicit retirement record so the check name never disappears silently.
+record("widget-audio-toggle", True,
+       "the 🎙 Audio→TODO chip was REMOVED by the 2026-12-25 CR (SPECS §5.2 line 210 / §16 "
+       "line 1139); AudioTodoService is dormant with E2E-only arming (xUnit coverage) — no "
+       "widget or menu surface remains; explicit retirement record", skip=True)
 # -- Maximized → default browser (§5.1) ----------------------------------------------
 if os.environ.get("EVA_QA_OPEN_BROWSER") == "1":
     port = BASE.rsplit(":", 1)[1]
@@ -375,7 +481,7 @@ if os.environ.get("EVA_QA_OPEN_BROWSER") == "1":
         return {c for c in out.stdout.split() if c.split(":")[0] not in own}
 
     before = clients()
-    click(hwnd, 270, 219)
+    click(hwnd, 380, 18)  # □ maximized view (window buttons row 0, third cell)
     after = wait(lambda: clients() - before, 15)
     record("widget-maximized-browser", after,
            f"Maximized click → {sorted(after)} connected to the maximized view" if after
@@ -399,19 +505,21 @@ def tray_icon():
     return None
 
 
-click(hwnd, 315, 32)  # ─  (STALE: no minimize button since Wave 4 §5.1 — ✕ hides to
-                      #     tray; see the header note. Kept so the check still runs
-                      #     and fails loudly until the Windows rewrite.)
-minimized = wait(lambda: user32.IsIconic(W.HWND(hwnd)), 4)
-user32.ShowWindow(W.HWND(hwnd), 9)  # SW_RESTORE
-record("widget-minimize", minimized, f"minimize button → minimized={bool(minimized)}")
+# No minimize affordance BY DESIGN (§5.1 frameless window: ◎ bullseye · ✕ hide-to-
+# tray · □ maximized; the Wave-9 driver kept a failing placeholder until now). The
+# hide→tray→restore round trip is covered by widget-close-to-tray + tray-click-
+# restores. Kept as an explicit retirement record.
+record("widget-minimize", True,
+       "no minimize button exists by design (§5.1: ✕ hides to tray, □ maximizes, ◎ "
+       "bullseye); the hide→tray→restore round trip is covered by widget-close-to-tray "
+       "+ tray-click-restores", skip=True)
 time.sleep(1)
 
 icon = tray_icon()
 record("tray-icon-registered", icon, "notification-area icon registered by the shell" if icon
        else "Shell_NotifyIconGetRect found no icon owned by the shell")
 
-click(hwnd, 353, 19)  # ✕ (Wave-9 geometry: row 0, right of ◎)
+click(hwnd, 354, 18)  # ✕ hide-to-tray (window buttons row 0, middle cell)
 hidden = wait(lambda: not user32.IsWindowVisible(W.HWND(hwnd)), 4)
 record("widget-close-to-tray", hidden, f"close button → window hidden={bool(hidden)}, process alive={bool(windows(False))}")
 

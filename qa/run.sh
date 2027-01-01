@@ -42,8 +42,7 @@ case "$(uname -s)" in
         REPO_ROOT="$(cd "$REPO_ROOT" && pwd -W)"
         export PYTHONUTF8=1
         # Python writes CRLF on Windows — strip it so $(...) comparisons stay exact.
-        python3() { python "$@" | tr -d '
-'; return "${PIPESTATUS[0]}"; }
+        python3() { python "$@" | tr -d '\r'; return "${PIPESTATUS[0]}"; }
         ;;
 esac
 OUT_DIR="$REPO_ROOT/qa/out/$LABEL"
@@ -85,8 +84,7 @@ DE_PID=""
 win_procs() { # <regex> [orphans-only]
     local filter=""
     [[ "${2:-}" == "orphans-only" ]] && filter='| Where-Object { -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) }'
-    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and \$_.Name -notmatch '^(powershell|pwsh|bash)' -and \$_.CommandLine -match '$1' } ${filter//\$_/\$_} | ForEach-Object { \$_.ProcessId }" 2>/dev/null | tr -d '
-'
+    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and \$_.Name -notmatch '^(powershell|pwsh|bash)' -and \$_.CommandLine -match '$1' } ${filter//\$_/\$_} | ForEach-Object { \$_.ProcessId }" 2>/dev/null | tr -d '\r'
 }
 
 port_busy() { # <port>
@@ -784,6 +782,18 @@ case "$ss_res" in
         ;;
 esac
 
+# 2026-12-31 (127ac76): the STT default is the SHARED voice language (voice:language,
+# runtime settings key "voiceLanguage", read via GET /api/settings) — "auto" is no
+# longer the default and the backend maps an absent/auto request language onto it.
+# Read the configured value once (fallback en = the shipped default) so the voice
+# expectations below follow the product instead of a stale literal.
+VOICE_LANG=$(curl -sf "$BASE_URL/api/settings" 2>/dev/null | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("voiceLanguage") or "en")
+except Exception:
+    print("en")' 2>/dev/null)
+[[ -n "$VOICE_LANG" ]] || VOICE_LANG="en"
+
 # voice-talk-flow — record/start → recording state → record/stop → transcript (§5.2)
 rs_code=$(curl -s -o "$RUNTIME_DIR/voice-record-start.json" -w "%{http_code}" -X POST "$BASE_URL/api/voice/record/start")
 rs_res=$(python3 - "$rs_code" "$RUNTIME_DIR/voice-record-start.json" <<'PY'
@@ -804,7 +814,7 @@ vs_mid=$(curl -sf "$BASE_URL/api/voice/state" 2>/dev/null)
 mid_rec=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("recording"))' <<< "$vs_mid" 2>/dev/null || echo "?")
 sleep 1
 rt_code=$(curl -s -o "$RUNTIME_DIR/voice-record-stop.json" -w "%{http_code}" -X POST "$BASE_URL/api/voice/record/stop")
-rt_res=$(python3 - "$rt_code" "$RUNTIME_DIR/voice-record-stop.json" <<'PY'
+rt_res=$(python3 - "$rt_code" "$RUNTIME_DIR/voice-record-stop.json" "$VOICE_LANG" <<'PY'
 import json, sys
 code = sys.argv[1]
 try:
@@ -816,8 +826,8 @@ if code != "200":
 probs = []
 if t.get("text") != "This is a deterministic test transcript.":
     probs.append(f"text='{t.get('text')}' (expected the fake-STT transcript)")
-if t.get("language") != "auto":
-    probs.append(f"language='{t.get('language')}' (expected 'auto' — STT default, Wave 1 addendum)")
+if t.get("language") != sys.argv[3]:
+    probs.append(f"language='{t.get('language')}' (expected '{sys.argv[3]}' — the shared voice:language setting, 127ac76)")
 d = t.get("duration_s")
 if not (isinstance(d, (int, float)) and 1.8 <= d <= 2.3):
     probs.append(f"duration_s={d} (expected ~2.0 — the fake capture's synthetic length)")
@@ -827,7 +837,7 @@ PY
 vs_end=$(curl -sf "$BASE_URL/api/voice/state" 2>/dev/null)
 end_rec=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("recording"))' <<< "$vs_end" 2>/dev/null || echo "?")
 if [[ "$rs_res" == "ok" && "$mid_rec" == "True" && "$rt_res" == "ok" && "$end_rec" == "False" ]]; then
-    add_check "voice-talk-flow" "true" "record/start 200 (cap 120 s) → state recording=true → record/stop 200 {fake transcript, language='auto' (STT default — Wave 1 addendum), ~2 s} → state recording=false (§5.2)"
+    add_check "voice-talk-flow" "true" "record/start 200 (cap 120 s) → state recording=true → record/stop 200 {fake transcript, language='$VOICE_LANG' (the shared voice:language setting — 127ac76), ~2 s} → state recording=false (§5.2)"
 else
     add_check "voice-talk-flow" "false" "start=$rs_res mid=$mid_rec stop=${rt_res#fail:} end=$end_rec"
 fi
@@ -1636,17 +1646,38 @@ else
         # The backlog counter's STARTUP refresh is an async BackgroundService and can
         # lag the health gate (wave12d caught value=None/stale=true) — poll until the
         # tile materializes (value != null), up to ~15 s, before judging.
+        # Phase 10E-c + Wave-12 demo seeding: the mail tile is the PIPELINE BACKLOG
+        # count (top-level *.ptr across 01/02/03, quarantine excluded) — the demo
+        # seeder files demo Mails requests at startup and the collector/proposer may
+        # still move the pointers, so a literal 0 is stale (the value observed mid-
+        # seed was 2). Converge on the VAULT truth (the counter-backlog pattern):
+        # poll until the tile equals the live pointer count and stays equal for two
+        # consecutive reads (~30 s cap), instead of asserting a stale literal.
         m365_de_mail="unreadable"
-        for _ in $(seq 1 15); do
+        m365_expected=0
+        m365_stable=0
+        for _ in $(seq 1 30); do
+            # Recount the vault on EVERY iteration: the demo seeder files each type's
+            # 00001+00002 and immediately REJECTS 00002 (rejected requests leave no
+            # pointer), so a one-shot count races that create→reject window (observed
+            # in the harness-fixes run: expected=2 against a tile that had already
+            # converged to 1). The in-loop recount + two-read stability converges both
+            # sides regardless of seeder timing.
+            m365_expected=$(find "$DE_RUNTIME/vault/requests/Mails/Workflow" -name '*.ptr' -not -path '*_failed*' -not -path '*_deadletter*' 2>/dev/null | wc -l | tr -d ' \r')
             curl -sf "$DE_URL/api/state" -o "$DE_RUNTIME/state.json" 2>/dev/null || true
             m365_de_mail=$(python3 -c 'import json,sys;c={x["id"]:x for x in json.load(open(sys.argv[1],encoding="utf-8"))["counters"]}["mail"];print(c["value"],str(c["stale"]).lower())' "$DE_RUNTIME/state.json" 2>/dev/null) || m365_de_mail="unreadable"
-            [[ "${m365_de_mail%% *}" != "None" ]] && break
+            if [[ "${m365_de_mail%% *}" == "$m365_expected" && "${m365_de_mail##* }" == "false" ]]; then
+                m365_stable=$((m365_stable + 1))
+                [[ "$m365_stable" -ge 2 ]] && break
+            else
+                m365_stable=0
+            fi
             sleep 1
         done
-        if [[ "$m365_de" == "true false" && "$m365_de_signin" == "409" && "$m365_de_mail" == "0 false" ]]; then
-            add_check "m365-not-configured" "true" "enabled without tenant/client id → configured=false, sign-in 409, mail counter = pipeline backlog (0, not stale — no mock numbers)"
+        if [[ "$m365_de" == "true false" && "$m365_de_signin" == "409" && "${m365_de_mail%% *}" == "$m365_expected" && "${m365_de_mail##* }" == "false" ]]; then
+            add_check "m365-not-configured" "true" "enabled without tenant/client id → configured=false, sign-in 409, mail counter = pipeline backlog ($m365_expected — vault-converged, not stale, no mock numbers)"
         else
-            add_check "m365-not-configured" "false" "status='$m365_de' signin=$m365_de_signin mail='$m365_de_mail'"
+            add_check "m365-not-configured" "false" "status='$m365_de' signin=$m365_de_signin mail='$m365_de_mail' expected-backlog=$m365_expected"
         fi
         curl -sf "$DE_URL/api/search/transcripts?q=quarterly" -o "$DE_RUNTIME/transcripts.json" 2>/dev/null || true
         # Phase 8: this instance has no test seams — production-shape worklog platform,
@@ -1851,9 +1882,9 @@ fi
 # unknown id → 404
 stt_unk_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE_URL/api/attachments/no-such-id/transcribe")
 stt_res=$(python3 - "$stt_start_code" "$stt_stop_code" "$stt_att_id" "$stt_tr_code" "$RUNTIME_DIR/stt-tr.json" \
-    "$stt_txt_tr_code" "$stt_txt_tr_body" "$stt_unk_code" <<'PY'
+    "$stt_txt_tr_code" "$stt_txt_tr_body" "$stt_unk_code" "$VOICE_LANG" <<'PY'
 import json, sys
-(start_code, stop_code, att_id, tr_code, tr_path, txt_tr_code, txt_tr_body, unk_code) = sys.argv[1:9]
+(start_code, stop_code, att_id, tr_code, tr_path, txt_tr_code, txt_tr_body, unk_code, expected_lang) = sys.argv[1:10]
 probs = []
 if start_code != "200": probs.append(f"record-start={start_code}")
 if stop_code != "201": probs.append(f"record-stop={stop_code}")
@@ -1863,11 +1894,12 @@ if txt_tr_code != "400": probs.append(f"non-audio-transcribe={txt_tr_code} (expe
 if unk_code != "404": probs.append(f"unknown-transcribe={unk_code} (expected 404)")
 try:
     b = json.load(open(tr_path, encoding="utf-8"))
-    # fake sidecar (§13): STT default language is "auto" (Wave 1 addendum) — the
-    # stub echoes it; transcript text is deterministic; shape {text,language,duration_s}
+    # fake sidecar (§13) echoes the language the BACKEND requested — since 127ac76
+    # that is the shared voice:language setting (GET /api/settings), not "auto";
+    # transcript text is deterministic; shape {text,language,duration_s}
     if b.get("text") != "This is a deterministic test transcript.":
         probs.append(f"transcript-text={b.get('text')!r}")
-    if b.get("language") != "auto": probs.append(f"language={b.get('language')!r} (expected 'auto' — STT default)")
+    if b.get("language") != expected_lang: probs.append(f"language={b.get('language')!r} (expected {expected_lang!r} — the shared voice:language setting, 127ac76)")
     if not isinstance(b.get("duration_s"), (int, float)): probs.append(f"duration_s={b.get('duration_s')!r}")
 except Exception as e:
     probs.append(f"transcribe-body-unreadable ({e})")
@@ -1876,7 +1908,7 @@ print("ok" if not probs else ";".join(probs))
 PY
 )
 if [[ "$stt_res" == "ok" ]]; then
-    add_check "speech-to-text-api" "true" "▾ Speech to text seam: audio attachment → POST /api/attachments/{id}/transcribe → 200 {text='This is a deterministic test transcript.',language='auto',duration_s} (fake sidecar §13; STT default 'auto' — Wave 1 addendum); non-audio → 400 honest hint; unknown id → 404 (§5.2, §6.1 RAM-only)"
+    add_check "speech-to-text-api" "true" "▾ Speech to text seam: audio attachment → POST /api/attachments/{id}/transcribe → 200 {text='This is a deterministic test transcript.',language='$VOICE_LANG',duration_s} (fake sidecar §13; the shared voice:language setting — 127ac76); non-audio → 400 honest hint; unknown id → 404 (§5.2, §6.1 RAM-only)"
 else
     add_check "speech-to-text-api" "false" "$stt_res"
 fi
@@ -3644,7 +3676,9 @@ fi
 DROPDOWN_SHOT="$OUT_DIR/widget-dropdown-screenshot.png"
 rm -f "$DROPDOWN_SHOT"
 echo "== widget ▾ actions dropdown: XTEST open + capture"
-if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+if [[ "$IS_WINDOWS" == "true" ]]; then
+    add_skip "widget-actions-dropdown" "X11/XTEST-only section (qa/run.sh 8f); qa/widget_windows.py does not cover the actions menu — recorded coverage gap"
+elif [[ "${widget_viewable:-}" != "true" || -z "${DISPLAY:-}" ]]; then
     add_check "widget-actions-dropdown" "false" "widget not viewable or no DISPLAY — dropdown check skipped"
 elif [[ "$lock_active" == "true" ]]; then
     add_check "widget-actions-dropdown" "false" "session locked — KWin's greeter swallows XTEST input; unlock and re-run"
@@ -3775,7 +3809,11 @@ probe_owner_popup() {
     fi
 }
 
-if [[ "$widget_viewable" != "true" || -z "${DISPLAY:-}" ]]; then
+if [[ "$IS_WINDOWS" == "true" ]]; then
+    add_skip "widget-attachments-popup" "X11/XTEST-only section (qa/run.sh 8g); qa/widget_windows.py does not cover the owner-child popups — recorded coverage gap"
+    add_skip "widget-add-popup" "X11/XTEST-only section (qa/run.sh 8g); qa/widget_windows.py does not cover the owner-child popups — recorded coverage gap"
+    add_skip "widget-settings-popup" "X11/XTEST-only section (qa/run.sh 8g); qa/widget_windows.py does not cover the owner-child popups — recorded coverage gap"
+elif [[ "${widget_viewable:-}" != "true" || -z "${DISPLAY:-}" ]]; then
     add_check "widget-attachments-popup" "false" "widget not viewable or no DISPLAY — popup check skipped"
     add_check "widget-add-popup" "false" "widget not viewable or no DISPLAY — popup check skipped"
     add_check "widget-settings-popup" "false" "widget not viewable or no DISPLAY — popup check skipped"
