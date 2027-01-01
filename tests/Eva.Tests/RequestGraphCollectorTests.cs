@@ -16,7 +16,9 @@ namespace Eva.Tests;
 /// collector service: the config-gated canned fake maps every field (mail + Teams),
 /// the REQUIRED <c>settings.kind</c> gate (missing/invalid → logged skip), the
 /// availability discipline (<see cref="GraphCollectorUnavailableException"/> → the
-/// service's hourly/state-based log throttle — never poll-cadence spam, never a crash),
+/// service's hourly/state-based log throttle — never poll-cadence spam, never a crash
+/// — and the short-retry due-gate fix: retries after <c>UnavailableRetryDelay</c>,
+/// never the full poll interval),
 /// and the fake-seam END-TO-END through the real <see cref="RequestCollectorService"/>
 /// (01-Requests pointers, .seen.json dedup, the inbound attachment landing in the
 /// data folder + the request.md reference + the batched commit). Production code
@@ -371,6 +373,142 @@ public sealed class RequestGraphCollectorTests : IDisposable
         _rig.Now = _rig.Now.AddMinutes(10); // 30 min after log #1 — inside the hour…
         await service.CollectScanAsync();   // …but the recovery CLEARED it → logs at once
         Assert.Equal(2, CountUnavailableLogs(spy));
+    }
+
+    // -- unavailable short-retry (due-gate fix, 2027-01-01) --------------------------------------------------
+
+    private RequestCollectorService NewCollectorService(
+        IRequestCollector adapter, LogSpy? logger = null) =>
+        new(_rig.Vault, _rig.Service,
+            new RequestCollectorRegistry([adapter]), _rig.Store,
+            clock: () => _rig.Now, logger: logger);
+
+    [Fact]
+    public async Task Unavailable_ShortRetry_NextAttemptAfterTheDelay_NotThePollInterval()
+    {
+        // The due-gate fix: the stamp set BEFORE the attempt used to hold an
+        // unavailable type for the FULL poll interval — a RAM-only token pasted
+        // 1 s after a scan waited up to 60 min. The unavailable catch now rolls
+        // the stamp back: the next attempt lands UnavailableRetryDelay (60 s)
+        // after the attempt, NOT after the 60-min poll interval.
+        Assert.Equal(TimeSpan.FromSeconds(60), RequestCollectorService.UnavailableRetryDelay);
+
+        await WriteConfigAsync("Mails",
+            """{"taskType":"Mails","adapter":"graph","pollIntervalMinutes":60,"settings":{"kind":"mail"}}""");
+        var spy = new LogSpy();
+        var adapter = new SwitchableGraphAdapter(); // unavailable by default
+        var service = NewCollectorService(adapter, spy);
+
+        var first = await service.CollectScanAsync(); // T0 — unavailable → log #1
+        Assert.Equal(1, first.TypesPolled);
+        Assert.Equal(1, adapter.Polls);
+
+        // 59 s later: inside the short retry delay → NOT due (the old code would
+        // also not retry here — the fix shows at the 60 s boundary below).
+        _rig.Now = _rig.Now.AddSeconds(59);
+        var early = await service.CollectScanAsync();
+        Assert.Equal(0, early.TypesPolled);
+        Assert.Equal(1, adapter.Polls);
+
+        // Exactly 60 s after the attempt: due again — the short retry, not the
+        // 60-min poll. The hourly log throttle still holds (no second warning).
+        _rig.Now = _rig.Now.AddSeconds(1);
+        var retry = await service.CollectScanAsync();
+        Assert.Equal(1, retry.TypesPolled);
+        Assert.Equal(2, adapter.Polls);
+        Assert.Equal(1, CountUnavailableLogs(spy));
+    }
+
+    [Fact]
+    public async Task Unavailable_Recovery_PicksUpItems_AfterTheShortRetry_NotThePollInterval()
+    {
+        // The recovery the user experiences: paste the RAM-only token 5 s after the
+        // failed scan → the next attempt (60 s after the attempt) collects AND files.
+        await WriteConfigAsync("Mails",
+            """{"taskType":"Mails","adapter":"graph","pollIntervalMinutes":60,"settings":{"kind":"mail"}}""");
+        var adapter = new SwitchableGraphAdapter();
+        var service = NewCollectorService(adapter);
+
+        await service.CollectScanAsync(); // T0 — unavailable
+        Assert.Equal(0, await CountRequestsAsync("Mails"));
+
+        adapter.Unavailable = false; // the user pastes the token…
+        _rig.Now = _rig.Now.AddSeconds(30); // …30 s later (inside the retry delay)
+
+        var waiting = await service.CollectScanAsync();
+        Assert.Equal(0, waiting.TypesPolled); // not due yet — no wasted attempt
+        Assert.Equal(1, adapter.Polls);
+        Assert.Equal(0, await CountRequestsAsync("Mails"));
+
+        // T0+60 s: due → the item files (the old code waited until T0+60 min).
+        _rig.Now = _rig.Now.AddSeconds(30);
+        var recovered = await service.CollectScanAsync();
+        Assert.Equal(1, recovered.TypesPolled);
+        Assert.Equal(1, recovered.Created);
+        Assert.Equal(1, await CountRequestsAsync("Mails"));
+    }
+
+    [Fact]
+    public async Task Unavailable_RetryCadence_LogThrottleStaysHourly_CountsWarningsNotAttempts()
+    {
+        // The retry cadence is now 60 s — the hourly throttle must keep counting
+        // WARNINGS, not attempts: 60 attempts inside one hour → exactly ONE warning.
+        await WriteConfigAsync("Mails",
+            """{"taskType":"Mails","adapter":"graph","pollIntervalMinutes":1,"settings":{"kind":"mail"}}""");
+        var spy = new LogSpy();
+        var adapter = new SwitchableGraphAdapter();
+        var service = NewCollectorService(adapter, spy);
+
+        await service.CollectScanAsync(); // T0 — log #1
+        Assert.Equal(1, CountUnavailableLogs(spy));
+
+        // 59 more attempts at the 60 s retry delay (the parser's 1-min floor == the
+        // delay — the documented no-op edge): all unavailable, all throttled.
+        for (var i = 0; i < 59; i++)
+        {
+            _rig.Now = _rig.Now.AddSeconds(60);
+            await service.CollectScanAsync();
+        }
+        Assert.Equal(60, adapter.Polls);
+        Assert.Equal(1, CountUnavailableLogs(spy)); // warnings, not attempts
+
+        // One hour after log #1 the state is re-announced (T0+3600 s).
+        _rig.Now = _rig.Now.AddSeconds(60);
+        var later = await service.CollectScanAsync();
+        Assert.Equal(1, later.TypesPolled);
+        Assert.Equal(61, adapter.Polls);
+        Assert.Equal(2, CountUnavailableLogs(spy));
+    }
+
+    [Fact]
+    public async Task GenericAdapterFailure_KeepsThePollCadence_UnchangedContract()
+    {
+        // A GENERIC exception is not a user-restorable state — it keeps the FULL
+        // poll interval (pins the unchanged contract; only the unavailable path
+        // got the short retry).
+        await WriteConfigAsync("Notes", """{"taskType":"Notes","adapter":"custom"}""");
+        var spy = new LogSpy();
+        var adapter = new AlwaysThrowingAdapter("custom",
+            () => new InvalidOperationException("transient"));
+        var service = NewCollectorService(adapter, spy);
+
+        await service.CollectScanAsync(); // T0 — generic failure
+        Assert.Equal(1, adapter.Polls);
+        Assert.Contains(spy.Warnings,
+            w => w.Contains("next cycle retries", StringComparison.Ordinal));
+
+        // 59 s later: NOT due — the short retry does NOT apply to generic failures.
+        _rig.Now = _rig.Now.AddSeconds(59);
+        var early = await service.CollectScanAsync();
+        Assert.Equal(0, early.TypesPolled);
+        Assert.Equal(1, adapter.Polls);
+
+        // 60 min after the attempt (T0+59 s + 59 min 01 s = exactly 60 min): due at
+        // the poll cadence — the generic path waits the FULL interval.
+        _rig.Now = _rig.Now.AddMinutes(59).AddSeconds(1);
+        var retry = await service.CollectScanAsync();
+        Assert.Equal(1, retry.TypesPolled);
+        Assert.Equal(2, adapter.Polls);
     }
 
     [Fact]
@@ -817,6 +955,22 @@ public sealed class RequestGraphCollectorTests : IDisposable
             {
                 Items = [new CollectedRequest($"graph:inbox:evt-{Polls}", "Recovered")],
             });
+        }
+    }
+
+    /// <summary>Adapter whose EVERY poll throws the same GENERIC failure — the
+    /// poll-cadence contract test (the short retry applies ONLY to
+    /// <see cref="CollectorUnavailableException"/>).</summary>
+    private sealed class AlwaysThrowingAdapter(string adapterId, Func<Exception> factory)
+        : IRequestCollector
+    {
+        public string AdapterId { get; } = adapterId;
+        public int Polls { get; private set; }
+
+        public Task<CollectedRequests> CollectAsync(TaskTypeConfig config, CancellationToken ct = default)
+        {
+            Polls++;
+            return Task.FromException<CollectedRequests>(factory());
         }
     }
 

@@ -29,6 +29,23 @@ namespace Eva.Backend.Services.Requests;
 /// pass is skipped, never queued); a broken config or adapter is logged and skipped —
 /// the rest of the scan continues; exceptions never escape to the loop (the
 /// never-throw discipline lives there and here).</para>
+///
+/// <para><b>Unavailable short-retry (due-gate fix, 2027-01-01):</b> an adapter that
+/// reports <see cref="CollectorUnavailableException"/> (a missing prerequisite —
+/// no sign-in, no credential — NOT a broken adapter) rolls its due-gate stamp back
+/// to <c>now - pollInterval + UnavailableRetryDelay</c>, so the next attempt lands
+/// after the SHORT delay instead of the FULL poll interval: the M365 Graph Explorer
+/// token is RAM-only and must be re-pasted after every restart — pasting it 1 s
+/// after a scan used to make the user wait the whole poll interval (up to 60 min)
+/// behind "not signed in" while nothing collected. Sound because the LOCAL
+/// prerequisite gates (graph disabled/account, missing credentials) throw before
+/// any network call; the post-network credential-refusal paths (401/403, consent
+/// lost mid-call — graph/jira/gitlab all map those to the unavailable class)
+/// retry with one bounded call per delay — negligible against any API rate
+/// limit, and the log throttle is unchanged. No config key (documented decision):
+/// the constant covers every type — a user who wants faster retries shortens
+/// <c>pollIntervalMinutes</c>, and the parser's floor (1 min) equals the delay, so
+/// the rollback is a no-op there.</para>
 /// </summary>
 public sealed class RequestCollectorService
 {
@@ -50,7 +67,10 @@ public sealed class RequestCollectorService
     /// Per-task-type last collect ATTEMPT (in-memory; ordinal keys) — the due gate for
     /// the config's poll interval. Set on every attempt (success, adapter failure,
     /// adapter-not-registered) so a broken type logs at its POLL cadence, never at
-    /// the scan-tick cadence (no warning spam, 10C-NIT-6 discipline).
+    /// the scan-tick cadence (no warning spam, 10C-NIT-6 discipline). An UNAVAILABLE
+    /// attempt rolls the stamp back by <c>pollInterval - UnavailableRetryDelay</c>
+    /// (the short-retry fix — see the class doc), so recovery does not wait the full
+    /// poll interval.
     /// </summary>
     private readonly Dictionary<string, DateTimeOffset> _lastAttempt = new(StringComparer.Ordinal);
 
@@ -68,6 +88,17 @@ public sealed class RequestCollectorService
 
     /// <summary>Minimum gap between two "unavailable" warnings of the same type.</summary>
     public static readonly TimeSpan UnavailableLogInterval = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// Short retry delay for unavailable adapters (due-gate fix, 2027-01-01): after
+    /// a <see cref="CollectorUnavailableException"/> the per-type due-gate stamp is
+    /// rolled back so the NEXT attempt lands after this delay instead of the FULL
+    /// poll interval — recovery (a re-pasted RAM-only token, a restored sign-in)
+    /// feels immediate instead of waiting up to the poll interval. Not configurable
+    /// (documented decision — see the class doc): the unavailability check is a fast
+    /// LOCAL state throw, so the delay costs nothing measurable.
+    /// </summary>
+    public static readonly TimeSpan UnavailableRetryDelay = TimeSpan.FromSeconds(60);
 
     public RequestCollectorService(
         VaultStore vault,
@@ -209,11 +240,26 @@ public sealed class RequestCollectorService
                 // logged once per transition + hourly, never at poll cadence (the
                 // class doc's throttle discipline). Wave 7a: the shared base covers
                 // graph + jira + gitlab with ONE catch.
+                //
+                // Due-gate fix (2027-01-01): the stamp set BEFORE the attempt would
+                // otherwise hold the type for the FULL poll interval — a RAM-only
+                // Graph token pasted 1 s after a scan waited up to 60 min behind
+                // "not signed in". Roll it back so the NEXT attempt lands after
+                // UnavailableRetryDelay instead. Sound: the LOCAL prerequisite gates
+                // (graph disabled/account, missing credentials) throw before any
+                // network call; the post-network credential-refusal paths (401/403,
+                // consent lost mid-call) retry with one bounded call per delay —
+                // negligible against any API rate limit, log throttle unchanged.
+                // pollIntervalMinutes' parser floor (1 min) equals
+                // the delay → the rollback is a no-op there (documented decision: no
+                // config key for the delay).
+                _lastAttempt[taskType] = now - pollInterval + UnavailableRetryDelay;
                 if (ShouldLogUnavailable(taskType, now))
                     _logger.LogWarning(ex,
                         "collector: adapter '{Adapter}' of '{TaskType}' unavailable — {Reason} " +
-                        "(retried at the poll cadence; further logs hourly)",
-                        config.Adapter, taskType, ex.Message);
+                        "(retrying every {RetrySeconds} s until available; further logs hourly)",
+                        config.Adapter, taskType, ex.Message,
+                        (int)UnavailableRetryDelay.TotalSeconds);
                 continue;
             }
             catch (Exception ex)
