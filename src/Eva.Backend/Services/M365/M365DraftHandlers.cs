@@ -57,7 +57,14 @@ public sealed class MailDraftActionHandler(M365Options options, GraphClient grap
 /// </summary>
 public sealed class TeamsDraftActionHandler(M365Options options, IUrlOpener opener) : IActionHandler
 {
-    private const int MaxMessageLength = 1000;
+    /// <summary>
+    /// The maximum prefilled message length. PUBLIC because the executor's execution-time
+    /// body fallback (§6.8/§6.10) references it as this handler's total-proposal-body
+    /// cap — the handler validates <c>proposal.Body</c> (the bridge feeds it the WHOLE
+    /// payload), so a single source of the number keeps the fallback from ever causing
+    /// a validation failure the action would not have had.
+    /// </summary>
+    public const int MaxMessageLength = 1000;
 
     public string Id => ActionHandlerIds.TeamsDraft;
 

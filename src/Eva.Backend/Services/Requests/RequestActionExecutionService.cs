@@ -103,7 +103,8 @@ public sealed class RequestActionExecutionService
             // the booking is skipped — the side effect already happened, so report
             // it honestly and let the vault state win (never clobber).
             var booked = await _pipeline.BookActionOutcomeAsync(
-                taskType, requestId, action.Id, leg.Status, outcomeText, ct);
+                taskType, requestId, action.Id, leg.Status, outcomeText,
+                leg.BodyResolvedDetails, ct);
             if (!booked)
             {
                 _logger.LogWarning(

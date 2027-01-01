@@ -162,6 +162,18 @@ public sealed record RequestLogEvent(
     public static RequestLogEvent ActionExecuted(DateTimeOffset at, string action, string result, string? detail = null) =>
         new(at, ActorExecutor, "action.executed", Action: action, Result: result, Detail: detail);
 
+    /// <summary>
+    /// Execution-time body fallback (§6.8/§6.10): the approved action's payload left a
+    /// body-like skill field EMPTY — the sibling <c>request.md</c>'s <c>## Body</c>
+    /// section resolved the field's value at execution time. Detail:
+    /// <c>field=&lt;key&gt; bytes=&lt;n&gt;</c> (+ <c>truncated</c> when a cap forced a
+    /// truncation). The action file KEEPS the user's payload (empty field) — the
+    /// resolution is execution-time only, and this event is the durable proof of where
+    /// the executed value came from (actor <c>executor</c>).
+    /// </summary>
+    public static RequestLogEvent BodyResolved(DateTimeOffset at, string action, string detail) =>
+        new(at, ActorExecutor, "action.body_resolved", Action: action, Detail: detail);
+
     public static RequestLogEvent Completed(DateTimeOffset at) =>
         new(at, ActorExecutor, "request.completed");
 

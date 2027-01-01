@@ -1258,7 +1258,9 @@ public sealed class RequestPipelineService
     /// clobber — the same honesty as the legacy ActionExecutionService's lost-log
     /// path). Direct single-flight is PER SERVICE and does NOT share with the
     /// executor's scan gate, so this re-validation is what makes a late booker
-    /// harmless.
+    /// harmless. <paramref name="bodyResolvedDetails"/> carries the execution-time
+    /// body-fallback audit details (§6.8/§6.10 — one <c>action.body_resolved</c> line
+    /// per injected field, same transition commit).
     /// </summary>
     public async Task<bool> BookActionOutcomeAsync(
         string taskType,
@@ -1266,6 +1268,7 @@ public sealed class RequestPipelineService
         string actionId,
         RequestActionStatus status,
         string resultText,
+        IReadOnlyList<string>? bodyResolvedDetails = null,
         CancellationToken ct = default)
     {
         if (status is not (RequestActionStatus.Executed or RequestActionStatus.Failed))
@@ -1316,6 +1319,12 @@ public sealed class RequestPipelineService
             }
 
             var now = _clock();
+            // Execution-time body-fallback audit (§6.8/§6.10): one action.body_resolved
+            // per injected field — ahead of the terminal event, same ONE transition commit.
+            foreach (var detail in bodyResolvedDetails ?? [])
+                await _store.AppendLogEventAsync(dataPath,
+                    RequestLogEvent.BodyResolved(now, actionId, detail),
+                    commitMessage: string.Empty, commit: false, ct: ct);
             var booked = action with
             {
                 Status = status,
@@ -1697,8 +1706,15 @@ public sealed class RequestPipelineService
                 };
             await _store.WriteExecutionActionAsync(dataPath, applied, ct);
 
-            // Audit trail: the transient attempts first, then the terminal event — all
-            // uncommitted; the pointer deletion below is the commit boundary.
+            // Audit trail: the execution-time body-fallback events first (the injection
+            // happened BEFORE the handler ran), then the transient attempts, then the
+            // terminal event — all uncommitted; the pointer deletion below is the commit
+            // boundary.
+            foreach (var detail in leg.BodyResolvedDetails ?? [])
+                await _store.AppendLogEventAsync(dataPath,
+                    RequestLogEvent.BodyResolved(now, actionId, detail),
+                    commitMessage: string.Empty, commit: false, ct: ct);
+
             for (var i = 0; i < leg.RetryDetails.Count; i++)
                 await _store.AppendLogEventAsync(dataPath,
                     RequestLogEvent.ActionRetry(now, actionId, i + 1,

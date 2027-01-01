@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Skills;
@@ -16,12 +17,16 @@ internal sealed class RequestExecutionDataException(string message) : Exception(
 /// under the gate via <see cref="RequestPipelineService.ApplyExecutionAsync"/>.
 /// <paramref name="RetryDetails"/> carries the errors of the FAILED-AND-RETRIED attempts
 /// (all but the terminal one — the terminal error rides <see cref="ResultText"/>); the
-/// pipeline turns them into <c>action.retry</c> audit lines.
+/// pipeline turns them into <c>action.retry</c> audit lines. <paramref name="BodyResolvedDetails"/>
+/// carries one audit detail per field the execution-time body fallback injected
+/// (§6.8/§6.10 — <see cref="RequestActionBodyFallback"/>); the pipeline turns them into
+/// <c>action.body_resolved</c> audit lines (null/empty when the fallback did not fire).
 /// </summary>
 public sealed record ExecutionLegResult(
     RequestActionStatus Status,
     string ResultText,
-    IReadOnlyList<string> RetryDetails);
+    IReadOnlyList<string> RetryDetails,
+    IReadOnlyList<string>? BodyResolvedDetails = null);
 
 /// <summary>What one executor pass over a pointer did.</summary>
 public enum ExecuteOutcomeStatus
@@ -547,7 +552,12 @@ public sealed class RequestExecutorService
                 $"skill '{skill.Name}' resolves to unregistered handler '{skill.ImplementedBy}' " +
                 "(§6.8 handler missing)", []);
 
-        var proposal = BuildProposal(record, action, skill);
+        // Execution-time body fallback (§6.8/§6.10): an EMPTY body-like field resolves
+        // the sibling request.md's body — BEFORE the bridge builds the proposal, so the
+        // handler receives the resolved value (handler validation stays authoritative;
+        // the persisted action file is never rewritten).
+        var (bridgedAction, bodyResolutions) = await ApplyBodyFallbackAsync(record, action, skill, ct);
+        var proposal = BuildProposal(record, bridgedAction, skill);
         var retryDetails = new List<string>();
         for (var attempt = 1; attempt <= MaxActionAttempts; attempt++)
         {
@@ -556,7 +566,7 @@ public sealed class RequestExecutorService
 
             if (outcome.Success)
                 return new ExecutionLegResult(RequestActionStatus.Executed,
-                    outcome.ResultText ?? "executed", retryDetails);
+                    outcome.ResultText ?? "executed", retryDetails, bodyResolutions);
 
             var error = outcome.Error ?? "handler reported failure without an error message";
             if (attempt < MaxActionAttempts)
@@ -572,13 +582,148 @@ public sealed class RequestExecutorService
                 _logger.LogError(
                     "request {Id}/{Action}: {Max} attempts exhausted — {Error}",
                     record.Id, action.Id, MaxActionAttempts, error);
-                return new ExecutionLegResult(RequestActionStatus.Failed, error, retryDetails);
+                return new ExecutionLegResult(RequestActionStatus.Failed, error, retryDetails,
+                    bodyResolutions);
             }
         }
 
         // Unreachable — the loop always returns on the last attempt.
         throw new InvalidOperationException("executor leg loop exited without an outcome");
     }
+
+    // -- execution-time body fallback (§6.8/§6.10) --------------------------------------------------------
+
+    /// <summary>
+    /// Minimum gap between two "body source missing" warnings of the SAME action (the
+    /// log-throttle discipline — the <c>RequestCollectorService.UnavailableLogInterval</c>
+    /// precedent): a failed action whose request.md carries no body must not warn at
+    /// the scan-tick cadence. A successful injection REMOVES the entry.
+    /// </summary>
+    public static readonly TimeSpan BodySourceWarningInterval = TimeSpan.FromHours(1);
+
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _bodyFallbackWarnings =
+        new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The execution-time body fallback (§6.8/§6.10): when the approved action's payload
+    /// leaves a BODY-LIKE skill field (schema type <c>textarea</c>/<c>markdown</c> —
+    /// <see cref="RequestActionBodyFallback.IsBodyLike"/>) empty, the sibling
+    /// <c>request.md</c> of the action's OWN data folder resolves the field's value.
+    /// Returns the bridged action (the ORIGINAL when the fallback does not fire — a
+    /// filled value rides the byte-identical payload path) plus one audit detail per
+    /// injected field (<c>field=&lt;key&gt; bytes=&lt;n&gt;[ truncated]</c> — the leg
+    /// result carries them into the <c>action.body_resolved</c> log events).
+    ///
+    /// <para><b>Honesty rules:</b> missing/unreadable/body-less request.md → the fields
+    /// stay EMPTY and the handler's existing behavior applies (throttled warning, never
+    /// a crash); the injected value is capped so it can NEVER cause a validation
+    /// failure the action would not have had (per-handler body cap + schema
+    /// <c>maxLength</c> + exact fit for whole-body handlers).</para>
+    /// </summary>
+    private async Task<(RequestActionRecord Action, IReadOnlyList<string> Resolutions)> ApplyBodyFallbackAsync(
+        RequestRecord record, RequestActionRecord action, SkillRecord skill, CancellationToken ct)
+    {
+        var schema = SkillSchemaResolver.Resolve(skill);
+        if (schema is null)
+            return (action, []); // no field schema — no marker to trust (free-form payload)
+
+        var targets = schema.Where(RequestActionBodyFallback.IsBodyLike).ToList();
+        if (targets.Count == 0)
+            return (action, []); // no body-like field — nothing to resolve
+
+        // The current payload values — the SAME tolerant parse the bridge uses.
+        var (fields, _) = Frontmatter.Parse("---\n" + (action.Payload ?? string.Empty) + "\n---");
+        targets = targets
+            .Where(field => !fields.TryGetValue(field.Key, out var value) ||
+                            string.IsNullOrWhiteSpace(value))
+            .ToList();
+        if (targets.Count == 0)
+            return (action, []); // every body-like field is FILLED — payload rides untouched
+
+        // Resolve the sibling request.md of the action's OWN data folder (the folder
+        // action-NN.md lives in — the request the action belongs to).
+        string? body;
+        try
+        {
+            var markdown = await _store.ReadDataFileAsync(record.DataPath, "request.md", ct);
+            body = markdown is null ? null : RequestDescriptionFile.TryParseBody(markdown);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                       or Services.Storage.Vault.VaultException)
+        {
+            // Unreadable — degrade honestly: the field stays empty, the handler's
+            // existing behavior applies (never a crash).
+            WarnBodySourceMissingThrottled(record, action, targets, ex);
+            return (action, []);
+        }
+
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            WarnBodySourceMissingThrottled(record, action, targets, exception: null);
+            return (action, []);
+        }
+
+        var handlerCap = RequestActionBodyFallback.HandlerBodyCap(skill.ImplementedBy);
+        var totalCap = RequestActionBodyFallback.TotalPayloadCap(skill.ImplementedBy);
+        var resolutions = new List<string>();
+        var injections = new List<(string Key, string Value)>();
+
+        foreach (var field in targets)
+        {
+            if (RequestActionBodyFallback.CountKeyLines(action.Payload, field.Key) > 1)
+                continue; // duplicate key lines — the bridge's parse reads the LAST match;
+                          // injecting the first would be ineffective + a false audit event
+                          // (malformed payload → honest empty, review m1)
+
+            var cap = field.MaxLength is { } maxLength && maxLength < handlerCap
+                ? maxLength
+                : handlerCap;
+            if (cap <= RequestLimits.BodyTruncationMarker.Length)
+                continue; // a cap too small to carry the truncation marker — leave empty
+
+            var value = RequestActionBodyFallback.CapWithMarker(body, cap, out var truncated);
+            if (totalCap is { } total)
+            {
+                if (!RequestActionBodyFallback.TryFitTotalPayload(
+                        action.Payload, field.Key, value, total, out var fitted, out truncated))
+                    continue; // does not fit the whole-body cap — leave the field empty
+                value = fitted;
+            }
+
+            injections.Add((field.Key, value));
+            resolutions.Add($"field={field.Key} bytes={Encoding.UTF8.GetByteCount(value)}" +
+                            (truncated ? " truncated" : string.Empty));
+        }
+
+        if (resolutions.Count == 0)
+            return (action, []);
+
+        _bodyFallbackWarnings.TryRemove(BodyFallbackWarningKey(record, action), out _);
+        return (action with { Payload = RequestActionBodyFallback.Inject(action.Payload, injections) },
+            resolutions);
+    }
+
+    private void WarnBodySourceMissingThrottled(
+        RequestRecord record, RequestActionRecord action,
+        List<SkillFieldDefinition> targets, Exception? exception)
+    {
+        var key = BodyFallbackWarningKey(record, action);
+        var now = _clock();
+        if (_bodyFallbackWarnings.TryGetValue(key, out var last) &&
+            now - last < BodySourceWarningInterval)
+            return;
+        _bodyFallbackWarnings[key] = now;
+
+        _logger.LogWarning(exception,
+            "request {TaskType}/{RequestId}/{ActionId}: body-like field(s) [{Fields}] are empty and " +
+            "request.md carries no body — executing with the fields empty (the handler's own " +
+            "validation applies)",
+            record.TaskType, record.Id, action.Id,
+            string.Join(", ", targets.Select(f => f.Key)));
+    }
+
+    private static string BodyFallbackWarningKey(RequestRecord record, RequestActionRecord action) =>
+        $"{record.TaskType}/{record.Id}/{action.Id}";
 
     /// <summary>
     /// The THIN bridge into the §6.8 handler form (handler validation stays

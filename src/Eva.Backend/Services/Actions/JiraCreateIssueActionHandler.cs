@@ -36,6 +36,16 @@ public sealed class JiraCreateIssueActionHandler : IActionHandler
     /// <summary>The default issue type when the payload carries none.</summary>
     public const string DefaultIssueType = "Task";
 
+    /// <summary>
+    /// JIRA Cloud caps an issue DESCRIPTION at 32,767 chars — the body is capped at
+    /// 32,000 (the eva-action marker + joiner + a margin fit inside the remote limit).
+    /// The execution-time body fallback caps at the SAME number (via
+    /// RequestActionBodyFallback.HandlerBodyCap), so neither a user-typed nor an
+    /// injected body can ever 400 remotely — cap-and-file, the summary-cap shape
+    /// above (review M1 of the body-fallback round).
+    /// </summary>
+    public const int MaxBodyLength = 32_000;
+
     private readonly JiraClient _client;
     private readonly JiraOptions _options;
     private readonly ILogger _logger;
@@ -75,6 +85,8 @@ public sealed class JiraCreateIssueActionHandler : IActionHandler
                        "the default (jira:defaultProject config)");
 
         TodoActionContext.TryGet(context, "body", out var body);
+        if (body is { Length: > MaxBodyLength })
+            body = body[..(MaxBodyLength - 1)] + "…"; // remote description cap — cap-and-file
         var issueType = TodoActionContext.TryGet(context, "issuetype", out var typeRaw) &&
                         !string.IsNullOrWhiteSpace(typeRaw)
             ? typeRaw.Trim()
