@@ -667,12 +667,11 @@ public sealed class RequestVaultStore
         for (var attempt = 1; ; attempt++)
         {
             var full = _vault.Resolve($"{dataPath}/metadata.json");
-            if (!File.Exists(full))
-                throw new VaultException(
+            var text = await _vault.ReadRecordAsync(full, ct)
+                ?? throw new VaultException(
                     $"request metadata '{dataPath}/metadata.json' is missing — " +
                     "refusing to recreate a record that was removed externally");
 
-            var text = await File.ReadAllTextAsync(full, ct);
             var expectedHash = RecordHashing.Compute(text);
             var taskType = dataPath.Split('/')[1];
             var record = RequestMetadataFile.Parse(text, taskType, dataPath)
@@ -715,12 +714,13 @@ public sealed class RequestVaultStore
     public async Task<IReadOnlyList<RequestLogEvent>> ReadLogAsync(string dataPath, CancellationToken ct = default)
     {
         EnsureDataPath(dataPath);
-        var full = _vault.Resolve($"{dataPath}/log.jsonl");
-        if (!File.Exists(full))
+        var text = await _vault.ReadRecordAsync($"{dataPath}/log.jsonl", ct);
+        if (text is null)
             return [];
 
         var events = new List<RequestLogEvent>();
-        foreach (var line in await File.ReadAllLinesAsync(full, ct))
+        using var reader = new StringReader(text);
+        while (reader.ReadLine() is { } line)
         {
             if (string.IsNullOrWhiteSpace(line))
                 continue;
@@ -756,8 +756,8 @@ public sealed class RequestVaultStore
             var relative = $"{dataPath}/log.jsonl";
             var full = _vault.Resolve(relative);
 
-            var existing = File.Exists(full) ? await File.ReadAllTextAsync(full, ct) : string.Empty;
-            var expectedHash = RecordHashing.Compute(existing);
+            var existing = await _vault.ReadRecordAsync(relative, ct);
+            var expectedHash = existing is null ? null : RecordHashing.Compute(existing);
 
             if (_beforeDurableWrite is not null)
                 await _beforeDurableWrite(full, ct);
@@ -765,7 +765,7 @@ public sealed class RequestVaultStore
             // Rebuild from the VALID lines only — seeding the buffer with `existing`
             // as well would duplicate every line (the half line is dropped here).
             var sb = new StringBuilder();
-            foreach (var line in existing.Split('\n'))
+            foreach (var line in (existing ?? string.Empty).Split('\n'))
             {
                 if (string.IsNullOrWhiteSpace(line))
                     continue;
@@ -818,11 +818,10 @@ public sealed class RequestVaultStore
         try
         {
             var relative = $"{dataPath}/log.jsonl";
-            var full = _vault.Resolve(relative);
-            if (!File.Exists(full))
+            var existing = await _vault.ReadRecordAsync(relative, ct);
+            if (existing is null)
                 return true; // nothing was written — nothing to undo
 
-            var existing = await File.ReadAllTextAsync(full, ct);
             var expectedHash = RecordHashing.Compute(existing);
             var serialized = RequestLogLine.Serialize(evt);
 
@@ -885,7 +884,7 @@ public sealed class RequestVaultStore
             // ABSENT file → expectedHash null (no expectation — WriteRecordAsync compares
             // currentHash=null against it); an EXISTING file rides its read-time hash,
             // so an external change in between surfaces as a conflict, never a clobber.
-            var existing = File.Exists(full) ? await File.ReadAllTextAsync(full, ct) : null;
+            var existing = await _vault.ReadRecordAsync(relative, ct);
             var expectedHash = existing is null ? null : RecordHashing.Compute(existing);
 
             if (_beforeDurableWrite is not null)
@@ -939,7 +938,8 @@ public sealed class RequestVaultStore
                     $"pointer '{source}' does not exist — the request is not in stage " +
                     $"{FolderFor(from)} (state changed externally?)");
 
-            var content = await File.ReadAllTextAsync(sourceFull, ct);
+            var content = await _vault.ReadRecordAsync(sourceFull, ct)
+                ?? throw new VaultException($"pointer '{sourceFull}' no longer exists");
             // Conflict-checked move (review 10B-MINOR-7): the read-time hash guards the
             // source — an external pointer edit between read and move surfaces as a
             // conflict instead of a silent move of a changed file.
@@ -991,7 +991,8 @@ public sealed class RequestVaultStore
                     $"pointer '{source}' does not exist — the request is not in {RequestedFolder} " +
                     "(state changed externally?)");
 
-            var content = await File.ReadAllTextAsync(sourceFull, ct);
+            var content = await _vault.ReadRecordAsync(sourceFull, ct)
+                ?? throw new VaultException($"pointer '{sourceFull}' no longer exists");
             var result = await _vault.MoveRecordAsync(
                 source, target, content, commitMessage,
                 expectedSourceHash: RecordHashing.Compute(content), ct: ct);
@@ -1049,7 +1050,8 @@ public sealed class RequestVaultStore
                     $"pointer '{source}' does not exist — the action is not in {ApprovedFolder} " +
                     "(state changed externally?)");
 
-            var content = await File.ReadAllTextAsync(sourceFull, ct);
+            var content = await _vault.ReadRecordAsync(sourceFull, ct)
+                ?? throw new VaultException($"pointer '{sourceFull}' no longer exists");
             var result = await _vault.MoveRecordAsync(
                 source, target, content, commitMessage,
                 expectedSourceHash: RecordHashing.Compute(content), ct: ct);
@@ -1194,12 +1196,22 @@ public sealed class RequestVaultStore
                     continue;
 
                 var relative = $"{RootDirectory}/{taskType}/Workflow/{folder}/{name}";
-                var content = await File.ReadAllTextAsync(file, ct);
+                var content = await _vault.ReadRecordAsync(relative, ct);
+                if (content is null)
+                    continue; // moved after enumeration
                 var dataPath = ResolvePointer(taskType, relative, content);
                 return (stage, relative, dataPath);
             }
         }
         return null;
+    }
+
+    internal async Task<string?> ReadApprovedPointerTargetAsync(
+        string taskType, string pointerName, CancellationToken ct)
+    {
+        var relative = WorkflowPointerPath(taskType, RequestStage.Approved, pointerName);
+        var content = await _vault.ReadRecordAsync(relative, ct);
+        return content is null ? null : ResolvePointer(taskType, relative, content);
     }
 
     // -- action files ----------------------------------------------------------------------------------
@@ -1210,11 +1222,10 @@ public sealed class RequestVaultStore
         EnsureDataPath(dataPath);
         EnsureActionId(actionId);
 
-        var full = _vault.Resolve($"{dataPath}/{actionId}.md");
-        if (!File.Exists(full))
+        var text = await _vault.ReadRecordAsync($"{dataPath}/{actionId}.md", ct);
+        if (text is null)
             return null;
 
-        var text = await File.ReadAllTextAsync(full, ct);
         // The record id is pinned to the file-name slot (10B backlog — frontmatter ids
         // are never trusted); a mismatch is surfaced as a warning and the file is
         // pinned to its slot (the next rewrite repairs the frontmatter).
@@ -1246,9 +1257,7 @@ public sealed class RequestVaultStore
         {
             var relative = $"{dataPath}/{action.Id}.md";
             var full = _vault.Resolve(relative);
-            var expectedHash = File.Exists(full)
-                ? RecordHashing.Compute(await File.ReadAllTextAsync(full, ct))
-                : null;
+            var expectedHash = await _vault.CurrentHashAsync(relative, ct);
 
             if (_beforeDurableWrite is not null)
                 await _beforeDurableWrite(full, ct);
@@ -1269,6 +1278,21 @@ public sealed class RequestVaultStore
                 "action file {Path} changed externally mid-rewrite — re-reading (attempt {Attempt}/{Max})",
                 relative, attempt, MaxConflictRetries);
         }
+    }
+
+    /// <summary>Applies a handler result only to the exact approved file it ran against.</summary>
+    internal async Task WriteExecutionActionAsync(string dataPath, RequestActionRecord action, CancellationToken ct)
+    {
+        EnsureDataPath(dataPath);
+        EnsureActionId(action.Id);
+        var relative = $"{dataPath}/{action.Id}.md";
+        var expectedHash = action.Hash ?? throw new InvalidOperationException("Execution requires the approved action hash.");
+        if (_beforeDurableWrite is not null)
+            await _beforeDurableWrite(_vault.Resolve(relative), ct);
+        var result = await _vault.WriteRecordAsync(relative, RequestActionFile.Serialize(action),
+            commitMessage: string.Empty, expectedHash: expectedHash, commit: false, ct: ct);
+        if (result.Status == VaultWriteStatus.Conflict)
+            throw new RequestExecutionDataException($"approved action '{action.Id}' changed before the handler result could be written");
     }
 
     /// <summary>Reads one data-folder file (request.md, proposal.md …; null when missing).</summary>

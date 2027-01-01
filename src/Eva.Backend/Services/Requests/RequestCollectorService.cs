@@ -409,11 +409,12 @@ public sealed class RequestCollectorService
                     {
                         ct.ThrowIfCancellationRequested();
                         var metadataFile = Path.Combine(recordDir, "metadata.json");
-                        if (!File.Exists(metadataFile))
+                         var metadata = await _vault.ReadRecordAsync(metadataFile, ct);
+                         if (metadata is null)
                             continue;
 
                         var record = RequestMetadataFile.Parse(
-                            await File.ReadAllTextAsync(metadataFile, ct),
+                             metadata,
                             taskType,
                             $"requests/{taskType}/Data/…");
                         if (record?.ExternalId is null || record.CreatedAt < cutoff)

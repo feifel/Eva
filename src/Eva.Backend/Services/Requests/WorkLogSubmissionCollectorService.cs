@@ -286,8 +286,8 @@ public sealed class WorkLogSubmissionCollectorService
         // is already committed; the heal only saves the next pass a folder check).
         try
         {
-            var text = await File.ReadAllTextAsync(metadataPath, ct);
-            var record = RequestMetadataFile.Parse(text, TaskType, folder);
+            var text = await _vault.ReadRecordAsync(metadataPath, ct);
+            var record = text is null ? null : RequestMetadataFile.Parse(text, TaskType, folder);
             if (record is not null)
             {
                 // n1 (Wave-6 review): merge into the parsed index when available —

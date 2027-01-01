@@ -135,11 +135,171 @@ public sealed class RequestExecutorTests : IDisposable
         Assert.Equal(ExecuteOutcomeStatus.Skipped, outcome.Status);
         Assert.Contains("orphan", outcome.Detail, StringComparison.OrdinalIgnoreCase);
         Assert.False(File.Exists(orphan)); // the leftover is cleaned up
+        var log = await _rig.Store.ReadLogAsync(record.DataPath);
+        Assert.Single(log, e => e.Event == "action.executed");
+        Assert.Single(log, e => e.Event == "request.completed");
         var todos = await _rig.Facade.ListAsync(null, null, null, null, default);
         Assert.Single(todos); // ran exactly once
     }
 
     // -- SPECS2 §7.3: transient failures retry with backoff, permanent fails are terminal --------------
+
+    [Theory]
+    [InlineData("log.jsonl", true)]
+    [InlineData("action-01.md", false)]
+    public async Task Scan_RecoversInterruptedExecutionApply_WithoutRepeatingTheHandler(
+        string failingFile, bool actionAlreadyTerminal)
+    {
+        var failNextWrite = false;
+        using var rig = new RequestTestRig(beforeDurableWrite: (path, _) =>
+        {
+            if (failNextWrite && Path.GetFileName(path) == failingFile)
+            {
+                failNextWrite = false;
+                throw new UnauthorizedAccessException("simulated Windows sharing failure");
+            }
+            return Task.CompletedTask;
+        });
+        await rig.Seeder.SeedDefaultsAsync();
+        var record = await rig.CreateAsync();
+        await rig.Service.ProposeAsync("Mails", record.Id,
+            [new ProposeActionInput("text.copy", "Copy the fixture", "text: synthetic")]);
+        await rig.Service.ApproveAsync("Mails", record.Id, null);
+        var handlerCalls = 0;
+        var handler = new ScriptedHandler("text.copy", _ =>
+        {
+            handlerCalls++;
+            return new ActionOutcome(true, ResultText: "Synthetic write succeeded");
+        });
+        var executor = new RequestExecutorService(rig.Store, rig.Service, rig.Discovery,
+            new ActionHandlerRegistry([handler]), clock: () => rig.Now);
+        var pointer = PointerPath(rig, record.Id, "action-01");
+        failNextWrite = true;
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            executor.ExecutePointerAsync("Mails", record.Id + "-action-01"));
+        Assert.Equal(1, handlerCalls);
+        Assert.True(File.Exists(pointer));
+        Assert.Equal(actionAlreadyTerminal ? RequestActionStatus.Executed : RequestActionStatus.Approved,
+            (await rig.Store.ReadActionAsync(record.DataPath, "action-01"))!.Status);
+        Assert.DoesNotContain(await rig.Store.ReadLogAsync(record.DataPath), e => e.Event == "action.executed");
+
+        rig.Now = rig.Now.AddMinutes(1);
+        var recovered = Assert.Single(await executor.ScanAndExecuteAsync());
+        Assert.Equal(actionAlreadyTerminal ? ExecuteOutcomeStatus.Skipped : ExecuteOutcomeStatus.Executed, recovered.Status);
+        Assert.Equal(0, recovered.Attempts);
+        Assert.Equal(1, handlerCalls);
+        Assert.Equal(RequestStatus.Completed, recovered.Record!.Status);
+        Assert.Equal(RequestStatus.Completed, (await rig.Service.GetAsync("Mails", record.Id))!.Request.Status);
+        Assert.Equal("completed", (await rig.Repository.GetAsync("Mails", record.Id))!.Status);
+        Assert.False(File.Exists(pointer));
+        Assert.Empty(await executor.ScanAndExecuteAsync());
+
+        var log = await rig.Store.ReadLogAsync(record.DataPath);
+        var evt = Assert.Single(log, e => e.Event == "action.executed");
+        Assert.Equal("Synthetic write succeeded", evt.Result);
+        Assert.Equal(rig.Now.AddMinutes(-1), evt.At);
+        Assert.Equal("request.completed", log[^1].Event);
+    }
+
+    [Fact]
+    public async Task Scan_RecoversFailedTerminalAction_WithoutDuplicatingExistingAudit()
+    {
+        var record = await ProposeAndApproveAsync();
+        var action = (await _rig.Store.ReadActionAsync(record.DataPath, "action-01"))!;
+        await _rig.Store.WriteActionAsync(record.DataPath,
+            action with { Status = RequestActionStatus.Failed, Result = "Synthetic failure" }, "test fixture");
+        await _rig.Store.AppendLogEventAsync(record.DataPath,
+            RequestLogEvent.ActionFailed(_rig.Now, action.Id, "Synthetic failure", 1), "test fixture");
+
+        var recovered = Assert.Single(await _rig.Executor.ScanAndExecuteAsync());
+
+        Assert.Equal(0, recovered.Attempts);
+        Assert.Equal(RequestStatus.Failed, recovered.Record!.Status);
+        Assert.False(File.Exists(PointerPath(_rig, record.Id, action.Id)));
+        var log = await _rig.Store.ReadLogAsync(record.DataPath);
+        Assert.Single(log, e => e.Event == "action.failed");
+        Assert.Equal("request.failed", log[^1].Event);
+        Assert.Equal(new[] { action.Id }, log[^1].Actions);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("malformed")]
+    [InlineData("contradictory")]
+    public async Task TerminalPointer_WithInvalidMetadata_UsesDeadLetterBudget(string scenario)
+    {
+        var record = await ProposeAndApproveAsync();
+        var action = (await _rig.Store.ReadActionAsync(record.DataPath, "action-01"))!;
+        await _rig.Store.WriteActionAsync(record.DataPath,
+            action with { Status = RequestActionStatus.Failed, Result = "Synthetic result" }, "test fixture");
+        var metadata = _rig.Vault.Resolve($"{record.DataPath}/metadata.json");
+        if (scenario == "missing")
+            File.Delete(metadata);
+        else if (scenario == "malformed")
+            await File.WriteAllTextAsync(metadata, "not valid JSON");
+        else
+            await _rig.Store.UpdateMetadataAsync(record.DataPath,
+                r => r with { Status = RequestStatus.Completed }, "test fixture");
+
+        for (var i = 1; i <= RequestExecutorService.DeadLetterAfter; i++)
+        {
+            var pass = Assert.Single(await _rig.Executor.ScanAndExecuteAsync());
+            Assert.Equal(i == RequestExecutorService.DeadLetterAfter
+                ? ExecuteOutcomeStatus.DeadLettered : ExecuteOutcomeStatus.ProcessingFailed, pass.Status);
+            Assert.Equal(0, pass.Attempts);
+            Assert.Contains("metadata.json", pass.Detail);
+        }
+
+        Assert.False(File.Exists(PointerPath(_rig, record.Id, action.Id)));
+        Assert.True(File.Exists(Path.Combine(ApprovedDir(_rig), "_deadletter", record.Id + "-action-01.ptr")));
+        var log = await _rig.Store.ReadLogAsync(record.DataPath);
+        Assert.Equal(RequestExecutorService.DeadLetterAfter, log.Count(e => e.Event == "action.processing_failed"));
+        Assert.DoesNotContain(log, e => e.Event == "request.completed");
+    }
+
+    [Fact]
+    public async Task ApplyExecution_ActionEditedAfterHashValidation_QuarantinesWithoutOverwritingOrRepeating()
+    {
+        var editBeforeApply = false;
+        using var rig = new RequestTestRig(beforeDurableWrite: async (path, ct) =>
+        {
+            if (editBeforeApply && Path.GetFileName(path) == "action-01.md")
+            {
+                editBeforeApply = false;
+                await File.AppendAllTextAsync(path, "\nConcurrent vault edit\n", ct);
+            }
+        });
+        await rig.Seeder.SeedDefaultsAsync();
+        var record = await rig.CreateAsync();
+        await rig.Service.ProposeAsync("Mails", record.Id,
+            [new ProposeActionInput("text.copy", "Copy the fixture", "text: synthetic")]);
+        await rig.Service.ApproveAsync("Mails", record.Id, null);
+        var handlerCalls = 0;
+        var handler = new ScriptedHandler("text.copy", _ =>
+        {
+            handlerCalls++;
+            return new ActionOutcome(true, ResultText: "Synthetic write succeeded");
+        });
+        var executor = new RequestExecutorService(rig.Store, rig.Service, rig.Discovery,
+            new ActionHandlerRegistry([handler]), clock: () => rig.Now);
+        editBeforeApply = true;
+
+        for (var i = 1; i <= RequestExecutorService.DeadLetterAfter; i++)
+        {
+            var pass = Assert.Single(await executor.ScanAndExecuteAsync());
+            Assert.Equal(i == RequestExecutorService.DeadLetterAfter
+                ? ExecuteOutcomeStatus.DeadLettered : ExecuteOutcomeStatus.ProcessingFailed, pass.Status);
+            Assert.Equal(1, handlerCalls);
+        }
+
+        Assert.False(File.Exists(PointerPath(rig, record.Id, "action-01")));
+        Assert.True(File.Exists(Path.Combine(ApprovedDir(rig), "_deadletter", record.Id + "-action-01.ptr")));
+        Assert.Contains("Concurrent vault edit", await rig.Store.ReadDataFileAsync(record.DataPath, "action-01.md"));
+        Assert.Equal(RequestActionStatus.Approved,
+            (await rig.Store.ReadActionAsync(record.DataPath, "action-01"))!.Status);
+        Assert.DoesNotContain(await rig.Store.ReadLogAsync(record.DataPath), e => e.Event == "action.executed");
+    }
 
     [Fact]
     public async Task TransientFailures_RetryWithBackoff_Max5_SucceedsOnThirdAttempt()

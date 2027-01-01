@@ -37,6 +37,11 @@ public sealed class VaultStore
     /// <summary>Serializes writes within this process (§6.7: one backend writer/lock).</summary>
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
+    // On Windows File.Move(overwrite: true) can reject a live destination handle
+    // even with FileShare.Delete. Keep Eva's snapshot reads out of the rename window.
+    // This gate never spans Git, hashing or a caller's processing of the snapshot.
+    private readonly SemaphoreSlim _snapshotLock = new(1, 1);
+
     public string RootPath { get; }
     public GitVaultClient Git { get; }
 
@@ -119,9 +124,7 @@ public sealed class VaultStore
             var fullPath = Resolve(relativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
 
-            var currentHash = File.Exists(fullPath)
-                ? RecordHashing.Compute(await File.ReadAllTextAsync(fullPath, ct))
-                : null;
+            var currentHash = await CurrentHashAsync(relativePath, ct);
 
             if (expectedHash is not null && currentHash != expectedHash)
                 return new VaultWriteResult(VaultWriteStatus.Conflict, relativePath, currentHash);
@@ -135,7 +138,7 @@ public sealed class VaultStore
                 Path.GetDirectoryName(fullPath)!,
                 $"{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
             await File.WriteAllTextAsync(tmp, content, ct);
-            File.Move(tmp, fullPath, overwrite: true);
+            await MutateRecordFilesAsync(() => File.Move(tmp, fullPath, overwrite: true), ct);
 
             if (!commit)
             {
@@ -198,7 +201,7 @@ public sealed class VaultStore
                 Path.GetDirectoryName(fullPath)!,
                 $"{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
             await File.WriteAllBytesAsync(tmp, content, ct);
-            File.Move(tmp, fullPath, overwrite: true);
+            await MutateRecordFilesAsync(() => File.Move(tmp, fullPath, overwrite: true), ct);
 
             if (!commit)
                 return new VaultWriteResult(VaultWriteStatus.Written, relativePath, hashHex);
@@ -248,7 +251,7 @@ public sealed class VaultStore
             if (!File.Exists(fullPath))
                 return false;
 
-            File.Delete(fullPath);
+            await MutateRecordFilesAsync(() => File.Delete(fullPath), ct);
             await Git.AddAllAsync(ct);
             var committed = await Git.CommitAsync(commitMessage, ct);
             await _hashes.DeleteAsync(relativePath, ct);
@@ -289,7 +292,7 @@ public sealed class VaultStore
 
             if (expectedSourceHash is not null)
             {
-                var sourceHash = RecordHashing.Compute(await File.ReadAllTextAsync(sourceFull, ct));
+                var sourceHash = await CurrentHashAsync(sourceRelativePath, ct);
                 if (sourceHash != expectedSourceHash)
                     return new VaultWriteResult(VaultWriteStatus.Conflict, sourceRelativePath, sourceHash);
             }
@@ -297,7 +300,7 @@ public sealed class VaultStore
             var targetFull = Resolve(targetRelativePath);
             if (File.Exists(targetFull))
                 return new VaultWriteResult(VaultWriteStatus.Conflict, targetRelativePath,
-                    RecordHashing.Compute(await File.ReadAllTextAsync(targetFull, ct)));
+                    await CurrentHashAsync(targetRelativePath, ct));
 
             // Atomic: temp file + rename into place, then drop the source — the single
             // commit below covers BOTH paths (add -A sees the rename as delete+add).
@@ -306,8 +309,11 @@ public sealed class VaultStore
                 Path.GetDirectoryName(targetFull)!,
                 $"{Path.GetFileName(targetFull)}.{Guid.NewGuid():N}.tmp");
             await File.WriteAllTextAsync(tmp, targetContent, ct);
-            File.Move(tmp, targetFull, overwrite: true);
-            File.Delete(sourceFull);
+            await MutateRecordFilesAsync(() =>
+            {
+                File.Move(tmp, targetFull, overwrite: true);
+                File.Delete(sourceFull);
+            }, ct);
 
             await Git.AddAllAsync(ct);
             var committed = await Git.CommitAsync(commitMessage, ct);
@@ -328,7 +334,24 @@ public sealed class VaultStore
     public async Task<string?> ReadRecordAsync(string relativePath, CancellationToken ct = default)
     {
         var fullPath = Resolve(relativePath);
-        return File.Exists(fullPath) ? await File.ReadAllTextAsync(fullPath, ct) : null;
+        await _snapshotLock.WaitAsync(ct);
+        try
+        {
+            await using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            using var reader = new StreamReader(stream, leaveOpen: true);
+            return await reader.ReadToEndAsync(ct);
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        finally { _snapshotLock.Release(); }
+    }
+
+    private async Task MutateRecordFilesAsync(Action mutation, CancellationToken ct)
+    {
+        await _snapshotLock.WaitAsync(ct);
+        try { mutation(); }
+        finally { _snapshotLock.Release(); }
     }
 
     /// <summary>
@@ -340,10 +363,7 @@ public sealed class VaultStore
         var changed = new List<string>();
         foreach (var (path, hash) in await _hashes.GetAllAsync(ct))
         {
-            var fullPath = Resolve(path);
-            var current = File.Exists(fullPath)
-                ? RecordHashing.Compute(await File.ReadAllTextAsync(fullPath, ct))
-                : null;
+            var current = await CurrentHashAsync(path, ct);
             if (current != hash)
                 changed.Add(path);
         }
@@ -360,9 +380,8 @@ public sealed class VaultStore
         var changed = await DetectExternalChangesAsync(ct);
         foreach (var path in changed)
         {
-            var fullPath = Resolve(path);
-            if (File.Exists(fullPath))
-                await _hashes.SetAsync(path, RecordHashing.Compute(await File.ReadAllTextAsync(fullPath, ct)), ct);
+            if (await CurrentHashAsync(path, ct) is { } hash)
+                await _hashes.SetAsync(path, hash, ct);
             else
                 await _hashes.DeleteAsync(path, ct); // removed externally — forget it
         }
@@ -378,10 +397,8 @@ public sealed class VaultStore
     /// <summary>Hash of the current disk content of a record (null when missing).</summary>
     public async Task<string?> CurrentHashAsync(string relativePath, CancellationToken ct = default)
     {
-        var fullPath = Resolve(relativePath);
-        return File.Exists(fullPath)
-            ? RecordHashing.Compute(await File.ReadAllTextAsync(fullPath, ct))
-            : null;
+        var text = await ReadRecordAsync(relativePath, ct);
+        return text is null ? null : RecordHashing.Compute(text);
     }
 
     private async Task<string?> LastCommitAsync(CancellationToken ct)

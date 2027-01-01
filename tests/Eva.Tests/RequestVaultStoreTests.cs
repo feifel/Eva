@@ -52,6 +52,39 @@ public sealed class RequestVaultStoreTests : IDisposable
     // -- pointer format ----------------------------------------------------------------------------
 
     [Fact]
+    public async Task LogSnapshots_CanRunAlongsideAtomicAppends()
+    {
+        var (_, dataPath, _) = await _store.CreateRequestAsync(NewRecord(), "Fixture");
+        var payload = new string('x', 64 * 1024);
+        await _store.AppendLogEventAsync(dataPath,
+            RequestLogEvent.ActionExecuted(Day, "action-01", payload), "fixture", commit: false);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var readers = Enumerable.Range(0, 4).Select(async _ =>
+        {
+            await start.Task;
+            for (var i = 0; i < 12; i++)
+            {
+                var log = await _store.ReadLogAsync(dataPath);
+                Assert.InRange(log.Count, 2, 14);
+                Assert.Equal("request.created", log[0].Event);
+                Assert.All(log.Skip(1), e => Assert.Equal(payload, e.Result));
+            }
+        }).ToArray();
+        var writer = AppendAsync();
+        start.SetResult();
+        await Task.WhenAll(readers.Append(writer));
+        Assert.Equal(14, (await _store.ReadLogAsync(dataPath)).Count);
+
+        async Task AppendAsync()
+        {
+            await start.Task;
+            for (var i = 0; i < 12; i++)
+                await _store.AppendLogEventAsync(dataPath,
+                    RequestLogEvent.ActionExecuted(Day, "action-01", payload), "fixture", commit: false);
+        }
+    }
+
+    [Fact]
     public async Task CreateRequest_WritesFullDataFolder_SingleLinePointer_Committed()
     {
         var baseline = await _vault.Git.CommitCountAsync();

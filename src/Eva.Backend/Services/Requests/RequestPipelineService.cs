@@ -482,9 +482,8 @@ public sealed class RequestPipelineService
             string? foundBody = null;
             try
             {
-                var mdPath = Path.Combine(_store.RootPath, found.DataPath, "request.md");
-                if (File.Exists(mdPath))
-                    foundBody = RequestDescriptionFile.TryParseBody(await File.ReadAllTextAsync(mdPath, ct));
+                if (await _store.ReadDataFileAsync(found.DataPath, "request.md", ct) is { } markdownText)
+                    foundBody = RequestDescriptionFile.TryParseBody(markdownText);
             }
             catch (IOException) { /* degrade to NULL — the vault stays authoritative */ }
             await MirrorRequestAsync(found, foundBody, ct);
@@ -1644,7 +1643,10 @@ public sealed class RequestPipelineService
         string requestId,
         string actionId,
         ExecutionLegResult leg,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? expectedActionHash = null,
+        string? expectedDataPath = null,
+        DateTimeOffset? resultAt = null)
     {
         taskType = TaskTypeNames.EnsureValid(taskType);
         if (!RequestIds.IsValid(requestId))
@@ -1662,10 +1664,13 @@ public sealed class RequestPipelineService
             // The action pointer must still sit in 03 — its location is the workflow
             // authority (§6.10): a parallel pass or a human may have moved/deleted it.
             var pointerName = ActionPointerNameFor(record.Id, actionId);
-            if (!PointerExistsInApproved(taskType, pointerName))
+            var pointerTarget = await _store.ReadApprovedPointerTargetAsync(taskType, pointerName, ct);
+            if (pointerTarget is null)
                 throw new RequestConflictException(
                     $"action pointer '{pointerName}' is not in {RequestVaultStore.ApprovedFolder} — " +
                     "the action was already applied or moved (superseded)");
+            if (pointerTarget != dataPath || (expectedDataPath is not null && expectedDataPath != pointerTarget))
+                throw new RequestExecutionDataException($"approved pointer '{pointerName}' changed after the handler ran");
 
             var action = await _store.ReadActionAsync(dataPath, actionId, ct)
                 ?? throw new RequestConflictException(
@@ -1674,8 +1679,10 @@ public sealed class RequestPipelineService
                 throw new RequestConflictException(
                     $"action '{actionId}' is '{RequestVocabulary.ToWire(action.Status)}' — " +
                     "only approved actions may be applied (superseded)");
+            if (expectedActionHash is not null && action.Hash != expectedActionHash)
+                throw new RequestExecutionDataException($"approved action '{actionId}' changed after the handler ran");
 
-            var now = _clock();
+            var now = resultAt ?? _clock();
             var applied = leg.Status == RequestActionStatus.Executed
                 ? action with
                 {
@@ -1688,8 +1695,7 @@ public sealed class RequestPipelineService
                     Status = RequestActionStatus.Failed,
                     Result = leg.ResultText,
                 };
-            await _store.WriteActionAsync(dataPath, applied,
-                commitMessage: string.Empty, commit: false, ct: ct);
+            await _store.WriteExecutionActionAsync(dataPath, applied, ct);
 
             // Audit trail: the transient attempts first, then the terminal event — all
             // uncommitted; the pointer deletion below is the commit boundary.
@@ -1710,52 +1716,7 @@ public sealed class RequestPipelineService
                         leg.RetryDetails.Count + 1),
                     commitMessage: string.Empty, commit: false, ct: ct);
 
-            // Pointer deletion — the commit boundary carrying action write + audit trail.
-            await _store.DeletePointerAsync(record.TaskType, RequestStage.Approved,
-                pointerName, $"requests: execute {record.Id}/{actionId}", ct: ct);
-
-            // Finalize when no approved action remains (the executor's work is done —
-            // remaining PROPOSED actions of a partially-approved request are ReviewApp
-            // business, not the executor's).
-            var afterActions = await LoadActionsAsync(dataPath, ct);
-            var pending = afterActions.Count(a => a.Status == RequestActionStatus.Approved);
-            RequestRecord updated;
-            if (pending == 0)
-            {
-                var failedIds = afterActions
-                    .Where(a => a.Status == RequestActionStatus.Failed)
-                    .Select(a => a.Id).ToList();
-                var finalStatus = failedIds.Count > 0
-                    ? RequestStatus.Failed
-                    : RequestStatus.Completed;
-                await UpdateStatusAsync(record, dataPath, finalStatus, commit: false, ct: ct);
-                await _store.AppendLogEventAsync(dataPath,
-                    finalStatus == RequestStatus.Failed
-                        ? RequestLogEvent.RequestFailed(now, failedIds)
-                        : RequestLogEvent.Completed(now),
-                    commitMessage: string.Empty, commit: false, ct: ct);
-                // Final commit boundary (carries the terminal log + metadata).
-                await _store.CommitAsync(
-                    finalStatus == RequestStatus.Failed
-                        ? $"requests: fail {record.Id} ({failedIds.Count} action(s))"
-                        : $"requests: complete {record.Id}", ct: ct);
-                updated = record with { Status = finalStatus };
-                _logger.LogInformation(
-                    "request {Id} finalized as {Status} (actions: {Actions})",
-                    record.Id, RequestVocabulary.ToWire(finalStatus), afterActions.Count);
-            }
-            else
-            {
-                updated = record; // pending actions remain — their pointers stay in 03
-            }
-
-            await MirrorRequestAsync(updated, null, ct);
-            // Re-read AFTER the flips — the pre-transition list carries stale statuses.
-            await MirrorActionsAsync(updated, afterActions, ct);
-            Publish(leg.Status == RequestActionStatus.Executed ? "action_executed" : "action_failed", updated);
-            if (pending == 0)
-                Publish(updated.Status == RequestStatus.Failed ? "failed" : "completed", updated);
-            return updated;
+            return await FinishExecutionAsync(record, dataPath, applied, pointerName, now, recovering: false, ct);
         }
         catch
         {
@@ -1767,6 +1728,102 @@ public sealed class RequestPipelineService
             _gate.Release();
         }
     }
+
+    /// <summary>Replays only local bookkeeping for a terminal action whose pointer survived.</summary>
+    internal async Task<RequestRecord?> RecoverTerminalActionAsync(
+        string taskType, string requestId, string actionId, string expectedDataPath, CancellationToken ct)
+    {
+        var pointerName = ActionPointerNameFor(requestId, actionId);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            var dataPath = await _store.ReadApprovedPointerTargetAsync(taskType, pointerName, ct);
+            if (dataPath is null)
+                return null; // another pass consumed it
+            if (!string.Equals(dataPath, expectedDataPath, StringComparison.Ordinal))
+                throw new RequestConflictException($"action pointer '{pointerName}' changed before recovery");
+
+            var metadata = await _store.ReadDataFileAsync(dataPath, "metadata.json", ct);
+            var record = metadata is null ? null : RequestMetadataFile.Parse(metadata, taskType, dataPath);
+            if (record is null || record.Id != requestId || record.TaskType != taskType ||
+                record.Status is not (RequestStatus.Approved or RequestStatus.Completed or RequestStatus.Failed))
+                throw new RequestExecutionDataException($"terminal action pointer '{pointerName}' has missing or invalid metadata.json");
+
+            var action = await _store.ReadActionAsync(dataPath, actionId, ct);
+            if (action is null || !IsExecutionTerminal(action))
+                throw new RequestConflictException($"action pointer '{pointerName}' no longer identifies a terminal action eligible for recovery");
+
+            return await FinishExecutionAsync(record, dataPath, action, pointerName, _clock(), recovering: true, ct);
+        }
+        catch (Exception ex) when (ex is not RequestExecutionDataException)
+        {
+            await AbortTransitionAsync("recover-execution", requestId);
+            throw;
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task<RequestRecord> FinishExecutionAsync(
+        RequestRecord record, string dataPath, RequestActionRecord action, string pointerName,
+        DateTimeOffset now, bool recovering, CancellationToken ct)
+    {
+        var actions = await LoadActionsAsync(dataPath, ct);
+        var finalizing = !actions.Any(a => a.Status == RequestActionStatus.Approved);
+        var failedIds = actions.Where(a => a.Status == RequestActionStatus.Failed).Select(a => a.Id).ToArray();
+        var finalStatus = failedIds.Length == 0 ? RequestStatus.Completed : RequestStatus.Failed;
+        if (record.Status != RequestStatus.Approved && (!finalizing || record.Status != finalStatus))
+            throw new RequestExecutionDataException($"request '{record.Id}' has terminal metadata.json inconsistent with its actions");
+
+        if (recovering || finalizing)
+        {
+            var log = await _store.ReadLogAsync(dataPath, ct);
+            foreach (var terminal in finalizing ? actions.Where(IsExecutionTerminal) : [action])
+            {
+                var eventName = terminal.Status == RequestActionStatus.Executed ? "action.executed" : "action.failed";
+                if (CurrentExecutionLog(log, terminal.Id).Any(e => e.Event == eventName && e.Action == terminal.Id))
+                    continue;
+
+                // The durable action file is proof of its outcome. Don't invent retry
+                // counts/timing that weren't durably recorded before the interruption.
+                await _store.AppendLogEventAsync(dataPath,
+                    new RequestLogEvent(terminal.ExecutedAt ?? now, RequestLogEvent.ActorExecutor,
+                        eventName, Action: terminal.Id, Result: terminal.Result, Detail: "recovered from terminal action record"),
+                    commitMessage: string.Empty, commit: false, ct: ct);
+            }
+
+            if (finalizing)
+            {
+                var finalEvent = finalStatus == RequestStatus.Failed
+                    ? RequestLogEvent.RequestFailed(now, failedIds)
+                    : RequestLogEvent.Completed(now);
+                if (!CurrentExecutionLog(log, actionId: null).Any(e => e.Event == finalEvent.Event))
+                    await _store.AppendLogEventAsync(dataPath, finalEvent, commitMessage: string.Empty, commit: false, ct: ct);
+                if (record.Status == RequestStatus.Approved)
+                    await UpdateStatusAsync(record, dataPath, finalStatus, commit: false, ct: ct);
+            }
+        }
+
+        var updated = finalizing ? record with { Status = finalStatus } : record;
+        await MirrorRequestAsync(updated, null, ct);
+        await MirrorActionsAsync(updated, actions, ct);
+        // Keep the pointer until audit, final metadata and cache are written. If any
+        // of those writes fails, the next scan can repair them without calling a handler.
+        await _store.DeletePointerAsync(record.TaskType, RequestStage.Approved, pointerName,
+            $"requests: {(recovering ? "recover execution" : "execute")} {record.Id}/{action.Id}", ct: ct);
+        Publish(action.Status == RequestActionStatus.Executed ? "action_executed" : "action_failed", updated);
+        if (finalizing)
+            Publish(updated.Status == RequestStatus.Failed ? "failed" : "completed", updated);
+        return updated;
+    }
+
+    private static bool IsExecutionTerminal(RequestActionRecord action) =>
+        action.Status is RequestActionStatus.Executed or RequestActionStatus.Failed;
+
+    // A previous failed attempt cannot satisfy the audit requirement for the action
+    // selected in a later manual retry. A retry of another action doesn't reset this one.
+    private static IEnumerable<RequestLogEvent> CurrentExecutionLog(IReadOnlyList<RequestLogEvent> log, string? actionId) =>
+        log.Reverse().TakeWhile(e => !((e.Event is "request.approved" or "request.retried") &&
+            (actionId is null || e.Actions?.Contains(actionId, StringComparer.Ordinal) == true)));
 
     /// <summary>
     /// Books a pointer the executor could not PROCESS at all (corrupt/unreadable action
@@ -2051,18 +2108,6 @@ public sealed class RequestPipelineService
                RequestVaultStore.PointerExtension;
     }
 
-    /// <summary>
-    /// True when the named pointer currently sits in <c>03-ApprovedActions</c> — the
-    /// workflow-location check the executor's gated apply re-validates (a parallel pass
-    /// or a human may have moved/deleted it between the leg and the apply).
-    /// </summary>
-    private bool PointerExistsInApproved(string taskType, string pointerName)
-    {
-        var relative = RequestVaultStore.WorkflowPointerPath(taskType, RequestStage.Approved, pointerName)
-            .Replace('/', Path.DirectorySeparatorChar);
-        return File.Exists(Path.Combine(_store.RootPath, relative));
-    }
-
     /// <summary>True when <paramref name="actionId"/> is a canonical <c>action-NN</c>
     /// (NN = 01..99) — the only ids that may address a pointer file or a data-folder
     /// action slot.</summary>
@@ -2107,9 +2152,16 @@ public sealed class RequestPipelineService
     private async Task<IReadOnlyList<RequestActionRecord>> LoadActionsAsync(string dataPath, CancellationToken ct)
     {
         var actions = new List<RequestActionRecord>();
-        for (var n = 1; n <= 99; n++)
+        var full = Path.Combine(_store.RootPath, dataPath.Replace('/', Path.DirectorySeparatorChar));
+        if (!Directory.Exists(full))
+            return actions;
+        var actionIds = Directory.EnumerateFiles(full, "action-*.md")
+            .Select(Path.GetFileNameWithoutExtension)
+            .OfType<string>()
+            .Where(RequestActionFile.IsCanonicalActionId)
+            .Order(StringComparer.Ordinal);
+        foreach (var actionId in actionIds)
         {
-            var actionId = RequestActionFile.BuildId(n);
             if (await _store.ReadActionAsync(dataPath, actionId, ct) is { } action)
                 actions.Add(action);
         }
@@ -2164,16 +2216,14 @@ public sealed class RequestPipelineService
             if (!string.Equals(Path.GetFileName(candidate), sequence, StringComparison.Ordinal))
                 continue;
 
-            var metadataPath = Path.Combine(candidate, "metadata.json");
-            if (!File.Exists(metadataPath))
-                continue;
             try
             {
-                var record = RequestMetadataFile.Parse(
-                    await File.ReadAllTextAsync(metadataPath, ct),
-                    taskType,
-                    Path.GetRelativePath(_store.RootPath, candidate)
-                        .Replace(Path.DirectorySeparatorChar, '/'));
+                var dataPath = Path.GetRelativePath(_store.RootPath, candidate).Replace(Path.DirectorySeparatorChar, '/');
+                // Skip malformed folder paths rather than feeding them to the store's guard.
+                if (!RequestVaultStore.IsCanonicalDataPath(dataPath))
+                    continue;
+                var metadata = await _store.ReadDataFileAsync(dataPath, "metadata.json", ct);
+                var record = metadata is null ? null : RequestMetadataFile.Parse(metadata, taskType, dataPath);
                 if (record is not null &&
                     string.Equals(record.Id, id, StringComparison.Ordinal))
                 {

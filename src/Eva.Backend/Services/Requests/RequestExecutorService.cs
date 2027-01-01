@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Eva.Backend.Abstractions;
 using Eva.Backend.Services.Actions;
 using Eva.Backend.Services.Skills;
@@ -6,6 +7,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Eva.Backend.Services.Requests;
+
+internal sealed class RequestExecutionDataException(string message) : Exception(message);
 
 /// <summary>
 /// One execution leg's result — the handler ran OUTSIDE the pipeline gate (side effects
@@ -135,6 +138,11 @@ public sealed class RequestExecutorService
     /// </summary>
     private readonly SemaphoreSlim _scanGate = new(1, 1);
 
+    // An action-file write can fail after the handler has already returned. Retry
+    // the local apply, not the external side effect, while this host stays alive.
+    private readonly ConcurrentDictionary<(string TaskType, string RequestId, string ActionId), PendingLeg> _pendingLegs = new();
+    private sealed record PendingLeg(string DataPath, string? ActionHash, DateTimeOffset FinishedAt, ExecutionLegResult Result);
+
     public RequestExecutorService(
         RequestVaultStore store,
         RequestPipelineService pipeline,
@@ -175,11 +183,17 @@ public sealed class RequestExecutorService
             throw new ArgumentException(
                 $"'{pointerStem}' is not a valid action pointer stem (<requestId>-action-NN)");
 
+        var key = (taskType, requestId, actionId);
+        var pointerName = pointerStem + RequestVaultStore.PointerExtension;
+
         // -- locate the pointer (its location is the workflow authority, §6.10) ----------------
         (RequestStage Stage, string PointerPath, string DataPath)? pointer;
+        string? dataPath = null;
         try
         {
             pointer = await _store.FindPointerAsync(taskType, requestId, ct);
+            if (pointer?.Stage == RequestStage.Approved)
+                dataPath = await _store.ReadApprovedPointerTargetAsync(taskType, pointerName, ct);
         }
         catch (Services.Storage.Vault.VaultException ex)
         {
@@ -188,83 +202,140 @@ public sealed class RequestExecutorService
             // failure, not an action failure: dataPath is untrusted/unknown → the
             // pipeline's immediate dead-letter path quarantines the pointer (un-loggable
             // — no trustworthy data folder to count against).
-            return await ProcessingFailureAsync(taskType, requestId,
-                requestId + pointerStem[requestId.Length..] + RequestVaultStore.PointerExtension,
+            _pendingLegs.TryRemove(key, out _);
+            return await ProcessingFailureAsync(taskType, requestId, pointerName,
                 dataPath: null, actionId,
                 $"pointer unresolvable: {ex.Message}", ct);
         }
 
-        if (pointer is null)
+        if (pointer is null || (pointer.Value.Stage == RequestStage.Approved && dataPath is null))
+        {
+            _pendingLegs.TryRemove(key, out _);
             return Skipped(requestId, taskType, actionId, "no pointer — already consumed or moved");
+        }
         if (pointer.Value.Stage != RequestStage.Approved)
+        {
+            _pendingLegs.TryRemove(key, out _);
             return Skipped(requestId, taskType, actionId,
                 $"pointer is in {RequestVaultStore.FolderFor(pointer.Value.Stage)} — not the executor's stage");
-
-        var dataPath = pointer.Value.DataPath;
-        var pointerName = requestId + pointerStem[requestId.Length..] + RequestVaultStore.PointerExtension;
+        }
 
         // -- the action file must exist and be approved (idempotence + state gate) --------------
         RequestActionRecord? action;
         try
         {
-            action = await _store.ReadActionAsync(dataPath, actionId, ct);
+            action = await _store.ReadActionAsync(dataPath!, actionId, ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not (OperationCanceledException or IOException or UnauthorizedAccessException))
         {
             // Unreadable/corrupt action file — a PROCESSING failure, not an action failure.
+            _pendingLegs.TryRemove(key, out _);
             return await ProcessingFailureAsync(taskType, requestId, pointerName, dataPath,
                 actionId, $"action file unreadable: {ex.Message}", ct);
         }
 
         if (action is null)
+        {
+            _pendingLegs.TryRemove(key, out _);
             return await ProcessingFailureAsync(taskType, requestId, pointerName, dataPath,
                 actionId, "action file missing", ct);
+        }
 
         if (action.Status is RequestActionStatus.Executed or RequestActionStatus.Failed)
         {
-            // Idempotence: the action is terminal — never re-run. A pointer still sitting
-            // in 03 is a leftover (crash window / external re-add): clean it up (the
-            // deletion commit IS the audit trail — no log event, so the dead-letter
-            // counter never sees this situation).
-            await _store.DeletePointerAsync(taskType, RequestStage.Approved, pointerName,
-                $"requests: drop orphan action pointer {pointerStem} (action already " +
-                $"'{RequestVocabulary.ToWire(action.Status)}')", ct: ct);
-            _logger.LogInformation(
-                "pointer {Pointer}: orphan cleaned up (action already {Status})",
-                pointerStem, RequestVocabulary.ToWire(action.Status));
-            return Skipped(requestId, taskType, actionId,
-                $"action already '{RequestVocabulary.ToWire(action.Status)}' — orphan pointer dropped");
+            // Terminal action files are durable evidence that no handler should run.
+            // Finish the audit and metadata under the pipeline gate before deletion.
+            RequestRecord? recovered;
+            try
+            {
+                recovered = await _pipeline.RecoverTerminalActionAsync(taskType, requestId, actionId, dataPath!, ct);
+            }
+            catch (RequestExecutionDataException ex)
+            {
+                _pendingLegs.TryRemove(key, out _);
+                return await ProcessingFailureAsync(taskType, requestId, pointerName, dataPath, actionId, ex.Message, ct);
+            }
+            catch (RequestConflictException ex)
+            {
+                _pendingLegs.TryRemove(key, out _);
+                return Skipped(requestId, taskType, actionId, $"recovery superseded: {ex.Message}");
+            }
+            _pendingLegs.TryRemove(key, out _);
+            return new ExecuteOutcome(requestId, taskType, actionId, ExecuteOutcomeStatus.Skipped, 0,
+                recovered is null ? "no pointer — already consumed or moved" :
+                    $"action already '{RequestVocabulary.ToWire(action.Status)}' — orphan pointer reconciled",
+                recovered);
         }
 
         if (action.Status != RequestActionStatus.Approved)
+        {
+            _pendingLegs.TryRemove(key, out _);
             return await ProcessingFailureAsync(taskType, requestId, pointerName, dataPath,
                 actionId, $"action is '{RequestVocabulary.ToWire(action.Status)}' — only approved actions execute", ct);
+        }
 
         // -- the leg (OUTSIDE the pipeline gate) ---------------------------------------------------
-        var record = await LoadRecordAsync(taskType, dataPath, ct);
-        if (record is null)
+        var record = await LoadRecordAsync(taskType, dataPath!, ct);
+        if (record is null || record.Id != requestId || record.TaskType != taskType)
+        {
+            _pendingLegs.TryRemove(key, out _);
             return await ProcessingFailureAsync(taskType, requestId, pointerName, dataPath,
-                actionId, "metadata.json missing or unparseable", ct);
+                actionId, "metadata.json missing, unparseable or mismatched", ct);
+        }
 
-        var leg = await ExecuteLegAsync(record, action, ct);
+        if (_pendingLegs.TryGetValue(key, out var pending) &&
+            (pending.DataPath != dataPath || pending.ActionHash != action.Hash))
+            return await HoldIncompatibleLegAsync("approved action changed after handler completed — not re-executing");
+
+        var replaying = pending is not null;
+        if (pending is null)
+        {
+            var result = await ExecuteLegAsync(record, action, ct);
+            pending = new PendingLeg(dataPath!, action.Hash, _clock(), result);
+            _pendingLegs[key] = pending;
+        }
+        var leg = pending.Result;
 
         // -- the gated apply (re-validates pointer/action state under the gate) -----------------
         try
         {
-            var updated = await _pipeline.ApplyExecutionAsync(taskType, requestId, actionId, leg, ct);
+            var updated = await _pipeline.ApplyExecutionAsync(taskType, requestId, actionId, leg, ct,
+                expectedActionHash: action.Hash, expectedDataPath: dataPath, resultAt: pending.FinishedAt);
+            _pendingLegs.TryRemove(key, out _);
+            var attempts = replaying ? 0 : leg.RetryDetails.Count + 1;
             return leg.Status == RequestActionStatus.Executed
                 ? new ExecuteOutcome(requestId, taskType, actionId, ExecuteOutcomeStatus.Executed,
-                    leg.RetryDetails.Count + 1, leg.ResultText, updated)
+                    attempts, leg.ResultText, updated)
                 : new ExecuteOutcome(requestId, taskType, actionId, ExecuteOutcomeStatus.Failed,
-                    leg.RetryDetails.Count + 1, leg.ResultText, updated);
+                    attempts, leg.ResultText, updated);
         }
         catch (RequestConflictException ex)
         {
+            var currentTarget = await _store.ReadApprovedPointerTargetAsync(taskType, pointerName, ct);
+            if (currentTarget is not null &&
+                (await _store.ReadActionAsync(currentTarget, actionId, ct))?.Status == RequestActionStatus.Approved)
+                return await HoldIncompatibleLegAsync(ex.Message);
+
+            _pendingLegs.TryRemove(key, out _);
             // The state changed between leg and apply (a parallel pass, a human edit) —
             // the side effect already ran; the vault state wins (never clobber).
             _logger.LogWarning(
                 "request {Id}/{Action}: apply superseded — {Detail}", requestId, actionId, ex.Message);
             return Skipped(requestId, taskType, actionId, $"superseded: {ex.Message}");
+        }
+        catch (RequestExecutionDataException ex)
+        {
+            return await HoldIncompatibleLegAsync(ex.Message);
+        }
+
+        async Task<ExecuteOutcome> HoldIncompatibleLegAsync(string detail)
+        {
+            // Keep the finished leg quarantined in memory while the still-approved
+            // file accumulates processing failures; the next scan must not run it.
+            var outcome = await ProcessingFailureAsync(taskType, requestId, pointerName, dataPath, actionId, detail, ct);
+            if (outcome.Status == ExecuteOutcomeStatus.DeadLettered)
+                _pendingLegs.TryRemove(key, out _);
+            return outcome;
         }
     }
 
