@@ -82,6 +82,37 @@ yourself.
   reconfigure it. Later (Phase 3+) the app's own ModelManager controls its own instance.
 - You may start the Eva app for verification (`dotnet run ...`) but **always stop it
   afterwards** — never leave orphaned servers or processes behind.
+### Process rules (Wave-13 retro, 2027-01-02 — a six-request widget task took >2 h; the waste was process, not product)
+
+1. **Measure before designing async behaviour.** Any design that "waits for X to
+   appear" (browser handoff, window, process) gets a 2-minute manual probe FIRST
+   (direct launch / widget-alive probe). Wave-13 spent ~40 min across 6 probe
+   scripts chasing a phantom 45–120 s Edge handoff — the real latency was
+   1.0–2.1 s, and the "slow" runs were our own probes killing the widget
+   mid-handoff (the launched bootstrap inherits the shell's kill-on-close job
+   object).
+2. **Probe budget: at most 2–3 runs per environment mystery**, then write down
+   what is known and move on or re-frame the question. Never extend a budget
+   for "one more" run.
+3. **New/changed harness code runs against a live shell before it is called
+   done.** `py_compile` is not verification. All four wave13 harness failures
+   were defects the driver rewrite itself introduced (ctypes union form,
+   tooltip popup mis-detection, flaky posted click, single-jump drag) — a
+   5-minute targeted run would have caught every one a round earlier.
+4. **Suite discipline:** always launch detached (`Start-Process` + a
+   `Wait-Process` waiter — the 600 s shell cap kills foreground runs); kill
+   only BY PID, never by command-line regex (a forward-slash pattern missed the
+   backslash `artifacts\run` path and killed a green run); `tests/run-suite.ps1`
+   is the only sanctioned path (artifacts/test-tmp redirect).
+5. **Batch design changes BEFORE review rounds.** A post-review product change
+   (the tracker's polling hardening) bought an extra review round; measure and
+   decide first, then review once.
+6. **Shell discipline on this machine:** always ASCII-only `.ps1` files for
+   PowerShell (bash mangles inline `$_`/`$env:` — hit 4+ times this wave);
+   AGENTS.md and most repo files are CRLF (an edit tool's LF `oldString` fails
+   on them — splice via script or read+write); the harness must be invoked via
+   the Git Bash absolute path (`system32/bash` WSL shadowing takes run.sh down
+   the non-Windows branch).
 - **Linux dev-box quirks (X11/KDE, NVIDIA)** — learned in Phase 0, see `spike/REPORT.md`:
   - XGetImage/xwd are broken, `xdotool`/`scrot` absent. Window capture = Xlib
     focus + `spectacle -a` (active-window grab); working loop: `spike/tools/capture-all.sh`.
