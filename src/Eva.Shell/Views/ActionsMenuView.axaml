@@ -31,7 +31,7 @@
        The transparent padding ring gives the card's BoxShadow room to render (the OS
        surface is sized to the content) and doubles as the click-outside dismiss area
        (Wave 5 review N-1). Close paths live in ActionsMenuController (toggle / action
-       click / Escape / hide-to-tray / outside-click via Deactivated / ring press). -->
+       click / Escape / ✕ minimize / outside-click via Deactivated / ring press). -->
   <Border Background="Transparent" Padding="10" x:Name="MenuRing">
     <Border Classes="popup-card" MinWidth="200">
       <StackPanel Spacing="1" MinWidth="200">

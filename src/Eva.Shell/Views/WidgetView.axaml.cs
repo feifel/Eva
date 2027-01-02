@@ -4,7 +4,9 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
+using Eva.Shell.Services;
 using Eva.Shell.ViewModels;
 
 namespace Eva.Shell.Views;
@@ -81,6 +83,37 @@ public partial class WidgetView : Window
             BeginResizeDrag(WindowEdge.SouthEast, e);
         };
 
+        // Wave 13 — ✥ move handle (user request): press-and-drag relocates the whole
+        // window from one dedicated spot (BeginMoveDrag; a plain click is a no-op —
+        // the threshold-free OS move loop simply never moves without pointer motion).
+        MoveButton.PointerPressed += (_, e) =>
+        {
+            if (!IsOwnWindowPointerEvent(e))
+                return;
+            if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+                return;
+            e.Handled = true;
+            BeginMoveDrag(e);
+        };
+
+        // Wave 13 — top-left resize corner (user request): transparent NorthWest grip
+        // (no icon — the SizeAll cursor is the affordance), mirroring the bottom-right
+        // ResizeGrip. Handled=true keeps the edge/drag handlers from double-firing.
+        TopLeftGrip.PointerPressed += (_, e) =>
+        {
+            if (!IsOwnWindowPointerEvent(e))
+                return;
+            if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+                return;
+            e.Handled = true;
+            StartNorthWestResize(e);
+        };
+        PointerMoved += OnNorthWestDragMoved;
+        PointerReleased += EndNorthWestDrag;
+        // review m2: a lost capture (Alt+Tab, UAC, foreign process) must END the NW drag
+        // — otherwise every hover PointerMoved keeps resizing from the stale origin.
+        PointerCaptureLost += (_, _) => _nwDragging = false;
+
         // Unified send semantics (matches the Blazor chat composer, ChatPanel.razor):
         // Enter SENDS the prompt, Shift+Enter inserts a line break. Tunnel (preview)
         // registration: the TextBox's own Enter plumbing marks the bubbling KeyDown
@@ -142,6 +175,170 @@ public partial class WidgetView : Window
         {
             SyncStateClasses();
         }
+        else if (e.PropertyName == nameof(WidgetViewModel.IsCompact))
+        {
+            // DEFER (Wave-13 diag evidence): the IsVisible bindings on rows 1-2 only
+            // activate when the window SHOWS — later than this subscription — so a
+            // synchronous ApplyCompactLayout here would measure the STILL-VISIBLE rows
+            // (measured 142.29 DIP = full height; the compact window never shrank).
+            // Posting to the dispatcher runs after the click's dispatch completes, i.e.
+            // after every binding has applied its visibility change.
+            var compact = _stateVm?.IsCompact ?? false;
+            Dispatcher.UIThread.Post(() => ApplyCompactLayout(compact));
+        }
+    }
+
+    // -- Wave 13 — compact mode (🗕/🗗) --------------------------------------------------
+
+    /// <summary>Pre-compact size, remembered so the restore brings the FULL widget back
+    /// exactly as the user left it (default 400×156 when never resized).</summary>
+    private double _preCompactWidth = 400;
+    private double _preCompactHeight = 156;
+
+    /// <summary>True once the compact branch actually applied (review N2): the restore
+    /// may only re-assign the captured size when compact mode really ran — a stale
+    /// double-toggle (caught by the m1 guard) must not clobber a user-resized window
+    /// with the defaults.</summary>
+    private bool _compactApplied;
+
+    /// <summary>Retry budget for the compact layout: the row-visibility bindings only
+    /// activate once the window shows, so on the very first toggle the posted callback
+    /// can still see the rows visible (measured 142.28 DIP = full height). Re-posting
+    /// until the rows actually hid is self-healing whatever causes the delay.</summary>
+    private int _compactRetryCount;
+
+    /// <summary>Compact layout: shrink the window to the measured icon-row height, park
+    /// it bottom-right and gate resizing; on restore put the full size back and pull the
+    /// corner up/left until the FULL widget fits the work area ("reposition so that the
+    /// full widget is visible again" — the user's request). Driven by IsCompact.</summary>
+    private void ApplyCompactLayout(bool compact)
+    {
+        // Stale-callback guard (review m1): the posted callbacks capture the state at
+        // change time; a rapid re-toggle makes them stale (a retry would then apply the
+        // COMPACT size while the live state is full — and poison _preCompact*). The
+        // live state always wins.
+        if ((_stateVm?.IsCompact ?? false) != compact)
+        {
+            _compactRetryCount = 0;
+            return;
+        }
+
+        if (compact && Row1Grid.IsVisible && _compactRetryCount < 20)
+        {
+            // Rows not hidden yet — the visibility bindings have not applied (see
+            // OnStateVmPropertyChanged). Re-check shortly instead of measuring stale.
+            _compactRetryCount++;
+            var next = compact;
+            Dispatcher.UIThread.Post(() => ApplyCompactLayout(next));
+            return;
+        }
+
+        _compactRetryCount = 0;
+        if (compact)
+        {
+            _preCompactWidth = Width;
+            _preCompactHeight = Height;
+            CanResize = false;
+            MinHeight = 0;
+            UpdateLayout(); // rows 1-2 hide via the IsCompact bindings
+            // Height = the AUTO icon row's measured height + root margin (6+6) + border
+            // (1+1). NOT MainGrid's height: row 1 is a STAR row and keeps filling the
+            // window's remainder even with its child hidden (measured 142.28 DIP = the
+            // full height — pixel-proven 2027-01-02), so the star row must not feed the
+            // compact size. The Auto row hugs its content in every layout state.
+            Height = Math.Ceiling(IconRowGrid.Bounds.Height) + 14;
+            WidgetPlacement.PlaceBottomRight(this);
+            _compactApplied = true;
+        }
+        else
+        {
+            // review M1: compact gated CanResize OFF — the restore branch MUST put it
+            // back, or every BeginResizeDrag (bottom-right grip + edge zones) silently
+            // no-ops for the rest of the process (Avalonia gates the resize drag on
+            // IsResizable). Pixel-proven failure mode, 2027-01-02.
+            CanResize = true;
+            MinHeight = 156;
+            if (_compactApplied) // review N2: only restore the captured size when compact ran
+            {
+                Width = _preCompactWidth;
+                Height = _preCompactHeight;
+                _compactApplied = false;
+            }
+            WidgetPlacement.ClampIntoWorkArea(this);
+        }
+    }
+
+    // -- Wave 13 — top-left resize corner (manual drag loop) ------------------------
+    //
+    // BeginResizeDrag(NorthWest) is a no-op on this frameless Windows window for the
+    // NorthWest edge (pixel-proven 2027-01-02: the grip handler fires, the loop starts,
+    // the rect never changes — while BeginMoveDrag on the same window works). The
+    // bottom-right grip keeps using BeginResizeDrag(SouthEast); the top-left corner gets
+    // an explicit, platform-independent loop: capture the pointer, then drive
+    // Width/Height/Position from the cursor delta with the min-size clamp.
+
+    private bool _nwDragging;
+    private PixelPoint _nwPressScreen;
+    private double _nwStartWidth;
+    private double _nwStartHeight;
+    private PixelPoint _nwStartLeft;
+    private double _nwScale; // captured at press — a mid-drag monitor change must not
+                             // mix old-scale press origin with new-scale deltas (review m2)
+
+    private void StartNorthWestResize(PointerPressedEventArgs e)
+    {
+        if (_stateVm is { IsCompact: true })
+            return; // compact mode gates resizing (same contract as CanResize=false)
+
+        _nwDragging = true;
+        var dip = e.GetCurrentPoint(this).Position;
+        _nwScale = WidgetPlacement.TryGetScaling(this);
+        _nwPressScreen = new PixelPoint(
+            Position.X + (int)Math.Round(dip.X * _nwScale),
+            Position.Y + (int)Math.Round(dip.Y * _nwScale));
+        _nwStartWidth = Width;
+        _nwStartHeight = Height;
+        _nwStartLeft = Position;
+        e.Pointer.Capture(this);
+    }
+
+    private void OnNorthWestDragMoved(object? sender, PointerEventArgs e)
+    {
+        if (!_nwDragging)
+            return;
+        if (!IsOwnWindowPointerEvent(e))
+            return;
+
+        // The cursor is read in WINDOW-RELATIVE coordinates, which drift while the window
+        // moves under it — feeding that delta back made the window run away (measured
+        // +208 DIP on a 45 DIP drag). Reconstruct the cursor's SCREEN position instead
+        // (window position + relative position, both in physical px) and derive the total
+        // delta from the FIXED press origin — no feedback path.
+        var curDip = e.GetCurrentPoint(this).Position;
+        var curScreen = new PixelPoint(
+            Position.X + (int)Math.Round(curDip.X * _nwScale),
+            Position.Y + (int)Math.Round(curDip.Y * _nwScale));
+        var dxDip = (curScreen.X - _nwPressScreen.X) / _nwScale;
+        var dyDip = (curScreen.Y - _nwPressScreen.Y) / _nwScale;
+
+        // Dragging the NW corner OUT (left/up) grows the window; IN (right/down) shrinks
+        // it — the right/bottom edges stay pinned while left/top follow the cursor.
+        var newWidth = Math.Max(MinWidth, _nwStartWidth - dxDip);
+        var newHeight = Math.Max(MinHeight, _nwStartHeight - dyDip);
+
+        Width = newWidth;
+        Height = newHeight;
+        Position = new PixelPoint(
+            _nwStartLeft.X + (int)Math.Round((_nwStartWidth - newWidth) * _nwScale),
+            _nwStartLeft.Y + (int)Math.Round((_nwStartHeight - newHeight) * _nwScale));
+    }
+
+    private void EndNorthWestDrag(object? sender, PointerReleasedEventArgs e)
+    {
+        if (!_nwDragging)
+            return;
+        _nwDragging = false;
+        e.Pointer.Capture(null);
     }
 
     private void SyncStateClasses()
@@ -186,10 +383,10 @@ public partial class WidgetView : Window
         _dragOriginPressed = null;
         _dragButtonLatched = false;
 
-        // The dedicated grip handler owns its corner (it sets Handled=true and calls
-        // BeginResizeDrag); this handledEventsToo pass must not double-fire the same
-        // gesture — skip anything inside the grip subtree.
-        if (e.Source is Visual src && IsWithinVisual(src, ResizeGrip))
+        // The dedicated grip handlers own their corners (they set Handled=true and call
+        // BeginResizeDrag/BeginMoveDrag); this handledEventsToo pass must not double-fire
+        // the same gesture — skip anything inside a grip subtree.
+        if (e.Source is Visual src && (IsWithinVisual(src, ResizeGrip) || IsWithinVisual(src, TopLeftGrip)))
             return;
 
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)

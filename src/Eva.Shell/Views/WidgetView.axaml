@@ -18,7 +18,8 @@
   <!-- §5.1 Wave-10 layout (the ASCII sketch is binding; Wave 9 restored its 2×2 grids,
        Wave 10 adds the 🎤 mic + resize-anywhere + content-hugging height):
        Row 0 — request-type icons (ALWAYS the full set, §5.1/§16 Wave 9; green dot =
-               §5.6 backlog) · ◎ bullseye · ✕ hide-to-tray · □ maximized
+               §5.6 backlog) · ◎ bullseye · ✥ move · 🗕/🗗 compact · 🗖 maximized ·
+               ✕ minimize-to-taskbar (Wave 13, user request 2027-01-02)
        Row 1 — capture column 2×2 (● 📷 / 📎 +) + multi-line prompt (grows with the
                window) + right controls 2×2 (▷ ▾ / 🎤 ⚙ — Wave 10: 🎤 Talk on row 2,
                left of ⚙; record → click again → STT → transcript appended to the prompt)
@@ -47,7 +48,7 @@
     <Grid>
 
       <!-- ============ main content ============ -->
-      <Grid RowDefinitions="Auto,*,Auto" Margin="8,6,8,6">
+      <Grid x:Name="MainGrid" RowDefinitions="Auto,*,Auto" Margin="8,6,8,6">
 
         <!-- Row 0 — request-type icon row (§5.1/§5.6). Icons are DATA-DRIVEN from
              GET /api/requests/counts — the backend unions the code-registered types
@@ -57,7 +58,7 @@
              number — §5.6). Click → the maximized Requests tab filtered to that type.
              24×24 (not 28): the full 11-icon set + window controls must fit one row
              at the 380 minimum width (11×24 + 10×1 spacing = 274 ≤ 280 available). -->
-        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="6"
+        <Grid Grid.Row="0" x:Name="IconRowGrid" ColumnDefinitions="*,Auto" ColumnSpacing="6"
               VerticalAlignment="Center">
           <ItemsControl ItemsSource="{Binding RequestIcons}" VerticalAlignment="Center">
             <ItemsControl.ItemsPanel>
@@ -94,19 +95,64 @@
                          IsVisible="{Binding BullseyeActive}"/>
               </Grid>
             </Button>
-            <!-- ✕ hide-to-tray (NOT close/exit) · □ maximized view (browser). -->
-            <Button Classes="window-btn window-btn-close" Command="{Binding HideToTrayCommand}"
-                    ToolTip.Tip="{Binding TooltipHide}" Content="✕"/>
+            <!-- ✥ move widget (Wave 13, user request 2027-01-02): press-and-drag handle —
+                 the code-behind starts the OS move drag on pointer-down (same pattern as
+                 the resize grip), so the window can be relocated from one dedicated spot. -->
+            <Button x:Name="MoveButton" Classes="window-btn"
+                    ToolTip.Tip="{Binding TooltipMove}" Content="✥"/>
+            <!-- 🗕/🗗 compact toggle (Wave 13): shrink to the icon row + park bottom-right;
+                 🗗 restores the full widget (window plumbing in the code-behind).
+                 Wave-13 ui-review SHOULD-FIX: the 🗕/ codepoints rendered as font
+                 fallbacks (≈5 DIP below the optical centreline at 175 %, ClearType
+                 fringes on the dark ground) — the SAME pictograms are now drawn as
+                 vector Paths: 🗕 = one dash (minimize), 🗗 = two overlapping squares
+                 (restore; the front square is filled with the panel background so the
+                 overlap reads correctly). Geometry-invariant: the 14×14 grid and the
+                 cell positions/sizes are untouched and the IsCompact flip stays in the
+                 same cell; the Paths' Width/Height + Stretch=None keep them inside the
+                 24×20 cell, so the compact row height (measured from IconRowGrid) does
+                 not grow. Margin 0,2,0,0 on the centred grid = the +1 DIP optical nudge
+                 onto the ◎ ✥ ✕ ink line (measured 2027-01-02). -->
+            <Button Classes="window-btn" Command="{Binding ToggleCompactCommand}"
+                    ToolTip.Tip="{Binding CompactTooltip}">
+              <Grid Width="14" Height="14" Margin="0,2,0,0">
+                <!-- 🗕 minimize: ONE horizontal dash, centred (ink 7.5×1.5 DIP). -->
+                <Path Classes="glyph" Data="M0.75,0.75 H6.75" Width="7.5" Height="1.5" Stretch="None"
+                      HorizontalAlignment="Center" VerticalAlignment="Center"
+                      IsVisible="{Binding !IsCompact}"/>
+                <!-- 🗗 restore: TWO overlapping squares — back upper-right, front
+                     lower-left filled with the panel background (hover: hover bg). -->
+                <Grid Width="8.5" Height="8.5" HorizontalAlignment="Center" VerticalAlignment="Center"
+                      IsVisible="{Binding IsCompact}">
+                  <Path Classes="glyph" Data="M3.25,0.75 H7.75 V5.25 H3.25 Z"
+                        Width="8.5" Height="8.5" Stretch="None"/>
+                  <Path Classes="glyph glyph-front" Data="M0.75,3.25 H5.25 V7.75 H0.75 Z"
+                        Width="8.5" Height="8.5" Stretch="None"/>
+                </Grid>
+              </Grid>
+            </Button>
+            <!-- 🗖 maximized Blazor view (same-tab app window when the browser allows)
+                 — square outline, drawn as a Path for the same reason as 🗕/🗗 above
+                 (ink 8×8 DIP, same +1 DIP optical nudge). -->
             <Button Classes="window-btn" Command="{Binding OpenMaximizedCommand}"
-                    ToolTip.Tip="{Binding TooltipMaximize}" Content="□"/>
+                    ToolTip.Tip="{Binding TooltipMaximize}">
+              <Path Classes="glyph" Data="M0.75,0.75 H7.25 V7.25 H0.75 Z"
+                    Width="8" Height="8" Stretch="None"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,2,0,0"/>
+            </Button>
+            <!-- ✕ minimize to taskbar (Teams-style; Wave 13 — NOT hide/close, and no red
+                 hover wash: it shares the standard window-btn hover with its neighbours). -->
+            <Button Classes="window-btn" Command="{Binding MinimizeWidgetCommand}"
+                    ToolTip.Tip="{Binding TooltipMinimize}" Content="✕"/>
           </StackPanel>
         </Grid>
 
         <!-- Row 1 — capture column (2×2) + multi-line prompt + right controls (2×2).
              Both grids follow the binding §5.1 sketch (Wave 9: the Wave-4 1×4/1×3
              vertical stacks were a deviation from it). -->
-        <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6"
-              Margin="0,6,0,0" VerticalAlignment="Stretch">
+        <Grid Grid.Row="1" x:Name="Row1Grid" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6"
+              Margin="0,6,0,0" VerticalAlignment="Stretch"
+              IsVisible="{Binding !IsCompact}">
 
           <!-- Capture column (§5.1/§5.2) — 2×2: ● 📷 / 📎 +. ● record flips to the
                red live state with the backend-reported elapsed; 📎 carries the count
@@ -215,7 +261,7 @@
         <!-- Row 2 — reserved hint strip (fixed height = no-jump property, carried over
              from the Phase-3 polish; Wave 9 compact: 14 px) + resize grip (§5.1
              resizable). -->
-        <StackPanel Grid.Row="2" Spacing="1">
+        <StackPanel Grid.Row="2" Spacing="1" IsVisible="{Binding !IsCompact}">
           <Separator Classes="hsep"/>
           <Grid Height="14">
             <TextBlock x:Name="HintBlock" Text="{Binding HintText}"
@@ -257,7 +303,7 @@
            pointer release of a click (verified with per-event logging), so menu
            clicks silently died. The controller positions the window right-aligned
            below the ▾ button (flipped above near the screen edge, clamped), closes
-           it on toggle / action click / Escape / hide-to-tray / outside-click
+           it on toggle / action click / Escape / ✕ minimize / outside-click
            (Deactivated), and keeps it OUT of IsAnyPopupOpen so no dim veil shows. -->
 
       <!-- ============ popup overlay layer (§5.2 popups) ============
@@ -336,6 +382,14 @@
         </Border>
 
       </Grid>
+
+      <!-- Top-left resize corner (Wave 13, user request): a TRANSPARENT hit target —
+           no icon, the SizeAll cursor is the only affordance — mirroring the bottom-right
+           grip; the code-behind starts the NorthWest resize drag on pointer-down. 8×8
+           stays inside the root margins (8,6) so no control is covered. -->
+      <Border x:Name="TopLeftGrip" Classes="resize-grip"
+              HorizontalAlignment="Left" VerticalAlignment="Top"
+              Width="8" Height="8"/>
     </Grid>
   </Border>
 
@@ -367,13 +421,39 @@
       <Setter Property="Padding" Value="0"/>
       <Setter Property="FontSize" Value="10"/>
       <Setter Property="Cursor" Value="Hand"/>
+      <!-- Wave 13 (user report: the ✕ glyph sat left-of-centre on hover): centre the
+           content explicitly — the Fluent ContentPresenter follows these. -->
+      <Setter Property="HorizontalContentAlignment" Value="Center"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
     </Style>
     <Style Selector="Button.window-btn:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#2E3347"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
-    <Style Selector="Button.window-btn-close:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#B3454E"/>
+    <!-- Wave 13: the old window-btn-close red hover wash was removed at the user's
+         request — ✕ now shares the standard window-btn:pointerover background above. -->
+
+    <!-- Wave-13 ui-review SHOULD-FIX (vector window-control glyphs): the 🗕/🗖/🗗
+         pictograms are Paths (see the row-0 comment) — their stroke follows the
+         button's rendered foreground (#9AA0B4 base, white on hover) via a descendant
+         selector; round caps/joins match the resize-grip dots. The restore front
+         square is filled with the panel background so the two squares overlap
+         correctly; on hover the fill matches the hover background. All glyph Paths
+         carry explicit Width/Height + Stretch=None → the compact row cannot grow. -->
+    <Style Selector="Button.window-btn Path.glyph">
+      <Setter Property="Stroke" Value="#9AA0B4"/>
+      <Setter Property="StrokeThickness" Value="1.2"/>
+      <Setter Property="StrokeLineCap" Value="Round"/>
+      <Setter Property="StrokeJoin" Value="Round"/>
+    </Style>
+    <Style Selector="Button.window-btn:pointerover Path.glyph">
+      <Setter Property="Stroke" Value="#FFFFFF"/>
+    </Style>
+    <Style Selector="Path.glyph-front">
+      <Setter Property="Fill" Value="#1E2029"/>
+    </Style>
+    <Style Selector="Button.window-btn:pointerover Path.glyph-front">
+      <Setter Property="Fill" Value="#2E3347"/>
     </Style>
 
     <!-- Capture column + right controls: square 28 px icon buttons (§5.1 Wave 9

@@ -28,6 +28,6 @@ public interface IChatFlyout
     /// <summary>Turn failed or was stopped — show the diagnostic.</summary>
     void Fail(string message);
 
-    /// <summary>Hide the flyout (✕, hide-to-tray).</summary>
+    /// <summary>Hide the flyout (✕ minimize, popup close).</summary>
     void Hide();
 }

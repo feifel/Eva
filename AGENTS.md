@@ -853,6 +853,72 @@ yourself.
   zero growth over the next 6 s; pre-fix signature delta ≈4–5 + growth ≥3); code review
   SHIP. Queued: the collector due-gate flaw (an unavailable scan consumes the full poll
   slot — a token pasted 1 s after a scan waits 60 min).
+- **Wave 13 done (2027-01-02): widget window controls + placement fix (user
+  requests, Windows work machine).** Six changes: (1) **startup placement** —
+  `WidgetPlacement` converts DIP→physical via `screen.Scaling` before the
+  bottom-right/work-area math (the DIP/px mix parked the 400×156-DIP window at
+  R=4124 on a 3840-px work area at 175 %; after: R=3812, fully inside). (2) **✕**
+  — rightmost, glyph centered, red hover wash removed; ✕ now MINIMIZES to the
+  taskbar (Teams-style); the old hide-to-tray ✕ — and with it
+  `IWindowActions.HideToTray` + `TrayController.HideToTray` — removed as dead code
+  (tray menu is Show/Open Maximized/Quit; only Quit ends the process). (3) **🗖
+  maximized view, sticky** — Chromium app-mode launch (Edge via App Paths, then
+  Chrome) PLUS launcher-side window tracking: the window it opened (hwnd + owning
+  pid, HWND-recycling guard) is remembered and re-activated on later clicks
+  instead of spawning duplicates (Chromium's own reuse proved unreliable on this
+  Edge — measured 5→6→7 windows per click). The tracking pass POLLS (500 ms
+  cadence, 10 s bound, cancelled by a newer launch) because measured app-mode
+  handoff latencies are 1.0–2.1 s — a fixed-delay diff would sit inside the band.
+  ▾ "new chat" keeps plain `Open` deliberately (re-activation cannot navigate to
+  the just-started conversation). (4) **🗕/🗗 compact mode** — icon-row-only
+  strip (AUTO row height + 14; NOT `MainGrid`'s — row 1 is a STAR row that keeps
+  the remainder with its child hidden, measured 142.28 DIP), parked bottom-right,
+  still draggable, resize gated; 🗗 restores the pre-compact size clamped fully
+  into the work area; layout applies via `Dispatcher.UIThread.Post` with a
+  stale-state guard (`_compactApplied`, review N2) + bounded retry (the rows'
+  visibility bindings activate only at Show). (5) **✥ move handle**
+  (press-and-drag, `BeginMoveDrag`). (6) **Top-left resize corner without an
+  icon** (transparent 8×8 grip) — `BeginResizeDrag(NorthWest)` is a NO-OP on this
+  frameless Windows window, so the corner runs an explicit capture-based loop
+  (screen-space delta reconstruction — window-relative deltas feed back, measured
+  +208 DIP on a 45 DIP drag; scale captured at press; min-size clamp; SE corner
+  pinned; `PointerCaptureLost` ends the drag). i18n: `tooltip.minimize/move/
+  compact/expand` EN+DE, `tooltip.hide` retired, the Wave-4 retired-key assertion
+  for `tooltip.minimize` lifted. **Review:** three rounds — code-review
+  FIX-THEN-SHIP (1 MAJOR: compact's `CanResize=false` was never restored → resize
+  permanently dead after the first compact cycle; 7 MINOR) → verification
+  SHIP-WITH-POLISH (N1/N3 comment sweep, N2 `_compactApplied`, N5 newlines, m6
+  glyph) → measurement-driven tracker hardening (single 1.5 s diff → 500 ms
+  polling pass, re-review SHIP). **Live-verified on the work machine:** placement
+  fully inside; compact 34 DIP; NW resize exact 1:1; ✕ minimize iconic + restore;
+  🗖 sticky end-to-end (window t+0.9 s; second click re-activated the SAME window,
+  foreground match, zero duplicates). Environment finding: the launched msedge
+  bootstrap inherits the shell's kill-on-close job object — killing the widget
+  within ~1–2 s of a 🗖 click aborts the handoff (Edge's late recovery may surface
+  the window minutes later; the probes' "45–120 s handoffs" were this artifact,
+  not the product). **QA rounds:** round 1 product PASS but harness 112/4/7 — ALL
+  four failures driver-side in the rewritten `widget_windows.py` (D1 ctypes ≥3.13
+  union rejection + posted clicks cannot drive the modal move loop; D2 a stray
+  hover tooltip matched the old size-only popup filter; D3 flaky posted ✕ click)
+  — all fixed in the driver (explicit `INPUT._Union`, owner-anchored +
+  non-toolwindow popup filter, `minimize_via_close` posted-first/real-click
+  fallback). Round 2 (`wave13b`) product PASS **115/1/7**: D2/D3 verified green
+  end-to-end; the one residual (`widget-move-handle`) root-caused by an
+  independent repro to a SINGLE absolute SendInput jump not driving the
+  `BeginMoveDrag` modal loop (V1 delta=0 vs stepped V2 delta=180) → the drag now
+  emits 6 discrete cursor steps. **Glyph polish (ui-review SHOULD-FIX, applied):**
+  🗕/🗖/🗗 are now vector `Path` pictograms (dash / square outline / two
+  overlapping squares — the user's chosen semantics) in `WidgetView.axaml`,
+  optically centered on the ◎ ✥ ✕ ink line (row spread 9→1.5 px), fringe-free,
+  cell geometry + compact-row math invariant, same-cell flip preserved, build
+  0/0; targeted widget-driver gate **PASS** (all widget checks green incl. the
+  stepped move-handle fix, delta=150 size kept; glyphs "meets the bar").
+  Deferred: D5 tokenmode-popup black body (pre-existing NIT, test-only surface),
+  D7 four owner-child popup checks remain X11-only on the Windows driver (known
+  coverage gap; the + menu path is covered by widget-partial-overlay). **Tests:**
+  xUnit **2172/0/26**; full harness wave13b 115/1/7 (the one FAIL = driver defect,
+  fixed right after) + targeted widget gate PASS. SPECS §5.1 + §16 row updated.
+  Next: —
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

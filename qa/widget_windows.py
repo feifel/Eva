@@ -7,23 +7,35 @@ focus and clipboard stay untouched). One JSON line per check is appended to <che
 
 Usage: widget_windows.py <shell-windows-pid> <out-dir> <base-url> <checks.ndjson>
 
-EVA_QA_OPEN_BROWSER=1 also clicks "Maximized", which opens a tab in the default
-browser — opt-in because the harness cannot close that tab again.
+EVA_QA_OPEN_BROWSER=1 also clicks 🗖 (maximized view), which opens the default
+browser in app mode — opt-in because the harness cannot close that window again.
 
-WAVE-10 GEOMETRY (2027-01-01 rewrite, derived from WidgetView.axaml and
-cross-checked against the PrintWindow render at 150 %): default 400×156
-(content-hugging, SPECS §16 line 1158), min 380×156:
+WAVE-13 GEOMETRY (2027-01-02 rewrite; derived from WidgetView.axaml, live-measured
+at 175 %): default 400×156 (content-hugging), min 380×156:
   ● (22,50) · 📷 (54,50) · 📎 (22,82) · + (54,82)   [capture 2×2]
   ▷ (346,50) · ▾ (378,50) · 🎤 (346,82) · ⚙ (378,82) [right controls 2×2]
-  prompt centre (200,80) · window buttons row 0: ◎ (328,18) ✕ (354,18) □ (380,18)
-  (no minimize button — ✕ hides to tray; □ opens the maximized view)
+  prompt centre (200,80) · window buttons row 0 (24×20 DIP buttons, 2 DIP
+  spacing, right margin 8 → pitch 26 DIP), left→right:
+  ◎ (276,18) · ✥ (302,18) · 🗕 (328,18) · 🗖 (354,18) · ✕ (380,18).
+  ✕ = minimize to taskbar (Wave 13); 🗕/🗗 (same cell) = compact mode; 🗖 =
+  sticky maximized view. Compact window = icon row only (~34 DIP tall) parked
+  bottom-right; the cluster keeps the SAME x centres and y 18 DIP inside it.
 RETIRED SURFACES (CR 2026-12-25, SPECS §5.2 line 210 / §16 line 1139): the old
 ⏺ Rec 60s and 🎙 Audio→TODO chips and their toggle endpoints are GONE — ● records
 an audio-only clip into the RAM attachment list (widget-rec-toggle arms via
-/api/recordings/state and cleans the clip up via the API); widget-audio-toggle and
-widget-minimize are kept as explicit retirement SKIPs. The + menu is an owner-child
-WidgetPopupView window (Wave 11b): its "✂ Partial screenshot" item is the 2nd row →
-centre (popupW/2, 63) DIP (ring padding 10 + title ~17 + spacing 1 + item 23).
+/api/recordings/state and cleans the clip up via the API); widget-audio-toggle is
+kept as an explicit retirement SKIP. Hide-to-tray died with Wave 13 (✕ minimizes
+now) — widget-close-to-tray was REPLACED by widget-compact. The + menu is an
+owner-child WidgetPopupView window (Wave 11b): its "✂ Partial screenshot" item is
+the 2nd row → centre (popupW/2, 63) DIP (ring padding 10 + title ~17 + spacing 1
++ item 23).
+NOTE: every check posts input to the window (the user's mouse stays untouched)
+EXCEPT two Wave-13 probes that NEED real input: widget-move-handle (✥ starts
+Win32's modal move loop, which tracks the REAL cursor — full SendInput drag, QA D1)
+and the ✕ minimize fallback (posted clicks are unreliable under dangling session
+pointer state — QA D3: two posted attempts, then a real SendInput click; the real
+cursor is touched only when posted input fails). Both need an unlocked session;
+the move probe skips honestly, the ✕ fallback degrades to an honest fail.
 """
 import ctypes
 import json
@@ -53,6 +65,13 @@ for fn, res, args in (
     ("GetWindowLongW", W.LONG, [W.HWND, ctypes.c_int]),
     ("GetWindowDpiAwarenessContext", ctypes.c_void_p, [W.HWND]),
     ("GetAwarenessFromDpiAwarenessContext", ctypes.c_int, [ctypes.c_void_p]),
+    # Wave 13 window-control probes:
+    ("IsIconic", W.BOOL, [W.HWND]),
+    ("ShowWindow", W.BOOL, [W.HWND, ctypes.c_int]),
+    ("GetSystemMetrics", ctypes.c_int, [ctypes.c_int]),
+    ("SetCursorPos", W.BOOL, [ctypes.c_int, ctypes.c_int]),
+    ("GetCursorPos", W.BOOL, [ctypes.POINTER(W.POINT)]),
+    ("GetWindow", W.HWND, [W.HWND, ctypes.c_uint]),  # GW_OWNER=4: the + menu's owner (D2)
 ):
     getattr(user32, fn).restype = res
     getattr(user32, fn).argtypes = args
@@ -68,7 +87,8 @@ gdi32.GetDIBits.argtypes = [W.HDC, W.HBITMAP, W.UINT, W.UINT, ctypes.c_void_p, c
 
 WM_KEYDOWN, WM_CHAR, WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP = 0x100, 0x102, 0x200, 0x201, 0x202, 0x205
 WM_TRAYMOUSE = 0x400 + 1024  # Avalonia 11 TrayIconImpl callback message
-WS_CAPTION, WS_EX_TOPMOST = 0x00C00000, 0x00000008
+WS_CAPTION, WS_EX_TOPMOST, WS_EX_TOOLWINDOW = 0x00C00000, 0x00000008, 0x00000080
+GW_OWNER = 4  # GetWindow flag: the window's owner handle
 
 
 def record(name, ok, detail, skip=False):
@@ -322,11 +342,31 @@ def post(window, msg, wp, px=0, py=0):
     time.sleep(0.1)
 
 
+def menu_candidates():
+    """Popup candidates, best first. The + menu is an owner-child WidgetPopupView
+    window (Wave 11b — WidgetPopupController shows it via Window.Show(owner), so its
+    Win32 owner IS the widget): owner-anchored windows lead the list. Tooltips are
+    NEVER candidates (QA D2: a stray hover tooltip — ~118×53 px, no title,
+    WS_EX_TOOLWINDOW — matched the old size-only filter, so the ✂ click landed on
+    the tooltip and the overlay never opened)."""
+    out = []
+    for p in windows():
+        if p == hwnd or title(p) == "Eva region select":
+            continue
+        _, _, pw, ph = rect(p)
+        if pw < 50 or ph < 50:
+            continue
+        if user32.GetWindowLongW(W.HWND(p), -20) & WS_EX_TOOLWINDOW:
+            continue  # tooltips / hint pills are tool windows — never menus
+        out.append(p)
+    owned = [p for p in out if user32.GetWindow(W.HWND(p), GW_OWNER) == hwnd]
+    return owned + [p for p in out if p not in owned]
+
+
 def popup_window():
-    """The + menu is an owner-child WidgetPopupView window (Wave 11b) — the newest
-    visible shell window that is not the widget, an overlay or the closed flyout."""
-    return next((p for p in windows() if p != hwnd and rect(p)[2] >= 50 and rect(p)[3] >= 50
-                 and title(p) != "Eva region select"), None)
+    """The + menu — the best menu candidate (owner-anchored first), never a tooltip."""
+    cands = menu_candidates()
+    return cands[0] if cands else None
 
 
 def dump_windows():
@@ -357,9 +397,9 @@ def open_overlay():
             popup = wait(popup_window, 5)
         if popup:
             time.sleep(0.3)  # let a re-shown popup lay out before measuring
-            popup = next((p for p in windows()
-                          if p != hwnd and rect(p)[2] >= 50 and rect(p)[3] >= 50
-                          and title(p) != "Eva region select"), popup)
+            fresh = popup_window()  # same owner-anchored filter — never a tooltip (D2)
+            if fresh is not None:
+                popup = fresh
             click(popup, rect(popup)[2] / scale(popup) / 2, 63)  # 2nd row: ✂ Partial screenshot
         if wait(lambda: len(overlays()) >= 1, 6):
             time.sleep(0.8)
@@ -526,7 +566,7 @@ record("widget-audio-toggle", True,
        "the 🎙 Audio→TODO chip was REMOVED by the 2026-12-25 CR (SPECS §5.2 line 210 / §16 "
        "line 1139); AudioTodoService is dormant with E2E-only arming (xUnit coverage) — no "
        "widget or menu surface remains; explicit retirement record", skip=True)
-# -- Maximized → default browser (§5.1) ----------------------------------------------
+# -- 🗖 maximized view (§5.1 Wave 13: sticky app window) -------------------------------
 if os.environ.get("EVA_QA_OPEN_BROWSER") == "1":
     port = BASE.rsplit(":", 1)[1]
     query = (f"Get-NetTCPConnection -RemotePort {port} -State Established -ErrorAction SilentlyContinue | "
@@ -539,14 +579,15 @@ if os.environ.get("EVA_QA_OPEN_BROWSER") == "1":
         return {c for c in out.stdout.split() if c.split(":")[0] not in own}
 
     before = clients()
-    click(hwnd, 380, 18)  # □ maximized view (window buttons row 0, third cell)
+    click(hwnd, 354, 18)  # 🗖 maximized view (window buttons row 0, fourth cell)
     after = wait(lambda: clients() - before, 15)
     record("widget-maximized-browser", after,
-           f"Maximized click → {sorted(after)} connected to the maximized view" if after
+           f"🗖 click → {sorted(after)} connected to the maximized view (sticky app window — "
+           f"repeated clicks re-activate it instead of spawning more)" if after
            else "no browser process connected to the backend within 15 s")
 else:
     record("widget-maximized-browser", True,
-           "opens a tab in the real default browser; set EVA_QA_OPEN_BROWSER=1", skip=True)
+           "opens the maximized view in the real default browser (app mode); set EVA_QA_OPEN_BROWSER=1", skip=True)
 
 
 # -- window controls + tray (§5.1) ---------------------------------------------------
@@ -563,29 +604,155 @@ def tray_icon():
     return None
 
 
-# No minimize affordance BY DESIGN (§5.1 frameless window: ◎ bullseye · ✕ hide-to-
-# tray · □ maximized; the Wave-9 driver kept a failing placeholder until now). The
-# hide→tray→restore round trip is covered by widget-close-to-tray + tray-click-
-# restores. Kept as an explicit retirement record.
-record("widget-minimize", True,
-       "no minimize button exists by design (§5.1: ✕ hides to tray, □ maximizes, ◎ "
-       "bullseye); the hide→tray→restore round trip is covered by widget-close-to-tray "
-       "+ tray-click-restores", skip=True)
+# -- Wave 13 window controls (§5.1: ◎ ✥ 🗕/🗗 🗖 ✕) --------------------------------------
+# Real-cursor input plumbing (only the ✥ probe needs it — Win32's modal move loop
+# tracks the REAL cursor, posted messages cannot drive it):
+user32.SendInput.restype = ctypes.c_uint
+user32.SendInput.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", W.LONG), ("dy", W.LONG), ("mouseData", W.DWORD),
+                ("dwFlags", W.DWORD), ("time", W.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
+
+
+class INPUT(ctypes.Structure):
+    class _Union(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT)]
+
+    _fields_ = [("type", W.DWORD), ("union", _Union)]
+
+
+MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP = 0x0002, 0x0004
+
+
+def send_mouse_button(flags):
+    """Real button press/release via SendInput. The explicit INPUT._Union(...)
+    construction is load-bearing: ctypes >=3.13 rejects dict-initialized union
+    fields (QA wave13 D1: "expected _Union instance, got dict")."""
+    inp = INPUT(type=0, union=INPUT._Union(mi=MOUSEINPUT(
+        dx=0, dy=0, mouseData=0, dwFlags=flags, time=0, dwExtraInfo=None)))
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+
+def cursor_reachable():
+    """True when the session lets us move the real cursor (locked session: no)."""
+    saved = W.POINT()
+    user32.GetCursorPos(ctypes.byref(saved))
+    ok = bool(user32.SetCursorPos(saved.x + 40, saved.y + 40))
+    now = W.POINT()
+    user32.GetCursorPos(ctypes.byref(now))
+    user32.SetCursorPos(saved.x, saved.y)  # the user's cursor goes back either way
+    return ok and now.x == saved.x + 40 and now.y == saved.y + 40
+
+
+def minimize_via_close():
+    """✕ → minimize to taskbar (Wave 13). Posted click first — two attempts, the
+    user's cursor stays untouched — then a REAL SendInput click as fallback: posted
+    mouse messages are unreliable under dangling session pointer state (QA D3/F8:
+    "posted ✕ fails after dangling pointer state; real click always works").
+    Returns True when the window went iconic."""
+    for _ in range(2):
+        click(hwnd, 380, 18)  # ✕ minimize (row 0, rightmost cell)
+        if wait(lambda: user32.IsIconic(W.HWND(hwnd)), 4):
+            return True
+    if not cursor_reachable():
+        return False  # locked session: no real-input fallback available — honest fail
+    mx, my, _, _ = rect(hwnd)
+    ms = scale(hwnd)
+    user32.SetCursorPos(mx + int(380 * ms), my + int(18 * ms))
+    time.sleep(0.15)
+    send_mouse_button(MOUSEEVENTF_LEFTDOWN)
+    time.sleep(0.06)
+    send_mouse_button(MOUSEEVENTF_LEFTUP)
+    return bool(wait(lambda: user32.IsIconic(W.HWND(hwnd)), 4))
+
+
+# 🗕/🗗 compact mode (same cell — the glyph flips): icon row only, then back to full.
+try:
+    s0 = scale(hwnd)
+    _, _, _, h0 = rect(hwnd)
+    click(hwnd, 328, 18)  # 🗕 compact (row 0, third cell)
+    got_compact = wait(lambda: rect(hwnd)[3] / s0 < 60, 5)  # icon row ~34 DIP
+    h_compact = rect(hwnd)[3]
+    compact_visible = bool(user32.IsWindowVisible(W.HWND(hwnd)))
+    click(hwnd, 328, 18)  # 🗗 restore (same cell)
+    got_full = wait(lambda: rect(hwnd)[3] / s0 >= h0 / s0 - 1, 5)
+    h_restored = rect(hwnd)[3]
+    record("widget-compact", got_compact and compact_visible and got_full,
+           f"🗕 → height {h0}px → {h_compact}px ({h_compact / s0:.0f} DIP, visible={compact_visible}); "
+           f"🗗 → restored {h_restored}px vs {h0}px baseline (clamped into the work area)")
+except Exception as ex:
+    record("widget-compact", False, f"probe error: {ex}")
+
+# ✥ move handle: press-and-drag relocates the whole window (BeginMoveDrag → Win32
+# modal move loop → REAL cursor; needs an unlocked session).
+try:
+    if not cursor_reachable():
+        record("widget-move-handle", True,
+               "session locked — ✥ starts the real-cursor modal move loop; needs an "
+               "unlocked session (manual verification covers it)", skip=True)
+    else:
+        x1, y1, w1, h1 = rect(hwnd)
+        s = scale(hwnd)
+        cx, cy = x1 + int(302 * s), y1 + int(18 * s)  # ✥ centre, physical px
+        # FULL real-input drag (QA D1): posted WM_LBUTTONDOWN cannot drive Avalonia
+        # BeginMoveDrag at all (probe E4: delta=0 — the Win32 modal move loop tracks
+        # the REAL button/cursor state, not posted messages). SendInput LEFTDOWN on
+        # the ✥ centre enters the move loop; the absolute move tracks the real cursor
+        # 1:1; SendInput LEFTUP releases (QA probe F6 pattern: delta=180, size kept).
+        user32.SetCursorPos(cx, cy)
+        time.sleep(0.2)
+        send_mouse_button(MOUSEEVENTF_LEFTDOWN)
+        time.sleep(0.3)
+        # STEPPED real-cursor drag (QA wave13b V1/V2): ONE absolute SendInput jump
+        # does NOT drive the Win32 modal move loop that BeginMoveDrag enters (V1:
+        # cursor landed on target, window moved 0 px); discrete cursor positions DO
+        # (V2: delta=180, 1:1, size kept). 6 steps of (+20,+10) ≈ 0.9 s.
+        for step in range(1, 7):
+            user32.SetCursorPos(cx + 20 * step, cy + 10 * step)
+            time.sleep(0.15)
+        time.sleep(0.2)
+        send_mouse_button(MOUSEEVENTF_LEFTUP)
+        time.sleep(0.3)
+        x2, y2, w2, h2 = rect(hwnd)
+        delta = abs(x2 - x1) + abs(y2 - y1)
+        record("widget-move-handle", delta > 20 and w2 == w1 and h2 == h1,
+               f"✥ drag (+120,+60 px real cursor) → window moved {delta}px "
+               f"({x1},{y1})→({x2},{y2}), size unchanged={w2 == w1 and h2 == h1}")
+except Exception as ex:
+    record("widget-move-handle", False, f"probe error: {ex}")
+
+# ✕ = minimize to taskbar (Wave 13, Teams-style): iconic, process alive, restore works.
+try:
+    minimized = minimize_via_close()  # posted first, real-click fallback (QA D3)
+    alive = bool(windows(False))
+    user32.ShowWindow(W.HWND(hwnd), 9)  # SW_RESTORE
+    restored = wait(lambda: user32.IsWindowVisible(W.HWND(hwnd)) and not user32.IsIconic(W.HWND(hwnd)), 4)
+    record("widget-minimize-taskbar", minimized and alive and restored,
+           f"✕ → iconic={bool(minimized)}, process alive={alive}; SW_RESTORE → visible={bool(restored)}")
+except Exception as ex:
+    record("widget-minimize-taskbar", False, f"probe error: {ex}")
+    try:
+        user32.ShowWindow(W.HWND(hwnd), 9)
+    except Exception:
+        pass
 time.sleep(1)
 
 icon = tray_icon()
 record("tray-icon-registered", icon, "notification-area icon registered by the shell" if icon
        else "Shell_NotifyIconGetRect found no icon owned by the shell")
 
-click(hwnd, 354, 18)  # ✕ hide-to-tray (window buttons row 0, middle cell)
-hidden = wait(lambda: not user32.IsWindowVisible(W.HWND(hwnd)), 4)
-record("widget-close-to-tray", hidden, f"close button → window hidden={bool(hidden)}, process alive={bool(windows(False))}")
+# ✕ minimize → tray left-click → ShowFromTray (Show + Normal + Activate) restores.
+# (Hide-to-tray died with Wave 13; the tray click now restores a MINIMIZED widget.)
+minimized = minimize_via_close()  # ✕ minimize (posted first, real-click fallback — D3)
 
 if icon:
     owner, uid = icon
     user32.PostMessageW(owner, WM_TRAYMOUSE, uid, WM_LBUTTONUP)
-    shown = wait(lambda: user32.IsWindowVisible(W.HWND(hwnd)), 5)
-    record("tray-click-restores", shown, f"tray icon click → widget visible={bool(shown)}")
+    shown = wait(lambda: user32.IsWindowVisible(W.HWND(hwnd)) and not user32.IsIconic(W.HWND(hwnd)), 5)
+    record("tray-click-restores", minimized and shown,
+           f"✕ → iconic={bool(minimized)}; tray left-click → visible={bool(shown)}")
 
     before = set(windows())
     user32.PostMessageW(owner, WM_TRAYMOUSE, uid, WM_RBUTTONUP)

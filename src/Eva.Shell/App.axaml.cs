@@ -31,8 +31,10 @@ public partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            // Close (✕) hides the window into the tray — only the tray's Quit ends
-            // the process (ShutdownMode.OnExplicitShutdown).
+            // ✕ minimizes the widget to the taskbar (Wave 13, Teams-style — the user's
+            // 2027-01-02 request). Hide-to-tray is gone with the old ✕ (review m5:
+            // removed as dead code); the tray menu is Show / Open Maximized / Quit,
+            // and only Quit ends the process (ShutdownMode.OnExplicitShutdown).
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
             var config = _services.GetRequiredService<ShellConfig>();
@@ -98,7 +100,7 @@ public partial class App : Application
             // -- ▾ actions menu (Wave 11 Path B): a dedicated borderless Topmost window
             // that can grow LARGER than the widget; shown/hidden from IsActionsOpen,
             // positioned from the ▾ button, closed on toggle / action click / Escape /
-            // hide-to-tray / outside-click. Created lazily on first open.
+            // ✕ minimize / outside-click. Created lazily on first open.
             _ = new ActionsMenuController(viewModel, window, window.ActionsButton);
 
             // -- 📎 / + / ⚙ owner-child popups ------------------------------------------

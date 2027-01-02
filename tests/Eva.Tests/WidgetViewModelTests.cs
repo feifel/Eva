@@ -1037,6 +1037,55 @@ public sealed class WidgetViewModelTests
 
     // -- fixtures ---------------------------------------------------------------------------------------
 
+    // -- Wave 13 window controls (2027-01-02 user request) ------------------------------------
+
+    [Fact]
+    public void MinimizeWidget_ClosesPopupsHidesFlyoutAndMinimizesTheWindow()
+    {
+        Strings.Load("en");
+        var flyout = new FakeFlyout();
+        var windows = new RecordingWindowActions();
+        var vm = Build(flyout, windows: windows);
+        vm.IsPromptsOpen = true; // an open popup must not survive the minimize
+
+        vm.MinimizeWidgetCommand.Execute(null);
+
+        Assert.Equal(1, windows.MinimizeCount);
+        Assert.Equal(1, flyout.HideCount);
+        Assert.False(vm.IsPromptsOpen);
+    }
+
+    [Fact]
+    public void ToggleCompact_FlipsStateAndTooltip()
+    {
+        Strings.Load("en");
+        var vm = Build(new FakeFlyout());
+
+        vm.ToggleCompactCommand.Execute(null);
+        Assert.True(vm.IsCompact);
+        Assert.Equal(Strings.Get("tooltip.expand"), vm.CompactTooltip);
+
+        vm.ToggleCompactCommand.Execute(null);
+        Assert.False(vm.IsCompact);
+        Assert.Equal(Strings.Get("tooltip.compact"), vm.CompactTooltip);
+    }
+
+    [Fact]
+    public void OpenMaximized_UsesTheStickyBrowserPath()
+    {
+        Strings.Load("en");
+        var browser = new RecordingBrowserLauncher();
+        var vm = Build(new FakeFlyout(), browser: browser);
+
+        vm.OpenMaximizedCommand.Execute(null);
+
+        // the same-window contract lives in OpenSticky — a plain Open would spawn a
+        // fresh browser tab/window per click (the user's original complaint)
+        Assert.Single(browser.StickyUrls);
+        Assert.Empty(browser.Urls);
+        Assert.Contains("127.0.0.1", browser.StickyUrls[0], StringComparison.Ordinal);
+    }
+
     private static WidgetViewModel Build(
         FakeFlyout flyout,
         IChatApiClient? chat = null,
@@ -1044,10 +1093,11 @@ public sealed class WidgetViewModelTests
         FakeActionsApi? actions = null,
         IBrowserLauncher? browser = null,
         IClipboardService? clipboard = null,
-        FakeRegionSelector? regions = null)
+        FakeRegionSelector? regions = null,
+        IWindowActions? windows = null)
     {
         var vm = new WidgetViewModel(
-            new NoopWindowActions(),
+            windows ?? new NoopWindowActions(),
             browser ?? new NoopBrowserLauncher(),
             new ShellConfig { ConfigDir = Path.GetTempPath(), Port = ShellConfig.DefaultPort },
             new UnreachableStateApi(),
@@ -1084,6 +1134,7 @@ public sealed class WidgetViewModelTests
     {
         public List<string> Failures { get; } = [];
         public int CompleteCount { get; private set; }
+        public int HideCount { get; private set; }
 
         public event Action? StopRequested;
 
@@ -1094,7 +1145,17 @@ public sealed class WidgetViewModelTests
         public void AppendToken(string text) { }
         public void Complete() => CompleteCount++;
         public void Fail(string message) => Failures.Add(message);
-        public void Hide() { }
+        public void Hide() => HideCount++;
+    }
+
+    /// <summary>Wave 13: the ✕ minimize contract is observable — the window action
+    /// must receive exactly one Minimize (never a Hide/close).</summary>
+    private sealed class RecordingWindowActions : IWindowActions
+    {
+        public int MinimizeCount { get; private set; }
+
+        public void Minimize() => MinimizeCount++;
+        public void ShowFromTray() { }
     }
 
     private sealed class FakeAttachmentApi : IAttachmentApiClient
@@ -1334,20 +1395,22 @@ public sealed class WidgetViewModelTests
     private sealed class NoopWindowActions : IWindowActions
     {
         public void Minimize() { }
-        public void HideToTray() { }
         public void ShowFromTray() { }
     }
 
     private sealed class NoopBrowserLauncher : IBrowserLauncher
     {
         public void Open(string url) { }
+        public void OpenSticky(string url) { }
     }
 
     private sealed class RecordingBrowserLauncher : IBrowserLauncher
     {
         public List<string> Urls { get; } = [];
+        public List<string> StickyUrls { get; } = [];
 
         public void Open(string url) => Urls.Add(url);
+        public void OpenSticky(string url) => StickyUrls.Add(url);
     }
 
     private sealed class UnreachableStateApi : IStateApiClient

@@ -9,20 +9,19 @@ namespace Eva.Shell.ViewModels;
 /// Tray + window lifecycle controller: owns the widget window reference, implements
 /// IWindowActions for the widget, and exposes the tray-menu commands
 /// (Show Widget / Open Maximized View / Quit). Tray Quit → real shutdown;
-/// window close (✕) → hide to tray, process keeps running (spec §5.1).
+/// window close (✕) → minimize to the taskbar (Wave 13, Teams-style — the user's
+/// 2027-01-02 request; hide-to-tray was REMOVED with the old ✕).
 /// </summary>
 public sealed partial class TrayController : IWindowActions
 {
     private readonly IBrowserLauncher _browser;
     private readonly ShellConfig _config;
-    private readonly IChatFlyout _flyout;
     private Avalonia.Controls.Window? _window;
 
-    public TrayController(IBrowserLauncher browser, ShellConfig config, IChatFlyout flyout)
+    public TrayController(IBrowserLauncher browser, ShellConfig config)
     {
         _browser = browser;
         _config = config;
-        _flyout = flyout;
     }
 
     /// <summary>Wired by App once the main window exists.</summary>
@@ -48,15 +47,6 @@ public sealed partial class TrayController : IWindowActions
             _window.WindowState = Avalonia.Controls.WindowState.Minimized;
     });
 
-    public void HideToTray() => Dispatcher.UIThread.Post(() =>
-    {
-        if (_window is { IsVisible: true })
-            _window.Hide();
-
-        // the response flyout belongs to the widget — hide it together
-        _flyout.Hide();
-    });
-
     public void ShowFromTray() => Dispatcher.UIThread.Post(() =>
     {
         if (_window is null)
@@ -71,8 +61,11 @@ public sealed partial class TrayController : IWindowActions
     [RelayCommand]
     private void ShowWidget() => ShowFromTray();
 
+    /// <summary>Tray "Open Maximized View" — the SAME sticky path as the 🗖 button
+    /// (review m4): re-activate the remembered app window instead of spawning a
+    /// fresh tab/window per click (the user's 2027-01-02 complaint).</summary>
     [RelayCommand]
-    private void OpenMaximizedView() => _browser.Open(_config.MaximizedViewUrl);
+    private void OpenMaximizedView() => _browser.OpenSticky(_config.MaximizedViewUrl);
 
     /// <summary>Tray "Quit" — the only path to a real shutdown (ShutdownMode is
     /// OnExplicitShutdown, so hiding the window never ends the process).</summary>

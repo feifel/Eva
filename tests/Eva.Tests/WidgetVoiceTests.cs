@@ -631,8 +631,10 @@ public sealed class WidgetVoiceTests
             "attach.screen.unavailable", "attach.text", "attach.text.attached", "attach.text.hint",
             "attach.text.attachedTooltip", "attach.text.empty",
             "overlay.region.hint",
-            // window controls renamed in the §5.1 redesign
-            "toggle.maximized", "tooltip.minimize", "tooltip.close", "button.send",
+            // window controls renamed in the §5.1 redesign — Wave 13 (2027-01-02)
+            // REVIVED "tooltip.minimize": the ✕ button minimizes to the taskbar
+            // again (Teams-style), so the key is live once more and leaves this list.
+            "toggle.maximized", "tooltip.close", "button.send",
             // audio error keys (the backend owns capture wording now)
             "audio.error.accessDenied", "audio.error.noDevice", "audio.error.deviceLost",
             "audio.error.failed",
@@ -802,13 +804,13 @@ public sealed class WidgetVoiceTests
     private sealed class NoopWindowActions : IWindowActions
     {
         public void Minimize() { }
-        public void HideToTray() { }
         public void ShowFromTray() { }
     }
 
     private sealed class NoopBrowserLauncher : IBrowserLauncher
     {
         public void Open(string url) { }
+        public void OpenSticky(string url) { }
     }
 
     private sealed class UnreachableStateApi : IStateApiClient

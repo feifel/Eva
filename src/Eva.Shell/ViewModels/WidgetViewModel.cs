@@ -12,7 +12,8 @@ namespace Eva.Shell.ViewModels;
 /// Widget view model (§5.1 Wave-4 redesign, Wave-10 mic/speech round) — THIN CLIENT: every
 /// rendered value arrives via the backend REST/SSE API; no business logic lives here. The
 /// layout is the §5.1 sketch: request-type icon row (green dots = §5.6 backlog), ◎ bullseye
-/// / ✕ hide-to-tray / □ maximized view, the capture column (● record → attachment, 📷
+/// / ✥ move / 🗕 compact / 🗖 maximized view / ✕ minimize (Wave 13 cluster), the capture column
+/// (● record → attachment, 📷
 /// screenshot, 📎 attachment list popup, + add menu with clipboard text / cache picks / the
 /// fixed §5.3 prompt list), the multi-line prompt area, the right controls 2×2 (▷ ▾ / 🎤 ⚙ —
 /// Wave 10 added 🎤), ▾ action dropdown (§5.2 incl. "Speech to text") and ⚙ read-only
@@ -254,7 +255,14 @@ public partial class WidgetViewModel : ObservableObject
 
     public string TooltipMaximize => Strings.Get("tooltip.maximize");
 
-    public string TooltipHide => Strings.Get("tooltip.hide");
+    public string TooltipMinimize => Strings.Get("tooltip.minimize");
+
+    public string TooltipMove => Strings.Get("tooltip.move");
+
+    /// <summary>🗕/🗗 tooltip — flips with the compact state.</summary>
+    public string CompactTooltip => IsCompact
+        ? Strings.Get("tooltip.expand")
+        : Strings.Get("tooltip.compact");
 
     public string TooltipSend => Strings.Get("tooltip.send");
 
@@ -337,6 +345,14 @@ public partial class WidgetViewModel : ObservableObject
     public string IdleHintText => Strings.Get("hint.idle");
 
     public bool ShowIdleHint => IsConnected && !HasHint;
+
+    /// <summary>🗕 compact mode (Wave 13): the widget shrinks to its icon row and parks
+    /// at the bottom-right corner (🗗 restores the full widget). Drives the XAML row
+    /// visibility and the code-behind window plumbing.</summary>
+    [ObservableProperty]
+    private bool _isCompact;
+
+    partial void OnIsCompactChanged(bool value) => OnPropertyChanged(nameof(CompactTooltip));
 
     /// <summary>True while an IN-WINDOW popup card is open (drives the dim layer).
     /// The dedicated owner-child windows (▾, 📎, +, ⚙) are deliberately excluded.</summary>
@@ -428,15 +444,39 @@ public partial class WidgetViewModel : ObservableObject
 
     // -- window controls ------------------------------------------------------------------------
 
+    /// <summary>🗖 — open the maximized Blazor view. OpenSticky prefers a dedicated,
+    /// REUSED browser window for the fixed Eva URL (the user's 2027-01-02 request:
+    /// "try to always open it in the same tab"); ShellExecute is the fallback.</summary>
     [RelayCommand]
-    private void OpenMaximized() => _browser.Open(_config.MaximizedViewUrl);
+    private void OpenMaximized() => _browser.OpenSticky(_config.MaximizedViewUrl);
 
-    /// <summary>✕ — hide to the tray (NOT close/exit; tray Quit is the only shutdown).</summary>
+    /// <summary>✕ — minimize the widget to the taskbar (Teams-style). The user's
+    /// 2027-01-02 request: "minimize the widget instead of closing it". The tray menu
+    /// (Show / Open Maximized / Quit) has no hide item — tray Quit is the only real
+    /// shutdown (HideToTray died with the old ✕; review m5/N1).</summary>
     [RelayCommand]
-    private void HideToTray()
+    private void MinimizeWidget()
     {
         CloseAllPopups();
-        _window.HideToTray();
+        _flyout.Hide();
+        _window.Minimize();
+    }
+
+    /// <summary>🗕/🗗 — compact mode (Wave 13): shrink the widget to its icon row and
+    /// park it at the bottom-right corner; toggling back restores the full widget and
+    /// repositions it so everything stays visible. The window plumbing (height shrink,
+    /// placement, resize gate) lives in the WidgetView code-behind, driven by
+    /// IsCompact — the VM stays Avalonia-free.</summary>
+    [RelayCommand]
+    private void ToggleCompact()
+    {
+        if (!IsCompact)
+        {
+            CloseAllPopups();
+            _flyout.Hide();
+        }
+
+        IsCompact = !IsCompact;
     }
 
     // -- icon row (§5.6) -------------------------------------------------------------------------
@@ -1109,9 +1149,9 @@ public partial class WidgetViewModel : ObservableObject
     };
 
     /// <summary>
-    /// ⬇ popup row → open the backend download URL in the DEFAULT browser (the same
-    /// IBrowserLauncher seam the □ maximized-view button uses — xdg-open/ShellExecute,
-    /// cross-platform). The browser's save dialog is the user's choice of location;
+    /// ⬇ popup row → open the backend download URL in the DEFAULT browser (the
+    /// IBrowserLauncher Open seam — xdg-open/ShellExecute, cross-platform; the 🗖
+    /// maximized-view button's sticky app-mode path is a separate OpenSticky branch). The browser's save dialog is the user's choice of location;
     /// §6.1: an explicit user download of their OWN capture, text-free interaction log
     /// on the backend. No Avalonia file-save dialog — one less platform surface.
     /// </summary>
@@ -1450,6 +1490,10 @@ public partial class WidgetViewModel : ObservableObject
         {
             IsSending = false;
             await RefreshAttachmentsAsync();
+            // DELIBERATE plain Open (review m4 decision): this surface must SHOW the
+            // conversation that was just started — the sticky re-activation path only
+            // focuses the remembered app window and cannot navigate it, so it would
+            // point the user at a stale view. A fresh tab/window is the honest result.
             _browser.Open(_config.MaximizedViewUrl);
         }
     }

@@ -24,7 +24,7 @@ namespace Eva.Shell.ViewModels;
 /// LARGER than the widget (§5.2: the menu may exceed the 400×156 widget).
 ///
 /// Close paths: ▾ toggle, action click (CloseAllPopups), Escape (menu + widget
-/// KeyDown), hide-to-tray, outside-click via the window's Deactivated, and a press
+/// KeyDown), ✕ minimize (CloseAllPopups), outside-click via the window's Deactivated, and a press
 /// on the menu's transparent ring (Wave 5 review N-1 — the ring is no longer a dead
 /// zone; the ring close fires on RELEASE, not press — see ActionsMenuView for the
 /// stale-X-grab rationale).
@@ -172,7 +172,7 @@ public sealed class ActionsMenuController
     /// queue instead of closing immediately. The trigger's PointerPressed handler
     /// cancels it (any ▾ press at ANY hold duration beats the posted close, because
     /// input outranks background work on the dispatcher). Skipped while the menu is
-    /// already closing (action click / hide-to-tray / ring press set IsActionsOpen
+    /// already closing (action click / ✕ minimize / ring press set IsActionsOpen
     /// false before the window hides) so a Deactivated-during-hide never posts a
     /// stray close. ALSO skipped while the ▾ trigger is held: that focus loss is the
     /// press's own doing and the release-Click owns the toggle (Wave 5 race fix —

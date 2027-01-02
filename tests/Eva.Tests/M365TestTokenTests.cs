@@ -299,6 +299,7 @@ public sealed class M365TestTokenTests(EvaApiFactory factory)
     {
         public List<string> Urls { get; } = [];
         public void Open(string url) => Urls.Add(url);
+        public void OpenSticky(string url) => Urls.Add(url);
     }
 
     [Fact]
