@@ -127,6 +127,15 @@ yourself.
    (would have caught D1–D3 in ~5 min) → glyph fix → ONE final full run
    ≈ 18 min of harness time instead of the actual ~40 (2 full runs + the
    targeted gate's attempts).
+8. **Measure the suite on an idle machine — a loaded run is an invalid measurement.**
+   Check for stray `dotnet`/`msbuild`/test-host processes before launching, and never
+   run the suite while the user's session or your own probes are building or launching
+   browsers. Wave 13 quoted **9 m 5 s** for the 2172-test suite — measured at 08:23
+   right after the user's own filtered test run, with their Eva and ~35 browser
+   processes active (the earlier attempt at 07:59 overlapped the Edge-probe chase).
+   Idle re-measure of the same tree: **4 m 45 s** (2172/0/26) — matching the
+   4:35/4:43 post-optimization baseline. The 2× gap was contention, not regression.
+   Any duration quoted in a report must come from an idle-machine run.
 - **Linux dev-box quirks (X11/KDE, NVIDIA)** — learned in Phase 0, see `spike/REPORT.md`:
   - XGetImage/xwd are broken, `xdotool`/`scrot` absent. Window capture = Xlib
     focus + `spectacle -a` (active-window grab); working loop: `spike/tools/capture-all.sh`.

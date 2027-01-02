@@ -18,7 +18,8 @@
 param(
     [string]$ArtifactsPath = "artifacts/run",
     [string]$Filter = "",
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$Trx
 )
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -32,6 +33,12 @@ $proj = Join-Path $repoRoot "tests\Eva.Tests\Eva.Tests.csproj"
 $testArgs = @("test", $proj, "--artifacts-path", $ArtifactsPath, "--nologo")
 if ($Filter) { $testArgs += @("--filter", $Filter) }
 if ($NoBuild) { $testArgs += "--no-build" }
+if ($Trx) {
+    # Per-test timings for profiling: RELATIVE LogFileName -> tests\Eva.Tests\TestResults\
+    # (gitignored). VSTest mangles absolute LogFileName paths (writes "True" instead).
+    $testArgs += @("--logger", "trx;LogFileName=suite-now.trx")
+    Write-Output "trx: tests\Eva.Tests\TestResults\suite-now.trx"
+}
 
 Write-Host "test temp root: $testTemp"
 dotnet @testArgs
