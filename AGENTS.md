@@ -113,6 +113,20 @@ yourself.
    on them — splice via script or read+write); the harness must be invoked via
    the Git Bash absolute path (`system32/bash` WSL shadowing takes run.sh down
    the non-Windows branch).
+7. **Tiered verification — full harness ONCE per wave, at the end.**
+   Full runs (~13 min, 123 checks) are the pre-commit product gate and
+   regression sweep — not a debugging tool. During a wave: (tier 0) verify
+   each feature live as it lands; (tier 1) run any changed harness code in
+   its *targeted section* against a live shell immediately (~5 min, e.g. the
+   widget-only gate) — that is what catches driver bugs early and cheaply.
+   Then freeze the product tree (rule 5) and run the FULL harness exactly
+   once. If it fails: fix → targeted re-run of the affected section → one
+   more full run. Budget: max 2 full runs per wave; a third means the
+   problem is structural — stop and re-frame (rule 2). Wave 13 replayed
+   under this policy: targeted widget gate right after the driver rewrite
+   (would have caught D1–D3 in ~5 min) → glyph fix → ONE final full run
+   ≈ 18 min of harness time instead of the actual ~40 (2 full runs + the
+   targeted gate's attempts).
 - **Linux dev-box quirks (X11/KDE, NVIDIA)** — learned in Phase 0, see `spike/REPORT.md`:
   - XGetImage/xwd are broken, `xdotool`/`scrot` absent. Window capture = Xlib
     focus + `spectacle -a` (active-window grab); working loop: `spike/tools/capture-all.sh`.
