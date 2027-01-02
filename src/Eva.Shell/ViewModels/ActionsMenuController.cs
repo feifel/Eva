@@ -21,7 +21,7 @@ namespace Eva.Shell.ViewModels;
 /// arrives; a synthetic capture-loss+release lands ~3 ms after the press and
 /// Avalonia 11.3's Button.OnPointerCaptureLost clears IsPressed, so OnClick never
 /// fires). Normal top-level windows receive clicks correctly, and a window can be
-/// LARGER than the widget (§5.2: the menu may exceed the 400×156 widget).
+/// LARGER than the widget (§5.2: the menu may exceed the 400×118 widget).
 ///
 /// Close paths: ▾ toggle, action click (CloseAllPopups), Escape (menu + widget
 /// KeyDown), ✕ minimize (CloseAllPopups), outside-click via the window's Deactivated, and a press
@@ -238,11 +238,14 @@ public sealed class ActionsMenuController
             var anchorBottom = _anchor.Position.Y + (int)((origin.Y + trigger.Height) * scale);
 
             // Actual size once the window has laid out; the estimate before.
+            // DIP -> px (Wave-14 follow-up: same defect class as WidgetPopupController —
+            // Bounds is device-independent, the anchor math is physical px; the unscaled
+            // re-position mis-placed the menu by ~1/1.78 of its size at 175 %).
             var menuWidth = _menu.IsVisible && _menu.Bounds.Width > 0
-                ? (int)_menu.Bounds.Width
+                ? (int)(_menu.Bounds.Width * scale)
                 : (int)(EstimatedWidthDip * scale);
             var menuHeight = _menu.IsVisible && _menu.Bounds.Height > 0
-                ? (int)_menu.Bounds.Height
+                ? (int)(_menu.Bounds.Height * scale)
                 : (int)(EstimatedHeightDip * scale);
 
             // Wave 5 review D: align the CARD's right edge — not the window's — with

@@ -1,5 +1,7 @@
+@using Eva.Web.Services
+
 <!DOCTYPE html>
-<html lang="en">
+<html lang="@Strings.ResolveLanguage()">
 
 <head>
     <meta charset="utf-8" />
@@ -21,6 +23,31 @@
             </LayoutView>
         </NotFound>
     </Router>
+
+    <!-- Custom circuit-reconnect dialog (§5.5 offline UX, 2027-01-02). The framework's
+         built-in dialog renders inside a SHADOW ROOT with a white panel — its text
+         (inherited light on dark) was unreadable on Eva's dark theme (user report).
+         blazor.web.js drives THIS element instead whenever it exists (the Go display
+         class: it toggles components-reconnect-show/-retrying/-failed/-paused/
+         -resume-failed/-rejected on it and writes the attempt/seconds counters into
+         the counter spans below) — so the dialog is styled via eva.css and localized
+         via the §10 resources like every other surface. -->
+    <div id="components-reconnect-modal" role="alertdialog" aria-live="assertive">
+        <div class="eva-reconnect-panel">
+            <div class="eva-reconnect-ripple" aria-hidden="true"><div></div><div></div></div>
+            <p class="eva-reconnect-joining">@Strings.Get("reconnect.joining")</p>
+            <p class="eva-reconnect-countdown">@Strings.Get("reconnect.attemptPrefix")<span
+                    id="components-reconnect-current-attempt"></span>/<span
+                    id="components-reconnect-max-retries"></span>@Strings.Get("reconnect.nextIn")<span
+                    id="components-seconds-to-next-attempt"></span>@Strings.Get("reconnect.secondsSuffix")</p>
+            <p class="eva-reconnect-paused-msg">@Strings.Get("reconnect.paused")</p>
+            <p class="eva-reconnect-failed-msg">@Strings.Get("reconnect.failed")</p>
+            <button type="button" class="eva-reconnect-retry" onclick="window.evaReconnectRetry()">
+                @Strings.Get("reconnect.retry")
+            </button>
+        </div>
+    </div>
+
     <script>
         // Chat thread auto-scroll target (ChatPanel calls this after each streamed flush
         // and when a conversation is opened).
@@ -49,8 +76,53 @@
                 }
             }
         };
+
+        // Circuit-reconnect recovery (§5.5 offline UX). The custom #components-reconnect-
+        // modal (Go display path) dispatches 'components-reconnect-state-changed' on the
+        // ELEMENT (non-bubbling). The framework's own shadow dialog answers 'rejected'
+        // with a page reload — the circuit is gone for good (server restarted), so mirror
+        // that here; the Retry button mirrors the shadow dialog's retry(): reconnect,
+        // else resume, else reload (a network error keeps the failed screen, as the
+        // framework does).
+        window.evaReconnectRetry = function () {
+            var b = window.Blazor;
+            if (!b || typeof b.reconnect !== 'function') { location.reload(); return; }
+            b.reconnect().then(function (ok) {
+                if (ok) return true;
+                return b.resumeCircuit ? b.resumeCircuit() : Promise.resolve(false);
+            }).then(function (ok) {
+                if (!ok) location.reload();
+            }).catch(function () { /* stay on the failed screen — retry later */ });
+        };
+        (function () {
+            var el = document.getElementById('components-reconnect-modal');
+            if (el) {
+                el.addEventListener('components-reconnect-state-changed', function (e) {
+                    if (e.detail && e.detail.state === 'rejected') location.reload();
+                });
+            }
+        })();
     </script>
     <script src="_framework/blazor.web.js"></script>
+
+    @code {
+        private static bool _stringsLoaded;
+
+        protected override void OnInitialized()
+        {
+            // The HTML shell renders before any panel calls Strings.Load — the
+            // reconnect dialog's localized text needs the resource set ready here.
+            // Load is idempotent; the static flag keeps it to one parse per process.
+            if (!_stringsLoaded)
+            {
+                // Load FIRST, flag AFTER (matches every panel — ChatPanel.razor and co.):
+                // a throwing Load must not latch the flag and leave the resource set
+                // permanently unloaded for the whole process.
+                Strings.Load(Strings.ResolveLanguage());
+                _stringsLoaded = true;
+            }
+        }
+    }
 </body>
 
 </html>

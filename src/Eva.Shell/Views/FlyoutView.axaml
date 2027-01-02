@@ -27,10 +27,20 @@
       <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
         <TextBlock Text="{Binding TitleText}" FontWeight="SemiBold" FontSize="13"
                    Foreground="#E8EAF2" VerticalAlignment="Center"/>
+        <!-- ✕ as a VECTOR Path (2027-01-02 user finding, 8th report): the text glyph's
+             ink is asymmetric inside its em box at FontSize 11 — content-alignment
+             centres the BOX, not the ink (measured residual −1.1/+0.9 DIP). Same fix
+             class as the Wave-13 🗕/🗖/🗗 pictograms in WidgetView: two crossing diagonal
+             strokes, geometrically centred in an 8×8 box (round caps are symmetric, so
+             the ink centre IS the box centre). Button stays 26×22, same Command/ToolTip/
+             hit-target. -->
         <Button Grid.Column="1" Classes="window-btn"
                 Command="{Binding CloseCommand}"
-                ToolTip.Tip="{Binding CloseTooltip}"
-                Content="✕"/>
+                ToolTip.Tip="{Binding CloseTooltip}">
+          <Path Classes="glyph" Data="M0.75,0.75 L7.25,7.25 M7.25,0.75 L0.75,7.25"
+                Width="8" Height="8" Stretch="None"
+                HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Button>
       </Grid>
 
       <!-- Streaming answer (read-only but selectable/copyable) -->
@@ -73,10 +83,28 @@
       <Setter Property="Padding" Value="0"/>
       <Setter Property="FontSize" Value="11"/>
       <Setter Property="Cursor" Value="Hand"/>
+      <!-- Centre the content explicitly — the same setters the widget's window-btn
+           carries (Wave 13 ✕-centering fix); the user report of 2027-01-02: the
+           flyout's ✕ rendered off-center without them. The Fluent ContentPresenter
+           follows these. -->
+      <Setter Property="HorizontalContentAlignment" Value="Center"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
     </Style>
     <Style Selector="Button.window-btn:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#2E3347"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
+    </Style>
+    <!-- ✕ vector glyph (see the header comment): stroke follows the button's rendered
+         foreground like the widget's 🗕/🗖/🗗 Paths (WidgetView.axaml) — base #9AA0B4,
+         white on hover; round caps/joins. -->
+    <Style Selector="Button.window-btn Path.glyph">
+      <Setter Property="Stroke" Value="#9AA0B4"/>
+      <Setter Property="StrokeThickness" Value="1.2"/>
+      <Setter Property="StrokeLineCap" Value="Round"/>
+      <Setter Property="StrokeJoin" Value="Round"/>
+    </Style>
+    <Style Selector="Button.window-btn:pointerover Path.glyph">
+      <Setter Property="Stroke" Value="#FFFFFF"/>
     </Style>
 
     <Style Selector="Button.chip">

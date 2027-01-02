@@ -354,10 +354,6 @@ public partial class WidgetViewModel : ObservableObject
 
     partial void OnIsCompactChanged(bool value) => OnPropertyChanged(nameof(CompactTooltip));
 
-    /// <summary>True while an IN-WINDOW popup card is open (drives the dim layer).
-    /// The dedicated owner-child windows (▾, 📎, +, ⚙) are deliberately excluded.</summary>
-    public bool IsAnyPopupOpen => IsPromptsOpen || IsCacheOpen || IsWorklogConfirmOpen;
-
     partial void OnHintTextChanged(string? value)
     {
         OnPropertyChanged(nameof(HasHint));
@@ -370,10 +366,6 @@ public partial class WidgetViewModel : ObservableObject
         OnPropertyChanged(nameof(ShowOfflineHint));
         OnPropertyChanged(nameof(ShowIdleHint));
     }
-
-    partial void OnIsPromptsOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
-    partial void OnIsCacheOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
-    partial void OnIsWorklogConfirmOpenChanged(bool value) => OnPropertyChanged(nameof(IsAnyPopupOpen));
 
     private void NotifyAttachmentsChanged()
     {
@@ -1194,10 +1186,6 @@ public partial class WidgetViewModel : ObservableObject
         NotifyAttachmentsChanged();
     }
 
-    /// <summary>Click on the popup dim layer (or any popup ✕) closes everything.</summary>
-    [RelayCommand]
-    private void ClosePopups() => CloseAllPopups();
-
     // -- + add menu (§5.2) ------------------------------------------------------------------------------
 
     [RelayCommand]
@@ -1290,8 +1278,11 @@ public partial class WidgetViewModel : ObservableObject
                         Item = item,
                         PickCommand = new RelayCommand(() => _ = PickBullseyeItemCore(item)),
                     });
+                // Notify AFTER the fill — UiInvoke POSTS (InvokeAsync), so a
+                // notification before the populate raced the binding and the empty
+                // label stayed visible over real rows (Wave-14 follow-up probe).
+                OnPropertyChanged(nameof(HasNoCacheRows));
             });
-            OnPropertyChanged(nameof(HasNoCacheRows));
         }
         catch (Exception ex)
         {
@@ -1334,7 +1325,7 @@ public partial class WidgetViewModel : ObservableObject
         if (string.IsNullOrEmpty(text) || IsBusy)
             return;
 
-        // Wave 5 review E: quick chat always closes the ▾ menu (and any in-window
+        // Wave 5 review E: quick chat always closes the ▾ menu (and any other
         // popup) — the other action commands already did; this was the only gap.
         CloseAllPopups();
 

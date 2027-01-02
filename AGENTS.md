@@ -150,6 +150,7 @@ yourself.
    means structural trouble → stop and re-frame (rule 2). Cross-area regressions
    are exactly what the single final full suite is for; focused runs cannot see
    them, and that division of labour is the point.
+10. **Cosmetic-only UI waves get a REDUCED gate (2027-01-02, user decision).** When a wave touches only UI cosmetics (widget/flyout styling, glyphs, colors, separators, Blazor CSS/resources) with no backend, contract or cross-area changes, replace the full xUnit suite + full harness with: (a) a FOCUSED suite run on the affected test classes only (`tests\run-suite.ps1 -Filter "FullyQualifiedName~A|FullyQualifiedName~B"` — e.g. WebStringsParityTests when Strings change, RequestsWebContractTests for Web DTO drift); (b) the targeted surface gate (`qa/widget_windows.py` for widget work, the targeted harness section for Blazor surfaces); (c) cheap broad-safety-net checks — `blazor-screenshot` + `browser-errors` catch global CSS/razor breakage across tabs in seconds; (d) a live probe for every behavior claim. Full suite + full harness RETURN at phase boundaries, backend-touching waves, or when a reduced gate fails. Rationale: the full gates are regression sweeps over untouched areas; on a cosmetic wave they measure nothing the targeted gate cannot see (~18 min of gate time per round was the dominant cost of Wave 14's review tail). The user's standing instruction: don't test what you didn't touch.
 - **Linux dev-box quirks (X11/KDE, NVIDIA)** — learned in Phase 0, see `spike/REPORT.md`:
   - XGetImage/xwd are broken, `xdotool`/`scrot` absent. Window capture = Xlib
     focus + `spectacle -a` (active-window grab); working loop: `spike/tools/capture-all.sh`.
@@ -987,6 +988,50 @@ yourself.
   xUnit **2172/0/26**; full harness wave13b 115/1/7 (the one FAIL = driver defect,
   fixed right after) + targeted widget gate PASS. SPECS §5.1 + §16 row updated.
   Next: —
+- **Wave 14 (2027-01-02): cosmetic UI batch (user requests) — widget geometry,
+  four-corner resize, flyout ✕, Blazor rejoin dialog.** (1) **Widget prompt
+  height:** the prompt text area matches the flanking button-cluster height;
+  default AND minimum size 400×156 → **400×118 DIP** (700×206 px @175 %), the
+  widget shrinks accordingly. (2) **Rejoin popup:** the light-gray-on-light-gray
+  “Rejoin failed…” became a custom dark `#components-reconnect-modal` (Blazor's
+  documented App.razor extension point) + eva.css dark palette + 7 `reconnect.*`
+  i18n keys EN+DE; text contrast 13.09:1; `rejected` auto-reloads (framework-
+  mirroring); Strings.Load runs BEFORE the static flag. The white-dialog sighting
+  was proven **stale evidence** — fresh dark stopped-state capture + DOM proof
+  (no shadow root). (3) **Four-corner resize:** the SE grip-dot icon removed; the
+  Wave-13 NW manual capture-based loop generalized to all four corners (per-corner
+  bounds math, min-clamp, work-area clamp, compact gating — corner drag falls
+  through to move in compact); 16/16 corner checks green. (4) **Flyout ✕ (user
+  finding, 8th report):** first fix = Horizontal/VerticalContentAlignment Center
+  (residual −1.1/+0.9 DIP traced to asymmetric glyph ink inside the em box), then
+  the text glyph replaced by a vector `Path` + stroke styling (matching
+  🗕/🗖/🗗); measured ink offset **(−0.29, +0.29) DIP** — centered on both axes.
+  (5) Separator above the hint strip removed. (6) 📎 LineHeight 15→20 (fully
+  visible, no button enlargement, badge overlay intact); send-button ▷ de-accented
+  to the neutral capture-btn family + centered. NIT fixes: App.razor flag order,
+  retry-hover wash ≥4.5:1, corner grips z-ordered under the popup overlay (dim
+  closes on corner press), `WidgetMinHeightDip = 118` single-source const.
+  **Reviews:** code-review SHIP (0 blockers, 6 NITs — 5 product NITs fixed in the
+  follow-up round, 1 comment-only fixed by lead); ui-review SHIP-WITH-POLISH 8/10
+  (evidence gaps closed in the follow-up round). **Harness:** qa/run.mjs
+  approve-confirm setup retry 3→7 + backoff + 409 reason (residual flake <1 %);
+  qa/widget_windows.py geometry constants 400×118. **Gate (user decision — rule
+  10, reduced for cosmetic-only waves):** focused suite (WebStringsParityTests +
+  RequestsWebContractTests) **16/16 PASS**; targeted widget gate 21 pass / 1 probe
+  artifact (the ✕ cell sat off-screen after the ✥ move probe — driver
+  `park_onscreen()` fix) / 2 retire-skips; Blazor tab-walk `browserErrors: []`;
+  flyout ✕ ink offset re-verified (−0.29, +0.29) DIP. **ONE MAJOR (QA): the
+  popup-dim dismiss was dead** — live visual-tree dump: the dim Button's arrange
+  rect is 0×0 inside the visibility-flipped overlay Grid, and the overlay cards
+  (sized for the old 280-DIP widget) overflow the 118-DIP window (Prompts ~202-DIP
+  content in a ~69-DIP slot). **Fix round:** the in-widget overlay + dim are
+  RETIRED; the Prompts / cache / worklog-confirm cards became owner-child Topmost
+  popup windows (Wave-11 pattern; outside-click / Escape / toggle close; cache pick
+  stays open by design); two probe-caught bugs fixed en route (DIP-as-px
+  re-positioning in both popup controllers; a `HasNoCacheRows` notification race).
+  Driver hardening: `park_onscreen()` + focus-gated flyout type→send retry ladder.
+  Clean targeted widget gate after the fix: **21 pass / 0 fail / 2 retire-skips**;
+  focused `WidgetViewModelTests` 52/52. SPECS §5.1 + §16 rows; AGENTS rule 10.
 - Known Phase-1/2/3/4 limitations (deliberate): tray inert under KDE (Avalonia bug; D-Bus
   registration verified, Windows path intact for Phase 7/8); X11 software rendering
   forced (NVIDIA GLX segfault); emoji icon set until the icon decision (still pending);

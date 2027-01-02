@@ -11,10 +11,15 @@ EVA_QA_OPEN_BROWSER=1 also clicks 🗖 (maximized view), which opens the default
 browser in app mode — opt-in because the harness cannot close that window again.
 
 WAVE-13 GEOMETRY (2027-01-02 rewrite; derived from WidgetView.axaml, live-measured
-at 175 %): default 400×156 (content-hugging), min 380×156:
+at 175 %): default 400×118 (content-hugging — the prompt area matches the button
+clusters' 60 DIP; min 380×118 — the separator above the hint strip and the old
+SE-grip row were removed on user request (the height drop is mostly the
+star-row slack above the clusters, not the separator); chip centres are
+UNCHANGED, the button grids are
+VerticalAlignment=Top and the strip sits below the prompt row):
   ● (22,50) · 📷 (54,50) · 📎 (22,82) · + (54,82)   [capture 2×2]
   ▷ (346,50) · ▾ (378,50) · 🎤 (346,82) · ⚙ (378,82) [right controls 2×2]
-  prompt centre (200,80) · window buttons row 0 (24×20 DIP buttons, 2 DIP
+  prompt centre (200,67) · window buttons row 0 (24×20 DIP buttons, 2 DIP
   spacing, right margin 8 → pitch 26 DIP), left→right:
   ◎ (276,18) · ✥ (302,18) · 🗕 (328,18) · 🗖 (354,18) · ✕ (380,18).
   ✕ = minimize to taskbar (Wave 13); 🗕/🗗 (same cell) = compact mode; 🗖 =
@@ -72,6 +77,13 @@ for fn, res, args in (
     ("SetCursorPos", W.BOOL, [ctypes.c_int, ctypes.c_int]),
     ("GetCursorPos", W.BOOL, [ctypes.POINTER(W.POINT)]),
     ("GetWindow", W.HWND, [W.HWND, ctypes.c_uint]),  # GW_OWNER=4: the + menu's owner (D2)
+    # Wave-14 gate MINOR-1: park the window fully on-screen before clicking its cells.
+    ("SetWindowPos", W.BOOL, [W.HWND, W.HWND, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_uint]),
+    ("SystemParametersInfoW", W.BOOL, [ctypes.c_uint, ctypes.c_int,
+                                       ctypes.c_void_p, ctypes.c_uint]),
+    # Wave-14 gate flake fix: posted clicks/WM_CHAR need the window FOCUSED first.
+    ("SetForegroundWindow", W.BOOL, [W.HWND]),
 ):
     getattr(user32, fn).restype = res
     getattr(user32, fn).argtypes = args
@@ -221,27 +233,50 @@ frameless = user32.GetWindowLongW(hwnd, -16) & WS_CAPTION != WS_CAPTION
 topmost = bool(user32.GetWindowLongW(hwnd, -20) & WS_EX_TOPMOST)
 record("widget-frameless-topmost", frameless and topmost, f"frameless={frameless} always-on-top={topmost}")
 awareness = user32.GetAwarenessFromDpiAwarenessContext(user32.GetWindowDpiAwarenessContext(hwnd))
-# §5.1 Wave 10: default window 400×156 (content-hugging; min 380×156 —
-# WidgetView.axaml Width/Height + SPECS §16 line 1158).
-sized = abs(w - 400 * s) <= 2 and abs(h - 156 * s) <= 2
+# §5.1 Wave 10 (2027-01-02 update): default window 400×118 (content-hugging — prompt
+# area = button-cluster height; min 380×118 — WidgetView.axaml Width/Height; the
+# height drop is mostly star-row slack, not the separator removal; chip centres
+# unchanged).
+sized = abs(w - 400 * s) <= 2 and abs(h - 118 * s) <= 2
 record("widget-dpi", awareness == 2 and sized,
-       f"DPI awareness={awareness} (2=per-monitor), scale={s:.2f}, size {w}x{h} vs expected {400 * s:.0f}x{156 * s:.0f}")
+       f"DPI awareness={awareness} (2=per-monitor), scale={s:.2f}, size {w}x{h} vs expected {400 * s:.0f}x{118 * s:.0f}")
 time.sleep(1.5)
 shot_check("widget-screenshot", hwnd, "widget-screenshot.png", "widget captured")
 
 # -- flyout (§5.1) — Wave-10 geometry (derivation in the header) -----------------
-click(hwnd, 200, 80)  # prompt text area centre (400×156 layout)
-for ch in "flyout probe":
-    user32.PostMessageW(hwnd, WM_CHAR, ord(ch), 1)
-    time.sleep(0.03)
-time.sleep(0.4)
-click(hwnd, 345, 51)  # ▷ quick-chat (right 2×2 grid, top-left cell)
-
-
 def flyout_window():
     return next((o for o in windows() if o != hwnd and rect(o)[2] >= 150 and rect(o)[3] >= 150), None)
 
 
+def type_prompt_and_send():
+    """Focus-gated type→send with a retry ladder (wave-14 gate flake, product
+    proven good by an isolation probe): the gate's posted WM_LBUTTONDOWN does not
+    activate the window, so when the first click misses focus the WM_CHAR text
+    never lands in the TextBox and ▷ Send is a no-op on the empty prompt (app.log
+    proof: zero stream POSTs). Each attempt focuses first; between attempts the
+    prompt is cleared (Ctrl+A + Delete) so a half-landed type never duplicates."""
+    for _ in range(3):
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.25)
+        click(hwnd, 200, 67)  # prompt text area centre (400×118 layout: prompt 37..97 DIP)
+        time.sleep(0.2)
+        for ch in "flyout probe":
+            user32.PostMessageW(hwnd, WM_CHAR, ord(ch), 1)
+            time.sleep(0.03)
+        time.sleep(0.4)
+        click(hwnd, 345, 51)  # ▷ quick-chat (right 2×2 grid, top-left cell)
+        if wait(flyout_window, 6):
+            return True
+        user32.PostMessageW(hwnd, WM_KEYDOWN, 0x11, 0)  # VK_CONTROL
+        user32.PostMessageW(hwnd, WM_CHAR, ord("a"), 1)
+        user32.PostMessageW(hwnd, WM_KEYDOWN, 0x2E, 0)  # VK_DELETE
+        user32.PostMessageW(hwnd, WM_KEYUP, 0x11, 0)
+        user32.PostMessageW(hwnd, WM_KEYUP, 0x2E, 0)
+        time.sleep(0.3)
+    return False
+
+
+type_prompt_and_send()
 flyout = wait(flyout_window, 8)
 if flyout:
     fx, fy, fw, fh = rect(flyout)
@@ -646,12 +681,31 @@ def cursor_reachable():
     return ok and now.x == saved.x + 40 and now.y == saved.y + 40
 
 
+def park_onscreen():
+    """Move the window fully inside the work area before its cells get clicked.
+    After the ✥ move probe the window can sit half off-screen (wave-14 gate:
+    the ✕ cell landed at x≈3877 px on a 3840-px display, so the real-click
+    fallback hit the 🗖 cell instead and the check failed on a probe artifact);
+    parking at the work area's bottom-right is also the widget's home corner."""
+    work = W.RECT()
+    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work), 0)  # SPI_GETWORKAREA
+    mx, my, w, h = rect(hwnd)
+    if (mx >= work.left and my >= work.top
+            and mx + w <= work.right and my + h <= work.bottom):
+        return
+    # SWP_NOSIZE=0x0001 | SWP_NOZORDER=0x0004 | SWP_NOACTIVATE=0x0010
+    user32.SetWindowPos(W.HWND(hwnd), 0, work.right - w, work.bottom - h, 0, 0,
+                        0x0001 | 0x0004 | 0x0010)
+    time.sleep(0.2)
+
+
 def minimize_via_close():
     """✕ → minimize to taskbar (Wave 13). Posted click first — two attempts, the
     user's cursor stays untouched — then a REAL SendInput click as fallback: posted
     mouse messages are unreliable under dangling session pointer state (QA D3/F8:
     "posted ✕ fails after dangling pointer state; real click always works").
     Returns True when the window went iconic."""
+    park_onscreen()  # wave-14 gate MINOR-1: never click cells that sit off-screen
     for _ in range(2):
         click(hwnd, 380, 18)  # ✕ minimize (row 0, rightmost cell)
         if wait(lambda: user32.IsIconic(W.HWND(hwnd)), 4):

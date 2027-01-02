@@ -114,6 +114,21 @@ public partial class App : Application
                 WidgetPopupKind.Settings, nameof(WidgetViewModel.IsSettingsOpen),
                 () => viewModel.IsSettingsOpen, value => viewModel.IsSettingsOpen = value);
 
+            // -- Wave-14 follow-up: the three former in-widget overlay cards ----------
+            // Prompts / cache / worklog-confirm — dedicated owner-child windows (the
+            // 118-DIP widget cannot host them; the dim layer's arrange rect measured
+            // 0x0). No in-widget trigger button: they are opened from the +/▾ menu
+            // items and close via Escape / ring press / outside-click / the action.
+            _ = new WidgetPopupController(viewModel, window, null,
+                WidgetPopupKind.Prompts, nameof(WidgetViewModel.IsPromptsOpen),
+                () => viewModel.IsPromptsOpen, value => viewModel.IsPromptsOpen = value);
+            _ = new WidgetPopupController(viewModel, window, null,
+                WidgetPopupKind.Cache, nameof(WidgetViewModel.IsCacheOpen),
+                () => viewModel.IsCacheOpen, value => viewModel.IsCacheOpen = value);
+            _ = new WidgetPopupController(viewModel, window, null,
+                WidgetPopupKind.WorklogConfirm, nameof(WidgetViewModel.IsWorklogConfirmOpen),
+                () => viewModel.IsWorklogConfirmOpen, value => viewModel.IsWorklogConfirmOpen = value);
+
             ShowTokenDialogWhenAsked(_services.GetRequiredService<TokenPromptViewModel>());
 
             // -- State polling (GET /api/state, ~5 s; offline-safe) ----------------------

@@ -2006,7 +2006,17 @@ try {
             // setup: a General request with TWO proposed actions (propose seam; the
             // proposer scan loop may race it — reject + recreate on a 409).
             let twoStep = null;
-            for (let attempt = 0; attempt < 3 && !twoStep; attempt++) {
+            // The proposer loop (harness cadence requests__proposeScanSeconds=3) can
+            // beat the seam's propose with its own 1-action mock proposal — the seam
+            // then 409s (EnsureStatus conflict + compensating abort-commit, per
+            // contract). Each attempt is roughly a coin flip against a 3 s scan +
+            // ~4 s propose leg, so 3 attempts lost 3× straight in wave14 (~12 %
+            // unlucky); 7 attempts + a short backoff drop the residual to <1 %
+            // (wave14 retro, MINOR harness). The 409 reason is carried into the
+            // final error for triage.
+            let lastConflict = '';
+            for (let attempt = 0; attempt < 7 && !twoStep; attempt++) {
+                if (attempt > 0) await sleep(400);
                 const subject = `${unique}-twostep-${attempt}`;
                 const created = await sendJson('POST', '/api/requests', { taskType: 'General', subject, body: 'two-step approve probe' });
                 if (created.code !== 201) throw new Error(`create → HTTP ${created.code}`);
@@ -2017,10 +2027,12 @@ try {
                     ],
                 });
                 if (proposed.code === 200) twoStep = { id: created.json.id, subject };
-                else if (proposed.code === 409) await sendJson('POST', `/api/requests/General/${created.json.id}/reject`, {}); // the loop beat us — retry clean
-                else throw new Error(`propose → HTTP ${proposed.code} ${JSON.stringify(proposed.json)?.slice(0, 120)}`);
+                else if (proposed.code === 409) {
+                    lastConflict = String(proposed.json?.error ?? '').slice(0, 120);
+                    await sendJson('POST', `/api/requests/General/${created.json.id}/reject`, {}); // the loop beat us — retry clean
+                } else throw new Error(`propose → HTTP ${proposed.code} ${JSON.stringify(proposed.json)?.slice(0, 120)}`);
             }
-            if (!twoStep) throw new Error('could not set up a two-proposed-action request (proposer loop raced 3×)');
+            if (!twoStep) throw new Error(`could not set up a two-proposed-action request (proposer loop raced 7×; last 409: ${lastConflict || 'n/a'})`);
 
             await page.goto(`${base}/`, { waitUntil: 'load', timeout: 20000 });
             if (!await clickTab(page, 'Requests')) throw new Error('Requests tab did not become active — circuit is inert');

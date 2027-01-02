@@ -1,11 +1,15 @@
+<!-- Height/MinHeight MIRROR WidgetView.WidgetMinHeightDip (the single source of truth
+     in WidgetView.axaml.cs, review NIT #5): 118 DIP is both the minimum and the default
+     content-hugging height. Change all sites together (cs const + the two literals
+     below + the Program.cs startup comment). -->
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:Eva.Shell.ViewModels"
         x:Class="Eva.Shell.Views.WidgetView"
         x:DataType="vm:WidgetViewModel"
         Title="{Binding AppTitle}"
-        Width="400" Height="156"
-        MinWidth="380" MinHeight="156"
+        Width="400" Height="118"
+        MinWidth="380" MinHeight="118"
         Topmost="True"
         CanResize="True"
         SystemDecorations="None"
@@ -23,25 +27,28 @@
        Row 1 — capture column 2×2 (● 📷 / 📎 +) + multi-line prompt (grows with the
                window) + right controls 2×2 (▷ ▾ / 🎤 ⚙ — Wave 10: 🎤 Talk on row 2,
                left of ⚙; record → click again → STT → transcript appended to the prompt)
-       Row 2 — reserved hint strip + resize grip (§5.1: resizable — the prompt grows).
+       Row 2 — reserved hint strip (the old SE resize-grip dot cluster is GONE, user
+       request 2027-01-02 — resizing lives on four TRANSPARENT corner grips).
        Wave 10 window behaviour: DEFAULT HEIGHT HUGS THE CONTENT (icon row + capture
        grids + prompt + hint + margins — the Wave-9 280 px dead space is gone); the
        minimum is CONTENT-driven — the ▾ menu is a dedicated window (Wave 11 Path B),
        so it can exceed the window and no longer sets the minimum.
        RESIZE ON EVERY EDGE/CORNER (~6 px hit zones inside the existing margins so no
-       control is covered; the bottom-right grip stays the visible affordance) and
+       control is covered; the four corner grips are icon-less TRANSPARENT hit targets
+       — the SizeAll cursor is the only affordance) and
        DRAG ANYWHERE: pressing on any icon/button/empty area and dragging past a small
        movement threshold moves the window — ordinary clicks still fire, the prompt
        keeps caret/selection (text input is never drag-hijacked). Placement: bottom-right
        of the primary work area at every startup (§16, no position persistence).
-       Popups are a HYBRID (Wave 11 Path B): the ▾ actions menu is a DEDICATED
-       borderless Topmost window (ActionsMenuView) — shown as a child of the widget,
-       so it stays above it, can grow LARGER than the widget window (one column,
-       ALL NINE actions §5.2 incl. "Speech to text", no scrollbar, independent of
-       the widget height) and closes via ▾ toggle /
-       Escape / action click / outside-click / ring press. The remaining popups stay
-       in-widget overlay cards (deterministic on this WM stack — click the dim layer
-       to close). -->
+       Popups are ALL dedicated owner-child windows (Wave 11 Path B + Wave-14
+       follow-up): the ▾ actions menu (ActionsMenuView) and the 📎/+/⚙ popups plus
+       the Prompts / cache / worklog-confirm cards (WidgetPopupView) — shown as
+       children of the widget, so they stay above it and can grow LARGER than the
+       widget window (one column, ALL NINE actions §5.2 incl. "Speech to text", no
+       scrollbar) and close via their trigger toggle / Escape / action click /
+       outside-click / ring press. The old in-widget overlay layer + dim button are
+       RETIRED (Wave-14 follow-up: the dim's arrange rect measured 0x0 — dead — and
+       a ~202-DIP prompt card can never fit the 118-DIP widget). -->
   <Border Classes="widget-root" CornerRadius="10"
           ToolTip.Tip="{Binding VersionText}"
           Background="#1E2029" BorderBrush="#343A4F" BorderThickness="1">
@@ -177,7 +184,14 @@
                     Classes="capture-btn" Command="{Binding ToggleAttachmentsCommand}"
                     ToolTip.Tip="{Binding TooltipAttachments}" Width="28" Height="28">
               <Grid>
-                <TextBlock Text="📎" FontSize="13" LineHeight="15"
+                <!-- 📎 paperclip (2027-01-02, user request): the emoji's fallback ink
+                     was cut off at the bottom of the 28 DIP cell — same defect class
+                     as 🗕/🗖/🗗 class of the Wave-13 glyphs: the clip measured at the LINE BOX (LineHeight
+                     15 ≈ 77 % down the 28 DIP cell), not the cell edge — so the fix
+                     is a taller line box (LineHeight 20); full clip visible in zoom
+                     capture out/zoom-leftcol-after.png. The
+                     count badge still rides on top (separate overlay border). -->
+                <TextBlock Text="📎" FontSize="13" LineHeight="20"
                            HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 <Border Classes="count-badge" IsVisible="{Binding HasAttachments}"
                         HorizontalAlignment="Right" VerticalAlignment="Top"
@@ -196,7 +210,9 @@
           </Grid>
 
           <!-- Prompt text area (§5.1): multi-line, GROWS with the window; attachments ride
-               along as RAM ids (§5.2). -->
+               along as RAM ids (§5.2). At the DEFAULT size its height matches the flanking
+               button clusters exactly (2×28 + 4 spacing = 60 DIP — user request 2027-01-02:
+               no dead space above/below); the window height hugs that natural content. -->
           <TextBox x:Name="PromptBox" Grid.Column="1" Classes="widget-prompt"
                    Text="{Binding PromptText, Mode=TwoWay}"
                    Watermark="{Binding PromptPlaceholder}"
@@ -227,11 +243,15 @@
                · ⚙ settings. -->
           <Grid Grid.Column="2" ColumnDefinitions="Auto,Auto" RowDefinitions="Auto,Auto"
                 ColumnSpacing="4" RowSpacing="4" VerticalAlignment="Top">
+            <!-- ▷ quick chat (2027-01-02, user request): was the one accent control
+                 (violet round send-round). Now joins the capture-btn family like its
+                 neighbors — same slate fill, corner radius, hover wash — glyph
+                 explicitly centered in the cell (tooltip unchanged). -->
             <Button Grid.Row="0" Grid.Column="0"
-                    Classes="send-round" Command="{Binding QuickSendCommand}"
+                    Classes="capture-btn" Command="{Binding QuickSendCommand}"
                     IsEnabled="{Binding !IsBusy}" ToolTip.Tip="{Binding TooltipSend}"
                     Width="28" Height="28">
-              <TextBlock Text="▷" FontSize="12" LineHeight="14"
+              <TextBlock Text="▷" FontSize="12" LineHeight="14" Margin="0,-4,0,0"
                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Button>
             <Button x:Name="ActionsButton" Grid.Row="0" Grid.Column="1"
@@ -259,10 +279,13 @@
         </Grid>
 
         <!-- Row 2 — reserved hint strip (fixed height = no-jump property, carried over
-             from the Phase-3 polish; Wave 9 compact: 14 px) + resize grip (§5.1
-             resizable). -->
-        <StackPanel Grid.Row="2" Spacing="1" IsVisible="{Binding !IsCompact}">
-          <Separator Classes="hsep"/>
+             from the Phase-3 polish; Wave 9 compact: 14 px). The old SE resize-grip dot
+             cluster is GONE (user request 2027-01-02): resizing lives on four
+             TRANSPARENT corner grips (TopLeftGrip & co. below) — no visible icon. -->
+        <!-- The separator line above this strip was REMOVED on user request
+             (2027-01-02): the strip now sits directly under the prompt row; Row 2 is
+             just the 14 DIP hint grid (the default height follows: 118 DIP). -->
+        <StackPanel Grid.Row="2" IsVisible="{Binding !IsCompact}">
           <Grid Height="14">
             <TextBlock x:Name="HintBlock" Text="{Binding HintText}"
                        Classes="status-voice"
@@ -279,19 +302,33 @@
                        TextTrimming="CharacterEllipsis"
                        IsVisible="{Binding ShowIdleHint}"/>
           </Grid>
-          <Grid Height="8">
-            <Border x:Name="ResizeGrip" Classes="resize-grip"
-                    HorizontalAlignment="Right" Width="14" Height="8">
-              <!-- 3-dot corner cluster (§5.1: the ONLY resize affordance on a
-                   frameless window — Wave-9 ui-review SHOULD-2: 1.4 px #7A7E8C
-                   was near-invisible; 2 px #9AA0B4 dots, same compact strip). -->
-              <Path Data="M12,6 L12.1,6.1 M8,4 L8.1,4.1 M4,2 L4.1,2.1"
-                    Stroke="#9AA0B4" StrokeThickness="2" StrokeLineCap="Round"/>
-            </Border>
-          </Grid>
         </StackPanel>
 
       </Grid>
+
+      <!-- FOUR transparent resize corners (Wave 13 top-left; user request 2027-01-02:
+           the visible SE dot cluster is GONE — ALL four corners get the same icon-less
+           treatment). No icon, the SizeAll cursor is the only affordance; the code-behind
+           runs the manual corner-resize loop on pointer-down (BeginResizeDrag(NorthWest)
+           is a NO-OP on this frameless Windows window, so every corner needs the loop).
+           8×8 stays inside the root margins (8,6) so no control is covered; each grip
+           sits at its corner of the root Border, inside the 10 px rounded corners.
+           Z-ORDER: the grips are the LAST visual layer of the root Grid (the old
+           popup-overlay Grid sat after them so its dim could cover the corners —
+           review NIT #4; that layer is RETIRED in the Wave-14 follow-up, so the
+           grips simply take every corner press and resize). -->
+      <Border x:Name="TopLeftGrip" Classes="resize-grip"
+              HorizontalAlignment="Left" VerticalAlignment="Top"
+              Width="8" Height="8"/>
+      <Border x:Name="TopRightGrip" Classes="resize-grip"
+              HorizontalAlignment="Right" VerticalAlignment="Top"
+              Width="8" Height="8"/>
+      <Border x:Name="BottomLeftGrip" Classes="resize-grip"
+              HorizontalAlignment="Left" VerticalAlignment="Bottom"
+              Width="8" Height="8"/>
+      <Border x:Name="BottomRightGrip" Classes="resize-grip"
+              HorizontalAlignment="Right" VerticalAlignment="Bottom"
+              Width="8" Height="8"/>
 
       <!-- ============ ▾ actions menu ============
            Wave 11 Path B: a DEDICATED borderless Topmost window (ActionsMenuView,
@@ -304,92 +341,14 @@
            clicks silently died. The controller positions the window right-aligned
            below the ▾ button (flipped above near the screen edge, clamped), closes
            it on toggle / action click / Escape / ✕ minimize / outside-click
-           (Deactivated), and keeps it OUT of IsAnyPopupOpen so no dim veil shows. -->
+           (Deactivated). -->
 
-      <!-- ============ popup overlay layer (§5.2 popups) ============
-           In-widget overlay cards — deterministic on this WM stack, no placement
-           quirks; the dim layer closes on click. The ▾ actions menu is NOT part of
-           this layer (it is the dedicated window above); it stays OUT of
-           IsAnyPopupOpen, so no dim veil shows while it is open. -->
-      <Grid IsVisible="{Binding IsAnyPopupOpen}">
-        <Button Classes="popup-dim" Command="{Binding ClosePopupsCommand}"/>
-
-        <!-- §5.3 fixed prompt list — inserted into the prompt area; user edits before
-             send. BOUNDED (six fixed items) → no scroll fallback (§5.1 Wave 9); the
-             rows wrap when a long DE prompt needs it, MaxHeight is a pathological-
-             locale safety valve only (EN+DE fit the 240 minimum). -->
-        <Border Classes="popup-card" IsVisible="{Binding IsPromptsOpen}"
-                HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="50,0,0,46"
-                MaxWidth="280">
-          <StackPanel Spacing="1" MinWidth="230">
-            <TextBlock Text="{Binding AddPromptsLabel}" Classes="popup-title"/>
-            <ItemsControl ItemsSource="{Binding Prompts}" MaxHeight="226">
-              <ItemsControl.ItemTemplate>
-                <DataTemplate DataType="vm:PromptItemViewModel">
-                  <Button Classes="menu-item"
-                          Command="{Binding InsertCommand}"
-                          HorizontalContentAlignment="Left">
-                    <TextBlock Text="{Binding Text}" TextWrapping="Wrap" MaxWidth="255"/>
-                  </Button>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
-          </StackPanel>
-        </Border>
-
-        <!-- ◎ cache picker ("Pick from cache" / + menu cache entries). UNBOUNDED list
-             (ring buffers) → the scroll fallback is allowed here (§5.1 Wave 9). -->
-        <Border Classes="popup-card" IsVisible="{Binding IsCacheOpen}"
-                HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
-          <StackPanel Spacing="4" MinWidth="270">
-            <TextBlock Text="{Binding CacheTitle}" Classes="popup-title"/>
-            <TextBlock Text="{Binding CacheEmptyLabel}" Classes="popup-empty"
-                       IsVisible="{Binding HasNoCacheRows}"/>
-            <ScrollViewer MaxHeight="168" HorizontalScrollBarVisibility="Disabled"
-                          VerticalScrollBarVisibility="Auto">
-              <ItemsControl ItemsSource="{Binding BullseyeCacheRows}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate DataType="vm:BullseyeCacheRowViewModel">
-                    <Grid ColumnDefinitions="*,Auto" Height="22" ColumnSpacing="6">
-                      <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
-                                 TextTrimming="CharacterEllipsis"/>
-                      <Button Grid.Column="1" Classes="popup-pick" Command="{Binding PickCommand}"
-                              ToolTip.Tip="{Binding PickTooltip}" Content="＋"/>
-                    </Grid>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </ScrollViewer>
-          </StackPanel>
-        </Border>
-
-        <!-- ▾ "Add to worklog" confirm — optional Jira ticket field (§6.1). -->
-        <Border Classes="popup-card" IsVisible="{Binding IsWorklogConfirmOpen}"
-                HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="330">
-          <StackPanel Spacing="6" MinWidth="250">
-            <TextBlock Text="{Binding WorklogConfirmTitle}" Classes="popup-title"/>
-            <TextBox Classes="widget-prompt" Height="28"
-                     Text="{Binding WorklogJiraTicket, Mode=TwoWay}"
-                     Watermark="{Binding WorklogTicketWatermark}"
-                     AcceptsReturn="False" TextWrapping="NoWrap"/>
-            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
-              <Button Classes="chip" Command="{Binding CancelWorklogConfirmCommand}"
-                      Content="{Binding CancelLabel}"/>
-              <Button Classes="send" Command="{Binding ConfirmWorklogCommand}"
-                      Content="{Binding WorklogAddLabel}"/>
-            </StackPanel>
-          </StackPanel>
-        </Border>
-
-      </Grid>
-
-      <!-- Top-left resize corner (Wave 13, user request): a TRANSPARENT hit target —
-           no icon, the SizeAll cursor is the only affordance — mirroring the bottom-right
-           grip; the code-behind starts the NorthWest resize drag on pointer-down. 8×8
-           stays inside the root margins (8,6) so no control is covered. -->
-      <Border x:Name="TopLeftGrip" Classes="resize-grip"
-              HorizontalAlignment="Left" VerticalAlignment="Top"
-              Width="8" Height="8"/>
+      <!-- Wave-14 follow-up (2027-01-02): the former popup overlay layer (dim
+           button + Prompts / cache / worklog-confirm cards) is GONE from this
+           window — those three cards now render in WidgetPopupView (owner-child
+           windows) because a ~202-DIP card can never fit the 118-DIP widget and
+           the dim's arrange rect measured 0x0 (dead hit-testing). Nothing of the
+           old machinery (IsAnyPopupOpen, ClosePopupsCommand, popup-dim) remains. -->
     </Grid>
   </Border>
 
@@ -449,6 +408,7 @@
     <Style Selector="Button.window-btn:pointerover Path.glyph">
       <Setter Property="Stroke" Value="#FFFFFF"/>
     </Style>
+
     <Style Selector="Path.glyph-front">
       <Setter Property="Fill" Value="#1E2029"/>
     </Style>
@@ -507,68 +467,20 @@
       <Setter Property="Background" Value="#6C5CE7"/>
     </Style>
 
-    <!-- ▷ quick chat — brand purple, the one accent control in the column. -->
-    <Style Selector="Button.send-round">
-      <Setter Property="Background" Value="#6C5CE7"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="CornerRadius" Value="14"/>
-      <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.send-round:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#7D6EF0"/>
-    </Style>
-    <Style Selector="Button.send-round:disabled">
-      <!-- Visible disabled card (review: #1E2029 = window bg read as a hole in the
-           right column while a send is busy). -->
-      <Setter Property="Background" Value="#262A3A"/>
-      <Setter Property="Foreground" Value="#5A5E6B"/>
-      <Setter Property="Cursor" Value="Arrow"/>
-    </Style>
-    <Style Selector="Button.send-round:disabled:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#262A3A"/>
-      <Setter Property="Foreground" Value="#5A5E6B"/>
-    </Style>
+    <!-- widget-prompt (the prompt TextBox) + watermark + focus styles moved to
+         App.axaml (Wave-14 follow-up): the worklog-confirm TextBox renders
+         inside WidgetPopupView, which cannot see this window's styles. -->
 
-    <!-- Watermark legibility (ui-review: the theme placeholder measured ~4.05:1 on the
-           prompt background — below the 4.5:1 bar). #8A8FA3 + Opacity 1 → ~5.8:1. -->
-    <Style Selector="TextBox.widget-prompt /template/ TextBlock#PART_Watermark">
-      <Setter Property="Foreground" Value="#8A8FA3"/>
-      <Setter Property="Opacity" Value="1"/>
-    </Style>
-
-    <!-- Multi-line prompt area (§5.1: grows with the window). -->
-    <Style Selector="TextBox.widget-prompt">
-      <Setter Property="Background" Value="#121319"/>
-      <Setter Property="BorderBrush" Value="#343A4F"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Foreground" Value="#D6D9E4"/>
-      <Setter Property="CaretBrush" Value="#8A8FA3"/>
-      <Setter Property="Padding" Value="9,6"/>
-    </Style>
-    <!-- Themed focus border (ui-review SHOULD: the Fluent default cyan clashed with
-         the violet/grey-blue palette). -->
-    <Style Selector="TextBox.widget-prompt:focus">
-      <Setter Property="BorderBrush" Value="#7D6EF0"/>
-    </Style>
-
-    <!-- Resize grip (§5.1 resizable) — the code-behind starts the OS resize drag
-         (BeginResizeDrag) because a frameless window has no WM resize border.
+    <!-- Transparent corner-resize grips (§5.1 resizable; user request 2027-01-02:
+         icon-less, all four corners — the old SE dot cluster is gone). The code-behind
+         runs the manual corner-resize loop (StartCornerResize) because a frameless
+         window has no WM resize border (and BeginResizeDrag(NorthWest) is a no-op on
+         this Windows window); the cardinal edge zones keep BeginResizeDrag.
          Avalonia 11.3 has no diagonal resize cursor — SizeAll is the closest valid
          member (SizeNorthWestSouthEast does not exist in this version). -->
     <Style Selector="Border.resize-grip">
       <Setter Property="Cursor" Value="SizeAll"/>
       <Setter Property="Background" Value="Transparent"/>
-    </Style>
-
-    <Style Selector="Separator.hsep">
-      <Setter Property="Background" Value="#2A2E40"/>
-      <Setter Property="Height" Value="1"/>
-      <Setter Property="Margin" Value="0"/>
     </Style>
 
     <Style Selector="TextBlock.status-offline">
@@ -584,73 +496,15 @@
       <Setter Property="FontSize" Value="11"/>
     </Style>
 
-    <!-- Popup overlay layer: dim button (click closes) + floating cards.
-         Avalonia parses 8-digit hex as RRGGBBAA (NOT CSS ARGB) — the intended
-         dark veil is #101218 at alpha AA, i.e. the literal #101218AA (ui-review
-         SHOULD: the previous #AA101218 read as a ~9 % red wash, effectively absent). -->
-    <Style Selector="Button.popup-dim">
-      <Setter Property="Background" Value="#101218AA"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="Cursor" Value="Arrow"/>
-      <Setter Property="CornerRadius" Value="10"/>
-      <Setter Property="Padding" Value="0"/>
-    </Style>
-    <Style Selector="Button.popup-dim:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#AA101218"/>
-    </Style>
-
-    <!-- popup-empty / popup-remove / popup-link live at APP level
-         (App.axaml) — the owner-child popup windows (WidgetPopupView) need them too,
-         and Window.Styles here only reach the widget itself. popup-pick below stays
-         widget-only (cache rows inside the in-window card). -->
-
-    <Style Selector="Button.popup-pick">
-      <Setter Property="Background" Value="#6C5CE7"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="Width" Value="18"/>
-      <Setter Property="Height" Value="16"/>
-      <Setter Property="Padding" Value="0"/>
-      <Setter Property="FontSize" Value="9"/>
-      <Setter Property="CornerRadius" Value="4"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.popup-pick:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#7D6EF0"/>
-    </Style>
+    <!-- popup-dim is RETIRED (Wave-14 follow-up — the overlay layer is gone).
+         popup-empty / popup-remove / popup-link / popup-pick / chip / send live
+         at APP level (App.axaml) — the owner-child popup windows
+         (WidgetPopupView) need them too, and Window.Styles here only reach the
+         widget itself. -->
 
     <!-- menu-item / menu-item:pointerover / menu-compact live at APP level
          (App.axaml) — shared with the ▾ actions menu window. -->
 
-    <!-- Worklog-confirm popup buttons (chip / send carry the established looks). -->
-    <Style Selector="Button.chip">
-      <Setter Property="Background" Value="#262A3A"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#D6D9E4"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="10,4"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.chip:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#303549"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-    <Style Selector="Button.send">
-      <Setter Property="Background" Value="#6C5CE7"/>
-      <Setter Property="BorderBrush" Value="Transparent"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-      <Setter Property="CornerRadius" Value="6"/>
-      <Setter Property="Padding" Value="12,4"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Cursor" Value="Hand"/>
-    </Style>
-    <Style Selector="Button.send:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="#7D6EF0"/>
-    </Style>
 
   </Window.Styles>
 </Window>

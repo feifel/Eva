@@ -91,8 +91,9 @@ public static class Program
                 // backend initialises but then segfaults inside libSkiaSharp when it
                 // actually draws (the default [Glx, Software] fallback never kicks in
                 // because Glx "succeeds" at init). Software rendering is plenty for the
-                // compact §5.1 widget (400×156 default = min height, 380 min width —
-                // Wave 10 content-hugging height) and is the stable
+                // compact §5.1 widget (400×118 default = min height, 380 min width —
+                // 118 mirrors WidgetView.WidgetMinHeightDip, the single source of truth;
+                // content-hugging height, prompt area = button-cluster height) and is the stable
                 // path. Revisit with Glx-first + a
                 // GlxRendererBlacklist entry once the GPU renderer string is known.
                 RenderingMode = new[] { X11RenderingMode.Software },

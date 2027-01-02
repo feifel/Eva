@@ -3050,3 +3050,185 @@ div.request-body.markdown-body {
     padding: 0.22rem 0.6rem;
     text-decoration: none;
 }
+
+/* ============ Blazor circuit-rejoin dialog (§5.5 offline UX, 2027-01-02) ============
+   The framework's built-in reconnect dialog renders inside a SHADOW ROOT with a white
+   panel — its text (inherited light-on-white, ≈1.1:1) was unreadable on Eva's dark
+   theme (user report). Because App.razor ships its own #components-reconnect-modal
+   element, blazor.web.js drives THAT element instead (the Go display class: it toggles
+   components-reconnect-show/-retrying/-failed/-paused/-resume-failed/-rejected on it
+   and writes the counters into the #components-reconnect-current-attempt /
+   #components-seconds-to-next-attempt / #components-reconnect-max-retries spans) —
+   so this dialog is styled and localized like every other surface. The framework only
+   toggles CLASSES (it never sets inline styles on this element), so the rules below
+   own visibility per state. */
+
+#components-reconnect-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    overflow: hidden;
+    background: rgba(0, 0, 0, 0.45);
+}
+
+#components-reconnect-modal.components-reconnect-show,
+#components-reconnect-modal.components-reconnect-failed,
+#components-reconnect-modal.components-reconnect-resume-failed,
+#components-reconnect-modal.components-reconnect-rejected,
+#components-reconnect-modal.components-reconnect-paused {
+    display: block;
+}
+
+.eva-reconnect-panel {
+    position: relative;
+    z-index: 10001;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1rem;
+    width: 20rem;
+    margin: 20vh auto;
+    padding: 2rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--eva-border);
+    background-color: var(--eva-panel);
+    color: var(--eva-text);
+    box-shadow: 0 3px 6px 2px rgba(0, 0, 0, 0.55);
+}
+
+.eva-reconnect-panel p {
+    margin: 0;
+    text-align: center;
+}
+
+/* -- state-driven fragment visibility ------------------------------------------------ */
+
+.eva-reconnect-ripple,
+.eva-reconnect-countdown,
+.eva-reconnect-paused-msg,
+.eva-reconnect-failed-msg,
+.eva-reconnect-retry {
+    display: none;
+}
+
+/* rejoining (attempt 1): spinner + "Rejoining the server…" */
+#components-reconnect-modal.components-reconnect-show .eva-reconnect-ripple {
+    display: block;
+}
+
+/* retrying (attempt ≥ 2): the countdown sentence replaces the joining line */
+#components-reconnect-modal.components-reconnect-retrying .eva-reconnect-joining {
+    display: none;
+}
+
+#components-reconnect-modal.components-reconnect-retrying .eva-reconnect-countdown {
+    display: block;
+}
+
+/* failed / resume-failed / rejected: message + retry button, no spinner */
+#components-reconnect-modal.components-reconnect-failed .eva-reconnect-joining,
+#components-reconnect-modal.components-reconnect-resume-failed .eva-reconnect-joining,
+#components-reconnect-modal.components-reconnect-rejected .eva-reconnect-joining,
+#components-reconnect-modal.components-reconnect-failed .eva-reconnect-ripple,
+#components-reconnect-modal.components-reconnect-resume-failed .eva-reconnect-ripple,
+#components-reconnect-modal.components-reconnect-rejected .eva-reconnect-ripple {
+    display: none;
+}
+
+#components-reconnect-modal.components-reconnect-failed .eva-reconnect-failed-msg,
+#components-reconnect-modal.components-reconnect-resume-failed .eva-reconnect-failed-msg,
+#components-reconnect-modal.components-reconnect-rejected .eva-reconnect-failed-msg {
+    display: block;
+}
+
+#components-reconnect-modal.components-reconnect-failed .eva-reconnect-retry,
+#components-reconnect-modal.components-reconnect-resume-failed .eva-reconnect-retry,
+#components-reconnect-modal.components-reconnect-rejected .eva-reconnect-retry {
+    display: inline-block;
+}
+
+/* paused by the server (graceful shutdown) */
+#components-reconnect-modal.components-reconnect-paused .eva-reconnect-joining,
+#components-reconnect-modal.components-reconnect-paused .eva-reconnect-ripple {
+    display: none;
+}
+
+#components-reconnect-modal.components-reconnect-paused .eva-reconnect-paused-msg {
+    display: block;
+}
+
+/* -- ripple spinner (brand violet; the framework keyframes live in its shadow CSS) --- */
+
+.eva-reconnect-ripple {
+    position: relative;
+    width: 80px;
+    height: 80px;
+}
+
+.eva-reconnect-ripple div {
+    position: absolute;
+    border: 3px solid var(--eva-accent);
+    opacity: 1;
+    border-radius: 50%;
+    animation: eva-reconnect-ripple 1.5s cubic-bezier(0, 0.2, 0.8, 1) infinite;
+}
+
+.eva-reconnect-ripple div:nth-child(2) {
+    animation-delay: -0.5s;
+}
+
+@keyframes eva-reconnect-ripple {
+    0% {
+        top: 40px;
+        left: 40px;
+        width: 0;
+        height: 0;
+        opacity: 0;
+    }
+
+    4.9% {
+        top: 40px;
+        left: 40px;
+        width: 0;
+        height: 0;
+        opacity: 0;
+    }
+
+    5% {
+        top: 40px;
+        left: 40px;
+        width: 0;
+        height: 0;
+        opacity: 1;
+    }
+
+    100% {
+        top: 0;
+        left: 0;
+        width: 80px;
+        height: 80px;
+        opacity: 0;
+    }
+}
+
+/* -- retry button -------------------------------------------------------------------- */
+
+.eva-reconnect-retry {
+    border: 0;
+    border-radius: 4px;
+    background-color: var(--eva-accent);
+    color: #ffffff;
+    padding: 4px 24px;
+    cursor: pointer;
+}
+
+.eva-reconnect-retry:hover {
+    /* Keep the BASE accent fill on hover: white on #7D6EF0 measures 3.92:1 —
+       below the 4.5:1 bar (base #6C5CE7 passes at 4.86:1, verified by
+       computation). The hover is signalled with a ring wash OUTSIDE the
+       fill instead: a 2 px light ring (measured ≈5.7:1 against the dark
+       panel, ≥3:1 non-text bar) + a soft violet halo. The label's backdrop
+       never changes, so the 4.86:1 text contrast holds in every state. */
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.6), 0 0 0 4px rgba(108, 92, 231, 0.35);
+}

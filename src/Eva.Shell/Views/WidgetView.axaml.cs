@@ -14,7 +14,7 @@ namespace Eva.Shell.Views;
 /// <summary>
 /// Frameless always-on-top widget (§5.1 Wave-4 redesign, Wave-10 window behaviour,
 /// Wave-11 ▾-menu window). The code-behind contains ONLY window plumbing — resize on
-/// every edge, drag-anywhere with a movement threshold, the SE resize grip, the ▾
+/// every edge, drag-anywhere with a movement threshold, the four transparent corner-resize grips, the ▾
 /// actions menu window's Escape-to-close and the state-class assignment; all state/commands
 /// live in WidgetViewModel.
 /// </summary>
@@ -31,9 +31,21 @@ public partial class WidgetView : Window
     /// Resize hit-zone depth (Wave 10 item 1): ~6 px zones INSIDE the existing root
     /// margins (8,6,8,6) — the top/bottom zones touch the content grid exactly at its
     /// boundary and the left/right zones stay 2 px clear of it, so NO control is ever
-    /// covered. The bottom-right grip stays the visible affordance.
+    /// covered. The four TRANSPARENT corner grips own the corners (manual loop — see
+    /// StartCornerResize), so this zone effectively covers the cardinal edges.
     /// </summary>
     private const double ResizeZonePx = 6.0;
+
+    /// <summary>SINGLE SOURCE OF TRUTH for the widget's minimum height in DIP
+    /// (review NIT #5, 2027-01-02): the default height equals it too (the content
+    /// hugs the minimum). Referenced by the code-behind sites (_preCompactHeight,
+    /// the MinHeight restore in ApplyCompactLayout). The XAML literals on the
+    /// &lt;Window&gt; element (Height/MinHeight) MIRROR this const — x:Static from
+    /// AXAML into a code-behind const works but couples the XAML load to this type
+    /// for two literals, so the mirror sites carry a cross-reference comment
+    /// instead (WidgetView.axaml lines 7-8, Program.cs startup comment). Change
+    /// the height HERE and at those three mirror sites together.</summary>
+    public const double WidgetMinHeightDip = 118;
 
     private WidgetViewModel? _stateVm;
 
@@ -66,22 +78,11 @@ public partial class WidgetView : Window
         // never sees a press on ANY button (▾/●/🎤/icons — the natural drag targets);
         // the drag-anywhere gesture silently did not exist for them. With handledEvents
         // -Too the root handler sees every press; text input is still excluded via
-        // IsTextInputSource and the ResizeGrip keeps its dedicated handler (the grip
-        // subtree is skipped below so BeginResizeDrag never double-fires).
+        // IsTextInputSource and each corner grip keeps its dedicated handler (the grip
+        // subtrees are skipped below so the edge/drag path never double-fires).
         AddHandler(PointerPressedEvent, OnPointerPressed, RoutingStrategies.Bubble, true);
         AddHandler(PointerMovedEvent, OnPointerMoved, RoutingStrategies.Bubble, true);
         AddHandler(PointerReleasedEvent, OnPointerReleased, RoutingStrategies.Bubble, true);
-
-        // §5.1 resizable: the bottom-right grip stays the visible affordance — it keeps
-        // its dedicated SouthEast resize (Handled=true keeps the edge/drag handlers from
-        // stealing the same gesture).
-        ResizeGrip.PointerPressed += (_, e) =>
-        {
-            if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-                return;
-            e.Handled = true;
-            BeginResizeDrag(WindowEdge.SouthEast, e);
-        };
 
         // Wave 13 — ✥ move handle (user request): press-and-drag relocates the whole
         // window from one dedicated spot (BeginMoveDrag; a plain click is a no-op —
@@ -96,23 +97,41 @@ public partial class WidgetView : Window
             BeginMoveDrag(e);
         };
 
-        // Wave 13 — top-left resize corner (user request): transparent NorthWest grip
-        // (no icon — the SizeAll cursor is the affordance), mirroring the bottom-right
-        // ResizeGrip. Handled=true keeps the edge/drag handlers from double-firing.
-        TopLeftGrip.PointerPressed += (_, e) =>
+        // FOUR transparent resize corners (Wave 13 top-left; user request 2027-01-02:
+        // all four corners get the same icon-less treatment — the visible SE dot cluster
+        // is gone). Every corner runs the manual loop (StartCornerResize): Handled=true
+        // keeps the edge/drag handlers from double-firing the same gesture.
+        foreach (var (grip, edge) in new (Border, WindowEdge)[]
+                 {
+                     (TopLeftGrip, WindowEdge.NorthWest),
+                     (TopRightGrip, WindowEdge.NorthEast),
+                     (BottomLeftGrip, WindowEdge.SouthWest),
+                     (BottomRightGrip, WindowEdge.SouthEast),
+                 })
         {
-            if (!IsOwnWindowPointerEvent(e))
-                return;
-            if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
-                return;
-            e.Handled = true;
-            StartNorthWestResize(e);
-        };
-        PointerMoved += OnNorthWestDragMoved;
-        PointerReleased += EndNorthWestDrag;
-        // review m2: a lost capture (Alt+Tab, UAC, foreign process) must END the NW drag
+            grip.PointerPressed += (_, e) =>
+            {
+                if (!IsOwnWindowPointerEvent(e))
+                    return;
+                if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+                    return;
+                // Compact gates resizing (same contract as CanResize=false): do NOT
+                // consume the press — Handled stays false so the event bubbles to the
+                // root drag-anywhere handler and a corner drag MOVES the window
+                // (review NIT #3: the old Handled=true here + StartCornerResize's
+                // IsCompact bail-out left the four 8×8 corners dead for resize AND
+                // move while compact).
+                if (_stateVm is { IsCompact: true })
+                    return;
+                e.Handled = true;
+                StartCornerResize(edge, e);
+            };
+        }
+        PointerMoved += OnCornerDragMoved;
+        PointerReleased += EndCornerDrag;
+        // review m2: a lost capture (Alt+Tab, UAC, foreign process) must END the drag
         // — otherwise every hover PointerMoved keeps resizing from the stale origin.
-        PointerCaptureLost += (_, _) => _nwDragging = false;
+        PointerCaptureLost += (_, _) => _cornerDragging = false;
 
         // Unified send semantics (matches the Blazor chat composer, ChatPanel.razor):
         // Enter SENDS the prompt, Shift+Enter inserts a line break. Tunnel (preview)
@@ -191,9 +210,10 @@ public partial class WidgetView : Window
     // -- Wave 13 — compact mode (🗕/🗗) --------------------------------------------------
 
     /// <summary>Pre-compact size, remembered so the restore brings the FULL widget back
-    /// exactly as the user left it (default 400×156 when never resized).</summary>
+    /// exactly as the user left it (default 400×118 when never resized — the prompt-area
+    /// height matches the button clusters, user request 2027-01-02).</summary>
     private double _preCompactWidth = 400;
-    private double _preCompactHeight = 156;
+    private double _preCompactHeight = WidgetMinHeightDip;
 
     /// <summary>True once the compact branch actually applied (review N2): the restore
     /// may only re-assign the captured size when compact mode really ran — a stale
@@ -257,7 +277,7 @@ public partial class WidgetView : Window
             // no-ops for the rest of the process (Avalonia gates the resize drag on
             // IsResizable). Pixel-proven failure mode, 2027-01-02.
             CanResize = true;
-            MinHeight = 156;
+            MinHeight = WidgetMinHeightDip; // == the XAML MinHeight mirror (NIT #5)
             if (_compactApplied) // review N2: only restore the captured size when compact ran
             {
                 Width = _preCompactWidth;
@@ -268,43 +288,46 @@ public partial class WidgetView : Window
         }
     }
 
-    // -- Wave 13 — top-left resize corner (manual drag loop) ------------------------
+    // -- Wave 13 / 2027-01-02 — corner resize (manual drag loop, ALL FOUR corners) --
     //
     // BeginResizeDrag(NorthWest) is a no-op on this frameless Windows window for the
     // NorthWest edge (pixel-proven 2027-01-02: the grip handler fires, the loop starts,
-    // the rect never changes — while BeginMoveDrag on the same window works). The
-    // bottom-right grip keeps using BeginResizeDrag(SouthEast); the top-left corner gets
-    // an explicit, platform-independent loop: capture the pointer, then drive
-    // Width/Height/Position from the cursor delta with the min-size clamp.
+    // the rect never changes — while BeginMoveDrag on the same window works). The user
+    // request of 2027-01-02 extended the icon-less corner treatment to ALL FOUR corners
+    // (the visible SE dot cluster is gone), so every corner gets this explicit,
+    // platform-independent loop: capture the pointer, then drive Width/Height/Position
+    // from the cursor delta with the min-size clamp and a work-area clamp.
 
-    private bool _nwDragging;
-    private PixelPoint _nwPressScreen;
-    private double _nwStartWidth;
-    private double _nwStartHeight;
-    private PixelPoint _nwStartLeft;
-    private double _nwScale; // captured at press — a mid-drag monitor change must not
-                             // mix old-scale press origin with new-scale deltas (review m2)
+    private bool _cornerDragging;
+    private WindowEdge _cornerEdge;
+    private PixelPoint _cornerPressScreen;
+    private double _cornerStartWidth;
+    private double _cornerStartHeight;
+    private PixelPoint _cornerStartPos;
+    private double _cornerScale; // captured at press — a mid-drag monitor change must not
+                                 // mix old-scale press origin with new-scale deltas (review m2)
 
-    private void StartNorthWestResize(PointerPressedEventArgs e)
+    private void StartCornerResize(WindowEdge corner, PointerPressedEventArgs e)
     {
         if (_stateVm is { IsCompact: true })
             return; // compact mode gates resizing (same contract as CanResize=false)
 
-        _nwDragging = true;
+        _cornerDragging = true;
+        _cornerEdge = corner;
         var dip = e.GetCurrentPoint(this).Position;
-        _nwScale = WidgetPlacement.TryGetScaling(this);
-        _nwPressScreen = new PixelPoint(
-            Position.X + (int)Math.Round(dip.X * _nwScale),
-            Position.Y + (int)Math.Round(dip.Y * _nwScale));
-        _nwStartWidth = Width;
-        _nwStartHeight = Height;
-        _nwStartLeft = Position;
+        _cornerScale = WidgetPlacement.TryGetScaling(this);
+        _cornerPressScreen = new PixelPoint(
+            Position.X + (int)Math.Round(dip.X * _cornerScale),
+            Position.Y + (int)Math.Round(dip.Y * _cornerScale));
+        _cornerStartWidth = Width;
+        _cornerStartHeight = Height;
+        _cornerStartPos = Position;
         e.Pointer.Capture(this);
     }
 
-    private void OnNorthWestDragMoved(object? sender, PointerEventArgs e)
+    private void OnCornerDragMoved(object? sender, PointerEventArgs e)
     {
-        if (!_nwDragging)
+        if (!_cornerDragging)
             return;
         if (!IsOwnWindowPointerEvent(e))
             return;
@@ -316,28 +339,67 @@ public partial class WidgetView : Window
         // delta from the FIXED press origin — no feedback path.
         var curDip = e.GetCurrentPoint(this).Position;
         var curScreen = new PixelPoint(
-            Position.X + (int)Math.Round(curDip.X * _nwScale),
-            Position.Y + (int)Math.Round(curDip.Y * _nwScale));
-        var dxDip = (curScreen.X - _nwPressScreen.X) / _nwScale;
-        var dyDip = (curScreen.Y - _nwPressScreen.Y) / _nwScale;
+            Position.X + (int)Math.Round(curDip.X * _cornerScale),
+            Position.Y + (int)Math.Round(curDip.Y * _cornerScale));
+        var dxDip = (curScreen.X - _cornerPressScreen.X) / _cornerScale;
+        var dyDip = (curScreen.Y - _cornerPressScreen.Y) / _cornerScale;
 
-        // Dragging the NW corner OUT (left/up) grows the window; IN (right/down) shrinks
-        // it — the right/bottom edges stay pinned while left/top follow the cursor.
-        var newWidth = Math.Max(MinWidth, _nwStartWidth - dxDip);
-        var newHeight = Math.Max(MinHeight, _nwStartHeight - dyDip);
+        // Per-corner math: the DRAGGED corner follows the cursor (its edges move with
+        // dx/dy), the OPPOSITE edges stay pinned. Dragging a corner OUT grows the window,
+        // IN shrinks it — clamped to MinWidth/MinHeight (never inverts). posDX/posDY are
+        // the movement of the window's top-left corner, in DIPs (0 for pinned edges).
+        double posDX = 0, posDY = 0;
+        switch (_cornerEdge)
+        {
+            case WindowEdge.NorthWest:
+                Width = Math.Max(MinWidth, _cornerStartWidth - dxDip);
+                Height = Math.Max(MinHeight, _cornerStartHeight - dyDip);
+                posDX = _cornerStartWidth - Width;
+                posDY = _cornerStartHeight - Height;
+                break;
+            case WindowEdge.NorthEast:
+                Width = Math.Max(MinWidth, _cornerStartWidth + dxDip);
+                Height = Math.Max(MinHeight, _cornerStartHeight - dyDip);
+                posDY = _cornerStartHeight - Height;
+                break;
+            case WindowEdge.SouthWest:
+                Width = Math.Max(MinWidth, _cornerStartWidth - dxDip);
+                Height = Math.Max(MinHeight, _cornerStartHeight + dyDip);
+                posDX = _cornerStartWidth - Width;
+                break;
+            default: // SouthEast — x,y pinned, size follows the cursor
+                Width = Math.Max(MinWidth, _cornerStartWidth + dxDip);
+                Height = Math.Max(MinHeight, _cornerStartHeight + dyDip);
+                break;
+        }
 
-        Width = newWidth;
-        Height = newHeight;
-        Position = new PixelPoint(
-            _nwStartLeft.X + (int)Math.Round((_nwStartWidth - newWidth) * _nwScale),
-            _nwStartLeft.Y + (int)Math.Round((_nwStartHeight - newHeight) * _nwScale));
+        var position = new PixelPoint(
+            _cornerStartPos.X + (int)Math.Round(posDX * _cornerScale),
+            _cornerStartPos.Y + (int)Math.Round(posDY * _cornerScale));
+
+        // Work-area clamp: keep the window fully inside the work area of the screen it
+        // lives on — a corner dragged past the screen edge stops at the edge instead of
+        // parking the window half off-screen (same contract as WidgetPlacement).
+        var screen = Screens?.ScreenFromWindow(this) ?? Screens?.Primary;
+        if (screen is not null)
+        {
+            var workArea = screen.WorkingArea;
+            var scale = screen.Scaling > 0 ? screen.Scaling : 1.0;
+            var widthPx = (int)Math.Ceiling(Width * scale);
+            var heightPx = (int)Math.Ceiling(Height * scale);
+            position = new PixelPoint(
+                Math.Clamp(position.X, workArea.X, workArea.X + Math.Max(0, workArea.Width - widthPx)),
+                Math.Clamp(position.Y, workArea.Y, workArea.Y + Math.Max(0, workArea.Height - heightPx)));
+        }
+
+        Position = position;
     }
 
-    private void EndNorthWestDrag(object? sender, PointerReleasedEventArgs e)
+    private void EndCornerDrag(object? sender, PointerReleasedEventArgs e)
     {
-        if (!_nwDragging)
+        if (!_cornerDragging)
             return;
-        _nwDragging = false;
+        _cornerDragging = false;
         e.Pointer.Capture(null);
     }
 
@@ -383,10 +445,14 @@ public partial class WidgetView : Window
         _dragOriginPressed = null;
         _dragButtonLatched = false;
 
-        // The dedicated grip handlers own their corners (they set Handled=true and call
-        // BeginResizeDrag/BeginMoveDrag); this handledEventsToo pass must not double-fire
-        // the same gesture — skip anything inside a grip subtree.
-        if (e.Source is Visual src && (IsWithinVisual(src, ResizeGrip) || IsWithinVisual(src, TopLeftGrip)))
+        // The dedicated grip handlers own their corners — but ONLY when they actually
+        // consume the press (Handled=true). In compact mode a grip deliberately leaves
+        // the press unhandled so this handler turns it into a move-drag (review NIT #3);
+        // buttons also mark presses handled, so the consumed check must stay combined
+        // with the subtree check.
+        if (e.Handled && e.Source is Visual src &&
+            (IsWithinVisual(src, TopLeftGrip) || IsWithinVisual(src, TopRightGrip)
+             || IsWithinVisual(src, BottomLeftGrip) || IsWithinVisual(src, BottomRightGrip)))
             return;
 
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
@@ -395,8 +461,10 @@ public partial class WidgetView : Window
         var position = e.GetCurrentPoint(this).Position;
 
         // Edges AND corners resize (~6 px zones inside the existing margins, so no
-        // control is ever covered). Corners take precedence over edges.
-        if (ResizeEdgeAt(position) is { } edge)
+        // control is ever covered). Corners take precedence over edges. Compact gates
+        // ALL resizing (the CanResize=false contract): in compact a corner/edge press
+        // falls through to the drag-anywhere latch below.
+        if (ResizeEdgeAt(position) is { } edge && !(_stateVm is { IsCompact: true }))
         {
             e.Handled = true;
             BeginResizeDrag(edge, e);
@@ -473,10 +541,11 @@ public partial class WidgetView : Window
         _dragButtonLatched = false;
     }
 
-    /// <summary>True when the press came from (inside) a TextBox — the prompt and the
-    /// worklog ticket field keep caret/selection semantics (Wave 10 item 6). Buttons are
-    /// NO LONGER excluded: pressing an icon/button and dragging past the threshold moves
-    /// the window (Wave 10 changed the Wave-4 behaviour on purpose).</summary>
+    /// <summary>True when the press came from (inside) a TextBox — the prompt keeps
+    /// caret/selection semantics (Wave 10 item 6; the worklog ticket field moved into
+    /// the WidgetPopupView window in the Wave-14 follow-up). Buttons are NO LONGER
+    /// excluded: pressing an icon/button and dragging past the threshold moves the
+    /// window (Wave 10 changed the Wave-4 behaviour on purpose).</summary>
     private static bool IsTextInputSource(PointerPressedEventArgs e)
     {
         for (var visual = e.Source as Visual; visual is not null; visual = visual.GetVisualParent() as Visual)
@@ -489,7 +558,7 @@ public partial class WidgetView : Window
     }
 
     /// <summary>True when <paramref name="source"/> IS or is INSIDE <paramref name="ancestor"/>
-    /// (visual-tree ancestor walk — the ResizeGrip's dot-cluster children count).</summary>
+    /// (visual-tree ancestor walk — generic over the corner grips' subtrees).</summary>
     private static bool IsWithinVisual(Visual source, Visual ancestor)
     {
         for (var visual = source; visual is not null; visual = visual.GetVisualParent() as Visual)
@@ -500,4 +569,5 @@ public partial class WidgetView : Window
 
         return false;
     }
+
 }

@@ -13,10 +13,21 @@ public enum WidgetPopupKind
     Attachments,
     Add,
     Settings,
+
+    // Wave-14 follow-up (2027-01-02): the three former IN-WIDGET overlay cards
+    // (Prompts / cache picker / worklog confirm) live here now. The 118-DIP
+    // widget cannot host a ~202-DIP card (the old overlay's dim layer measured
+    // a 0×0 arrange rect — dead), so they follow the Wave-11 dedicated-window
+    // pattern: own owner-child window, closes via toggle-free paths (Escape /
+    // ring press / outside-click / the action itself).
+    Prompts,
+    Cache,
+    WorklogConfirm,
 }
 
 /// <summary>
-/// Owns one of the widget's owner-child popup windows (📎, +, ⚙). Each window
+/// Owns one of the widget's owner-child popup windows (📎, +, ⚙ and — since the
+/// Wave-14 follow-up — Prompts, cache and worklog-confirm). Each window
 /// uses <see cref="Window.Show(Window)"/> so KWin has a stable owner/child ordering
 /// relationship instead of two independent Topmost windows.
 /// </summary>
@@ -30,7 +41,13 @@ public sealed class WidgetPopupController
 
     private readonly WidgetViewModel _viewModel;
     private readonly Window _anchor;
-    private readonly Control _trigger;
+
+    /// <summary>The widget button that toggles this popup (📎 / + / ⚙). NULL for the
+    /// Wave-14 kinds (Prompts / Cache / WorklogConfirm): they are opened from the
+    /// +/▾ menu items and have NO in-widget trigger — there is nothing to cancel a
+    /// deferred outside-click close against, so any press on the widget dismisses
+    /// them (the Deactivated path owns the close).</summary>
+    private readonly Control? _trigger;
     private readonly WidgetPopupKind _kind;
     private readonly string _openPropertyName;
     private readonly Func<bool> _isOpen;
@@ -42,7 +59,7 @@ public sealed class WidgetPopupController
     public WidgetPopupController(
         WidgetViewModel viewModel,
         Window anchor,
-        Control trigger,
+        Control? trigger,
         WidgetPopupKind kind,
         string openPropertyName,
         Func<bool> isOpen,
@@ -57,10 +74,13 @@ public sealed class WidgetPopupController
         _setOpen = setOpen;
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
-        _trigger.AddHandler(InputElement.PointerPressedEvent, OnTriggerPointerPressed,
-            RoutingStrategies.Bubble, handledEventsToo: true);
-        _anchor.AddHandler(InputElement.PointerReleasedEvent, OnAnyPointerReleased,
-            RoutingStrategies.Bubble, handledEventsToo: true);
+        if (_trigger is not null)
+        {
+            _trigger.AddHandler(InputElement.PointerPressedEvent, OnTriggerPointerPressed,
+                RoutingStrategies.Bubble, handledEventsToo: true);
+            _anchor.AddHandler(InputElement.PointerReleasedEvent, OnAnyPointerReleased,
+                RoutingStrategies.Bubble, handledEventsToo: true);
+        }
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -147,28 +167,62 @@ public sealed class WidgetPopupController
             var scaling = screen?.Scaling ?? 0;
             var scale = scaling > 0 ? scaling : 1.0;
 
-            var trigger = _trigger.Bounds;
-            var originMatrix = _trigger.TransformToVisual(_anchor);
-            var origin = originMatrix is null
-                ? new Avalonia.Point(0, 0)
-                : originMatrix.Value.Transform(default);
+            // Pre-layout estimate (the first pass runs before SizeToContent has laid
+            // the window out; the posted re-position after Show corrects it). The
+            // Wave-14 cards are taller/wider than the 238×267 📎/+ menu estimate.
+            var (estimateWidthDip, estimateHeightDip) = _kind switch
+            {
+                WidgetPopupKind.Prompts => (300.0, 260.0),
+                WidgetPopupKind.Cache => (350.0, 240.0),
+                WidgetPopupKind.WorklogConfirm => (350.0, 150.0),
+                _ => (EstimatedWidthDip, EstimatedHeightDip),
+            };
 
-            var triggerLeft = _anchor.Position.X + (int)(origin.X * scale);
-            var triggerRight = triggerLeft + (int)(trigger.Width * scale);
-            var triggerTop = _anchor.Position.Y + (int)(origin.Y * scale);
-
+            // DIP -> px: Bounds is device-independent; every other term here is in
+            // physical px (Wave-14 follow-up probe: the unscaled re-position put the
+            // panel ~1/1.78 too low at 175 % — the same defect class the Wave-11
+            // estimate path avoided by scaling).
             var popupWidth = _popup.IsVisible && _popup.Bounds.Width > 0
-                ? (int)_popup.Bounds.Width
-                : (int)(EstimatedWidthDip * scale);
+                ? (int)(_popup.Bounds.Width * scale)
+                : (int)(estimateWidthDip * scale);
             var popupHeight = _popup.IsVisible && _popup.Bounds.Height > 0
-                ? (int)_popup.Bounds.Height
-                : (int)(EstimatedHeightDip * scale);
+                ? (int)(_popup.Bounds.Height * scale)
+                : (int)(estimateHeightDip * scale);
             var ringPx = (int)(MenuRingPaddingDip * scale);
 
-            var x = _kind == WidgetPopupKind.Settings
-                ? triggerLeft - popupWidth - GapPx + ringPx
-                : triggerRight + GapPx - ringPx;
-            var y = triggerTop - popupHeight - GapPx;
+            int x, y;
+            if (_kind is WidgetPopupKind.Prompts or WidgetPopupKind.Cache
+                or WidgetPopupKind.WorklogConfirm)
+            {
+                // No in-widget trigger — anchor to the WIDGET window: horizontally
+                // centered above it (the widget parks at the work area's bottom, so
+                // "above" is the roomy case, same flip logic as the ▾ menu), flipped
+                // below when the work area has no room overhead. The clamp below is
+                // idempotent for this branch (after the flip y sits under the anchor).
+                var anchorWidth = (int)(_anchor.Bounds.Width * scale);
+                var anchorHeight = (int)(_anchor.Bounds.Height * scale);
+                x = _anchor.Position.X + anchorWidth / 2 - popupWidth / 2;
+                y = _anchor.Position.Y - popupHeight - GapPx;
+                if (screen is not null && y < screen.WorkingArea.Y)
+                    y = _anchor.Position.Y + anchorHeight + GapPx;
+            }
+            else
+            {
+                var trigger = _trigger!.Bounds;
+                var originMatrix = _trigger.TransformToVisual(_anchor);
+                var origin = originMatrix is null
+                    ? new Avalonia.Point(0, 0)
+                    : originMatrix.Value.Transform(default);
+
+                var triggerLeft = _anchor.Position.X + (int)(origin.X * scale);
+                var triggerRight = triggerLeft + (int)(trigger.Width * scale);
+                var triggerTop = _anchor.Position.Y + (int)(origin.Y * scale);
+
+                x = _kind == WidgetPopupKind.Settings
+                    ? triggerLeft - popupWidth - GapPx + ringPx
+                    : triggerRight + GapPx - ringPx;
+                y = triggerTop - popupHeight - GapPx;
+            }
 
             // Clamp floors (Wave 5 review G, same pattern as ActionsMenuController):
             // monitors left/above the primary have NEGATIVE work-area origins —

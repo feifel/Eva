@@ -972,31 +972,36 @@ public sealed class WidgetViewModelTests
         Assert.Equal("conv-new", chat.LastRequest!.ConversationId);
     }
 
-    // -- Wave 5 fix round: ▾ actions menu state contract (M-2 / E / J) -------------------------------
+    // -- Wave 5 fix round: ▾ actions menu state contract (M-2 / E / J); Wave-14
+    //    follow-up: the in-widget overlay layer + its IsAnyPopupOpen dim-veil flag
+    //    are GONE — every popup (incl. Prompts/cache/worklog-confirm) is an
+    //    owner-child window; exclusivity is the remaining state contract.
 
     [Fact]
-    public void OwnerChildMenus_AreNeverPartOfTheInWindowPopupSet()
+    public async Task Popups_AreExclusive_OpeningOneClosesTheOthers()
     {
         Strings.Load("en");
-        var vm = Build(new FakeFlyout());
+        var vm = Build(new FakeFlyout(), attachments: new FakeAttachmentApi());
 
-        // Dedicated Topmost owner-child windows (▾, 📎, +, ⚙) must never light up
-        // the in-window dim-veil set, or the veil would paint over the dropdown.
-        Assert.False(vm.IsAnyPopupOpen);
         vm.IsActionsOpen = true;
-        Assert.True(vm.IsActionsOpen);
-        Assert.False(vm.IsAnyPopupOpen);
-
-        // The three widget popups are owner-child windows too.
         vm.IsAttachmentsOpen = true;
-        vm.IsAddMenuOpen = true;
-        vm.IsSettingsOpen = true;
-        Assert.False(vm.IsAnyPopupOpen);
-        Assert.True(vm.IsActionsOpen);
+        vm.IsPromptsOpen = true; // stale sibling the open command must clear
 
-        // An actual in-window popup remains in the dim-veil set.
-        vm.IsPromptsOpen = true;
-        Assert.True(vm.IsAnyPopupOpen);
+        vm.OpenPromptsCommand.Execute(null);
+        Assert.True(vm.IsPromptsOpen);
+        Assert.False(vm.IsActionsOpen);
+        Assert.False(vm.IsAttachmentsOpen);
+
+        vm.IsWorklogConfirmOpen = true; // stale
+        vm.OpenWorklogConfirmCommand.Execute(null);
+        Assert.True(vm.IsWorklogConfirmOpen);
+        Assert.False(vm.IsPromptsOpen);
+
+        // The cache picker fetches the ring first, then opens — same exclusivity.
+        vm.IsCacheOpen = true; // stale
+        await vm.OpenCacheCommand.ExecuteAsync(null);
+        Assert.True(vm.IsCacheOpen);
+        Assert.False(vm.IsWorklogConfirmOpen);
     }
 
     [Fact]

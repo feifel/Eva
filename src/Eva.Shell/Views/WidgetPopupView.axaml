@@ -93,6 +93,76 @@
           <TextBlock Text="{Binding VoiceNameHint}" TextWrapping="Wrap" FontSize="10" Opacity="0.75"/>
         </StackPanel>
       </Border>
+
+      <!-- ============ Wave-14 follow-up: the three former in-widget overlay cards ============
+           The 118-DIP widget cannot host these (the old overlay's dim layer measured a
+           0×0 arrange rect and a ~202-DIP prompt card can never fit a 118-DIP window),
+           so they live here — one owner-child window per kind, closes via Escape /
+           ring press / outside-click / the action itself (no dim layer, no ✕). Same
+           app-level card styles as the 📎/+⚙ panels above. -->
+
+      <!-- §5.3 fixed prompt list (+ menu → "Prompts") — inserted into the prompt area;
+           user edits before send. BOUNDED (six fixed items) → no scroll fallback; the
+           MaxHeight is a pathological-locale safety valve only (EN+DE fit it). -->
+      <Border x:Name="PromptsPanel" Classes="popup-card" MaxWidth="280">
+        <StackPanel Spacing="1" MinWidth="230">
+          <TextBlock Text="{Binding AddPromptsLabel}" Classes="popup-title"/>
+          <ItemsControl ItemsSource="{Binding Prompts}" MaxHeight="226">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate DataType="vm:PromptItemViewModel">
+                <Button Classes="menu-item"
+                        Command="{Binding InsertCommand}"
+                        HorizontalContentAlignment="Left">
+                  <TextBlock Text="{Binding Text}" TextWrapping="Wrap" MaxWidth="255"/>
+                </Button>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </StackPanel>
+      </Border>
+
+      <!-- ◎ cache picker (+ menu cache entries / ▾ "Pick from cache"). UNBOUNDED
+           list (ring buffers) → the scroll fallback is allowed here; the window can
+           be taller than the widget, so the 168-DIP scroll budget is never clipped. -->
+      <Border x:Name="CachePanel" Classes="popup-card" MaxWidth="330">
+        <StackPanel Spacing="4" MinWidth="270">
+          <TextBlock Text="{Binding CacheTitle}" Classes="popup-title"/>
+          <TextBlock Text="{Binding CacheEmptyLabel}" Classes="popup-empty"
+                     IsVisible="{Binding HasNoCacheRows}"/>
+          <ScrollViewer MaxHeight="168" HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+            <ItemsControl ItemsSource="{Binding BullseyeCacheRows}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate DataType="vm:BullseyeCacheRowViewModel">
+                  <Grid ColumnDefinitions="*,Auto" Height="22" ColumnSpacing="6">
+                    <TextBlock Text="{Binding Display}" FontSize="11" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"/>
+                    <Button Grid.Column="1" Classes="popup-pick" Command="{Binding PickCommand}"
+                            ToolTip.Tip="{Binding PickTooltip}" Content="＋"/>
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </ScrollViewer>
+        </StackPanel>
+      </Border>
+
+      <!-- ▾ "Add to worklog" confirm — optional Jira ticket field (§6.1). -->
+      <Border x:Name="WorklogConfirmPanel" Classes="popup-card" MaxWidth="330">
+        <StackPanel Spacing="6" MinWidth="250">
+          <TextBlock Text="{Binding WorklogConfirmTitle}" Classes="popup-title"/>
+          <TextBox Classes="widget-prompt" Height="28"
+                   Text="{Binding WorklogJiraTicket, Mode=TwoWay}"
+                   Watermark="{Binding WorklogTicketWatermark}"
+                   AcceptsReturn="False" TextWrapping="NoWrap"/>
+          <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+            <Button Classes="chip" Command="{Binding CancelWorklogConfirmCommand}"
+                    Content="{Binding CancelLabel}"/>
+            <Button Classes="send" Command="{Binding ConfirmWorklogCommand}"
+                    Content="{Binding WorklogAddLabel}"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
     </Grid>
   </Border>
 </Window>

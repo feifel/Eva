@@ -2375,8 +2375,8 @@ fi
 # The response flyout is a SECOND top-level window of the shell process (380x280,
 # topmost, beside the widget). XTEST fake input clicks the one-line prompt, types a
 # probe and clicks Send; the flyout must appear and be capturable like the widget.
-# Coordinates are DIP==physical on this box (scale 1, widget 400x156 — Wave 10 §5.1
-# layout: content-hugging height, prompt centre ≈ 200,80, ▷ quick-chat ≈ 346,50
+# Coordinates are DIP==physical on this box (scale 1, widget 400x118 — Wave 10 §5.1
+# layout: content-hugging height, prompt centre ≈ 200,67, ▷ quick-chat ≈ 346,50
 # (right 2×2 grid, top row); see qa/out/*/widget-screenshot.png).
 FLYOUT_SHOT="$OUT_DIR/flyout-screenshot.png"
 rm -f "$FLYOUT_SHOT"
@@ -2474,8 +2474,8 @@ def click(x, y):
     d.sync()
     time.sleep(0.4)
 
-click(wx + 200, wy + 80)            # multi-line prompt text area (§5.1 — Wave 10
-                                     # 400×156 layout: content-hugging, prompt fills
+click(wx + 200, wy + 67)            # multi-line prompt text area (§5.1 — Wave 10
+                                     # 400×118 layout: content-hugging, prompt fills
                                      # the middle column; measured centre)
 time.sleep(0.4)                      # let focus settle before the first key
 for ch in "flyout probe":
@@ -2491,7 +2491,7 @@ for ch in "flyout probe":
 d.sync()
 time.sleep(0.3)
 click(wx + 346, wy + 50)            # ▷ quick-chat button (right 2×2 grid, top-left
-                                     # cell — Wave 10 400×156; the purple round)
+                                     # cell — 400×118; capture-btn family, the violet accent was removed 2027-01-02)
 PY
 
         # The flyout must show up as another viewable window of the shell pid
@@ -2739,7 +2739,7 @@ d.sync()
 time.sleep(0.6)
 focus_info("after-raise")
 
-click(wx + 200, wy + 80)  # prompt centre (Wave 10 400×156 layout)
+click(wx + 200, wy + 67)  # prompt centre (400×118 layout: prompt 37..97 DIP)
 time.sleep(0.5)
 focus_info("after-click")
 # RECOVERY: if the widget lacks focus after the click (KWin may hold focus on the
@@ -2749,7 +2749,7 @@ try:
         sys.stderr.write("RECOVERY: widget lacks focus after click — re-asserting + re-clicking\n")
         w.set_input_focus(X.InputFocus, X.CurrentTime)
         d.sync(); time.sleep(0.3)
-        click(wx + 200, wy + 80)
+        click(wx + 200, wy + 67)
         time.sleep(0.5)
         focus_info("after-recovery")
 except Exception as e:
@@ -2779,7 +2779,7 @@ focus_info("after-typing")
 # prompt's state after typing is visible: text landed vs. keys went nowhere.
 if shot:
     try:
-        root.warp_pointer(wx + 200, wy + 80); d.sync(); time.sleep(0.3)
+        root.warp_pointer(wx + 200, wy + 67); d.sync(); time.sleep(0.3)
         subprocess.call(["spectacle", "-b", "-n", "-u", "-e", "-o", shot],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         sys.stderr.write(f"EVIDENCE: widget capture -> {shot}\n")
@@ -2881,7 +2881,7 @@ rm -f "$DRAG_SHOT"
 # ("<wid-hex> <w>x<h> active|not-active"), or "none". Used by widget-drag-move
 # (menu must be ABSENT after the drag) and widget-actions-dropdown (menu must be
 # PRESENT after the click). Menu window ≈ ring 10×2 + card ~218 wide ≈ 238×267 at
-# scale 1 (generous bounds); the widget (~400×156) and the flyout (~380 wide) fall
+# scale 1 (generous bounds); the widget (~400×118) and the flyout (~380 wide) fall
 # outside the band.
 dd_menu_state() {   # $1 = shell pid
     "$VENV_PY" - "$1" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
@@ -3131,7 +3131,7 @@ fi
 # stop → the clip lands in the attachment list (GET /api/attachments: kind=audio,
 # source=record). The check NAMES stay (widget-talk-recording / widget-talk-transcript)
 # so the harness accounting stays stable. Coordinates are the Wave-10 default
-# 400×156 layout (● centre ≈ 22,50 — capture column 2×2, top-left cell; see
+# 400×118 layout (● centre ≈ 22,50 — capture column 2×2, top-left cell; see
 # qa/out/*/widget-screenshot.png; the flyout probe shares the same frame).
 REC_STATE_SHOT="$OUT_DIR/widget-recording-screenshot.png"
 STOP_SHOT="$OUT_DIR/widget-record-stop-screenshot.png"
@@ -3145,9 +3145,9 @@ elif [[ "$lock_active" == "true" ]]; then
     add_check "widget-talk-transcript" "false" "session locked — record stop check skipped"
 else
     # find-widget.py picks the LARGEST viewable shell window — once the flyout
-    # (380×280, opened by 8b) exists that could compete with the widget (400×156);
+    # (380×280, opened by 8b) exists that could compete with the widget (400×118);
     # 8b re-queried the widget BEFORE the flyout existed, so reuse its WID/WX/WY;
-    # fall back to a geometry-exact query (default 400×156) when nothing is known.
+    # fall back to a geometry-exact query (default 400×118) when nothing is known.
     if [[ -z "$WID" ]]; then
         WIDGET_INFO=$("$VENV_PY" - "$SHELL_PID" <<'PY' 2>>"$RUNTIME_DIR/shell.log" || true
 import sys
@@ -3199,12 +3199,12 @@ for w in walk(root):
         a = w.get_attributes()
     except Exception:
         continue
-    if a.map_state != X.IsViewable or g.width != 400 or g.height != 156:
+    if a.map_state != X.IsViewable or g.width != 400 or g.height != 118:
         continue
     if prop_int(w, wm_pid) != pid:
         continue
     x, y = abspos(w)
-    print(f"0x{w.id:08x} {x} {y} 400 156 IsViewable")
+    print(f"0x{w.id:08x} {x} {y} 400 118 IsViewable")
     break
 PY
         )
@@ -3244,7 +3244,7 @@ def click(x, y):
     time.sleep(0.4)
 
 # ● record button — capture column 2×2, top-left cell (Wave 10 layout; measured
-# centre ≈ 22, 50 on a 400×156 widget — see qa/out/*/widget-screenshot.png).
+# centre ≈ 22, 50 on a 400×118 widget — see qa/out/*/widget-screenshot.png).
 click(wx + 22, wy + 50)
 PY
     }
@@ -3301,7 +3301,7 @@ import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert("RGB")
 px = im.load()
-# ● chip: centre ≈ 22,50 on the 400×156 window, 28×28 → edge box 2..43 × 30..71
+# ● chip: centre ≈ 22,50 on the 400×118 window, 28×28 → edge box 2..43 × 30..71
 def is_ring(c):
     r, g, b = c
     # red-dominant: excludes the white-timer text AA (G/R≈0.93) and the dark
@@ -3382,7 +3382,7 @@ add_skip "widget-screen-attach" "the Screen-chip click + self-exclusion check is
 # backend recording flips true → second 🎤 click → recording flips false (STT done) → screenshot
 # shows the transcript in the prompt. Runs AFTER 8c (● record) so the shared mic is idle —
 # AudioTodo E2E releases the mic at +110 s and the widget section runs well after that.
-# Coordinates: 🎤 centre ≈ 346,82 (right controls 2×2, row 2 left — Wave 10 400×156).
+# Coordinates: 🎤 centre ≈ 346,82 (right controls 2×2, row 2 left — 400×118).
 MIC_SHOT="$OUT_DIR/widget-mic-talk-screenshot.png"
 rm -f "$MIC_SHOT"
 echo "== widget 🎤 Talk: XTEST click on the mic button"
@@ -3437,7 +3437,7 @@ def click(x, y):
     time.sleep(0.4)
 
 # 🎤 mic button — right controls 2×2, row 2 left cell (Wave 10 layout; measured
-# centre ≈ 346, 82 on a 400×156 widget — see qa/out/*/widget-screenshot.png).
+# centre ≈ 346, 82 on a 400×118 widget — see qa/out/*/widget-screenshot.png).
 click(wx + 346, wy + 82)
 PY
     }
@@ -3493,7 +3493,7 @@ import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert("RGB")
 px = im.load()
-# 🎤 chip: centre ≈ 346,82 on the 400×156 window, 28×28 → edge box 326..367 × 62..103
+# 🎤 chip: centre ≈ 346,82 on the 400×118 window, 28×28 → edge box 326..367 × 62..103
 def is_ring(c):
     r, g, b = c
     # red-dominant: excludes the white-elapsed text AA (G/R≈0.93) and the dark

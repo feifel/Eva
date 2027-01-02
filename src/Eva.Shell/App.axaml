@@ -11,8 +11,11 @@
          so the two can never drift apart. The small-button styles (popup-remove,
          popup-empty, popup-link) are APP-level too: the owner-child
          popup windows (WidgetPopupView) need them, and Window.Styles only reach the
-         widget itself. Widget-only styles (popup-dim, popup-pick) stay in
-         WidgetView.axaml. -->
+         widget itself. popup-dim is GONE (Wave-14 follow-up: the in-widget overlay
+         layer was retired — the dim's arrange rect measured 0x0 and a ~202-DIP card
+         can never fit the 118-DIP widget). popup-pick, chip, send and the
+         widget-prompt TextBox styles joined them for the same reason: the moved
+         cards render inside WidgetPopupView. -->
     <Style Selector="Border.popup-card">
       <Setter Property="Background" Value="#262A3A"/>
       <Setter Property="BorderBrush" Value="#3D4258"/>
@@ -58,7 +61,8 @@
          at APP level because the owner-child popup windows (WidgetPopupView) need them
          too — Window.Styles in WidgetView.axaml only reach the widget itself, which is
          why the popup's row buttons once rendered unstyled (clipped glyph, default
-         chrome). popup-dim and popup-pick stay widget-only (in-window overlay cards).
+         chrome). popup-dim is retired (Wave-14 follow-up); popup-pick, chip, send and
+          the widget-prompt styles moved up here with the cards that use them.
          The popup-close ✕ style was removed again with the close buttons (user feedback
          2026-12-26: menus close via toggle/Escape/outside-click — no ✕). -->
     <Style Selector="TextBlock.popup-empty">
@@ -102,6 +106,75 @@
     </Style>
     <Style Selector="Button.popup-link:pointerover /template/ ContentPresenter">
       <Setter Property="Background" Value="#303549"/>
+    </Style>
+    <!-- Wave-14 follow-up: the cache picker's plus-row buttons — moved out of
+          WidgetView.axaml when the cache card moved into WidgetPopupView (the
+          owner-child popup windows cannot see the widget's Window.Styles). -->
+    <Style Selector="Button.popup-pick">
+      <Setter Property="Background" Value="#6C5CE7"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="Width" Value="18"/>
+      <Setter Property="Height" Value="16"/>
+      <Setter Property="Padding" Value="0"/>
+      <Setter Property="FontSize" Value="9"/>
+      <Setter Property="CornerRadius" Value="4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.popup-pick:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#7D6EF0"/>
+    </Style>
+
+    <!-- Worklog-confirm popup buttons (chip / send carry the established looks) —
+          moved out of WidgetView.axaml for the same reason. The flyout carries its
+          OWN chip definition in FlyoutView.axaml (Window.Styles override the
+          app-level one for that window). -->
+    <Style Selector="Button.chip">
+      <Setter Property="Background" Value="#262A3A"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.chip:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#303549"/>
+    </Style>
+    <Style Selector="Button.send">
+      <Setter Property="Background" Value="#6C5CE7"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="12,4"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+    <Style Selector="Button.send:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#7D6EF0"/>
+    </Style>
+
+    <!-- Multi-line prompt area (§5.1: grows with the window) + watermark legibility
+          (ui-review: the theme placeholder measured ~4.05:1 on the prompt background
+          — below the 4.5:1 bar; #8A8FA3 + Opacity 1 → ~5.8:1). Moved to app level:
+          the worklog-confirm TextBox renders inside WidgetPopupView. -->
+    <Style Selector="TextBox.widget-prompt /template/ TextBlock#PART_Watermark">
+      <Setter Property="Foreground" Value="#8A8FA3"/>
+      <Setter Property="Opacity" Value="1"/>
+    </Style>
+    <Style Selector="TextBox.widget-prompt">
+      <Setter Property="Background" Value="#121319"/>
+      <Setter Property="BorderBrush" Value="#343A4F"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Foreground" Value="#D6D9E4"/>
+      <Setter Property="CaretBrush" Value="#8A8FA3"/>
+      <Setter Property="Padding" Value="9,6"/>
+    </Style>
+    <Style Selector="TextBox.widget-prompt:focus">
+      <Setter Property="BorderBrush" Value="#7D6EF0"/>
     </Style>
   </Application.Styles>
 
