@@ -136,6 +136,20 @@ yourself.
    Idle re-measure of the same tree: **4 m 45 s** (2172/0/26) — matching the
    4:35/4:43 post-optimization baseline. The 2× gap was contention, not regression.
    Any duration quoted in a report must come from an idle-machine run.
+9. **Suite cadence — focused tests during the loop, ONE full suite at the end.**
+   The full suite (~4:45 idle, 2198 tests) is the wave-end regression gate, not a
+   per-change tool — running it after every edit burns more time than it saves.
+   During the loop, run only the touched area:
+   `tests\run-suite.ps1 -Filter "FullyQualifiedName~RequestExecutorTests"`
+   (several classes: `FullyQualifiedName~A|FullyQualifiedName~B`) — roughly 30 s to
+   2 min per focused run. This pairs with the harness tiering (rule 7) into one
+   wave-end sequence: feature live-verifies + focused tests per change (during) →
+   freeze the tree (rule 5) → ONE full suite on an idle machine (rule 8) → ONE full
+   harness. If a final gate fails: fix → focused re-run of the affected area →
+   re-run the failed gate once; budget max 2 full runs per gate per wave — a third
+   means structural trouble → stop and re-frame (rule 2). Cross-area regressions
+   are exactly what the single final full suite is for; focused runs cannot see
+   them, and that division of labour is the point.
 - **Linux dev-box quirks (X11/KDE, NVIDIA)** — learned in Phase 0, see `spike/REPORT.md`:
   - XGetImage/xwd are broken, `xdotool`/`scrot` absent. Window capture = Xlib
     focus + `spectacle -a` (active-window grab); working loop: `spike/tools/capture-all.sh`.
